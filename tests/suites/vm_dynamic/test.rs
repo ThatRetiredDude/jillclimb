@@ -754,6 +754,36 @@ fn dynamic_async_jobs() {
     }
 }
 
+/// Reusing compiled code cannot transfer an eval grant between realms.
+/// Denial in a continuation escapes guest catch and rejection handlers.
+#[test]
+fn job_uses_current_eval_grant() {
+    let program = code(
+        r"
+        var answer = 0;
+        Promise.resolve().then(() => {
+            try { answer = eval('21 * 2'); }
+            catch (e) { answer = -1; }
+        }).catch(() => { answer = -2; });
+        answer;
+        ",
+    );
+    let policy = Policy::permissive();
+    let allowed = Realm::new(&Local, &policy);
+    assert_eq!(run(allowed.execute(&program)).unwrap(), Value::Number(0.0));
+    while run(allowed.run_next_job()).unwrap() {}
+    assert_eq!(eval(&allowed, "answer"), Value::Number(42.0));
+
+    let denied = Realm::new(&Denied, &policy);
+    assert_eq!(run(denied.execute(&program)).unwrap(), Value::Number(0.0));
+    assert!(matches!(
+        run(denied.run_next_job()),
+        Err(ExecutionError::Fault(Fault::MissingCapability(
+            Capability::StringCompilation
+        )))
+    ));
+}
+
 /// An eval-created closure keeps its private brand across restore. New
 /// eval calls must obey the receiving host's capability and remaining budget.
 #[test]

@@ -1,5 +1,10 @@
 load("//build:rust.bzl", "host_library")
 
+exports_files(
+    ["behavior.js"],
+    visibility = ["//tests:__subpackages__"],
+)
+
 host_library(
     name = "host",
     testonly = True,

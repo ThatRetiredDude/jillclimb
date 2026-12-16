@@ -183,11 +183,8 @@ impl<C: Copy + Send> StackHost<C> for Services {
         StackHost::<C>::frame_provider(&self.stack)
     }
 
-    fn call_limit(&self) -> Option<jillclimb::CallLimit> {
-        self.max_depth.map(|depth| jillclimb::CallLimit {
-            depth,
-            prototype: None,
-        })
+    fn call_limit(&self) -> Option<usize> {
+        self.max_depth
     }
 }
 

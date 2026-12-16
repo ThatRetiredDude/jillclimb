@@ -45,13 +45,6 @@ enum Check {
 }
 
 impl Check {
-    fn grants(self) -> Grants {
-        Grants {
-            eval: matches!(self, Self::Eval),
-            ..Grants::default()
-        }
-    }
-
     // A missing or broken intrinsic can make a negative assertion pass.
     // Check its positive counterpart separately from the unmodified script.
     fn probe(self) -> Option<&'static str> {
@@ -76,7 +69,7 @@ impl Check {
 }
 
 fn evaluate(subject: &Subject, source: &str, expected: usize, check: Check) -> Outcome {
-    let run = subject.run(check.grants(), |session| {
+    let run = subject.run(Grants::default(), |session| {
         session.install_assert()?;
         let result = session.script(source)?;
         session.jobs()?;
@@ -96,7 +89,7 @@ fn evaluate(subject: &Subject, source: &str, expected: usize, check: Check) -> O
             if source.matches(BEFORE).count() != 1 {
                 return Outcome::Mismatch(count);
             }
-            let control = subject.run(check.grants(), |session| {
+            let control = subject.run(Grants::default(), |session| {
                 session.install_assert()?;
                 session.script(&source.replace(BEFORE, AFTER))?;
                 session.script(
@@ -125,7 +118,7 @@ fn evaluate(subject: &Subject, source: &str, expected: usize, check: Check) -> O
         return Outcome::Ambiguous(detail);
     }
     if let Some(probe) = check.probe() {
-        let positive = subject.run(check.grants(), |session| session.script(probe));
+        let positive = subject.run(Grants::default(), |session| session.script(probe));
         match positive.result {
             Ok(Observed::Boolean(true)) => {}
             Ok(value) => return Outcome::Unsupported(format!("{detail} prerequisite={value:?}")),

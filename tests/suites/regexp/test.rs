@@ -13,38 +13,9 @@ fn syntax(literal: &str) -> Result<(), Error<Infallible>> {
     Ok(())
 }
 
-/// Edition checks apply to parsed productions. The same punctuation
-/// inside a class or a plain group remains legal in earlier editions.
+/// Annex B extensions to pattern syntax remain available without a Unicode flag.
 #[test]
-fn grammar_editions() {
-    use jillclimb_regexp::{PatternGrammar, parse_literal_in};
-
-    assert!(PatternGrammar::new(6, true).is_none());
-    let check = |literal: &str, edition, legacy| {
-        let mut slots = vec![Slot::default(); capacity(literal.len()).unwrap()];
-        let grammar = PatternGrammar::new(edition, legacy).unwrap();
-        parse_literal_in(literal, &mut slots, grammar, STEP).map(|_| ())
-    };
-    for (literal, first) in [
-        ("/./u", 2015),
-        ("/./y", 2015),
-        ("/./s", 2018),
-        ("/(?<=a)/", 2018),
-        (r"/[\p{ASCII}]/u", 2018),
-        ("/./d", 2022),
-        (r"/(?<x>a)\k<x>/", 2023),
-        ("/./v", 2024),
-        ("/(?i:a)/", 2025),
-        ("/(?<x>a)|(?<x>b)/", 2025),
-    ] {
-        let prior = if first == 2015 { 5 } else { first - 1 };
-        assert!(matches!(
-            check(literal, prior, false),
-            Err(Error::Syntax(_))
-        ));
-        check(literal, first, false).unwrap();
-    }
-    check("/(?:[(?<:])/", 5, false).unwrap();
+fn annex_b_patterns() {
     for literal in [
         r"/\a/",
         r"/\é/",
@@ -54,8 +25,7 @@ fn grammar_editions() {
         "/(?=a)?/",
         "/a{z}/",
     ] {
-        check(literal, 2025, true).unwrap();
-        assert!(matches!(check(literal, 2025, false), Err(Error::Syntax(_))));
+        syntax(literal).unwrap();
     }
 }
 

@@ -21,6 +21,7 @@ host_test(
     data = [
         ":embedder",
         "//tests/conformance:capacity",
+        "//tests/conformance/host:behavior.js",
     ],
     env = {
         "EMBEDDER": "$(rootpath :embedder)",

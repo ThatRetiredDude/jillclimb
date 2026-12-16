@@ -48,6 +48,18 @@ where
     }
 }
 
+/// Enabling the Wasm API preserves the common JavaScript guest contract.
+#[test]
+fn shared_language_behavior() {
+    let policy = conformance_policy();
+    let wasm = Wasm::with_limits(jillclimb_extension_wasm::WEB_LIMITS);
+    let host = Javascript::new(&wasm, policy.clone(), Limits::default());
+    let realm = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+    let source = std::fs::read_to_string("tests/conformance/host/behavior.js").unwrap();
+    let check = program(&source);
+    assert_eq!(run(realm.execute(&check)).unwrap(), Value::Boolean(true));
+}
+
 /// A plain JS realm knows nothing about Wasm. One explicit grant installs
 /// only the public API and a second realm cannot claim that store.
 #[test]

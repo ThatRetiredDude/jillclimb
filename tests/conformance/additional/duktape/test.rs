@@ -17,7 +17,6 @@ struct Script {
     expected: String,
     blocks: usize,
     metadata: &'static str,
-    grants: Grants,
     guard: Guard,
 }
 
@@ -76,10 +75,6 @@ impl Script {
         if blocks == 0 || source.trim().is_empty() {
             return Err("missing Duktape expectation or script".into());
         }
-        let eval = matches!(
-            suffix,
-            "dec-line-continuation" | "dec-numbers" | "dec-types" | "enc-u2028-u2029"
-        );
         let guard = match suffix {
             "dec-string" => Guard::Count(262_144, 1024),
             "enc-string" => Guard::Count(0, 262_144),
@@ -96,23 +91,22 @@ impl Script {
             expected,
             blocks,
             metadata,
-            grants: Grants { eval, print: true },
             guard,
         })
     }
 
     fn evaluate(&self, subject: &Subject) -> Outcome {
-        let result = subject.run(self.grants, |realm| realm.script(&self.source));
-        let detail = format!("{} stdout={}", self.metadata, text(&result.output));
-        if let Err(error) = result.result {
-            return Outcome::from(error).with_detail(&detail);
-        }
-        if !result
+        let result = subject.run(Grants { print: true }, |realm| realm.script(&self.source));
+        let matches = result
             .output
             .iter()
             .copied()
-            .eq(self.expected.encode_utf16())
-        {
+            .eq(self.expected.encode_utf16());
+        let detail = format!("{} stdout={}", self.metadata, transcript(&result.output));
+        if let Err(error) = result.result {
+            return Outcome::from(error).with_detail(&detail);
+        }
+        if !matches {
             return Outcome::Mismatch(detail);
         }
         self.confirm(subject).with_detail(&detail)
@@ -142,7 +136,7 @@ impl Script {
     fn count(&self, subject: &Subject, parsed: u32, serialized: u32) -> Outcome {
         // Each JSON operation in these three scripts takes exactly one
         // argument. Count completed calls without changing their result.
-        let replay = subject.run(self.grants, |realm| {
+        let replay = subject.run(Grants { print: true }, |realm| {
             realm.script(
                 r#"
                 var parsed = 0, serialized = 0;
@@ -155,7 +149,7 @@ impl Script {
             realm.script(&self.source)?;
             Ok((realm.script("parsed")?, realm.script("serialized")?))
         });
-        let detail = format!("counted replay stdout={}", text(&replay.output));
+        let detail = format!("counted replay stdout={}", transcript(&replay.output));
         let observed = match replay.result {
             Ok(value) => value,
             Err(error) => return Outcome::from(error).with_detail(&detail),
@@ -180,6 +174,19 @@ enum Guard {
     Parse,
     Reviver,
     Count(u32, u32),
+}
+
+// Keep exact exceptions for large transcripts small. Hash the original
+// code units to preserve lone surrogates and every line ending.
+fn transcript(units: &[u16]) -> String {
+    if units.len() <= 4096 {
+        return text(units);
+    }
+    let mut hash = Sha256::new();
+    for unit in units {
+        hash.update(&unit.to_be_bytes());
+    }
+    format!("{} units utf16be-sha256={}", units.len(), hash.finish())
 }
 
 fn sha256(data: &str) -> String {
@@ -233,7 +240,7 @@ fn profile() -> Result<()> {
     if inventory.finish() != "47fb6ffe801cc1d73c99f58c7e85a63610477ed9c4845f2b2686304698d47d08" {
         return Err("Duktape input or expected output changed".into());
     }
-    let subject = Subject::with_legacy_json()?;
+    let subject = Subject::new()?;
     run(cases, |script| script.evaluate(&subject))
 }
 
@@ -263,7 +270,7 @@ fn framing() -> Result<()> {
     Ok(())
 }
 
-/// Even matching stdout earns no credit after a throw, refusal or quota.
+/// Even matching stdout earns no credit after a throw or quota.
 /// Reject dropped, reordered, trimmed or extra lines and skipped loops.
 #[test]
 fn negative_controls() -> Result<()> {
@@ -288,8 +295,6 @@ fn negative_controls() -> Result<()> {
     assert!(matches!(stress.evaluate(&subject), Outcome::Ambiguous(_)));
     stress.source = "throw new RangeError()".into();
     assert!(matches!(stress.evaluate(&subject), Outcome::Mismatch(_)));
-    stress.source = "eval('1')".into();
-    assert!(matches!(stress.evaluate(&subject), Outcome::Unsupported(_)));
     let limited = Subject::with_parse_work(4096)?;
     stress.source = " ".repeat(4097);
     assert!(matches!(stress.evaluate(&limited), Outcome::Quota(_)));

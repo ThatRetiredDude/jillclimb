@@ -25,6 +25,7 @@ def _profile_impl(ctx):
         "shards": ctx.attr.shards,
         "count": ctx.attr.count,
         "proposals": ctx.attr.proposals,
+        "staging": ctx.attr.staging,
         "implementation_details": ctx.attr.implementation_details,
         "count_files": ctx.attr.count_files,
     })]
@@ -37,19 +38,22 @@ _profile = rule(
         "shards": attr.int(),
         "count": attr.int(),
         "proposals": attr.int(),
+        "staging": attr.int(),
         "implementation_details": attr.string_list(),
         "count_files": attr.string_list(),
     },
 )
 
-def describe(name, title, count = 0, shards = 1, proposals = 0, count_files = [], implementation_details = [], lanes = 1):
+def describe(name, title, count = 0, shards = 1, proposals = 0, count_files = [], implementation_details = [], lanes = 1, staging = 0):
     """Register a case inventory or mandatory, independently counted replays."""
     if bool(count) == bool(count_files) or not title:
         fail("expected a title and either a case count or assertion counts")
+
+    # Proposal and staging inventories can overlap.
     if count_files:
-        if shards != 1 or proposals or implementation_details or len({f: True for f in count_files}) != len(count_files):
+        if shards != 1 or proposals or staging or implementation_details or len({f: True for f in count_files}) != len(count_files):
             fail("expected distinct assertion counts from one unsharded suite")
-    elif not (0 <= proposals and proposals + len(implementation_details) < count and 1 <= shards and shards <= count):
+    elif not (0 <= proposals and 0 <= staging and max(proposals, staging) + len(implementation_details) < count and 1 <= shards and shards <= count):
         fail("invalid case or shard counts")
     _profile(
         name = name + "_profile",
@@ -58,6 +62,7 @@ def describe(name, title, count = 0, shards = 1, proposals = 0, count_files = []
         count = count,
         shards = shards,
         proposals = proposals,
+        staging = staging,
         implementation_details = implementation_details,
         count_files = count_files,
         visibility = ["//tests/conformance/report:__pkg__"],

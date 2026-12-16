@@ -6,7 +6,6 @@ use core::pin::pin;
 use jillclimb_call::{BuiltinStep, CallStep};
 use jillclimb_coerce::Text;
 use jillclimb_heap::{Heap, HeapHost, Strings};
-use jillclimb_json::JsonQuoting;
 use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
@@ -166,14 +165,13 @@ impl Key {
     async fn quote<H>(
         self,
         strings: Strings<'_>,
-        quoting: JsonQuoting,
         out: &mut Output<'_, H>,
     ) -> Result<(), Fault<H::Error>>
     where
         H: Host,
     {
         let text = Text::new(self.primitive())?.ok_or(Fault::InvalidState)?;
-        for unit in jillclimb_json::quoted(text.units(strings)?, quoting) {
+        for unit in jillclimb_json::quoted(text.units(strings)?) {
             out.put(unit).await?;
         }
         Ok(())
@@ -193,7 +191,6 @@ impl Scalar {
     async fn write<H>(
         self,
         strings: Strings<'_>,
-        quoting: JsonQuoting,
         out: &mut Output<'_, H>,
     ) -> Result<(), Fault<H::Error>>
     where
@@ -208,7 +205,7 @@ impl Scalar {
                 decimal = jillclimb_number::decimal(number).map_err(|_| Fault::InvalidState)?;
                 decimal.as_bytes()
             }
-            Self::String(key) => return key.quote(strings, quoting, out).await,
+            Self::String(key) => return key.quote(strings, out).await,
             Self::Raw(id) => {
                 for &unit in strings.get(id).ok_or(Fault::InvalidState)? {
                     out.put(unit).await?;
@@ -275,7 +272,6 @@ impl Part {
         self,
         gap: &[u16],
         strings: Strings<'_>,
-        quoting: JsonQuoting,
         out: &mut Output<'_, H>,
     ) -> Result<(), Fault<H::Error>>
     where
@@ -298,14 +294,14 @@ impl Part {
             }
         }
         if let Some(key) = self.key {
-            key.quote(strings, quoting, out).await?;
+            key.quote(strings, out).await?;
             out.put(u16::from(b':')).await?;
             if !gap.is_empty() {
                 out.put(u16::from(b' ')).await?;
             }
         }
         match self.content {
-            Content::Scalar(value) => value.write(strings, quoting, out).await,
+            Content::Scalar(value) => value.write(strings, out).await,
             Content::Open(frame) => {
                 out.put(u16::from(if frame.array() { b'[' } else { b'{' }))
                     .await

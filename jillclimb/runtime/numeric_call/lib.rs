@@ -79,23 +79,6 @@ where
     H: HeapHost + BigIntHost,
 {
     let mut output = Err(Fault::InvalidState);
-    // In a realm without ECMA-402, use the built-in decimal conversion.
-    // A supplied locale must never be coerced into a radix.
-    let (method, call) = match method {
-        Method::Number(NumberMethod::ToLocaleString) if !heap.has_intl() => (
-            Method::Number(NumberMethod::ToString),
-            Call { args: &[], ..call },
-        ),
-        Method::BigInt(BigIntMethod::ToLocaleString) if !heap.has_intl() => (
-            Method::BigInt(BigIntMethod::ToString),
-            Call { args: &[], ..call },
-        ),
-        Method::Number(_)
-        | Method::BigInt(_)
-        | Method::Format(_)
-        | Method::Plural(_)
-        | Method::Bound(_) => (method, call),
-    };
     match method {
         Method::Number(NumberMethod::ToLocaleString)
         | Method::BigInt(BigIntMethod::ToLocaleString) => {

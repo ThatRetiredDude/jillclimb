@@ -16,7 +16,7 @@ use jillclimb_primitive::Hint;
 use jillclimb_property::Descriptor;
 use jillclimb_value::{PropertyKey, StringId, Value};
 
-pub use jillclimb_json_work::{Context, JsonHost, JsonQuoting, JsonRecord, Work, WorkScope};
+pub use jillclimb_json_work::{Context, JsonHost, JsonRecord, Work, WorkScope};
 
 const RAW: &str = "rawJSON";
 

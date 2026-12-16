@@ -10,6 +10,15 @@ use jillclimb_subject::{
     Capability, CompileOptions, Error, ErrorKind, Fault, Grants, Observed, Resource, Subject,
 };
 
+/// Supplemental realms obey the same guest contract as the primary worker.
+#[test]
+fn shared_language_behavior() {
+    let subject = Subject::new().unwrap();
+    let source = std::fs::read_to_string("tests/conformance/host/behavior.js").unwrap();
+    let result = subject.script(&source);
+    assert!(matches!(result, Ok(Observed::Boolean(true))), "{result:?}");
+}
+
 /// A shell checkpoint runs ready reactions, including new reactions, in
 /// FIFO order on the current stack. It cannot hide detached rejections.
 #[test]
@@ -46,96 +55,27 @@ fn granted_job_checkpoint() {
     assert!(matches!(engine.script("typeof runQueuedPromiseJobs === 'undefined' && typeof detachArrayBuffer === 'undefined'"), Ok(Observed::Boolean(true))));
 }
 
-/// Only the captured local class can be used for a custom stack error.
-/// Every rejection constructs an independent object even after rebinding.
+/// Overflow unwinds both ordinary and spread calls. Each throw uses a
+/// fresh intrinsic `RangeError` even after the global constructor is replaced.
 #[test]
 fn stack_error_identity() {
     let engine = Subject::new().unwrap();
-    let Observed::Object(other) = engine.script("({})").unwrap() else {
-        panic!()
-    };
-    let check = engine.run(Grants::default(), |realm| {
-        assert!(realm.limit_calls(8, Some(&other)).is_err());
-        let Observed::Object(prototype) =
-            realm.script("class InternalError extends Error {}; InternalError.prototype")?
-        else {
-            panic!()
-        };
-        realm.limit_calls(8, Some(&prototype))?;
-        assert!(realm.limit_calls(16, None).is_err());
-        realm.script(
-            r"
-            const Original = InternalError;
-            InternalError = RangeError;
-            function recurse() { return 1 + recurse(); }
-            function take() { try { recurse(); } catch (error) { return error; } }
-            const a = take(), b = take();
-            a !== b && a instanceof Original && b instanceof Original &&
-                !(a instanceof RangeError) && a.message === 'call depth limit reached'
+    let result = engine.script(
+        r"
+        const Original = RangeError;
+        RangeError = TypeError;
+        function recurse() { return 1 + recurse(); }
+        function spread() { return 1 + spread(...[]); }
+        function take(f) { try { f(); } catch (error) { return error; } }
+        const a = take(recurse), b = take(spread);
+        a !== b && a instanceof Original && b instanceof Original
         ",
-        )
-    });
-    assert!(
-        matches!(check.result, Ok(Observed::Boolean(true))),
-        "{check:?}"
     );
-}
-
-/// Spread calls and native calls respect the same host limit. A limit
-/// error unwinds the frame and leaves the enclosing script running.
-#[test]
-fn bounded_call_forms() {
-    let engine = Subject::new().unwrap();
-    for depth in [0, 1, usize::MAX] {
-        let report = engine.run(Grants::default(), |realm| {
-            realm.limit_calls(depth, None)?;
-            realm.script(
-                r"
-                function f(x) { return x; }
-                let count = 0;
-                try { f(...[1]); } catch (e) { if (!(e instanceof RangeError)) throw e; count++; }
-                try { Number(1); } catch (e) { if (!(e instanceof RangeError)) throw e; count++; }
-                count
-            ",
-            )
-        });
-        let expected = if depth == usize::MAX { 0.0 } else { 2.0 };
-        assert!(
-            matches!(report.result, Ok(Observed::Number(n)) if n == expected),
-            "{depth}: {report:?}"
-        );
-    }
-}
-
-/// Dynamic depth bounds apply after syntax checking. The guest can
-/// catch each rejection without changing the host's compilation grant.
-#[test]
-fn bounded_dynamic_sources() {
-    let guest = r"
-        try { eval('let ='); throw 1; }
-        catch (e) { if (!(e instanceof SyntaxError)) throw e; }
-        let bounded = 0;
-        try { eval('let [x] = [1]'); } catch(e) { if (!(e instanceof RangeError)) throw e; bounded++; }
-        try { Function('return 4'); } catch(e) { if (!(e instanceof RangeError)) throw e; bounded++; }
-        bounded
-    ";
-    for (depth, expected) in [(0, 2.0), (usize::MAX, 0.0)] {
-        let report = Subject::with_compilation_depth(depth).unwrap().run(
-            Grants {
-                eval: true,
-                print: false,
-            },
-            |r| r.script(guest),
-        );
-        assert!(
-            matches!(report.result, Ok(Observed::Number(n)) if n == expected),
-            "{depth}: {report:?}"
-        );
-    }
+    assert!(matches!(result, Ok(Observed::Boolean(true))), "{result:?}");
 }
 
 /// Compilation alone never invokes code. A single session shares declarations,
-/// and subsequent cases never inherit globals or a previous evaluation grant.
+/// and subsequent cases never inherit globals.
 #[test]
 fn fresh_realms() {
     let engine = Subject::new().unwrap();
@@ -145,34 +85,39 @@ fn fresh_realms() {
         engine.parse("let =", options),
         Err(Error::Syntax(_))
     ));
-    let allowed = engine.run(
-        Grants {
-            eval: true,
-            print: false,
-        },
-        |realm| {
-            realm.execute(&code)?;
-            realm.script("x")
-        },
-    );
-    assert!(matches!(allowed.result.unwrap(), Observed::Number(42.0)));
-    let denied = engine.run(Grants::default(), |realm| realm.execute(&code));
-    assert!(matches!(
-        denied.result,
-        Err(Error::Denied(Capability::StringCompilation))
-    ));
+    let result = engine.run(Grants::default(), |realm| {
+        realm.execute(&code)?;
+        realm.script("x")
+    });
+    assert!(matches!(result.result.unwrap(), Observed::Number(42.0)));
     assert!(matches!(
         engine.script("x"),
         Err(Error::Throw(Some(ErrorKind::Reference), _))
     ));
-    assert!(matches!(
-        engine.script("Date.now()"),
-        Err(Error::Denied(Capability::Clock))
-    ));
-    assert!(matches!(
-        engine.script("Math.random()"),
-        Err(Error::Denied(Capability::Random))
-    ));
+}
+
+/// Each case starts with the same clock and random seed. Successive
+/// reads in the same case advance both sources.
+#[test]
+fn deterministic_sources() {
+    let engine = Subject::new().unwrap();
+    let sample = || {
+        let pair = engine
+            .script(
+                r"
+                if (Date.now() !== 0 || Date.now() !== 1) throw 0;
+                const a = Math.random(), b = Math.random();
+                if (a === b) throw 1;
+                JSON.stringify([a, b])
+                ",
+            )
+            .unwrap();
+        let Observed::String(units) = pair else {
+            panic!("expected a pair of random numbers")
+        };
+        units
+    };
+    assert_eq!(sample(), sample());
 }
 
 /// Printed arguments undergo left-to-right string coercion. Preserve empty
@@ -180,7 +125,7 @@ fn fresh_realms() {
 #[test]
 fn print_stream() {
     let engine = Subject::new().unwrap();
-    let run = engine.run(Grants {print:true,eval:false}, |realm| realm.script(r#"
+    let run = engine.run(Grants { print: true }, |realm| realm.script(r#"
         print();
         var a = {toString:function () { print(1); return ' a '; }, valueOf:function () { throw 0; }};
         var b = {toString:function () { print(2); return 'b'; }};
@@ -347,12 +292,30 @@ fn static_grant() {
     let child = "import {n} from './root.mjs'; export const read = () => n;";
     let run = engine.run(Grants::default(), |s| s.module(root, &[("./child", child)]));
     assert!(matches!(run.result, Ok(Observed::Undefined)), "{run:?}");
-    for eval in [false, true] {
-        let run = engine.run(Grants { eval, print: false }, |s| {
-            s.module(
-                "await 1; try { await import('./dep.js'); } catch (e) {}",
-                &[("./dep.js", "1;")],
-            )
+    let run = engine.run(Grants::default(), |s| {
+        s.module(
+            "await 1; try { await import('./dep.js'); } catch (e) {}",
+            &[("./dep.js", "1;")],
+        )
+    });
+    assert!(
+        matches!(run.result, Err(Error::Denied(Capability::ModuleLoader))),
+        "{run:?}"
+    );
+}
+
+/// The supplemental fixture host grants only source modules. Neither
+/// granted bytes nor eval permission admit a JSON or text import.
+#[test]
+fn static_data_imports_stay_denied() {
+    let engine = Subject::new().unwrap();
+    for source in [
+        "import './a.json';",
+        "import './a.json' with {type:'json'};",
+        "import './a.json' with {type:'text'};",
+    ] {
+        let run = engine.run(Grants::default(), |s| {
+            s.module(source, &[("./a.json", "true")])
         });
         assert!(
             matches!(run.result, Err(Error::Denied(Capability::ModuleLoader))),
@@ -361,44 +324,16 @@ fn static_grant() {
     }
 }
 
-/// The supplemental fixture host grants only source modules. Neither
-/// granted bytes nor eval permission admit a JSON or text import.
-#[test]
-fn static_data_imports_stay_denied() {
-    let engine = Subject::new().unwrap();
-    for eval in [false, true] {
-        for source in [
-            "import './a.json';",
-            "import './a.json' with {type:'json'};",
-            "import './a.json' with {type:'text'};",
-        ] {
-            let run = engine.run(Grants { eval, print: false }, |s| {
-                s.module(source, &[("./a.json", "true")])
-            });
-            assert!(
-                matches!(run.result, Err(Error::Denied(Capability::ModuleLoader))),
-                "{run:?}"
-            );
-        }
-    }
-}
-
 /// Exhaustion during a resumed evaluation remains a typed, uncatchable
 /// quota failure. Preserve effects up to that point and allow a fresh case.
 #[test]
 fn resumed_module_quota() {
     let engine = Subject::with_fuel(200_000).unwrap();
-    let run = engine.run(
-        Grants {
-            eval: false,
-            print: true,
-        },
-        |s| {
-            let source =
-                "await 1; print('ready'); try { while (true) {} } catch (e) { print('caught'); }";
-            s.module(source, &[])
-        },
-    );
+    let run = engine.run(Grants { print: true }, |s| {
+        let source =
+            "await 1; print('ready'); try { while (true) {} } catch (e) { print('caught'); }";
+        s.module(source, &[])
+    });
     assert!(
         matches!(run.result, Err(Error::Quota(Resource::Fuel))),
         "{run:?}"
@@ -443,19 +378,13 @@ fn expired_observations() {
 #[test]
 fn resumed_module_timeout() {
     let subject = Subject::with_timeout(Duration::from_secs(2)).unwrap();
-    let run = subject.run(
-        Grants {
-            eval: false,
-            print: true,
-        },
-        |session| {
-            session.module(
-                "import { ready } from './dep.js'; await 1; print(ready); \
+    let run = subject.run(Grants { print: true }, |session| {
+        session.module(
+            "import { ready } from './dep.js'; await 1; print(ready); \
              try { while (true) {} } catch (_) { print('caught'); } finally { print('late'); }",
-                &[("./dep.js", "export const ready = 'ready';")],
-            )
-        },
-    );
+            &[("./dep.js", "export const ready = 'ready';")],
+        )
+    });
     assert!(matches!(run.result, Err(Error::Timeout)), "{run:?}");
     assert_eq!(run.output, b"ready\n".map(u16::from));
     assert!(matches!(
@@ -511,10 +440,7 @@ fn synchronous_module_jobs() {
 #[test]
 fn only_the_reported_module_rejection_is_exempt() {
     let subject = Subject::new().unwrap();
-    let grants = Grants {
-        print: true,
-        ..Grants::default()
-    };
+    let grants = Grants { print: true };
     for prefix in ["", "await 0;"] {
         for (extra, detached) in [
             ("", false),
@@ -728,53 +654,12 @@ fn detached_job_assertions() {
     }
 }
 
-/// Reusing compiled code cannot transfer an eval grant between realms.
-/// Denial in a continuation escapes guest catch and rejection handlers.
-#[test]
-fn job_uses_current_eval_grant() {
-    let engine = Subject::new().unwrap();
-    let code = engine
-        .compile(
-            r#"
-            var answer = 0;
-            Promise.resolve().then(() => {
-                try { answer = eval('21 * 2'); }
-                catch (e) { answer = -1; }
-            }).catch(() => { answer = -2; });
-            answer;
-            "#,
-            CompileOptions::default(),
-        )
-        .unwrap();
-    for eval in [true, false, true] {
-        let run = engine.run(Grants { eval, print: false }, |session| {
-            assert!(matches!(session.execute(&code)?, Observed::Number(0.0)));
-            session.jobs()?;
-            session.script("answer")
-        });
-        if eval {
-            assert!(matches!(run.result, Ok(Observed::Number(42.0))), "{run:?}");
-        } else {
-            assert!(
-                matches!(
-                    run.result,
-                    Err(Error::Denied(Capability::StringCompilation))
-                ),
-                "{run:?}"
-            );
-        }
-    }
-}
-
 /// A queued callback never runs implicitly to complete a success or throw.
 /// Draining explicitly must reveal the callback's effects and rejection.
 #[test]
 fn queued_assertion_cannot_hide_behind_a_completion() {
     let subject = Subject::new().unwrap();
-    let grants = Grants {
-        print: true,
-        ..Grants::default()
-    };
+    let grants = Grants { print: true };
     for fail in [false, true] {
         let completion = if fail { "throw -0;" } else { "-0;" };
         let script =
@@ -887,16 +772,10 @@ fn streaming() {
 #[test]
 fn transcript_limit() {
     let engine = Subject::new().unwrap();
-    let run = engine.run(
-        Grants {
-            print: true,
-            eval: false,
-        },
-        |realm| {
-            realm.script("var row = 'x'.repeat(32767); for (var i=0; i<32; i++) print(row);")?;
-            realm.script("try {print();} catch(e) {}")
-        },
-    );
+    let run = engine.run(Grants { print: true }, |realm| {
+        realm.script("var row = 'x'.repeat(32767); for (var i=0; i<32; i++) print(row);")?;
+        realm.script("try {print();} catch(e) {}")
+    });
     assert!(
         matches!(run.result, Err(Error::OutputLimit)),
         "{:?}",
@@ -980,7 +859,7 @@ fn upstream_fuel_follows_the_session() {
 }
 
 /// Each kind of credit parks the same program outside its catch clause.
-/// Reusing that program in an upstream realm retains no fault or authority.
+/// Reusing that program in an upstream realm retains no fault.
 #[test]
 fn upstream_memory_and_fuel_are_independent() {
     let upstream = Subject::new().unwrap();
@@ -1002,13 +881,9 @@ fn upstream_memory_and_fuel_are_independent() {
     }
     let complete = upstream.run(Grants::default(), |session| session.execute(&program));
     assert!(matches!(complete.result, Ok(Observed::Number(37.0))));
-    assert!(matches!(
-        upstream.script("eval('37')"),
-        Err(Error::Denied(Capability::StringCompilation))
-    ));
 }
 
-/// Long conformance assertions and sources still respect capability checks.
+/// Conformance tests can run long assertions and compile large sources.
 /// Zero CPU credit allows setup and prevents guest execution.
 #[test]
 fn profile_fuel() {
@@ -1021,10 +896,6 @@ fn profile_fuel() {
         for (let i = 0; i < 200; ++i) if (!(a < b)) throw 1;
         3;";
     assert!(matches!(subject.script(long), Ok(Observed::Number(3.0))));
-    assert!(matches!(
-        subject.script("eval('1')"),
-        Err(Error::Denied(Capability::StringCompilation))
-    ));
     let source = " ".repeat(1_048_577);
     assert!(matches!(subject.script(&source), Ok(Observed::Undefined)));
 

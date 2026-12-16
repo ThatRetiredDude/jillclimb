@@ -72,7 +72,6 @@ where
 }
 
 pub struct Heap<H: HeapHost> {
-    intl: bool,
     slots: Storage<H::HeapSlots>,
     units: Storage<H::StringUnits>,
     work: Work<H::HeapSlots>,
@@ -127,7 +126,6 @@ impl<H: HeapHost> Heap<H> {
 impl<H: HeapHost> Heap<H> {
     pub const fn new() -> Self {
         Self {
-            intl: true,
             slots: Storage::empty(),
             units: Storage::empty(),
             work: Work::new(),
@@ -145,17 +143,6 @@ impl<H: HeapHost> Heap<H> {
             },
             floor: None,
         }
-    }
-
-    pub const fn without_intl() -> Self {
-        let mut heap = Self::new();
-        heap.intl = false;
-        heap
-    }
-
-    /// Realm configuration survives global mutations and snapshot restore.
-    pub const fn has_intl(&self) -> bool {
-        self.intl
     }
 
     /// Ensure space for these many *additional* slots and UTF-16 units.
@@ -296,7 +283,6 @@ impl<H: HeapHost> Heap<H> {
         let fresh = pin!(self.replacement(host, &mut guard, slots, units)).await?;
         guard.keep();
         Ok(Self {
-            intl: self.intl,
             slots: fresh.slots,
             units: fresh.units,
             work: Work::new(),
@@ -3540,7 +3526,7 @@ impl<H: HeapHost> Heap<H> {
             };
             record.write(out)?;
         }
-        out.flag(self.intl)
+        Ok(())
     }
 
     /// A standalone heap cannot contain references to other stores.
@@ -3619,7 +3605,6 @@ impl<H: HeapHost> Heap<H> {
                 },
             );
         }
-        heap.intl = input.flag()?;
         memory.check(host)?;
         memory.keep();
         Ok(heap)

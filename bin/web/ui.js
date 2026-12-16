@@ -668,7 +668,7 @@ function showScores(content, source) {
   const rank = p => !p.strict ? 0 : p.required.cases.length ? 1 : 2;
   profiles.sort((a, b) => rank(a) - rank(b));
   const rows = [];
-  for (const {title, source, required, strict, proposals, excluded, replays} of profiles) {
+  for (const {title, source, required, strict, staging, proposals, excluded, replays} of profiles) {
     const row = element("tr");
     const name = element("th");
     name.scope = "row";
@@ -705,6 +705,13 @@ function showScores(content, source) {
           "These tests compare the wording of error messages. jillclimb writes its own messages, so neither a match nor a mismatch counts toward the score."));
       }
       if (failed.length) notes.append(caseList(title, `Incomplete checks · ${failed.length} failed`, failed));
+    }
+    if (staging?.total) {
+      const cases = staging.cases.map(({id, verdict, reason}) =>
+        ({id, verdict, reason: reason ? `${verdict} · ${reason}` : verdict}));
+      notes.append(caseList(title,
+        `Test262 staging · ${ratio(staging)} passed · excluded from the raw rate`, cases,
+        "Test262 applies fewer review and style requirements to staging tests. We report these cases separately, including any unfinished proposals in staging."));
     }
     if (proposals.total) {
       const misses = proposals.cases.length.toLocaleString("en-US");

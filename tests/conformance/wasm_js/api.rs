@@ -7,7 +7,7 @@ use std::path::Path;
 use std::task::Poll;
 use std::{env, fs};
 
-use jillclimb::{CompileOptions, Limit, Program, Resource, Value, compile};
+use jillclimb::{CompileOptions, Program, Value, compile};
 use jillclimb_host::{Local, conformance_policy, poll, run};
 use jillclimb_wasm_js_host::{Javascript, SERVICE, Wasm};
 use willclimb::Limits;
@@ -86,10 +86,7 @@ add_completion_callback((tests, status) => {
 type Programs = BTreeMap<String, Program<Vec<u8>>>;
 
 fn script(spec: &Path, name: &str, cache: &mut Programs) -> Result<usize, String> {
-    let mut policy = conformance_policy();
-    if name.starts_with("js-string/") {
-        policy.set(Resource::MemoryBytes, Limit::Finite(1024 * 1024 * 1024));
-    }
+    let policy = conformance_policy();
     let wasm = Wasm::with_limits(jillclimb_extension_wasm::WEB_LIMITS);
     let host = Javascript::new(&wasm, policy.clone(), Limits::default());
     let realm = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE))

@@ -1,23 +1,23 @@
-duplicate-named-capturing-group-invalid-2024.json/1	22.2.1.1,22.2.1.4
-flags-2015.json/3	13.2.7.2
-flags-2015.json/4	13.2.7.2
-flags-2018.json/2	13.2.7.2
-flags-invalid-2017.json/1	13.2.7.2
-flags-invalid-2021.json/1	13.2.7.2
-flags-invalid-2023.json/1	13.2.7.2
-flags-invalid-5.json/1	13.2.7.2
-flags-invalid-5.json/2	13.2.7.2
-flags.json/10	13.2.7.2
-flags.json/11	13.2.7.2
-flags.json/12	13.2.7.2
-flags.json/13	13.2.7.2
-lookbehind-assertion-invalid-2017.json/3	22.2.1
-lookbehind-assertion-invalid-2017.json/4	22.2.1
-lookbehind-assertion-invalid-2017.json/5	22.2.1
-lookbehind-assertion-invalid-2017.json/6	22.2.1
-modifiers-invalid-2024.json/2	22.2.1,22.2.1.1
-modifiers-invalid-2024.json/3	22.2.1,22.2.1.1
-named-backreferences-invalid-2022.json/1	22.2.1,22.2.1.1,22.2.3.4,B.1.2.9
-named-capturing-group-invalid-2017.json/7	22.2.1,22.2.1.1,22.2.3.4,B.1.2.9
-named-capturing-group-invalid-2017.json/8	22.2.1,22.2.1.1,22.2.3.4,B.1.2.9
-unicode-property-escape-invalid-2017.json/4	22.2.1,22.2.1.1,22.2.2.9.7
+duplicate-named-capturing-group-invalid-2024.json/1	CONFLICT	"actual=Literal\necmaVersion=2024 strict=false expected=error utf16be=002f0028003f003c0079006500610072003e005b0030002d0039005d007b0034007d0029002d005b0030002d0039005d007b0032007d007c005b0030002d0039005d007b0032007d002d0028003f003c0079006500610072003e005b0030002d0039005d007b0034007d0029002f"	regexpp rejects /(?<year>[0-9]{4})-[0-9]{2}|[0-9]{2}-(?<year>[0-9]{4})/ under ES2024. duplicate-named-capturing-group-valid-2025.json/1 accepts the same literal under ES2025 (ECMA-262 22.2.1.1, 22.2.1.4).
+flags-2015.json/3	CONFLICT	"actual=Literal\necmaVersion=2015 strict=true expected=error utf16be=002f002e002f0073"	regexpp rejects /./s under ES2015. flags-2018.json/1 accepts the same literal under ES2018 (ECMA-262 13.2.7.2).
+flags-2015.json/4	CONFLICT	"actual=Literal\necmaVersion=2015 strict=true expected=error utf16be=002f002e002f0064"	regexpp rejects /./d under ES2015. flags-2022.json/1 accepts the same literal under ES2022 (ECMA-262 13.2.7.2).
+flags-2018.json/2	CONFLICT	"actual=Literal\necmaVersion=2018 strict=true expected=error utf16be=002f002e002f0064"	regexpp rejects /./d under ES2018. flags-2022.json/1 accepts the same literal under ES2022 (ECMA-262 13.2.7.2).
+flags-invalid-2017.json/1	CONFLICT	"actual=Literal\necmaVersion=2017 strict=true expected=error utf16be=002f002e002f0073"	regexpp rejects /./s under ES2017. flags-2018.json/1 accepts the same literal under ES2018 (ECMA-262 13.2.7.2).
+flags-invalid-2021.json/1	CONFLICT	"actual=Literal\necmaVersion=2021 strict=true expected=error utf16be=002f002e002f0064"	regexpp rejects /./d under ES2021. flags-2022.json/1 accepts the same literal under ES2022 (ECMA-262 13.2.7.2).
+flags-invalid-2023.json/1	CONFLICT	"actual=Literal\necmaVersion=2023 strict=true expected=error utf16be=002f002e002f0076"	regexpp rejects /./v under ES2023. flags-2024.json/1 accepts the same literal under ES2024 (ECMA-262 13.2.7.2).
+flags-invalid-5.json/1	CONFLICT	"actual=Literal\necmaVersion=5 strict=true expected=error utf16be=002f002e002f0075"	regexpp rejects /./u under ES5. flags-2015.json/1 accepts the same literal under ES2015 (ECMA-262 13.2.7.2).
+flags-invalid-5.json/2	CONFLICT	"actual=Literal\necmaVersion=5 strict=true expected=error utf16be=002f002e002f0079"	regexpp rejects /./y under ES5. flags-2015.json/2 accepts the same literal under ES2015 (ECMA-262 13.2.7.2).
+flags.json/10	CONFLICT	"actual=Literal\necmaVersion=5 strict=true expected=error utf16be=002f002e002f0075"	regexpp rejects /./u under ES5. flags-2015.json/1 accepts the same literal under ES2015 (ECMA-262 13.2.7.2).
+flags.json/11	CONFLICT	"actual=Literal\necmaVersion=5 strict=true expected=error utf16be=002f002e002f0079"	regexpp rejects /./y under ES5. flags-2015.json/2 accepts the same literal under ES2015 (ECMA-262 13.2.7.2).
+flags.json/12	CONFLICT	"actual=Literal\necmaVersion=5 strict=true expected=error utf16be=002f002e002f0073"	regexpp rejects /./s under ES5. flags-2018.json/1 accepts the same literal under ES2018 (ECMA-262 13.2.7.2).
+flags.json/13	CONFLICT	"actual=Literal\necmaVersion=5 strict=true expected=error utf16be=002f002e002f0064"	regexpp rejects /./d under ES5. flags-2022.json/1 accepts the same literal under ES2022 (ECMA-262 13.2.7.2).
+lookbehind-assertion-invalid-2017.json/3	CONFLICT	"actual=Literal\necmaVersion=2017 strict=false expected=error utf16be=002f0028003f003c003d00610029002f"	regexpp rejects /(?<=a)/ under ES2017. lookbehind-assertion-valid-2018.json/1 accepts the same literal under ES2018 (ECMA-262 22.2.1).
+lookbehind-assertion-invalid-2017.json/4	CONFLICT	"actual=Literal\necmaVersion=2017 strict=false expected=error utf16be=002f0028003f003c003d00610029002f0075"	regexpp rejects /(?<=a)/u under ES2017. lookbehind-assertion-valid-2018.json/2 accepts the same literal under ES2018 (ECMA-262 22.2.1).
+lookbehind-assertion-invalid-2017.json/5	CONFLICT	"actual=Literal\necmaVersion=2017 strict=false expected=error utf16be=002f0028003f003c002100610029002f"	regexpp rejects /(?<!a)/ under ES2017. lookbehind-assertion-valid-2018.json/3 accepts the same literal under ES2018 (ECMA-262 22.2.1).
+lookbehind-assertion-invalid-2017.json/6	CONFLICT	"actual=Literal\necmaVersion=2017 strict=false expected=error utf16be=002f0028003f003c002100610029002f0075"	regexpp rejects /(?<!a)/u under ES2017. lookbehind-assertion-valid-2018.json/4 accepts the same literal under ES2018 (ECMA-262 22.2.1).
+modifiers-invalid-2024.json/2	CONFLICT	"actual=Literal\necmaVersion=2024 strict=false expected=error utf16be=002f0028003f0069006d0073003a007300750062005f00650078007000720065007300730069006f006e0029002f"	regexpp rejects /(?ims:sub_expression)/ under ES2024. modifiers-valid-2025.json/2 accepts these modifiers under ES2025 (ECMA-262 22.2.1, 22.2.1.1).
+modifiers-invalid-2024.json/3	CONFLICT	"actual=Literal\necmaVersion=2024 strict=false expected=error utf16be=002f0028003f002d0069006d0073003a007300750062005f00650078007000720065007300730069006f006e0029002f"	regexpp rejects /(?-ims:sub_expression)/ under ES2024. modifiers-valid-2025.json/3 accepts these modifiers under ES2025 (ECMA-262 22.2.1, 22.2.1.1).
+named-backreferences-invalid-2022.json/1	CONFLICT	"actual=Literal\necmaVersion=2022 strict=true expected=error utf16be=002f0028003f003c0066006f006f003e00410029005c006b003c0066006f006f003e002f"	regexpp rejects /(?<foo>A)\k<foo>/ under ES2022. named-backreferences-valid-2023.json/1 accepts the same literal under ES2023 (ECMA-262 22.2.1, 22.2.1.1, 22.2.3.4, B.1.2.9).
+named-capturing-group-invalid-2017.json/7	CONFLICT	"actual=Literal\necmaVersion=2017 strict=false expected=error utf16be=002f0028003f003c0061003e00610029005c006b003c0061003e002f"	regexpp rejects /(?<a>a)\k<a>/ under ES2017. named-capturing-group-valid-2018.json/6 accepts the same literal under ES2018 (ECMA-262 22.2.1, 22.2.1.1, 22.2.3.4, B.1.2.9).
+named-capturing-group-invalid-2017.json/8	CONFLICT	"actual=Literal\necmaVersion=2017 strict=false expected=error utf16be=002f0028003f003c0061003e00610029005c006b003c0061003e002f0075"	regexpp rejects /(?<a>a)\k<a>/u under ES2017. named-capturing-group-valid-2018.json/7 accepts the same literal under ES2018 (ECMA-262 22.2.1, 22.2.1.1, 22.2.3.4, B.1.2.9).
+unicode-property-escape-invalid-2017.json/4	CONFLICT	"actual=Literal\necmaVersion=2017 strict=false expected=error utf16be=002f005c0070007b00410053004300490049007d002f0075"	regexpp rejects /\p{ASCII}/u under ES2017. unicode-property-escape-valid-2018.json/5 accepts the same literal under ES2018 (ECMA-262 22.2.1, 22.2.1.1, 22.2.2.9.7).

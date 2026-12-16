@@ -3,7 +3,7 @@
 
 use std::collections::TryReserveError;
 use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -13,7 +13,7 @@ use jillclimb::{
     SharedMemory, Timeout, Value, compile,
 };
 use jillclimb_agents::{Agent, ElapsedClock, Task};
-use jillclimb_host::Deadline;
+use jillclimb_host::{Deadline, SplitMix64, TickClock};
 
 pub use jillclimb_agents::{AgentError, AgentGrant};
 
@@ -86,7 +86,6 @@ const CHILD: RealmSetup = RealmSetup::new(Some("$262"), GROUP)
 /// Optional shell capabilities are local to a single request. Ordinary
 /// subjects and their child realms never receive the native entry points.
 pub enum ShellGrant {
-    LimitedStack,
     Timeout,
     Share,
 }
@@ -94,7 +93,6 @@ pub enum ShellGrant {
 impl ShellGrant {
     pub fn parse(bytes: &[u8]) -> Option<Self> {
         match bytes {
-            b"limited-stack" => Some(Self::LimitedStack),
             b"timeout" => Some(Self::Timeout),
             b"share" => Some(Self::Share),
             _ => None,
@@ -108,7 +106,6 @@ impl ShellGrant {
 pub struct Services<'a, 'b> {
     deadline: Deadline,
     guest_timeout: OnceLock<Mutex<(f64, Deadline)>>,
-    limited_stack: AtomicBool,
     agent: Option<Agent<'a, 'b>>,
     signal: Mutex<Signal>,
     fault: Mutex<Option<Fault<TryReserveError>>>,
@@ -131,7 +128,7 @@ impl<'a, 'b> Services<'a, 'b> {
     pub fn with_clock(millis: i64) -> Self {
         Self {
             clock: TimeSource {
-                counter: AtomicI64::new(millis),
+                counter: TickClock::new(millis),
                 ..TimeSource::default()
             },
             ..Self::default()
@@ -313,10 +310,6 @@ impl<'a, 'b> Services<'a, 'b> {
         grant: ShellGrant,
     ) -> Result<(), ExecutionError<TryReserveError>> {
         let (name, binding) = match grant {
-            ShellGrant::LimitedStack => {
-                self.limited_stack.store(true, Ordering::Release);
-                return Ok(());
-            }
             ShellGrant::Timeout => ("$guestTimeout", function(1, TIMEOUT)),
             ShellGrant::Share => ("$share", function(2, SHARE)),
         };
@@ -402,16 +395,6 @@ impl jillclimb::SecondaryRealmHost for Services<'_, '_> {
     }
 }
 
-impl jillclimb::StringCompilationHost for Services<'_, '_> {
-    type Compilation = jillclimb_host::ScriptGrant;
-
-    /// Tests may invoke eval or a function constructor. Their source uses
-    /// the executing realm's cumulative budgets and grants no new services.
-    fn string_compilation(&self) -> &Self::Compilation {
-        Self::Compilation::select(true)
-    }
-}
-
 impl Host for Services<'_, '_> {
     type Error = TryReserveError;
 
@@ -453,7 +436,7 @@ impl jillclimb::ClockHost<TryReserveError> for Services<'_, '_> {
 #[derive(Default)]
 pub struct TimeSource {
     elapsed: Option<ElapsedClock>,
-    counter: AtomicI64,
+    counter: TickClock,
 }
 
 impl jillclimb::Clock for TimeSource {
@@ -463,12 +446,7 @@ impl jillclimb::Clock for TimeSource {
         if let Some(clock) = &self.elapsed {
             return Ok(Some(i64::from(clock.millis())));
         }
-        Ok(self
-            .counter
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |millis| {
-                millis.checked_add(1)
-            })
-            .ok())
+        self.counter.utc_millis().await
     }
 }
 
@@ -477,23 +455,6 @@ impl jillclimb::EntropyHost<TryReserveError> for Services<'_, '_> {
 
     fn entropy(&self) -> &Self::Entropy {
         &self.random
-    }
-}
-
-/// Deterministic per-request entropy, starting with a fresh zero seed.
-#[derive(Default)]
-pub struct SplitMix64(AtomicU64);
-
-impl jillclimb::Entropy for SplitMix64 {
-    type Error = TryReserveError;
-
-    async fn random_bits(&self) -> Result<Option<u64>, Self::Error> {
-        const STEP: u64 = 0x9e37_79b9_7f4a_7c15;
-        let previous = self.0.fetch_add(STEP, Ordering::Relaxed);
-        let mut bits = previous.wrapping_add(STEP);
-        bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        Ok(Some(bits ^ (bits >> 31)))
     }
 }
 
@@ -567,24 +528,7 @@ impl jillclimb::ImportHost for Services<'_, '_> {
     }
 }
 
-impl<C: Copy + Send> jillclimb::StackHost<C> for Services<'_, '_> {
-    type Callers = Self;
-
-    fn frame_provider(&self) -> &Self::Callers {
-        self
-    }
-
-    fn call_limit(&self) -> Option<jillclimb::CallLimit> {
-        self.limited_stack
-            .load(Ordering::Acquire)
-            .then_some(jillclimb::CallLimit {
-                depth: 1024,
-                prototype: None,
-            })
-    }
-}
-
-jillclimb_host::implement_storage!(Services<'_, '_> => storage, jillclimb_host::Local::ADDRESSABLE_BYTES; entropy, clock, imports, realms, scripts, callers);
+jillclimb_host::conformance_host!(Services<'_, '_> => storage; entropy, clock, imports, realms);
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 pub enum Signal {

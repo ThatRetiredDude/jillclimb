@@ -17,7 +17,6 @@ use jillclimb_json_output::{Part, Walk};
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
-pub use jillclimb_json::JsonQuoting;
 pub use jillclimb_json_output::{Children, Key};
 
 /// Storage for JSON parse and serialization records, live only for the duration of the call.
@@ -28,11 +27,6 @@ pub trait JsonHost: HeapHost {
     /// raises a guest range error independently of memory and fuel.
     fn max_json_depth(&self) -> usize {
         usize::MAX
-    }
-
-    /// Opt in to pre-2019 quoting only for a legacy JavaScript host.
-    fn json_quoting(&self) -> JsonQuoting {
-        JsonQuoting::Standard
     }
 
     fn json_buffer(

@@ -8,7 +8,7 @@
 use std::fs;
 
 use jillclimb_observations::{Outcome, Result, Sha256};
-use jillclimb_subject::{CompileOptions, Error, Goal, Subject, SyntaxFeatures};
+use jillclimb_subject::{CompileOptions, Error, Goal, Subject};
 
 const FILE: &str = "tests-class-features-2022.js";
 
@@ -40,37 +40,12 @@ impl Registration<'_> {
         };
         let detail = format!("{}\t{}\t{}", self.expectation(), self.options, self.source);
         match subject.compile(&self.source, options) {
-            Ok(_) if self.options == "ecmaVersion: 12" => {
-                let features = SyntaxFeatures {
-                    class_fields: false,
-                    ..SyntaxFeatures::CURRENT
-                };
-                match subject.parse_with_features(&self.source, options, features) {
-                    Ok(_) if self.reject => Outcome::Mismatch(format!("ES12 accepted\t{detail}")),
-                    Ok(_) => Outcome::Pass(detail),
-                    Err(Error::Syntax(offset)) if self.reject => {
-                        // Ensure that ordinary classes remain available.
-                        match subject.parse_with_features("class C { m() {} }", options, features) {
-                            Ok(_) => Outcome::Pass(format!(
-                                "ES12 syntax at {offset}, modern compiled\t{detail}"
-                            )),
-                            Err(error) => Outcome::from(error).with_detail("ES12 class control"),
-                        }
-                    }
-                    Err(error) => Outcome::from(error).with_detail(&detail),
-                }
-            }
             Ok(_) if self.reject => Outcome::Mismatch(format!("compiled\t{detail}")),
             Ok(_) => Outcome::Pass(format!("compiled\t{detail}")),
             Err(Error::Syntax(offset)) => {
                 let detail = format!("syntax at {offset}\t{detail}");
                 if !self.reject {
                     return Outcome::Mismatch(detail);
-                }
-                // These legacy negatives have identical positive ES13 twins.
-                // An accidental modern rejection cannot establish support.
-                if self.options == "ecmaVersion: 12" {
-                    return Outcome::Ambiguous(detail);
                 }
                 match subject.compile(VALID, options) {
                     Ok(_) => Outcome::Pass(detail),
@@ -151,7 +126,7 @@ fn registration(input: &str) -> Result<(Registration<'_>, &str)> {
         rest
     };
     // Missing ecmaVersion would mean ES5 in the driver. Require the original
-    // options verbatim so ES12 negatives get both grammar checks.
+    // options verbatim. Only the script or module goal affects compilation.
     let (options, rest) = input
         .strip_prefix(',')
         .ok_or("missing options")?

@@ -1,0 +1,2 @@
+tests-class-features-2022.js:1531	CONFLICT	"compiled\treject\tecmaVersion: 12\tclass C { aaa }"	Acorn edition 12 rejects this class field. Edition 13 accepts the same source at tests-class-features-2022.js:10, as does current ECMA-262.
+tests-class-features-2022.js:2036	CONFLICT	"compiled\treject\tecmaVersion: 12\tclass C { #aaa }"	Acorn edition 12 rejects this class field. Edition 13 accepts the same source at tests-class-features-2022.js:1568, as does current ECMA-262.

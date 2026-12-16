@@ -128,7 +128,9 @@ It shows native test results, not tests run in the browser.
 Each profile links to its pinned source and uses its own units. Expand a
 category marked **Why?** to see the review notes and the case IDs they
 cover. Tests that depend on an engine's error wording show whether they
-matched, but they do not affect the score. Conflicting requirements
+matched, but they do not affect the score. Test262 staging cases and
+unfinished proposals have separate totals outside the raw rate.
+Among required cases, conflicting requirements
 (`CONFLICT`) and accepted gaps (`EXCEPTION`, won’t fix) lower the raw
 rate but can pass strict grading. Known bugs (`XFAIL`, will fix) fail
 strict grading. Unexpected failures, runner errors and unexpected passes

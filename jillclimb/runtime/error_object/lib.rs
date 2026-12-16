@@ -502,31 +502,6 @@ where
     Ok(output.len())
 }
 
-/// No property lookup or guest call is safe at the call-depth boundary.
-/// Capture and check a configured prototype before reserving the error.
-pub async fn stack_overflow<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    prototype: Option<ObjectId>,
-) -> Result<ObjectId, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let prototype = match prototype {
-        Some(id) => {
-            if heap.realm_of(id)? != heap.realm() || !matches!(heap.kind(id)?, ObjectKind::Ordinary)
-            {
-                return Err(Fault::InvalidState);
-            }
-            id
-        }
-        None => heap.intrinsic(Intrinsic::RangeErrorPrototype)?,
-    };
-    let message = Message::Diagnostic("call depth limit reached");
-    pin!(Details::Cause(None).publish(host, budget, heap, prototype, Some(message), None)).await
-}
-
 /// Disposal may combine two throws even if guest code replaced the
 /// global `SuppressedError` constructor. No guest property is consulted.
 pub async fn suppressed<H>(

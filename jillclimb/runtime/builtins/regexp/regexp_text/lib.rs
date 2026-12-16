@@ -345,19 +345,7 @@ impl<'a> Cursor<'a> {
         captures: Captures,
         step: &mut impl FnMut() -> Result<(), E>,
     ) -> Result<Escape, Error<E>> {
-        self.escape_in(flags, context, captures, true, step)
-    }
-
-    pub fn escape_in<E>(
-        &mut self,
-        flags: Flags,
-        context: Context,
-        captures: Captures,
-        annex_b: bool,
-        step: &mut impl FnMut() -> Result<(), E>,
-    ) -> Result<Escape, Error<E>> {
         let unicode = flags.full_unicode();
-        let legacy = annex_b && !unicode;
         let Some(ch) = self.ascii() else {
             if unicode {
                 return Err(Error::Syntax(Syntax::Pattern));
@@ -371,13 +359,13 @@ impl<'a> Cursor<'a> {
             if let Some(n) = self.decimal_reference(captures.count) {
                 return Ok(Escape::Backref(n));
             }
-            if !legacy {
+            if unicode {
                 return Err(Error::Syntax(Syntax::Backreference));
             }
         }
         if ch == b'c' {
             return self
-                .control(context, !legacy)
+                .control(context, unicode)
                 .map(Escape::Point)
                 .ok_or(Error::Syntax(Syntax::Pattern));
         }
@@ -405,16 +393,15 @@ impl<'a> Cursor<'a> {
             b'r' => 13,
             b't' => 9,
             b'v' => 11,
-            b'0'..=b'7' if legacy => self.octal(ch),
+            b'0'..=b'7' if !unicode => self.octal(ch),
             b'0' if !matches!(self.ascii(), Some(b'0'..=b'9')) => 0,
             b'x' => match self.hex(2) {
                 Some(value) => u32::from(value),
-                None if legacy => u32::from(ch),
+                None if !unicode => u32::from(ch),
                 None => return Err(Error::Syntax(Syntax::Pattern)),
             },
-            b'u' => self.unicode_escape(unicode, legacy, step)?,
-            _ if legacy
-                || (!unicode && !ch.is_ascii_alphanumeric() && ch != b'_')
+            b'u' => self.unicode_escape(unicode, step)?,
+            _ if !unicode
                 || b"^$\\.*+?()[]{}|/".contains(&ch)
                 || (context != Context::Atom
                     && (ch == b'-'
@@ -470,7 +457,7 @@ impl<'a> Cursor<'a> {
                 *digits = Some(0);
                 return Ok(None);
             }
-            self.fixed_escape(true, false)?
+            self.fixed_escape(true)?
         } else {
             self.point(true).ok_or(Error::Syntax(Syntax::Pattern))?
         };
@@ -550,7 +537,6 @@ impl<'a> Cursor<'a> {
     fn unicode_escape<E>(
         &mut self,
         unicode: bool,
-        legacy: bool,
         step: &mut impl FnMut() -> Result<(), E>,
     ) -> Result<u32, Error<E>> {
         if unicode && self.eat(b'{') {
@@ -562,12 +548,12 @@ impl<'a> Cursor<'a> {
                 }
             }
         }
-        self.fixed_escape(unicode, legacy)
+        self.fixed_escape(unicode)
     }
 
-    fn fixed_escape<E>(&mut self, unicode: bool, legacy: bool) -> Result<u32, Error<E>> {
+    fn fixed_escape<E>(&mut self, unicode: bool) -> Result<u32, Error<E>> {
         let Some(first) = self.hex(4) else {
-            if !legacy {
+            if unicode {
                 return Err(Error::Syntax(Syntax::Pattern));
             }
             return Ok(u32::from(b'u'));

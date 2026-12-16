@@ -39,15 +39,21 @@ Each test or shard writes `test.outputs/results.tsv` under its directory in `baz
 
 Acorn and Test262 agree about `await` and `yield` in class field initializers. Both profiles check their original expectations. See [the open specification question](https://github.com/tc39/ecma262/issues/3333) and [jillclimb's behavior tests](../../suites/lower_class/test.rs). The SpiderMonkey profile likewise checks the original match and index assertions for [a search starting inside a surrogate pair](https://github.com/tc39/ecma262/issues/128).
 
-The [subject host](subject/lib.rs) bounds a single BigInt result at 2²⁷
-32-bit limbs. Individual shells select additional guest-visible bounds.
-[JavaScriptCore](jsc/test.rs) permits up to 8,192 live grammar frames in
-dynamic code. [Duktape](duktape/test.rs) uses a JSON nesting limit of 1,024
-and legacy quoting. [LibJS](libjs/test.rs) uses a bounded guest call stack
-with its own error prototype. These bounds produce catchable guest errors.
-Host allocation failure and incomplete execution still earn no credit.
+The [subject host](subject/lib.rs) uses the [shared conformance settings](../host/lib.rs)
+for guest limits, string compilation, time and entropy. The
+[Duktape](duktape/BUILD.bazel) and [Hermes](hermes/BUILD.bazel) conflict
+declarations record differences in JSON quoting and locale formatting.
+Host allocation failure and incomplete execution earn no credit.
 
-When an Acorn or regexpp negative specifies an older grammar for syntax supported today, the profile requires both rejection under the requested grammar and modern acceptance.
+Five [LibJS proxy cases](libjs/vendor/ladybird/assertions.tsv) require
+`InternalError` and a specific message. They remain ungraded as
+`IMPLEMENTATION_DETAIL`. The missing constructor can prevent the matcher
+from reaching the proxy operation. A separate [guest test](../../suites/error_conditions/test.rs)
+checks that cyclic proxy reads, writes and membership tests throw `RangeError`.
+
+Acorn and regexpp use the current grammar for every fixture. The
+[Acorn](acorn/conflicts.tsv) and [regexpp](regexpp/conflicts.tsv) conflict
+tables identify the earlier editions that reject syntax accepted today.
 
 ## Inventory
 
@@ -70,7 +76,7 @@ The linked manifests pin upstream revisions, file digests and notices. See each 
 | 9 | [`hermes`](hermes/pins.MODULE.bazel) | 39 | Hermes BigInt, destructuring and iterator closing with FileCheck |
 | 10 | [`boa`](boa/pins.MODULE.bazel) | 39 | Boa Map and RegExp action sequences |
 | 11 | [`acorn`](acorn/pins.MODULE.bazel) | 157 | Acorn class features in normal mode, compile acceptance only |
-| 12 | [`regexpp`](regexpp/pins.MODULE.bazel) | 1,094 | regexpp literal acceptance across editions, excluding Test262 |
+| 12 | [`regexpp`](regexpp/pins.MODULE.bazel) | 1,094 | regexpp literal acceptance, excluding Test262 |
 | 13 | [`double_conversion`](double_conversion/pins.MODULE.bazel) | 300,000 | Google double-conversion binary64 shortest, fixed and precision formatting |
 | 14 | [`ryu`](ryu/pins.MODULE.bazel) | 127 | Ryū D2sTest projected to JavaScript number spelling |
 | 15 | [`fast_float`](fast_float/pins.MODULE.bazel) | 119 | fast_float JavaScript decimal token and prefix projections |

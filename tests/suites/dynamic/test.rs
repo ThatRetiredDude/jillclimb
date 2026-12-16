@@ -707,46 +707,6 @@ fn grammar_causes() {
     }
 }
 
-/// A tool can request an older grammar for one parse. The next parse
-/// and executable bytecode retain current syntax, even after rejection.
-#[test]
-fn syntax_restrictions_are_local() {
-    use jillclimb::{PatternGrammar, SyntaxFeatures, parse_with_features};
-    let host = Storage::default();
-    let options = CompileOptions::default();
-    let policy = Policy::default();
-    let features = SyntaxFeatures {
-        class_fields: false,
-        patterns: PatternGrammar::new(2017, true).unwrap(),
-    };
-    for source in [
-        "class A { x }",
-        "class B { #x() {} }",
-        "class C { static {} }",
-        "/./s",
-    ] {
-        assert!(
-            matches!(
-                ready(parse_with_features(
-                    &host, source, options, features, &policy
-                )),
-                Err(CompileError::Syntax { .. })
-            ),
-            "{source}"
-        );
-        ready(parse(&host, source, options, &policy)).unwrap();
-        ready(compile(&host, source, options, &policy)).unwrap();
-    }
-    ready(parse_with_features(
-        &host,
-        "class D { x() { return /./g } }",
-        options,
-        features,
-        &policy,
-    ))
-    .unwrap();
-}
-
 /// Dynamic admission uses the actual peak of the iterative parser. At
 /// rejection the host retains spent work and recovers all live storage.
 #[test]

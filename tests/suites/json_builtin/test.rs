@@ -13,7 +13,7 @@ use jillclimb_bigint_store::BigInts;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind};
 use jillclimb_intrinsic::{Builtin, Intrinsic, JsonMethod, WellKnownSymbol};
-use jillclimb_json_builtin::{JsonHost, JsonQuoting, JsonRecord, call};
+use jillclimb_json_builtin::{JsonHost, JsonRecord, call};
 use jillclimb_policy::{Budget, Fault, Host, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
@@ -21,7 +21,6 @@ use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 #[derive(Default)]
 struct TestHost {
     depth: Option<usize>,
-    escape: bool,
     request: Mutex<Request>,
     skip: AtomicUsize,
     cancelled: Arc<AtomicBool>,
@@ -54,14 +53,6 @@ impl JsonHost for TestHost {
 
     fn max_json_depth(&self) -> usize {
         self.depth.unwrap_or(usize::MAX)
-    }
-
-    fn json_quoting(&self) -> JsonQuoting {
-        if self.escape {
-            JsonQuoting::Legacy
-        } else {
-            JsonQuoting::Standard
-        }
     }
 
     async fn json_buffer(&self, count: usize) -> Result<Self::JsonBuffer, Refusal> {
@@ -343,8 +334,7 @@ fn nesting_bound() {
     }
 }
 
-/// Legacy quoting affects string values and keys. The standard spelling
-/// remains literal, and both serialization modes round-trip.
+/// String keys and values preserve line separators and escape lone surrogates.
 #[test]
 fn line_separators() {
     let mut test = Fixture::new(&Policy::default());
@@ -352,27 +342,16 @@ fn line_separators() {
     let escaped = r#"{"\u2028":"\u2029"}"#;
     for input in [literal, escaped] {
         let value = test.parse(input);
-        for (escape, expected) in [(true, escaped), (false, literal)] {
-            test.host.escape = escape;
-            assert_eq!(
-                stringify(&mut test, &[value]),
-                expected.encode_utf16().collect::<Vec<_>>()
-            );
-        }
+        assert_eq!(
+            stringify(&mut test, &[value]),
+            literal.encode_utf16().collect::<Vec<_>>()
+        );
     }
-    // Keep lone surrogates lossless in keys and values under either
-    // policy. The ordinary engine always emits well-formed JSON.
     let escaped = r#"{"\ud800":"\udfff"}"#;
     let value = test.parse(escaped);
-    test.host.escape = false;
     assert_eq!(
         stringify(&mut test, &[value]),
         escaped.encode_utf16().collect::<Vec<_>>()
-    );
-    test.host.escape = true;
-    assert_eq!(
-        stringify(&mut test, &[value]),
-        [123, 34, 0xd800, 34, 58, 34, 0xdfff, 34, 125]
     );
 }
 

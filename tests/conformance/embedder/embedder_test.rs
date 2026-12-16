@@ -46,6 +46,14 @@ fn raw(source: &str) -> String {
     request_parts("script", &[source, "a.js", "default"])
 }
 
+/// Both primary execution modes obey the common guest contract.
+#[test]
+fn shared_language_behavior() {
+    let source = std::fs::read_to_string("tests/conformance/host/behavior.js").unwrap();
+    assert_eq!(request("script", &source), "ok\n");
+    assert_eq!(raw(&source), "ok\n");
+}
+
 /// A postlude can require additional work after the drain but never
 /// rescue a rejection, a missing completion, or a thrown subject.
 #[test]

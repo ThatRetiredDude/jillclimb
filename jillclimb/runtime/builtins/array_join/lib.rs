@@ -143,11 +143,7 @@ impl Join {
                     return Ok(invoke(
                         callee,
                         element,
-                        if heap.has_intl() {
-                            Arguments::Two([call.arg(0), call.arg(1)])
-                        } else {
-                            Arguments::None
-                        },
+                        Arguments::Two([call.arg(0), call.arg(1)]),
                         Phase::Collect(self, Next::LocaleResult),
                     ));
                 }

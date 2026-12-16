@@ -55,10 +55,7 @@ impl Script {
     }
 
     fn observe(&self, subject: &Subject, helper: &str) -> Outcome {
-        let grants = Grants {
-            eval: matches!(self.prerequisite, Prerequisite::Dynamic),
-            ..Grants::default()
-        };
+        let grants = Grants::default();
         let mut stage = "helper";
         let original = subject.run(grants, |session| {
             session.script(helper)?;

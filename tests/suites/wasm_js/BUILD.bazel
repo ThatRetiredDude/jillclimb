@@ -8,6 +8,7 @@ host_test(
         "roundtrip.js",
         "shared.js",
     ],
+    data = ["//tests/conformance/host:behavior.js"],
     deps = [
         "//extensions/wasm",
         "//jillclimb",

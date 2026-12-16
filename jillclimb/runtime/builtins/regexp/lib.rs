@@ -34,37 +34,6 @@ impl<E, F: FnMut() -> Result<(), E>> Work for F {
     }
 }
 
-/// Syntax available to a regular expression parser. Script strictness
-/// is independent of whether Annex B pattern extensions are enabled.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PatternGrammar {
-    edition: u16,
-    annex_b: bool,
-}
-
-impl PatternGrammar {
-    pub const CURRENT: Self = Self {
-        edition: u16::MAX,
-        annex_b: true,
-    };
-
-    /// Accept the fifth edition or an annual edition, beginning with ES2015.
-    pub const fn new(edition: u16, annex_b: bool) -> Option<Self> {
-        if edition == 5 || edition >= 2015 {
-            Some(Self { edition, annex_b })
-        } else {
-            None
-        }
-    }
-
-    const fn flags(self, flags: Flags) -> bool {
-        (self.edition >= 2015 || !(flags.unicode() || flags.sticky()))
-            && (self.edition >= 2018 || !flags.dot_all())
-            && (self.edition >= 2022 || !flags.indices())
-            && (self.edition >= 2024 || !flags.unicode_sets())
-    }
-}
-
 /// Child references point into the same arena. The parser always emits
 /// children before parents and never retains a reference to the source.
 #[derive(Clone, Copy, Debug)]
@@ -330,7 +299,6 @@ enum Pending {
 // Captures then pattern nodes grow from the front. Open groups and
 // nested classes grow from the back. Neither end can overwrite the other.
 struct Parser<'p, 'n, F> {
-    grammar: PatternGrammar,
     cursor: Cursor<'p>,
     slots: &'n mut [Slot],
     used: usize,
@@ -368,7 +336,6 @@ impl<'p, 'n, E, F: Work<Error = E>> Parser<'p, 'n, F> {
     ) -> Self {
         let stack = slots.len();
         Self {
-            grammar: PatternGrammar::CURRENT,
             cursor,
             slots,
             used,
@@ -515,9 +482,7 @@ impl<'p, 'n, E, F: Work<Error = E>> Parser<'p, 'n, F> {
         branch.sequence = Some(id);
         // An unconsumed brace after a term is a malformed suffix in Unicode
         // mode. After a complete quantifier it starts a new term instead.
-        if quantifier.is_none()
-            && (!self.grammar.annex_b || branch.flags.full_unicode())
-            && self.cursor.ascii() == Some(b'{')
+        if quantifier.is_none() && branch.flags.full_unicode() && self.cursor.ascii() == Some(b'{')
         {
             // Charge the term at the brace before reporting the failure.
             self.tick()?;
@@ -530,9 +495,6 @@ impl<'p, 'n, E, F: Work<Error = E>> Parser<'p, 'n, F> {
         let mut flags = parent.flags;
         let kind = if self.cursor.eat(b'?') {
             let behind = self.cursor.eat(b'<');
-            if behind && self.grammar.edition < 2018 {
-                return Err(Error::Syntax(Syntax::Pattern));
-            }
             if self.cursor.eat(b'=') {
                 Group::Look {
                     negative: false,
@@ -547,9 +509,6 @@ impl<'p, 'n, E, F: Work<Error = E>> Parser<'p, 'n, F> {
                 self.begin_name(Role::Definition);
                 return Ok(parent);
             } else {
-                if self.grammar.edition < 2025 && self.cursor.ascii() != Some(b':') {
-                    return Err(Error::Syntax(Syntax::Pattern));
-                }
                 flags = self
                     .cursor
                     .modifiers(flags)
@@ -584,7 +543,7 @@ impl<'p, 'n, E, F: Work<Error = E>> Parser<'p, 'n, F> {
                     behind,
                 })?,
                 branch.first,
-                self.grammar.annex_b && !behind && !branch.flags.full_unicode(),
+                !behind && !branch.flags.full_unicode(),
             ),
         };
         self.append(parent, id, first, can_repeat)
@@ -624,7 +583,7 @@ impl<'p, 'n, E, F: Work<Error = E>> Parser<'p, 'n, F> {
         if name.last_capture == 0 {
             self.unresolved = self.unresolved.checked_sub(1).ok_or(Error::InvalidState)?;
         } else {
-            if self.grammar.edition < 2025 || frame == self.slots.len() {
+            if frame == self.slots.len() {
                 return Err(Error::Syntax(Syntax::Pattern));
             }
             let Some(Slot(Entry::Branch(parent))) = self.slots.get(frame) else {
@@ -746,7 +705,7 @@ impl<'p, 'n, E, F: Work<Error = E>> Parser<'p, 'n, F> {
     fn atom(&mut self, flags: Flags) -> Result<Option<Node>, Error<E>> {
         match self.cursor.ascii() {
             Some(b'*' | b'+' | b'?') => return Err(Error::Syntax(Syntax::AtomCharacter)),
-            Some(b']' | b'}' | b'{') if !self.grammar.annex_b || flags.full_unicode() => {
+            Some(b']' | b'}' | b'{') if flags.full_unicode() => {
                 return Err(Error::Syntax(Syntax::AtomCharacter));
             }
             // Annex B permits a literal brace, but forbids a complete
@@ -775,10 +734,6 @@ impl<'p, 'n, E, F: Work<Error = E>> Parser<'p, 'n, F> {
                 Escape::Boundary(negative) => Ok(Some(Node::Boundary { negative, flags })),
                 Escape::Backref(n) => Ok(Some(Node::Backref(n, flags))),
                 Escape::NamedBackref => {
-                    if !self.grammar.annex_b && !flags.full_unicode() && self.grammar.edition < 2023
-                    {
-                        return Err(Error::Syntax(Syntax::Backreference));
-                    }
                     self.begin_name(Role::Reference);
                     Ok(None)
                 }
@@ -855,27 +810,8 @@ impl<'p, 'n, E, F: Work<Error = E>> Parser<'p, 'n, F> {
     }
 
     fn escape(&mut self, flags: Flags, context: Context) -> Result<Escape, Error<E>> {
-        // In the non-Unicode grammar without Annex B, an identity escape
-        // cannot be an ID_Continue character. ASCII is handled by the cursor.
-        if !self.grammar.annex_b
-            && !flags.full_unicode()
-            && self.cursor.ascii().is_none()
-            && self
-                .cursor
-                .clone()
-                .point(false)
-                .and_then(char::from_u32)
-                .is_some_and(is_identifier_part)
-        {
-            return Err(Error::Syntax(Syntax::Pattern));
-        }
-        self.cursor.escape_in(
-            flags,
-            context,
-            self.captures,
-            self.grammar.annex_b,
-            &mut || self.work.tick(),
-        )
+        self.cursor
+            .escape(flags, context, self.captures, &mut || self.work.tick())
     }
 
     fn set_escape(&mut self, escape: Escape, flags: Flags) -> Result<Id, Error<E>> {
@@ -884,9 +820,6 @@ impl<'p, 'n, E, F: Work<Error = E>> Parser<'p, 'n, F> {
             Escape::Space(invert) => (Set::Space, invert),
             Escape::Word(invert) => (Set::Word, invert),
             Escape::Property(invert) => {
-                if self.grammar.edition < 2018 {
-                    return Err(Error::Syntax(Syntax::Pattern));
-                }
                 let property = self.property().ok_or(Error::Syntax(Syntax::Pattern))?;
                 if property.may_contain_strings() && (invert || !flags.unicode_sets()) {
                     return Err(Error::Syntax(Syntax::Pattern));
@@ -1021,7 +954,7 @@ impl<'p, 'n, E, F: Work<Error = E>> Parser<'p, 'n, F> {
             }
             return self.set(Set::Range(a, b));
         }
-        if !self.grammar.annex_b || flags.full_unicode() {
+        if flags.full_unicode() {
             return Err(Error::Syntax(Syntax::Pattern));
         }
         // Annex B CharacterRangeOrUnion, e.g. [\d-a].
@@ -1192,24 +1125,8 @@ pub fn parse_literal<'n, 's, E>(
     slots: &'n mut [Slot],
     step: impl FnMut() -> Result<(), E>,
 ) -> Result<Pattern<'n>, Error<E>> {
-    parse_literal_in(literal, slots, PatternGrammar::CURRENT, step)
-}
-
-/// Apply the requested edition to the flags and to parsed productions,
-/// so punctuation in a character class or escaped text is never a group.
-pub fn parse_literal_in<'n, 's, E>(
-    literal: impl Into<jillclimb_utf16::SourceText<'s>>,
-    slots: &'n mut [Slot],
-    grammar: PatternGrammar,
-    step: impl FnMut() -> Result<(), E>,
-) -> Result<Pattern<'n>, Error<E>> {
     let (cursor, flags) = Cursor::literal(literal).ok_or(Error::Syntax(Syntax::Pattern))?;
-    if !grammar.flags(flags) {
-        return Err(Error::Syntax(Syntax::Pattern));
-    }
-    let mut parser = Parser::new(cursor, flags, slots, step)?;
-    parser.grammar = grammar;
-    parser.parse(flags)
+    Parser::new(cursor, flags, slots, step)?.parse(flags)
 }
 
 fn capture_index(number: u32) -> Option<usize> {

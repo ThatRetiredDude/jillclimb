@@ -87,10 +87,7 @@ struct Checks {
 
 impl Checks {
     fn run(&self, subject: &Subject, source: &str) -> Outcome {
-        let grants = Grants {
-            print: true,
-            ..Grants::default()
-        };
+        let grants = Grants { print: true };
         let run = subject.run(grants, |session| {
             if let Some(condition) = self.skip_if {
                 match session.script(condition)? {

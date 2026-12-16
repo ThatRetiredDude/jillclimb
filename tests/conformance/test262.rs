@@ -22,7 +22,6 @@ type Files = BTreeMap<String, Vec<u8>>;
 /// grants out of ordinary realms and keep the subject bytes unchanged.
 #[derive(Default)]
 struct Shell {
-    without_intl: bool,
     grant: &'static str,
     setup: &'static str,
     check: &'static str,
@@ -41,36 +40,15 @@ impl Shell {
                 shell.check = "$checkAssertions(1);";
             }
             "staging/sm/extensions/recursion.js" => {
-                shell.grant = "limited-stack";
                 shell.check = "assert(typeof r === 'object' && r.length === 0);";
-            }
-            "staging/sm/Array/toLocaleString-nointl.js"
-            | "staging/sm/TypedArray/toLocaleString-nointl.js" => {
-                shell.without_intl = true;
-                shell.check = "assert.sameValue(typeof Intl, 'undefined');";
             }
             "built-ins/Object/defineProperty/S15.2.3.6_A1.js" => {
                 shell.setup = include_str!("shell/form.js");
                 shell.check =
                     "assert(f instanceof HTMLFormElement && !refused && f.foo === 'gotten');";
             }
-            "staging/sm/extensions/extension-methods-reject-null-undefined-this.js" => {
-                shell.setup = include_str!("shell/source.js");
-                shell.check = "assert.sameValue(eval(({ a: 1 }).toSource()).a, 1);";
-            }
-            "staging/sm/extensions/eval-native-callback-is-indirect.js" => {
-                shell.setup = "Array.map = Function.call.bind(Array.prototype.map);";
-                shell.counted = Some("uninvoked-assertions");
-                shell.check = "testArrayGeneric(); $checkAssertions(1);";
-            }
-            "staging/sm/async-functions/inner-caller.js" => {
-                shell.counted = Some("discarded-async-assertions");
-                shell.check = "$checkAssertions(2);";
-            }
-            "staging/explicit-resource-management/async-disposable-stack-disposed-getter.js" => {
-                // This imported test uses the old spelling. Both detached
-                // assertions must run against the actual native stack.
-                shell.setup = "Object.defineProperty(AsyncDisposableStack.prototype, 'dispose', Object.getOwnPropertyDescriptor(AsyncDisposableStack.prototype, 'disposeAsync'));";
+            "staging/sm/async-functions/inner-caller.js"
+            | "staging/explicit-resource-management/async-disposable-stack-disposed-getter.js" => {
                 shell.counted = Some("discarded-async-assertions");
                 shell.check = "$checkAssertions(2);";
             }
@@ -291,8 +269,8 @@ impl<'a> Metadata<'a> {
 }
 
 /// The verdict always comes from the unmodified subject. Change only
-/// the conflicting assertions in an independent control and count each
-/// successfully checked opposing result, including detached callbacks.
+/// the disputed operation or assertion in an independent control and
+/// count the results, including detached callbacks.
 fn witness(path: &str, variant: &str, code: &str) -> Result<Option<(String, String)>> {
     let (needle, opposite, count) = match (path, variant) {
         ("annexB/language/function-code/block-decl-func-skip-arguments.js", "sloppy") => (
@@ -304,6 +282,14 @@ fn witness(path: &str, variant: &str, code: &str) -> Result<Option<(String, Stri
             "var inner = g();\n  assert.sameValue(inner, null);",
             "let error; try { g(); } catch (e) { error = e; } assert.sameValue(error instanceof TypeError, true); $witnesses++;",
             2,
+        ),
+        (
+            "staging/explicit-resource-management/async-disposable-stack-disposed-getter.js",
+            "sloppy" | "strict",
+        ) => (
+            "stack.dispose();",
+            "assert(!('dispose' in stack)); stack.disposeAsync(); $witnesses++;",
+            1,
         ),
         (
             "staging/explicit-resource-management/await-using-in-async-generator-body.js",
@@ -389,12 +375,7 @@ fn execute(
     let mut missing =
         support.missing_in(meta.esid, &meta.features, &meta.locales, meta.frontmatter)?;
     if missing.is_none() && meta.expected == "ok" {
-        let setup = if shell.without_intl {
-            "delete globalThis.Intl"
-        } else {
-            shell.setup
-        };
-        missing = skipped_checks_with(meta.body, &meta.flags, setup)?;
+        missing = skipped_checks_with(meta.body, &meta.flags, shell.setup)?;
         // Only an explicit count of successful harness assertions can
         // replace this static warning. Guard and method vetoes still apply.
         if shell.counted == missing.as_deref() && !shell.check.is_empty() {
@@ -406,7 +387,6 @@ fn execute(
         (true, true) => "async-module",
         (true, false) => "module",
         (false, true) => "async-script",
-        (false, false) if shell.without_intl => "script-no-intl",
         (false, false) => "script",
     };
     let can_block = if meta.flags.contains(&"CanBlockIsTrue") {

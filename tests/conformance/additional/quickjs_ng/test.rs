@@ -13,9 +13,7 @@ const FAILURE: &str = "assertion failed: got |0|, expected |1| (end of replay)";
 
 #[derive(Clone, Copy)]
 enum Goal<'a> {
-    Script {
-        eval: bool,
-    },
+    Script,
     Module {
         helper: &'a str,
         exports: Option<&'a str>,
@@ -25,7 +23,7 @@ enum Goal<'a> {
 impl Goal<'_> {
     fn execute(self, session: &Session<'_>, source: &str) -> Result<Observed, Error> {
         match self {
-            Self::Script { .. } => session.script(source),
+            Self::Script => session.script(source),
             Self::Module { helper, exports } => {
                 let mut fixtures = vec![("./assert.js", helper)];
                 if let Some(exports) = exports {
@@ -37,10 +35,7 @@ impl Goal<'_> {
     }
 
     fn observe(self, engine: &Subject, source: &str, checks: u16) -> Outcome {
-        let grants = Grants {
-            eval: matches!(self, Self::Script { eval: true }),
-            print: false,
-        };
+        let grants = Grants::default();
         let original = engine.run(grants, |session| {
             let value = self.execute(session, source)?;
             session.jobs()?;
@@ -63,7 +58,7 @@ impl Goal<'_> {
         // Only this second run changes the source. Keep the entire upstream
         // assert implementation, its arguments, and every caller intact.
         let helper = match self {
-            Self::Script { .. } => source,
+            Self::Script => source,
             Self::Module { helper, .. } => helper,
         };
         if helper.matches(HELPER).count() != 1 {
@@ -71,7 +66,7 @@ impl Goal<'_> {
         }
         let counted = helper.replacen(HELPER, &format!("{HELPER}\n    replayCalls++;"), 1);
         let (goal, root) = match self {
-            Self::Script { .. } => (self, counted.as_str()),
+            Self::Script => (self, counted.as_str()),
             Self::Module { exports, .. } => (
                 Goal::Module {
                     helper: &counted,
@@ -114,7 +109,7 @@ impl Goal<'_> {
 }
 
 /// Every upstream file runs once in its original goal, with a fresh realm
-/// and only its explicitly declared module fixtures or eval grant.
+/// and only its explicitly declared module fixtures.
 #[test]
 fn profile() -> jillclimb_observations::Result<()> {
     let root = jillclimb_observations::upstream()?.join("tests");
@@ -130,8 +125,8 @@ fn profile() -> jillclimb_observations::Result<()> {
             },
             4113,
         ),
-        ("test_closure.js", Goal::Script { eval: true }, 28),
-        ("test_loop.js", Goal::Script { eval: false }, 27),
+        ("test_closure.js", Goal::Script, 28),
+        ("test_loop.js", Goal::Script, 27),
         (
             "test_string_exports.js",
             Goal::Module {
@@ -160,12 +155,10 @@ fn script_controls() -> jillclimb_observations::Result<()> {
     let (helper, _) = upstream
         .split_once("/*---")
         .ok_or("missing script helper")?;
-    let goal = Goal::Script { eval: true };
+    let goal = Goal::Script;
     let source = format!("{helper}\nassert(eval('6 * 7'), 42);");
     let outcome = goal.observe(&engine, &source, 1);
     assert!(matches!(outcome, Outcome::Pass(_)), "{outcome:?}");
-    let denied = Goal::Script { eval: false }.observe(&engine, &source, 1);
-    assert!(matches!(denied, Outcome::Unsupported(_)), "{denied:?}");
     let failed = goal.observe(&engine, &format!("{helper}\nassert(false);"), 1);
     assert!(matches!(failed, Outcome::Mismatch(_)), "{failed:?}");
     let skipped = goal.observe(&engine, &format!("{helper}\nif (false) assert(true);"), 1);
@@ -201,7 +194,7 @@ fn module_controls() -> jillclimb_observations::Result<()> {
     assert!(matches!(wrong, Outcome::Mismatch(_)), "{wrong:?}");
     let missing = goal.observe(&engine, &source.replace("./assert.js", "./missing.js"), 2);
     assert!(matches!(missing, Outcome::Unsupported(_)), "{missing:?}");
-    let script = Goal::Script { eval: false }.observe(&engine, source, 2);
+    let script = Goal::Script.observe(&engine, source, 2);
     assert!(matches!(script, Outcome::Mismatch(_)), "{script:?}");
     Ok(())
 }

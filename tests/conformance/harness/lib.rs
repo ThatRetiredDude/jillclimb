@@ -109,7 +109,7 @@ impl Suite {
             Requests::Complete
         };
         // A generic failure can stand for an incomplete or faulted
-        // execution. Neither it nor a missing prerequisite is evidence.
+        // execution. A declaration cannot excuse such a reply.
         self.eligible &= reply != "failure";
         // The plain greeting has no language semantics, including for negatives.
         self.unsupported |=
@@ -413,11 +413,10 @@ impl Ordered {
             .suite
             .receive(case.lane, case.mode)
             .map_err(|error| format!("{}: {error}", case.id))?;
-        self.suite.eligible &= case.missing.is_none();
         let mut passed = result == case.expected;
         if passed
             && (result == "ok" || result.starts_with("ok ") || result.starts_with("throw "))
-            && let Some(missing) = case.missing
+            && let Some(missing) = &case.missing
         {
             // Retain both the raw runtime reply and its reason for zero
             // credit. Syntax and link errors precede runtime prerequisites.
@@ -427,9 +426,19 @@ impl Ordered {
                 .ok_or("missing unsupported-match ledger")?;
             writeln!(report, "{}\t{result}\t{missing}", case.id)?;
             self.rejected += 1;
+            // Only a normal completion with the exact independent veto
+            // can match a reviewed prerequisite exception. A throw may
+            // have come from the missing operation itself.
+            if result == "ok" {
+                self.suite.unsupported_count += 1;
+                let observation = format!("ok missing {missing}");
+                self.suite.record(&case.id, false, &observation)?;
+                return Ok(case.lane);
+            }
             self.suite.unsupported = true;
             passed = false;
         }
+        self.suite.eligible &= case.missing.is_none();
         self.suite.record(&case.id, passed, &result)?;
         Ok(case.lane)
     }

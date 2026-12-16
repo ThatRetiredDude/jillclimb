@@ -14,7 +14,7 @@ use jillclimb_value::{ObjectId, Value};
 
 pub use jillclimb_clock::{Clock, ClockHost, NoClock};
 pub use jillclimb_entropy::{Entropy, EntropyHost, NoEntropy};
-pub use jillclimb_json_builtin::{JsonHost, JsonQuoting, JsonRecord};
+pub use jillclimb_json_builtin::{JsonHost, JsonRecord};
 pub use jillclimb_regexp_builtin::{MatchAccess, MatchFrame, MatchHost, RegExpAccess};
 
 // Mutually exclusive operations use the storage of the active future.

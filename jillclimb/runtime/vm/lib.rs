@@ -1624,12 +1624,11 @@ impl<'h, H: Runtime> Realm<'h, H> {
                 let diagnostic = jillclimb_error_object::Diagnostic::Type(message);
                 Value::Object(pin!(diagnostic.create(host, budget, heap)).await?)
             }
-            GuestError::StackOverflow(prototype) => Value::Object(
-                pin!(jillclimb_error_object::stack_overflow(
-                    host, budget, heap, prototype
-                ))
-                .await?,
-            ),
+            GuestError::StackOverflow => {
+                let diagnostic =
+                    jillclimb_error_object::Diagnostic::Range("call depth limit reached");
+                Value::Object(pin!(diagnostic.create(host, budget, heap)).await?)
+            }
         };
         Ok(Flow::Complete(None, Err(value)))
     }

@@ -386,7 +386,7 @@ fn unsupported_matches() -> Result<()> {
     assert_eq!(
         fs::read_to_string(dir.join("results.tsv"))?,
         "case\tverdict\tobservation\n\
-        1\tFAIL\tok\n\
+        1\tFAIL\tok missing Missing\n\
         5\tFAIL\tthrow TypeError\n\
         9\tPASS\tparse SyntaxError\n\
         13\tPASS\tresolution SyntaxError\n\
@@ -396,6 +396,39 @@ fn unsupported_matches() -> Result<()> {
         29\tPASS\tok\n\
         33\tPASS\tok\n"
     );
+    Ok(())
+}
+
+/// Only a normal completion with the exact prerequisite veto qualifies.
+/// A resolved veto, a different veto or an unsupported throw fails grading.
+#[test]
+fn prerequisite_exceptions() -> Result<()> {
+    let dir = Path::new(&env::var("TEST_TMPDIR")?).join("prerequisite-exceptions");
+    fs::create_dir(&dir)?;
+    let table = dir.join("reviewed.tsv");
+    for (missing, verdict) in [("Missing", "EXCEPTION"), ("Other", "FAIL")] {
+        fs::write(
+            &table,
+            format!(
+                "1\tEXCEPTION\tok missing {missing}\treviewed\n\
+                 5\tEXCEPTION\tthrow TypeError\tineligible\n\
+                 21\tEXCEPTION\tthrow TypeError\tineligible\n\
+                 25\tEXCEPTION\tok missing Missing\tresolved\n"
+            ),
+        )?;
+        let output = probe(&dir, 0, SMALL)?
+            .arg("prerequisites")
+            .env("SUITE_EXCEPTIONS", &table)
+            .output()?;
+        assert!(!output.status.success());
+        let rows = fs::read_to_string(dir.join("results.tsv"))?;
+        assert!(rows.contains(&format!("\n1\t{verdict}\tok missing Missing\n")));
+        assert!(rows.contains("\n5\tFAIL\tthrow TypeError\n"));
+        assert!(rows.contains("\n21\tFAIL\tthrow TypeError\n"));
+        assert!(rows.contains("\n25\tXPASS\tok\n"));
+        let raw = fs::read_to_string(dir.join("unsupported_matches.tsv"))?;
+        assert!(raw.contains("\n1\tok\tMissing\n"));
+    }
     Ok(())
 }
 
@@ -428,7 +461,7 @@ fn disputed_expectations() -> Result<()> {
         assert_eq!(
             fs::read_to_string(dir.join("disputes.tsv"))?,
             "case\twithheld\tobservation\treference\n\
-             1\tfalse\t\"ok\"\tcontrol\n\
+             1\tfalse\t\"ok missing Missing\"\tcontrol\n\
              9\ttrue\t\"parse SyntaxError\"\tcontrol\n\
              21\tfalse\t\"throw TypeError\"\tcontrol\n\
              25\ttrue\t\"ok\"\tcontrol\n"

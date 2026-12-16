@@ -15,8 +15,8 @@ pub use jillclimb_buffers::{
     SharedToken,
 };
 pub use jillclimb_builtin::{
-    Clock, ClockHost, Entropy, EntropyHost, JsonHost, JsonQuoting, JsonRecord, MatchAccess,
-    MatchFrame, MatchHost, NoClock, NoEntropy, RegExpAccess,
+    Clock, ClockHost, Entropy, EntropyHost, JsonHost, JsonRecord, MatchAccess, MatchFrame,
+    MatchHost, NoClock, NoEntropy, RegExpAccess,
 };
 pub use jillclimb_bytecode as bytecode;
 pub use jillclimb_bytecode::{
@@ -40,7 +40,7 @@ pub use jillclimb_extension::{
     OrdinaryProperty, OwnValue, RealmSetup, SharedArgument, SharedRequest,
 };
 pub use jillclimb_frames::{
-    CallLimit, Frame, FrameHost, RegisterAccess, RegisterBuffer, RegisterHost, StackHost,
+    Frame, FrameHost, RegisterAccess, RegisterBuffer, RegisterHost, StackHost,
 };
 pub use jillclimb_heap::{HeapHost, HeapSlot};
 pub use jillclimb_import_permission::{ImportHost, ImportPermission, NoImports};
@@ -54,8 +54,7 @@ pub use jillclimb_module_graph::{
 pub use jillclimb_module_state::{ModuleStateHost, ModuleStateSlot};
 pub use jillclimb_parser::{
     GrammarAccess, GrammarSyntax, Kind, LiteralSyntax, Node, NodeHost, ParseFrame, ParseFrameHost,
-    ParseHost, PatternAccess, PatternGrammar, PatternHost, PatternSlot, RegExpSyntax,
-    SyntaxFeatures, Tree,
+    ParseHost, PatternAccess, PatternHost, PatternSlot, RegExpSyntax, Tree,
 };
 pub use jillclimb_policy::{
     Budget, Cancellation, Capability, Fault, Host, Limit, Policy, PumpError, Request, Resource,
@@ -190,14 +189,7 @@ where
     H: ParseHost + LowerAccess<CodeError = <H as GrammarAccess>::GrammarError>,
 {
     let mut budget = Budget::new(policy);
-    let tree = pin!(checked_parse(
-        host,
-        &mut budget,
-        source,
-        options,
-        SyntaxFeatures::CURRENT
-    ))
-    .await?;
+    let tree = pin!(checked_parse(host, &mut budget, source, options)).await?;
     let nodes = tree.nodes().ok_or(Fault::Capacity)?;
     let program = pin!(jillclimb_lower::lower(
         host,
@@ -223,30 +215,7 @@ where
     H: ParseHost,
 {
     let mut budget = Budget::new(policy);
-    pin!(checked_parse(
-        host,
-        &mut budget,
-        source,
-        options,
-        SyntaxFeatures::CURRENT
-    ))
-    .await
-}
-
-/// Parse a Script or Module with optional class and regular expression
-/// syntax restrictions. This tool API does not produce executable bytecode.
-pub async fn parse_with_features<H>(
-    host: &H,
-    source: &str,
-    options: CompileOptions,
-    features: SyntaxFeatures,
-    policy: &Policy,
-) -> Result<Tree<H::ParseNodes>, CompileError<H::GrammarError>>
-where
-    H: ParseHost,
-{
-    let mut budget = Budget::new(policy);
-    pin!(checked_parse(host, &mut budget, source, options, features)).await
+    pin!(checked_parse(host, &mut budget, source, options)).await
 }
 
 // A scratch buffer may signal cancellation during destruction. Check after
@@ -256,7 +225,6 @@ async fn checked_parse<H>(
     budget: &mut Budget,
     source: &str,
     options: CompileOptions,
-    features: SyntaxFeatures,
 ) -> Result<Tree<H::ParseNodes>, CompileError<H::GrammarError>>
 where
     H: ParseHost,
@@ -266,13 +234,12 @@ where
         Goal::Module => true,
         Goal::Eval => return Err(Fault::InvalidState.into()),
     };
-    let result = pin!(jillclimb_parser::parse_with_features(
+    let result = pin!(jillclimb_parser::parse(
         host,
         budget,
         source,
         module,
         options.strict,
-        features,
     ))
     .await;
     if !matches!(result, Err(ParseError::Fault(_))) {

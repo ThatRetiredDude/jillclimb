@@ -36,7 +36,7 @@ impl Fixture {
         ];
         let spec = json!({
             "title":"Demo", "label":"//demo:t", "shards":1, "count":count, "proposals":proposals, "count_files":[],
-            "implementation_details":[],
+            "implementation_details":[], "staging":0,
             "source":"https://github.com/tc39/test262/tree/b0f0d0972a66d8d35665c16edba725889faef15b/test",
         });
         Ok(Self { dir, events, spec })
@@ -190,6 +190,7 @@ fn reviewed_misses() -> Result<()> {
                     {"id":"c","verdict":"EXCEPTION","reason":"different programs"},
                 ]},
                 "proposals":{"passed":1,"total":2,"cases":[{"id":"e","verdict":"PROPOSAL_FAIL"}]},
+                "staging":{"passed":0,"total":0,"cases":[]},
                 "excluded":{"passed":0,"total":0,"cases":[]},
             }]
         })
@@ -204,6 +205,64 @@ fn reviewed_misses() -> Result<()> {
         f.file("exceptions.tsv", &bad)?;
         assert!(f.read().is_err());
     }
+    Ok(())
+}
+
+/// Test262 staging cases count once, keep their verdicts, and participate in
+/// strict grading and peer comparisons even when they cover proposals.
+#[test]
+fn staging() -> Result<()> {
+    let mut f = Fixture::new("staging", 5, 2)?;
+    let results = format!(
+        "{PRIMARY}language/staging/a\tPASS\tok\n\
+         staging/b\tPASS\tok\n\
+         staging/c\tEXCEPTION\tx\n\
+         staging/d\tPROPOSAL_FAIL\ty\n\
+         built-ins/e\tPROPOSAL_PASS\tok\n"
+    );
+    f.file("results.tsv", &results)?;
+    f.file(
+        "exceptions.tsv",
+        &format!("{EXCEPTIONS}staging/c\tEXCEPTION\tx\tmissing prerequisite\n"),
+    )?;
+    // The same paths in another suite have no special meaning.
+    assert_eq!(
+        f.read()?.summary(None)["profiles"][0]["required"]["total"],
+        3
+    );
+
+    let label = "//tests/conformance:test262";
+    f.spec["label"] = json!(label);
+    f.events[2]["id"]["testResult"]["label"] = json!(label);
+    f.events[3]["id"]["testSummary"]["label"] = json!(label);
+    assert!(f.read().is_err());
+    f.spec["staging"] = json!(3);
+    let run = f.read()?;
+    let summary = run.summary(None);
+    let profile = &summary["profiles"][0];
+    assert_eq!(
+        profile["required"],
+        json!({"passed":1,"total":1,"cases":[]})
+    );
+    assert_eq!(
+        profile["proposals"],
+        json!({"passed":1,"total":1,"cases":[]})
+    );
+    assert_eq!(
+        profile["staging"],
+        json!({"passed":1,"total":3,"cases":[
+            {"id":"staging/c","verdict":"EXCEPTION","reason":"missing prerequisite"},
+            {"id":"staging/d","verdict":"PROPOSAL_FAIL"},
+        ]})
+    );
+    assert_eq!(run.misses(), [(label, "staging/c"), (label, "staging/d")]);
+    f.file(
+        "results.tsv",
+        &results.replace("staging/b\tPASS", "staging/b\tFAIL"),
+    )?;
+    assert!(f.read().is_err());
+    f.fail();
+    assert!(!f.read()?.passed());
     Ok(())
 }
 

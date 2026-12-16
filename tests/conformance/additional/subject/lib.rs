@@ -15,8 +15,8 @@ use jillclimb_fixtures::Fixtures;
 use jillclimb_host::{Deadline, conformance_policy, run};
 
 pub use jillclimb::{
-    Capability, CompileError, CompileOptions, ErrorKind, Fault, Goal, Kind, Node, PatternGrammar,
-    RegExpSyntax, Resource, SyntaxCause, SyntaxFeatures, Tree,
+    Capability, CompileError, CompileOptions, ErrorKind, Fault, Goal, Kind, Node, RegExpSyntax,
+    Resource, SyntaxCause, Tree,
 };
 
 const WRITE: ExtensionId = ExtensionId::new(0);
@@ -59,8 +59,6 @@ pub type Code = Program<Vec<u8>>;
 
 /// Share only pristine intrinsics between sessions.
 pub struct Subject {
-    legacy_json: bool,
-    compilation_depth: Option<usize>,
     policy: Policy,
     timeout: Duration,
     template: Pristine<Services>,
@@ -70,27 +68,6 @@ impl Subject {
     /// Use the same permissive policy as the original upstream suites.
     pub fn new() -> Result<Self, Error> {
         Self::initialize(conformance_policy())
-    }
-
-    /// Duktape's shell uses finite nesting and HTML-safe line separators.
-    pub fn with_legacy_json() -> Result<Self, Error> {
-        let mut subject = Self::new()?;
-        subject.legacy_json = true;
-        Ok(subject)
-    }
-
-    /// Admit dynamically compiled programs up to the given grammar depth.
-    pub fn with_compilation_depth(depth: usize) -> Result<Self, Error> {
-        let mut subject = Self::new()?;
-        subject.compilation_depth = Some(depth);
-        Ok(subject)
-    }
-
-    /// Hosts without ECMA-402 use decimal numeric locale strings.
-    pub fn without_intl() -> Result<Self, Error> {
-        let policy = conformance_policy();
-        let template = run(Pristine::without_intl(&Services::default(), &policy))?;
-        Ok(Self::with_template(policy, template))
     }
 
     /// Retain finite defaults and set the fuel ceiling for first-party controls.
@@ -117,39 +94,16 @@ impl Subject {
 
     fn initialize(policy: Policy) -> Result<Self, Error> {
         let template = run(Pristine::new(&Services::default(), &policy))?;
-        Ok(Self::with_template(policy, template))
-    }
-
-    fn with_template(policy: Policy, template: Pristine<Services>) -> Self {
-        Self {
+        Ok(Self {
             policy,
-            legacy_json: false,
-            compilation_depth: None,
             timeout: Deadline::TIMEOUT,
             template,
-        }
+        })
     }
 
     pub fn parse(&self, source: &str, options: CompileOptions) -> Result<Tree<Vec<Node>>, Error> {
         supervise(Deadline::new(self.timeout), |host| {
             Ok(run(parse(host, source, options, &self.policy))?)
-        })
-    }
-
-    pub fn parse_with_features(
-        &self,
-        source: &str,
-        options: CompileOptions,
-        features: SyntaxFeatures,
-    ) -> Result<Tree<Vec<Node>>, Error> {
-        supervise(Deadline::new(self.timeout), |host| {
-            Ok(run(jillclimb::parse_with_features(
-                host,
-                source,
-                options,
-                features,
-                &self.policy,
-            ))?)
         })
     }
 
@@ -174,14 +128,8 @@ impl Subject {
     ) -> Run<T> {
         let deadline = Deadline::new(self.timeout);
         let services = Services {
-            legacy_json: self.legacy_json,
-            compilation_depth: self.compilation_depth,
             deadline,
-            grants,
-            call_limit: OnceLock::new(),
-            realm_factory: OnceLock::new(),
-            cancelled: std::sync::atomic::AtomicBool::new(false),
-            capture: Mutex::default(),
+            ..Services::default()
         };
         let session = Session {
             subject: self,
@@ -235,7 +183,6 @@ impl Subject {
 /// Opt in only to services required by the selected script.
 #[derive(Clone, Copy, Default)]
 pub struct Grants {
-    pub eval: bool,
     pub print: bool,
 }
 
@@ -376,11 +323,6 @@ impl Session<'_> {
     /// Grant a fresh global and intrinsics for scripts on this agent.
     /// The returned global can run source. It cannot read any files.
     pub fn install_realm_factory(&self) -> Result<(), Error> {
-        if !self.services.grants.eval {
-            return Err(Error::Setup(
-                "realm factory requires script compilation".into(),
-            ));
-        }
         self.services
             .realm_factory
             .set(())
@@ -394,16 +336,6 @@ impl Session<'_> {
             },
         )))?;
         Ok(())
-    }
-
-    /// Select a host stack bound and an optional local error prototype.
-    /// The grant is immutable and cannot borrow another session's handle.
-    pub fn limit_calls(&self, depth: usize, prototype: Option<&ObjectId>) -> Result<(), Error> {
-        let prototype = prototype.map(|id| self.local(id)).transpose()?;
-        self.services
-            .call_limit
-            .set(jillclimb::CallLimit { depth, prototype })
-            .map_err(|_| Error::Setup("duplicate call limit".into()))
     }
 
     /// Opt into a shell that publishes each argument immediately, even
@@ -671,26 +603,12 @@ impl std::error::Error for Error {
 
 #[derive(Default)]
 struct Services {
-    compilation_depth: Option<usize>,
-    call_limit: OnceLock<jillclimb::CallLimit>,
+    clock: jillclimb_host::TickClock,
+    random: jillclimb_host::SplitMix64,
     realm_factory: OnceLock<()>,
-    legacy_json: bool,
     deadline: Deadline,
-    grants: Grants,
     capture: Mutex<Capture>,
     cancelled: std::sync::atomic::AtomicBool,
-}
-
-impl jillclimb::StringCompilationHost for Services {
-    type Compilation = jillclimb_host::ScriptGrant;
-
-    fn string_compilation(&self) -> &Self::Compilation {
-        Self::Compilation::select(self.grants.eval)
-    }
-
-    fn compilation_depth_limit(&self) -> Option<usize> {
-        self.compilation_depth
-    }
 }
 
 impl jillclimb::SecondaryRealmHost for Services {
@@ -799,42 +717,23 @@ impl ExtensionHost for Services {
     }
 }
 
-// The shell can address a 32-bit bit index inside an arithmetic result.
-// Scratch and retained storage still use the ordinary host allocator.
-impl jillclimb::BigIntHost for Services {
-    const MAX_RESULT_LIMBS: usize = 1 << 27;
-    jillclimb_host::implement_storage!(BigIntBuffer, bigint_buffer, u32);
-}
+impl jillclimb::ClockHost<TryReserveError> for Services {
+    type Clock = jillclimb_host::TickClock;
 
-impl jillclimb::JsonHost for Services {
-    fn max_json_depth(&self) -> usize {
-        if self.legacy_json { 1024 } else { usize::MAX }
-    }
-
-    fn json_quoting(&self) -> jillclimb::JsonQuoting {
-        if self.legacy_json {
-            jillclimb::JsonQuoting::Legacy
-        } else {
-            jillclimb::JsonQuoting::Standard
-        }
-    }
-
-    jillclimb_host::implement_storage!(JsonBuffer, json_buffer, jillclimb::JsonRecord);
-}
-
-impl<C: Copy + Send> jillclimb::StackHost<C> for Services {
-    type Callers = Self;
-
-    fn frame_provider(&self) -> &Self::Callers {
-        self
-    }
-
-    fn call_limit(&self) -> Option<jillclimb::CallLimit> {
-        self.call_limit.get().copied()
+    fn clock(&self) -> &Self::Clock {
+        &self.clock
     }
 }
 
-jillclimb_host::implement_storage!(Services; scripts, realms, bigints, json, callers);
+impl jillclimb::EntropyHost<TryReserveError> for Services {
+    type Entropy = jillclimb_host::SplitMix64;
+
+    fn entropy(&self) -> &Self::Entropy {
+        &self.random
+    }
+}
+
+jillclimb_host::conformance_host!(Services => jillclimb_host::implement_storage; clock, entropy, realms);
 
 #[derive(Default)]
 struct Capture {

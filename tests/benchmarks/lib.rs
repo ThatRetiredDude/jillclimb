@@ -304,7 +304,7 @@ fn measure(
     if !assets.is_empty() {
         let mut wasm = Wasm::default();
         wasm.local.capacity_bytes = usize::MAX;
-        let js = Javascript::benchmark(&wasm, &host, assets);
+        let js = Javascript::benchmark(&wasm, host, assets);
         let start = timing.as_ref().map(|_| Instant::now());
         let (realm, value) = profile_execute_wasm(&js, policy, &program)?;
         if let Some(t) = timing {

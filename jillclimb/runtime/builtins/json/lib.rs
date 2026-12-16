@@ -33,17 +33,6 @@ pub trait Slot<T>: From<Record<T>> {
     fn parsed_mut(&mut self) -> Option<&mut Record<T>>;
 }
 
-/// Quoting selected once for the length and output passes of a stringify.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum JsonQuoting {
-    /// Well-formed ECMAScript JSON.
-    #[default]
-    Standard,
-    /// Pre-2019 script literals escape line separators and retain lone
-    /// UTF-16 surrogates. The result may have no lossless UTF-8 encoding.
-    Legacy,
-}
-
 /// One value in source order, including overwritten duplicate properties.
 /// `T` reserves space beside the parse record for the corresponding guest value.
 #[derive(Clone, Copy, Debug, Default)]
@@ -531,14 +520,14 @@ pub async fn raw_with<E>(
 /// ECMA-262 `QuoteJSONString`. Charge each output unit in the supplied sink.
 /// All input units produce output, including both halves of a surrogate pair.
 pub fn quote<E>(input: &[u16], mut write: impl FnMut(u16) -> Result<(), E>) -> Result<(), E> {
-    for unit in quoted(input, JsonQuoting::Standard) {
+    for unit in quoted(input) {
         write(unit)?;
     }
     Ok(())
 }
 
 /// The caller can pause between any two output units, even in an escape.
-pub fn quoted(mut input: &[u16], quoting: JsonQuoting) -> impl Iterator<Item = u16> {
+pub fn quoted(mut input: &[u16]) -> impl Iterator<Item = u16> {
     let quote = core::iter::once(u16::from(b'"'));
     let body = core::iter::from_fn(move || {
         let (&unit, rest) = input.split_first()?;
@@ -557,9 +546,7 @@ pub fn quoted(mut input: &[u16], quoting: JsonQuoting) -> impl Iterator<Item = u
             13 => b'r',
             0x22 => b'"',
             0x5c => b'\\',
-            0..=0x1f => b'u',
-            0xd800..=0xdfff if quoting == JsonQuoting::Standard => b'u',
-            0x2028 | 0x2029 if quoting == JsonQuoting::Legacy => b'u',
+            0..=0x1f | 0xd800..=0xdfff => b'u',
             _ => return Some([unit, 0, 0, 0, 0, 0].into_iter().take(1)),
         };
         let slash = u16::from(b'\\');

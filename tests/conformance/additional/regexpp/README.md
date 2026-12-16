@@ -24,20 +24,20 @@ wrapper. The host checks representative modern grammar before crediting
 rejections. No guest code runs.
 
 regexpp's [strict option](https://github.com/eslint-community/regexpp/blob/85e5eb27ed8bc11440a8553a4f51728fd191728f/src/validator.ts)
-disables Annex B pattern extensions. The parser checks accepted literals
-again with the fixture's pattern edition and Annex B setting. Both options
-remain in each observation. [conflicts.tsv](conflicts.tsv)
-lists historical negatives that current ECMA-262 accepts, with clause numbers
+disables Annex B pattern extensions. Each observation records the fixture's
+edition and strict option. jillclimb always uses the current grammar with
+Annex B enabled. [conflicts.tsv](conflicts.tsv) lists historical negatives
+that current ECMA-262 accepts, with a later positive case and clause numbers
 for [literal flags](https://tc39.es/ecma262/multipage/ecmascript-language-expressions.html#sec-regular-expression-literals),
 [patterns](https://tc39.es/ecma262/multipage/text-processing.html#sec-patterns)
 and [Annex B](https://tc39.es/ecma262/multipage/additional-ecmascript-features-for-web-browsers.html).
-Each of these rows requires modern acceptance by both entry points and a
-syntax error under the requested pattern grammar.
+The runner reports `CONFLICT` only when both entry points accept the literal
+and the complete observation matches the table.
 
 ```sh
 bazel test --nocache_test_results //tests/conformance/additional/regexpp:regexpp
 bazel test --nocache_test_results //tests/conformance/additional/regexpp:regexpp_strict
 ```
 
-Both targets write `results.tsv` in their test outputs. Strict mode fails
-while any expectation remains unmet.
+Both targets write `results.tsv` in their test outputs. An unexpected result,
+including rejection of a listed literal, fails the run.

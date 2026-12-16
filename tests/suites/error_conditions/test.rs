@@ -6,16 +6,10 @@ use jillclimb_subject::{CompileOptions, Error, Grants, Observed, Subject};
 
 fn check(source: &str) {
     let engine = Subject::new().unwrap();
-    let result = engine.run(
-        Grants {
-            eval: true,
-            print: false,
-        },
-        |session| {
-            session.script(include_str!("assert.js"))?;
-            session.script(source)
-        },
-    );
+    let result = engine.run(Grants::default(), |session| {
+        session.script(include_str!("assert.js"))?;
+        session.script(source)
+    });
     assert!(
         matches!(result.result, Ok(Observed::Boolean(true))),
         "{result:?}"
@@ -41,39 +35,25 @@ fn invalid_first_key() {
     );
 }
 
-/// Cyclic lookup must unwind at a host-selected call limit. Neither the
-/// default limit nor the error class is part of the ECMAScript contract.
+/// Cyclic lookups throw a catchable `RangeError` at the conformance host's
+/// call limit. The proxy remains usable after the cycle is removed.
 #[test]
 fn cyclic_proxy_lookup() {
-    let engine = Subject::new().unwrap();
-    let result = engine.run(Grants::default(), |session| {
-        session.script(include_str!("assert.js"))?;
-        let Observed::Object(limit) =
-            session.script("class Limit extends Error {} Limit.prototype")?
-        else {
-            panic!()
-        };
-        session.limit_calls(32, Some(&limit))?;
-        session.script(
-            r"
-            for (const cycleInHandler of [true, false]) {
-                const target = {}, handler = {}, proxy = new Proxy(target, handler);
-                const link = cycleInHandler ? handler : target;
-                Object.setPrototypeOf(link, proxy);
-                throws(Limit, () => proxy.key);
-                throws(Limit, () => 'key' in proxy);
-                throws(Limit, () => proxy.key = 3);
-                Object.setPrototypeOf(link, null);
-                proxy.key = 4;
-                check(target.key === 4);
-            }
-            true;
-            ",
-        )
-    });
-    assert!(
-        matches!(result.result, Ok(Observed::Boolean(true))),
-        "{result:?}"
+    check(
+        r"
+        for (const cycleInHandler of [true, false]) {
+            const target = {}, handler = {}, proxy = new Proxy(target, handler);
+            const link = cycleInHandler ? handler : target;
+            Object.setPrototypeOf(link, proxy);
+            throws(RangeError, () => proxy.key);
+            throws(RangeError, () => 'key' in proxy);
+            throws(RangeError, () => proxy.key = 3);
+            Object.setPrototypeOf(link, null);
+            proxy.key = 4;
+            check(target.key === 4);
+        }
+        true;
+        ",
     );
 }
 

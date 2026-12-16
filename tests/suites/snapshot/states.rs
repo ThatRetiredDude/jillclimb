@@ -6,36 +6,27 @@ use jillclimb::{CompileOptions, Policy, Pristine, Realm, Resource, Value, compil
 use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
-/// Locale methods use the host's initial realm configuration even after
-/// guest code changes the global binding and the realm is restored.
+/// Deleting the global Intl binding preserves locale methods across a snapshot.
 #[test]
-fn locale_mode_survives_restore() {
+fn locale_methods_survive_restore() {
     let policy = Policy::default();
     let script = |source| run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
-    let setup = script(
-        "const enabled = typeof Intl === 'object'; if (enabled) delete globalThis.Intl; else globalThis.Intl = {}; enabled",
-    );
+    let setup = script("typeof Intl === 'object' && delete globalThis.Intl");
     let check = script(
         "const v = { toLocaleString() { return arguments.length; } };\
-         [v].toLocaleString('en', {}) === (enabled ? '2' : '0') &&\
-         (2000n).toLocaleString('en') === (enabled ? '2,000' : '2000') &&\
-         (2000).toLocaleString('en') === (enabled ? '2,000' : '2000')",
+         typeof Intl === 'undefined' &&\
+         [v].toLocaleString('en', {}) === '2' &&\
+         (2000n).toLocaleString('en') === '2,000' &&\
+         (2000).toLocaleString('en') === '2,000'",
     );
-    for enabled in [false, true] {
-        let template = if enabled {
-            run(Pristine::new(&Local, &policy))
-        } else {
-            run(Pristine::without_intl(&Local, &policy))
-        }
-        .unwrap();
-        let live = Realm::from_template(&Local, &policy, &template);
-        assert_eq!(run(live.execute(&setup)).unwrap(), Value::Boolean(enabled));
-        let mut image = Output::new(Encoding::Varint);
-        let saved = live.snapshot(&mut image).unwrap();
-        let restored = run(Realm::restore(&Local, &policy, &saved, &mut image.input())).unwrap();
-        for realm in [&live, &restored] {
-            assert_eq!(run(realm.execute(&check)).unwrap(), Value::Boolean(true));
-        }
+    let template = run(Pristine::new(&Local, &policy)).unwrap();
+    let live = Realm::from_template(&Local, &policy, &template);
+    assert_eq!(run(live.execute(&setup)).unwrap(), Value::Boolean(true));
+    let mut image = Output::new(Encoding::Varint);
+    let saved = live.snapshot(&mut image).unwrap();
+    let restored = run(Realm::restore(&Local, &policy, &saved, &mut image.input())).unwrap();
+    for realm in [&live, &restored] {
+        assert_eq!(run(realm.execute(&check)).unwrap(), Value::Boolean(true));
     }
 }
 

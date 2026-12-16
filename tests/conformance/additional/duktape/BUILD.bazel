@@ -1,3 +1,4 @@
+load("//tests/conformance:exceptions.bzl", "exception")
 load("//tests/conformance/additional:suite.bzl", "additional_suite")
 
 additional_suite(
@@ -7,6 +8,18 @@ additional_suite(
     src = "test.rs",
     count = 46,
     digest = "cb0ee15bd327aad3266713710f9389c77e62cd288eec65a16c4fc619482f1f22",
+    exceptions = {
+        "tests/ecmascript/bi-json/test-bi-json-enc-escaping.js": exception(
+            kind = "CONFLICT",
+            observation = '"nonstandard stdout=425074 units utf16be-sha256=7a6768107c08c8fd1dc425af3db451dc62a4283528702c43d9bed033de55ea57"',
+            reason = "ECMA-262 QuoteJSONString preserves U+2028 and U+2029 literally and escapes lone surrogates as required by Test262 built-ins/JSON/stringify/value-string-escape-unicode.js. Duktape expects the opposite for those code units.",
+        ),
+        "tests/ecmascript/bi-json/test-bi-json-enc-u2028-u2029.js": exception(
+            kind = "CONFLICT",
+            observation = r'"nonstandard stdout=\"0 34 \\\"\\n1 102 f\\n2 111 o\\n3 111 o\\n4 8232 non-ascii\\n5 8233 non-ascii\\n6 98 b\\n7 97 a\\n8 114 r\\n9 34 \\\"\\n7\\n7\\n\""',
+            reason = "ECMA-262 QuoteJSONString preserves U+2028 and U+2029 literally. Duktape marks its escaped spelling as nonstandard.",
+        ),
+    },
     fixtures = "@additional_duktape",
     # One test expects syntax error offsets; the other looks for cycle wording.
     implementation_details = [

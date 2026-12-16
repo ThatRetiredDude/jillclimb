@@ -1,3 +1,4 @@
+load("//tests/conformance:exceptions.bzl", "exception")
 load("//tests/conformance/additional:suite.bzl", "additional_suite")
 
 additional_suite(
@@ -5,6 +6,13 @@ additional_suite(
     src = "test.rs",
     count = 39,
     digest = "85ad0af58603fc3d4e7dcf07b039885013cdd62da3fa75964636cfbfbed8888a",
+    exceptions = {
+        "test/hermes/bigint-prototype-tolocalestring.js": exception(
+            kind = "CONFLICT",
+            observation = r'"failed check at source line 34\ncompleted=Undefined output=\"BigInt.prototype.toLocaleString\\ntrue\\n123,456,789\\n-123,456,789\\nTypeError\\n\""',
+            reason = "Test262 intl402/BigInt/prototype/toLocaleString/returns-same-results-as-NumberFormat.js requires the Intl.NumberFormat result. The default locale groups these digits. Hermes expects ungrouped decimal strings.",
+        ),
+    },
     fixtures = "@additional_hermes",
     # FileCheck expects exception text in the transcript.
     implementation_details = [

@@ -37,16 +37,9 @@ struct Script {
 
 impl Script {
     fn run(&self, subject: &Subject, framework: &str) -> Outcome {
-        let grants = Grants {
-            eval: matches!(
-                self.requirement,
-                Requirement::Eval | Requirement::SameThreadRealm
-            ),
-            ..Grants::default()
-        };
         let mut phase = "setup";
         let mut read_only_shift = false;
-        let run = subject.run(grants, |session| {
+        let run = subject.run(Grants::default(), |session| {
             session.install_streaming_print()?;
             session.script(SHELL)?;
             if matches!(self.requirement, Requirement::SameThreadRealm) {
@@ -118,7 +111,6 @@ impl Script {
 
 enum Requirement {
     None,
-    Eval,
     Framework,
     SameThreadRealm,
     SpliceApply,
@@ -237,7 +229,6 @@ fn profile() -> Result<()> {
     let mut cases = Vec::new();
     for (name, baseline) in catalog(&xml)? {
         let requirement = match name {
-            "array_init.js" | "array_init2.js" => Requirement::Eval,
             "array_splice_515632.js" => Requirement::Framework,
             "shift_unshift.js" => Requirement::SameThreadRealm,
             "protoLookupWithGetters.js" => Requirement::InheritedShift,
@@ -276,7 +267,6 @@ fn load_script() -> Result<()> {
     let outcome = script.run(&subject, "");
     assert!(matches!(outcome, Outcome::Pass(_)), "{outcome:?}");
     let run = subject.run(Grants::default(), |session| {
-        assert!(session.install_realm_factory().is_err());
         session.script("typeof $newRealm === 'undefined'")
     });
     assert!(matches!(run.result, Ok(Observed::Boolean(true))));

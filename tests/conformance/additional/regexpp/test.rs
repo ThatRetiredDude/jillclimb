@@ -2,19 +2,16 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::fs;
 use std::path::Path;
 
 use jillclimb_observations::{Outcome, Result, Sha256};
-use jillclimb_subject::{CompileOptions, Error, Kind, PatternGrammar, Subject, SyntaxFeatures};
+use jillclimb_subject::{CompileOptions, Error, Kind, Subject};
 
 const ROW_DIGEST: &str = "b9f0bef5e88beb33a5d8024988ba75469890a7154f464a944c1f3f1952f758cd";
-const CONFLICTS: &str = include_str!("conflicts.tsv");
 
 struct Case {
-    grammar: PatternGrammar,
     literal: String,
     expected: Expected,
     detail: String,
@@ -24,7 +21,6 @@ struct Case {
 enum Expected {
     Ast,
     Error,
-    HistoricalError(&'static str),
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -36,7 +32,6 @@ enum Reading {
 struct Inventory {
     rows: Vec<(String, Case)>,
     digest: Sha256,
-    conflicts: BTreeMap<&'static str, &'static str>,
 }
 
 impl Inventory {
@@ -44,14 +39,7 @@ impl Inventory {
         let mut inventory = Self {
             rows: Vec::new(),
             digest: Sha256::new(),
-            conflicts: BTreeMap::new(),
         };
-        for row in CONFLICTS.lines() {
-            let (id, clause) = row.split_once('\t').ok_or("invalid conflict entry")?;
-            if clause.is_empty() || inventory.conflicts.insert(id, clause).is_some() {
-                return Err(format!("invalid conflict for {id}").into());
-            }
-        }
         let mut names = Vec::new();
         for entry in fs::read_dir(directory)? {
             names.push(
@@ -65,8 +53,8 @@ impl Inventory {
         for name in names {
             inventory.file(&name, &fs::read_to_string(directory.join(&name))?)?;
         }
-        if !inventory.conflicts.is_empty() || inventory.digest.finish() != ROW_DIGEST {
-            return Err("regexpp projection or conflict inventory changed".into());
+        if inventory.digest.finish() != ROW_DIGEST {
+            return Err("regexpp projection changed".into());
         }
         Ok(inventory.rows)
     }
@@ -106,10 +94,7 @@ impl Inventory {
             let id = format!("{name}/{}", self.rows.len() - start + 1);
             let (tag, expected) = match lines.next() {
                 Some("      \"ast\": {") => ("ast", Expected::Ast),
-                Some("      \"error\": {") => match self.conflicts.remove(id.as_str()) {
-                    Some(clause) => ("error", Expected::HistoricalError(clause)),
-                    None => ("error", Expected::Error),
-                },
+                Some("      \"error\": {") => ("error", Expected::Error),
                 _ => return Err("expected ast or error".into()),
             };
             let mut hex = String::new();
@@ -118,16 +103,11 @@ impl Inventory {
             }
             self.digest
                 .update(format!("{id}\t{edition}\t{strict}\t{tag}\t{hex}\n").as_bytes());
-            let mut detail =
+            let detail =
                 format!("ecmaVersion={edition} strict={strict} expected={tag} utf16be={hex}");
-            if let Expected::HistoricalError(clause) = expected {
-                write!(detail, " modern=accept ECMA-262={clause}")?;
-            }
             self.rows.push((
                 id,
                 Case {
-                    grammar: PatternGrammar::new(edition, !strict)
-                        .ok_or("unsupported pattern edition")?,
                     literal,
                     expected,
                     detail,
@@ -226,11 +206,7 @@ fn verdict(expected: Expected, reading: Reading, missing: Option<&str>) -> Outco
             None => Outcome::Pass(detail),
             Some(reason) => Outcome::Unsupported(format!("{detail} {reason}")),
         },
-        (Expected::HistoricalError(_), Reading::Syntax(_)) => {
-            Outcome::Unsupported(format!("{detail} accidental historical match"))
-        }
-        (Expected::Ast, Reading::Syntax(_))
-        | (Expected::Error | Expected::HistoricalError(_), Reading::Literal) => {
+        (Expected::Ast, Reading::Syntax(_)) | (Expected::Error, Reading::Literal) => {
             Outcome::Mismatch(detail)
         }
     }
@@ -260,27 +236,6 @@ fn profile() -> Result<()> {
     }
     jillclimb_observations::run(cases, |case| {
         let outcome = match observe(&subject, &case.literal) {
-            Ok(Reading::Literal) => {
-                // Only after both modern entry points accept the exact
-                // literal can an edition-specific rejection earn credit.
-                let features = SyntaxFeatures {
-                    patterns: case.grammar,
-                    ..SyntaxFeatures::CURRENT
-                };
-                let source = format!("(\n{}\n);", case.literal);
-                match subject.parse_with_features(&source, CompileOptions::default(), features) {
-                    Ok(_) => verdict(case.expected, Reading::Literal, missing.as_deref()),
-                    Err(Error::Syntax(offset)) => {
-                        let expected = match case.expected {
-                            Expected::HistoricalError(_) => Expected::Error,
-                            other => other,
-                        };
-                        verdict(expected, Reading::Syntax(offset), missing.as_deref())
-                            .with_detail("modern=Literal")
-                    }
-                    Err(error) => error.into(),
-                }
-            }
             Ok(reading) => verdict(case.expected, reading, missing.as_deref()),
             Err(failure) => failure,
         };
@@ -316,10 +271,9 @@ fn requires_a_complete_literal() -> Result<()> {
     Ok(())
 }
 
-/// Flipped expectations and unsupported or obsolete negative matches never pass.
+/// Flipped expectations and unsupported negative matches never pass.
 #[test]
 fn rejects_false_matches() {
-    let legacy = Expected::HistoricalError("13.2.7.2");
     assert!(matches!(
         verdict(Expected::Ast, Reading::Syntax(2), None),
         Outcome::Mismatch(_)
@@ -327,14 +281,6 @@ fn rejects_false_matches() {
     assert!(matches!(
         verdict(Expected::Error, Reading::Literal, None),
         Outcome::Mismatch(_)
-    ));
-    assert!(matches!(
-        verdict(legacy, Reading::Literal, None),
-        Outcome::Mismatch(_)
-    ));
-    assert!(matches!(
-        verdict(legacy, Reading::Syntax(2), None),
-        Outcome::Unsupported(_)
     ));
     assert!(matches!(
         verdict(Expected::Error, Reading::Syntax(2), Some("missing")),

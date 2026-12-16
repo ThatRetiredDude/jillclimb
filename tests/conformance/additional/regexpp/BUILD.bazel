@@ -3,10 +3,9 @@ load("//tests/conformance/additional:suite.bzl", "additional_suite")
 additional_suite(
     name = "regexpp",
     src = "test.rs",
-    compile_data = ["conflicts.tsv"],
     count = 1094,
     digest = "a1375ff1aea7ccd32c27b164f2279864f988dad53e588b10766455d2be662d0e",
+    exceptions = ":conflicts.tsv",
     fixtures = "@additional_regexpp",
-    known_failures = [],
     title = "regexpp",
 )

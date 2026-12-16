@@ -10,8 +10,8 @@ use std::path::Path;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-/// The supervisor owns the declarations. Only a completed, supported
-/// mismatch is eligible. Nothing in this table skips guest execution.
+/// The supervisor checks eligibility and matches completed observations.
+/// Nothing in this table skips guest execution.
 pub struct Exceptions(BTreeMap<String, Entry>);
 
 impl Exceptions {

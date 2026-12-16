@@ -525,8 +525,8 @@ fn request<'a, 'b>(
             Ok(promises(services, realm, policy, source))
         }
         (
-            "script" | "script-no-intl" | "module" | "async-script" | "async-module" | "rejection"
-            | "async-rejection" | "witness" | "async-witness",
+            "script" | "module" | "async-script" | "async-module" | "rejection" | "async-rejection"
+            | "witness" | "async-witness",
             Some(code),
             Some(name),
         ) => {
@@ -543,14 +543,7 @@ fn request<'a, 'b>(
                     "async-script" | "async-module" | "async-rejection" | "async-witness"
                 ),
             };
-            if mode == "script-no-intl" {
-                let template = match run(Pristine::without_intl(services, policy)) {
-                    Ok(template) => template,
-                    Err(error) => return Ok(Reply::fault(error)),
-                };
-                let local = LazyCell::new(|| Realm::from_template(services, policy, &template));
-                test262(&local, policy, subject, parts, helpers, services)
-            } else if matches!(mode, "rejection" | "async-rejection") {
+            if matches!(mode, "rejection" | "async-rejection") {
                 rejection(realm, policy, subject, parts, helpers, services)
             } else if matches!(mode, "witness" | "async-witness") {
                 witness(realm, policy, subject, parts, helpers, services)

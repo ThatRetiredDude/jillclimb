@@ -11,7 +11,7 @@ use jillclimb::{
     Value,
 };
 use jillclimb_extension_wasm::{Bridge, Modules};
-use jillclimb_host::{implement_storage, storage};
+use jillclimb_host::storage;
 use jillclimb_services::Services;
 use jillclimb_wasm_host::{Local, Slots};
 use willclimb::{self as wasm, Limits, Module, Policy, PumpError, Request, Storage};
@@ -109,24 +109,27 @@ impl Modules for Wasm {
 }
 
 pub struct Javascript<'a> {
-    benchmark: Option<(&'a Services<'static, 'static>, &'a [Vec<u8>])>,
+    services: Services<'static, 'static>,
+    assets: Option<&'a [Vec<u8>]>,
     pub bridge: Mutex<Option<Bridge<'a, Wasm>>>,
 }
 
 impl<'a> Javascript<'a> {
     pub fn new(host: &'a Wasm, policy: Policy, limits: Limits) -> Self {
         Self {
-            benchmark: None,
+            services: Services::default(),
+            assets: None,
             bridge: Mutex::new(Some(Bridge::new(host, policy, limits))),
         }
     }
     pub fn benchmark(
         host: &'a Wasm,
-        services: &'a Services<'static, 'static>,
+        services: Services<'static, 'static>,
         assets: &'a [Vec<u8>],
     ) -> Self {
         let mut js = Self::new(host, Policy::permissive(), Limits::default());
-        js.benchmark = Some((services, assets));
+        js.services = services;
+        js.assets = Some(assets);
         js
     }
 }
@@ -136,14 +139,6 @@ impl Host for Javascript<'_> {
 
     fn cancelled(&self) -> bool {
         false
-    }
-}
-
-impl jillclimb::StringCompilationHost for Javascript<'_> {
-    type Compilation = jillclimb_host::ScriptGrant;
-
-    fn string_compilation(&self) -> &Self::Compilation {
-        Self::Compilation::select(self.benchmark.is_some())
     }
 }
 
@@ -159,10 +154,11 @@ impl Clock for Javascript<'_> {
     type Error = Error;
 
     async fn utc_millis(&self) -> Result<Option<i64>, Error> {
-        match self.benchmark {
-            Some((services, _)) => services.clock().utc_millis().await.map_err(Error::Storage),
-            None => Ok(None),
-        }
+        self.services
+            .clock()
+            .utc_millis()
+            .await
+            .map_err(Error::Storage)
     }
 }
 
@@ -178,18 +174,15 @@ impl Entropy for Javascript<'_> {
     type Error = Error;
 
     async fn random_bits(&self) -> Result<Option<u64>, Error> {
-        match self.benchmark {
-            Some((services, _)) => services
-                .entropy()
-                .random_bits()
-                .await
-                .map_err(Error::Storage),
-            None => Ok(None),
-        }
+        self.services
+            .entropy()
+            .random_bits()
+            .await
+            .map_err(Error::Storage)
     }
 }
 
-implement_storage!(Javascript<'_> => js_storage; scripts, clock, entropy);
+jillclimb_host::conformance_host!(Javascript<'_> => js_storage; clock, entropy);
 
 impl ExtensionHost for Javascript<'_> {
     async fn extension(
@@ -198,7 +191,7 @@ impl ExtensionHost for Javascript<'_> {
         mut call: HostCall<'_, Self>,
     ) -> Result<Option<HostResult>, Self::Error> {
         if service == ASSET
-            && let Some((_, assets)) = self.benchmark
+            && let Some(assets) = self.assets
         {
             let Some(Value::Number(index)) = call.arguments().first() else {
                 return Err(Error::Wasm(wasm::Error::Argument));

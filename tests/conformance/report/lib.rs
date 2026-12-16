@@ -229,6 +229,7 @@ struct Profile {
     ok: bool,
     replays: usize,
     required: Score,
+    staging: Score,
     proposals: Score,
     excluded: Score,
 }
@@ -250,6 +251,7 @@ impl Profile {
             ok: shards.iter().all(|s| s.passed),
             replays: counts.len(),
             required: Score::default(),
+            staging: Score::default(),
             proposals: Score::default(),
             excluded: Score::default(),
         };
@@ -284,25 +286,28 @@ impl Profile {
             );
         }
         let mut seen = HashSet::new();
+        let mut proposal_count = 0;
         for shard in shards {
-            p.record(shard, &mut seen, &mut ungraded)?;
+            proposal_count += p.record(shard, &mut seen, &mut ungraded)?;
         }
         ensure!(
             p.required.total > 0
                 && ungraded.is_empty()
                 && seen.len() == number(spec, "count")?
-                && p.proposals.total == number(spec, "proposals")?,
+                && p.staging.total == number(spec, "staging")?
+                && proposal_count == number(spec, "proposals")?,
             "case inventory does not match the catalog"
         );
         Ok(p)
     }
 
+    /// Count proposals across the full inventory, including those reported under staging.
     fn record(
         &mut self,
         shard: &Shard,
         seen: &mut HashSet<String>,
         ungraded: &mut HashSet<&str>,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let results = contents(&shard.files, "results.tsv")?;
         let reviews = if shard.files.contains_key("exceptions.tsv") {
             contents(&shard.files, "exceptions.tsv")?
@@ -342,6 +347,7 @@ impl Profile {
         };
         let before = seen.len();
         let mut strict = true;
+        let mut proposal_count = 0;
         for row in rows {
             let mut fields = row.split('\t');
             if ordered {
@@ -364,6 +370,8 @@ impl Profile {
             };
             let observed = fields.next().context("missing observation")?;
             ensure!(fields.next().is_none(), "extra columns for {id}");
+            let proposal = matches!(kind, "PROPOSAL_PASS" | "PROPOSAL_FAIL");
+            proposal_count += usize::from(proposal);
             let score = if ungraded.remove(id) {
                 ensure!(
                     matches!(
@@ -378,14 +386,18 @@ impl Profile {
                     "invalid implementation detail result for {id}"
                 );
                 &mut self.excluded
-            } else if matches!(kind, "PROPOSAL_PASS" | "PROPOSAL_FAIL") {
-                &mut self.proposals
             } else {
                 ensure!(
                     kind != "IMPLEMENTATION_DETAIL",
                     "unexpected exclusion for {id}"
                 );
-                &mut self.required
+                if self.label == "//tests/conformance:test262" && id.starts_with("staging/") {
+                    &mut self.staging
+                } else if proposal {
+                    &mut self.proposals
+                } else {
+                    &mut self.required
+                }
             };
             score.total += 1;
             let reason = match kind {
@@ -447,13 +459,14 @@ impl Profile {
             "shard grade disagrees with results.tsv"
         );
         ensure!(notes.is_empty(), "exception has no matching result");
-        Ok(())
+        Ok(proposal_count)
     }
 
     fn misses(&self) -> impl Iterator<Item = &Detail> {
         self.required
             .cases
             .iter()
+            .chain(&self.staging.cases)
             .chain(&self.proposals.cases)
             .filter(|case| case.verdict != "XPASS")
     }
@@ -465,6 +478,7 @@ impl Profile {
             "strict": self.ok,
             "replays": self.replays,
             "required": self.required.summary(),
+            "staging": self.staging.summary(),
             "proposals": self.proposals.summary(),
             "excluded": self.excluded.summary(),
         })
@@ -552,7 +566,12 @@ pub fn aggregate(
         let profile = Profile::read(&spec, &shards).with_context(|| label.to_owned())?;
         // Keep failed tests available for local diagnosis, but never publish
         // infrastructure faults as conformance scores.
-        for score in [&profile.required, &profile.proposals, &profile.excluded] {
+        for score in [
+            &profile.required,
+            &profile.staging,
+            &profile.proposals,
+            &profile.excluded,
+        ] {
             ensure!(
                 !score.cases.iter().any(|c| c.verdict == "ERROR"),
                 "infrastructure failure in {label}"

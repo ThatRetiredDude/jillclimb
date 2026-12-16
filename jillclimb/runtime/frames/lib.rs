@@ -10,7 +10,7 @@ use core::ops::Range;
 use core::pin::pin;
 
 use jillclimb_policy::{Budget, Cancellation, Fault, Reservation, Resource, Stop};
-use jillclimb_value::{ObjectId, Value};
+use jillclimb_value::Value;
 
 pub use jillclimb_registers::{RegisterAccess, RegisterBuffer, RegisterHost};
 
@@ -41,17 +41,9 @@ where
 
     /// An optional language-level bound for a call that needs a new
     /// frame. Storage credit and parked frames are independent of it.
-    fn call_limit(&self) -> Option<CallLimit> {
+    fn call_limit(&self) -> Option<usize> {
         None
     }
-}
-
-/// A call at this active depth throws a fresh `RangeError`. Shells with a
-/// distinct stack error can supply a prototype from this instance.
-#[derive(Clone, Copy, Debug)]
-pub struct CallLimit {
-    pub depth: usize,
-    pub prototype: Option<ObjectId>,
 }
 
 /// Stack type selected at the runtime boundary. Unrelated services have

@@ -18,7 +18,7 @@ use jillclimb_environment::{
     EnvironmentAccess, EnvironmentArena, EnvironmentId, Environments, ScopeBuffer, TailScopes,
 };
 use jillclimb_extension::{ExtensionHost, HostResult, RealmSetup};
-use jillclimb_frames::{Arguments, CallLimit, Frame, FrameStack, Stack, StackHost};
+use jillclimb_frames::{Arguments, Frame, FrameStack, Stack, StackHost};
 use jillclimb_functions::{Closure, Construction, Invocation};
 use jillclimb_heap::{ArgumentList, Heap, HeapHost, ObjectKind};
 use jillclimb_import_permission::ImportHost;
@@ -550,7 +550,7 @@ impl Flow {
 pub enum GuestError {
     Kind(ErrorKind),
     Type(&'static str),
-    StackOverflow(Option<ObjectId>),
+    StackOverflow,
 }
 
 pub enum Dynamic {
@@ -1076,8 +1076,8 @@ where
             PendingArgs::ArrayLike(_) => 0,
         };
         let entry = self.entry(stack, &mut target)?;
-        if let Some(limit) = entry.exhausted(host, stack) {
-            return Ok(Flow::Error(GuestError::StackOverflow(limit.prototype)));
+        if entry.exhausted(host, stack) {
+            return Ok(Flow::Error(GuestError::StackOverflow));
         }
         pin!(entry.enter_native(
             host,
@@ -1123,8 +1123,8 @@ where
             return Err(Fault::InvalidState);
         };
         let entry = self.entry(stack, &mut target)?;
-        if let Some(limit) = entry.exhausted(host, stack) {
-            return Ok(Flow::Error(GuestError::StackOverflow(limit.prototype)));
+        if entry.exhausted(host, stack) {
+            return Ok(Flow::Error(GuestError::StackOverflow));
         }
         let target = Invocation {
             callee: target.callee,
@@ -1222,8 +1222,8 @@ where
             self.heap.enter_realm(self.heap.realm_of(target.callee)?)?;
         }
         let entry = self.entry(stack, &mut target)?;
-        if let Some(limit) = entry.exhausted(host, stack) {
-            return Ok(Flow::Error(GuestError::StackOverflow(limit.prototype)));
+        if entry.exhausted(host, stack) {
+            return Ok(Flow::Error(GuestError::StackOverflow));
         }
         pin!(entry.enter_native(host, stack, self.heap.realm(), &target, 0, args)).await?;
         if matches!(kind, ObjectKind::BoundFunction { .. }) {
@@ -2072,15 +2072,15 @@ enum Entry {
 
 impl Entry {
     /// Replacing the active frame never increases the call depth.
-    fn exhausted<H>(&self, host: &H, stack: &Stack<'_, H, Activation>) -> Option<CallLimit>
+    fn exhausted<H>(&self, host: &H, stack: &Stack<'_, H, Activation>) -> bool
     where
         H: StackHost<Activation>,
     {
         match self {
             Self::Push => host
                 .call_limit()
-                .filter(|limit| stack.depth() >= limit.depth),
-            Self::Replace(..) => None,
+                .is_some_and(|limit| stack.depth() >= limit),
+            Self::Replace(..) => false,
         }
     }
 

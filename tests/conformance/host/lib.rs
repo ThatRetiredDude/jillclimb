@@ -4,7 +4,9 @@
 use std::collections::TryReserveError;
 use std::future::Future;
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, Ordering::SeqCst};
+use std::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering, Ordering::SeqCst,
+};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
@@ -64,6 +66,95 @@ impl jillclimb::ImportPermission for AllowImports {
 
 grant!(ChildGrant, SecondaryRealmPermission);
 grant!(ScriptGrant, StringCompilationPermission);
+
+/// Scored JavaScript uses the same catchable limits and string compilation
+/// permission across hosts. Guest fuel and live storage are independent.
+#[macro_export]
+macro_rules! conformance_host {
+    ($host:ty => $storage:path; $($extra:ident),+) => {
+        impl jillclimb::StringCompilationHost for $host {
+            type Compilation = $crate::ScriptGrant;
+
+            fn string_compilation(&self) -> &Self::Compilation {
+                Self::Compilation::select(true)
+            }
+
+            fn compilation_depth_limit(&self) -> Option<usize> {
+                Some(8192)
+            }
+        }
+
+        impl<C: Copy + Send> jillclimb::StackHost<C> for $host {
+            type Callers = Self;
+
+            fn frame_provider(&self) -> &Self::Callers {
+                self
+            }
+
+            fn call_limit(&self) -> Option<usize> {
+                Some(1024)
+            }
+        }
+
+        impl jillclimb::BigIntHost for $host {
+            const MAX_RESULT_LIMBS: usize = 1 << 27;
+            $storage!(BigIntBuffer, bigint_buffer, u32);
+        }
+
+        impl jillclimb::JsonHost for $host {
+            fn max_json_depth(&self) -> usize {
+                1024
+            }
+
+            $storage!(JsonBuffer, json_buffer, jillclimb::JsonRecord);
+        }
+
+        $crate::implement_storage!(
+            $host => $storage, <$crate::Local as jillclimb::BufferHost>::ADDRESSABLE_BYTES;
+            scripts, callers, bigints, json, $($extra),+
+        );
+    };
+}
+
+/// Each ordinary request advances one virtual millisecond per read.
+#[derive(Default)]
+pub struct TickClock(AtomicI64);
+
+impl TickClock {
+    pub fn new(millis: i64) -> Self {
+        Self(AtomicI64::new(millis))
+    }
+}
+
+impl jillclimb::Clock for TickClock {
+    type Error = TryReserveError;
+
+    async fn utc_millis(&self) -> Result<Option<i64>, Self::Error> {
+        Ok(self
+            .0
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |millis| {
+                millis.checked_add(1)
+            })
+            .ok())
+    }
+}
+
+/// Deterministic per-request entropy, starting with a fresh zero seed.
+#[derive(Default)]
+pub struct SplitMix64(AtomicU64);
+
+impl jillclimb::Entropy for SplitMix64 {
+    type Error = TryReserveError;
+
+    async fn random_bits(&self) -> Result<Option<u64>, Self::Error> {
+        const STEP: u64 = 0x9e37_79b9_7f4a_7c15;
+        let previous = self.0.fetch_add(STEP, Ordering::Relaxed);
+        let mut bits = previous.wrapping_add(STEP);
+        bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        Ok(Some(bits ^ (bits >> 31)))
+    }
+}
 
 /// Wall-clock supervision for one conformance request. Copies, including
 /// those used by the fixture compiler, preserve the original start time.

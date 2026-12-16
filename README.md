@@ -453,9 +453,9 @@ bazel run //tests/conformance:report -- --fresh --output /tmp/conformance.json
 
 The report records the run time, each profile's pinned source, strict
 grade and raw counts. It includes case IDs, verdicts and review reasons
-for misses, and identifies stale baselines and ungraded checks. Unfinished
-proposals have their own totals. Test sources, raw observations and Bazel
-events stay out of the site.
+for misses, and identifies stale baselines and ungraded checks. Test262
+staging cases and unfinished proposals have separate totals. Test sources,
+raw observations and Bazel events stay out of the site.
 
 The build records the Git revision when available. For `bazel run`, use
 `--commit` with a full Git hash to identify the tested revision. A complete
@@ -464,7 +464,7 @@ results are missing or inconsistent, the command fails and leaves any
 previous file intact.
 
 On Linux x86-64, add `--comparisons /tmp/peers.json` after `--` to replay
-raw misses, including reviewed exceptions and proposal misses, in a
+raw misses, including reviewed exceptions, staging and proposal misses, in a
 separate Bazel test. Keep this per-case file private. The replay uses the
 [pinned shells](tests/oracles/engines.MODULE.bazel): Node for V8, Bun
 for JavaScriptCore and the standalone SpiderMonkey shell. These are
@@ -478,25 +478,50 @@ are labeled, not counted as engine failures. The native shells have
 host access. Review the pinned inputs before requesting comparisons or
 run them in an isolated environment.
 
-The JavaScript conformance workers use `Policy::permissive()` for fuel
-and storage. Run them with external process supervision. Bazel sets a
-timeout on each shard. The [Core](tests/conformance/wasm/core.rs) and
-[JavaScript API](tests/conformance/wasm_js/api.rs) WebAssembly runners
-set their own limits. Use [integration tests](tests/suites) to exercise
-finite credit, cancellation and host failures.
+Scored JavaScript uses one [host configuration](tests/conformance/host/lib.rs)
+and the current language grammar. All runners enable string compilation and
+Intl, use standard JSON quoting, and throw RangeError on stack exhaustion.
+They share limits of 1,024 active call frames, 8,192 grammar frames for
+dynamic compilation, 1,024 nested JSON containers and 2²⁷ 32-bit limbs
+per BigInt result. A [shared guest probe](tests/conformance/host/behavior.js)
+checks the primary, supplemental and WebAssembly JS hosts.
+
+Keep fixture loading, assertion helpers and required host services explicit.
+Do not patch built-ins or change language behavior to satisfy a suite.
+When expectations conflict, prefer Test262, then JavaScriptCore, then
+the other suites. Within Test262, prefer tests outside `staging/`.
+Ask for a decision on ties. Record the losing expectation and the reason
+alongside the observed result.
+
+For a sloppy block function named `arguments`, jillclimb follows
+[Test262's upstream correction](https://github.com/tc39/test262/pull/5112).
+The declaration replaces the implicit binding and preserves an explicit
+parameter of the same name. Remove the [pinned case's conflict](tests/conformance/test262_exceptions.tsv)
+and its [independent check](tests/conformance/test262.rs) when the pin includes the correction.
+
+Workers use `Policy::permissive()` for fuel and storage. Run them with
+external process supervision. Bazel sets a timeout on each shard. The
+[Core](tests/conformance/wasm/core.rs) and [JavaScript API](tests/conformance/wasm_js/api.rs)
+runners also set WebAssembly limits. Use [integration tests](tests/suites)
+to exercise finite credit, cancellation and host failures.
 
 The compatibility target is published standards and finished (Stage 4) proposals.
 Test262 executes its entire [pinned inventory](tests/conformance/BUILD.bazel).
-The [runner](tests/conformance/test262.rs) puts modes tagged for unfinished
-TC39 proposals in a separate group. Each shard checks the count and ID
-digest of both the full inventory and that group. Read PROPOSAL_PASS and
-PROPOSAL_FAIL alongside the required verdicts in each shard's results.tsv.
-Neither outcome changes the required score. An interrupted proposal fails
-the run. Untagged modes, Annex B and staging tests remain required.
+The required score excludes every variant under `staging/` and every
+variant tagged for an unfinished TC39 proposal. [Test262 staging](https://github.com/tc39/test262/blob/b0f0d0972a66d8d35665c16edba725889faef15b/CONTRIBUTING.md#staging)
+has fewer test review and style requirements and can cover standardized
+features. Reports count a staging variant tagged for an unfinished proposal
+only in the staging totals.
+
+The [runner](tests/conformance/test262.rs) retains each variant's verdict
+in `results.tsv`, including `PROPOSAL_PASS` and `PROPOSAL_FAIL`. Each shard
+checks the full inventory and the entire proposal subset by count and ID
+digest. Staging cases still undergo the same baseline and exception checks.
+An interrupted run fails regardless of the score group.
 
 Review [TC39's proposal registries](https://github.com/tc39/proposals/tree/442c38c9d02aafadd1e2cb43416c777427adf121)
-when refreshing Test262. Move a feature to the required group at Stage 4
-and update the subset digest and baseline together. Text imports, iterator
+when refreshing Test262. Remove a feature from the proposal subset at
+Stage 4 and update the subset digest and baseline together. Text imports, iterator
 join, Intl locale info, era and month codes, and number format v3 already
 qualify despite their labels in the pinned feature list. Other profiles
 keep their full inventories. Engine-specific tests do not consistently
@@ -561,12 +586,17 @@ Each row contains the case ID, kind, observation and reason, separated by
 tabs, with no header. The default kind is `EXCEPTION`. Use `CONFLICT` for
 verified disagreements. Keep outstanding engine bugs in `known_failures`.
 
-Every case still runs. Both modes accept the declared mismatch only after
-a supported evaluation. Changed observations, unexpected passes, missing
+Every case still runs. Both modes require a completed observation.
+If a Test262 script returns `ok` but a separate probe detects skipped
+assertions, the declaration must match `ok missing ` followed by the
+exact reason in `unsupported_matches.tsv`. Such a case earns no credit.
+Worker failures and throws with missing prerequisites remain ineligible.
+Changed observations, unexpected passes, missing
 IDs, duplicate or overlapping entries, and blank reasons fail the check.
 Each shard writes the matched declarations and their reasons to
-`exceptions.tsv`. Both verdicts remain **misses** in `results.tsv` and
-in the raw denominator. A green strict run can therefore have raw misses.
+`exceptions.tsv`. Both verdicts remain **misses** in `results.tsv`.
+Only required cases contribute to the raw rate. A green strict run can
+therefore have raw misses.
 The [TC39 parser table](tests/conformance/parser_conflicts.tsv) separates
 syntax conflicts from pairs with different program structure.
 The [Test262 controls](tests/conformance/test262.rs) check the opposing

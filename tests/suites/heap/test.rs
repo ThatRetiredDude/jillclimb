@@ -155,16 +155,6 @@ impl Packet {
         let checkpoint = out.finish().unwrap();
         (data, checkpoint)
     }
-
-    // The heap-wide Intl flag follows the last slot record.
-    fn records_end(&self) -> usize {
-        self.0.len() - 1
-    }
-
-    fn last_field(&mut self) -> &mut Atom {
-        let i = self.records_end() - 1;
-        &mut self.0[i]
-    }
 }
 
 impl Writer for Packet {
@@ -878,7 +868,6 @@ fn check_image(records: &[Record], units: &[u16], valid: bool) {
     for row in records {
         row.write(&mut out).unwrap();
     }
-    out.flag(true).unwrap();
     let checkpoint = out.finish().unwrap();
     let mut stream = data.clone();
     let (mut input, mut budget) =
@@ -2663,7 +2652,7 @@ fn number_options(resolved: jillclimb_number_style::Locale) {
                 assert_eq!(staging.used(Resource::MemoryBytes), 0);
                 assert_eq!(host.live.load(Relaxed), 0);
             };
-            for i in start + 1..saved.records_end() {
+            for i in start + 1..saved.0.len() {
                 let mut truncated = saved.clone();
                 truncated.0.truncate(i);
                 reject(truncated, SnapshotError::Incomplete);
@@ -2746,7 +2735,7 @@ fn plural_options(locale: jillclimb_number_style::PluralLocale) {
             saved.0[tag + 1],
             Atom::U8(if locale.name() == "en" { 1 } else { 2 })
         );
-        for i in tag + 1..saved.records_end() {
+        for i in tag + 1..saved.0.len() {
             let mut invalid = saved.clone();
             invalid.0[i] = if matches!(saved.0[i], Atom::U16(_)) {
                 Atom::U16(2)
@@ -2803,7 +2792,7 @@ fn restored_locale() {
                     .find(|v| matches!(v, Atom::U16(_)))
                     .unwrap() = bad;
             } else {
-                *data.last_field() = bad;
+                *data.0.back_mut().unwrap() = bad;
             }
             let (mut input, mut staging) =
                 Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
@@ -2968,7 +2957,7 @@ fn regexp_iterator_flags() {
     assert_eq!(restored.string(input).unwrap(), [0xdc00]);
     for relative in 1..=3 {
         let mut bad = data.clone();
-        let index = bad.records_end() - relative;
+        let index = bad.0.len() - relative;
         bad.0[index] = Atom::U8(2);
         let (mut reader, mut resumed) =
             Decoder::new(&host, &mut bad, &checkpoint, &policy, 1).unwrap();
@@ -5719,7 +5708,7 @@ fn restore_temporal() {
         (6, Atom::U8(255)),
     ] {
         let mut data = packet.clone();
-        let index = data.records_end() - back;
+        let index = data.0.len() - back;
         data.0[index] = replacement;
         let (mut input, mut resumed) =
             Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
@@ -5761,7 +5750,7 @@ fn restore_named_zone() {
         (2, Atom::U32(Zone::VERSION + 1)),
     ] {
         let mut data = packet.clone();
-        let index = data.records_end() - back;
+        let index = data.0.len() - back;
         data.0[index] = replacement;
         let (mut input, mut resumed) =
             Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
@@ -6562,11 +6551,11 @@ fn restored_display_names() {
         let object = heap.create_object(&host, &mut budget, kind, None).unwrap();
         let (saved, checkpoint) = Packet::capture(&host, &budget, &heap);
         drop(heap);
-        assert_eq!(saved.0[saved.records_end() - 1], Atom::U8(41));
+        assert_eq!(*saved.0.back().unwrap(), Atom::U8(41));
         let mut accepted = 0;
         for token in 0..=u8::MAX {
             let mut data = saved.clone();
-            *data.last_field() = Atom::U8(token);
+            *data.0.back_mut().unwrap() = Atom::U8(token);
             let (mut input, mut staging) =
                 Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
             let result = finish(Heap::read_snapshot(&host, &mut staging, &mut input));
@@ -6580,8 +6569,8 @@ fn restored_display_names() {
                 let locale = ["en", "ar", "es", "fr", "en-US"][usize::from(token / 48)];
                 assert_eq!(decoded.locale.name(), locale);
                 let mut replay = Packet::capture(&host, &staging, &restored).0;
-                assert_eq!(*replay.last_field(), Atom::U8(token));
-                *replay.last_field() = Atom::U8(41);
+                assert_eq!(*replay.0.back().unwrap(), Atom::U8(token));
+                *replay.0.back_mut().unwrap() = Atom::U8(41);
                 assert_eq!(replay.0, saved.0);
                 if token == 41 {
                     assert_eq!(decoded, settings);
@@ -7003,38 +6992,5 @@ fn compact_reads_check_identity_and_each_host_view() {
             heap.object_at(id.index()),
             Ok(Some(ObjectKind::Ordinary))
         ));
-    }
-}
-
-/// The heap-wide Intl flag is mandatory and invalid tags release staged storage.
-#[test]
-fn malformed_intl_flag() {
-    let host = Provider::default();
-    let policy = Policy::permissive();
-    let mut budget = Budget::new(&policy);
-    let mut heap = Heap::without_intl();
-    finish(heap.reserve(&host, &mut budget, 1, 0)).unwrap();
-    heap.create_object(&host, &mut budget, ObjectKind::Ordinary, None)
-        .unwrap();
-    let (data, checkpoint) = Packet::capture(&host, &budget, &heap);
-    assert_eq!(data.0.back(), Some(&Atom::U8(0)));
-    drop(heap);
-    for replacement in [None, Some(Atom::U8(2))] {
-        let mut bad = data.clone();
-        bad.0.pop_back();
-        bad.0.extend(replacement);
-        let (mut input, mut resumed) =
-            Decoder::new(&host, &mut bad, &checkpoint, &policy, 1).unwrap();
-        let result = finish(Heap::read_snapshot(&host, &mut resumed, &mut input));
-        assert_eq!(
-            result.err(),
-            Some(if replacement.is_some() {
-                SnapshotError::Record(SnapshotRecordError::Flag)
-            } else {
-                SnapshotError::Incomplete
-            })
-        );
-        assert_eq!(resumed.used(Resource::MemoryBytes), 0);
-        assert_eq!(host.live.load(Relaxed), 0);
     }
 }

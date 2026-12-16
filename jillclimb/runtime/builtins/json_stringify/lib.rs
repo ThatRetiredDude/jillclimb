@@ -8,7 +8,7 @@ use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost, Render, Strings};
 use jillclimb_json_output::{Children, Content, Frame, Member, Output, Part, Scalar, Walk};
 use jillclimb_json_value::Item;
-use jillclimb_json_work::{Context, Entry, JsonHost, JsonQuoting, JsonRecord, Work};
+use jillclimb_json_work::{Context, Entry, JsonHost, JsonRecord, Work};
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_value::{ObjectId, Value};
 
@@ -273,7 +273,6 @@ impl<H: JsonHost> Plan<'_, H> {
         let document = Document {
             parts: self.parts()?,
             gap: self.walk.options.gap.units()?,
-            quoting: host.json_quoting(),
         };
         let len = pin!(document.render(host, budget, heap.strings()?, None)).await?;
         if u32::try_from(len).is_err() {
@@ -293,7 +292,6 @@ impl<H: JsonHost> Plan<'_, H> {
 struct Document<'a> {
     parts: &'a [JsonRecord],
     gap: &'a [u16],
-    quoting: JsonQuoting,
 }
 
 impl<H> Render<H> for Document<'_>
@@ -312,9 +310,7 @@ where
             out.step().await?;
             match record.entry() {
                 Entry::Key(_) => {}
-                Entry::Part(part) => {
-                    pin!(part.write(self.gap, strings, self.quoting, &mut out)).await?
-                }
+                Entry::Part(part) => pin!(part.write(self.gap, strings, &mut out)).await?,
                 Entry::Empty | Entry::Parsed(_) | Entry::Visit(_) | Entry::Walk(_) => {
                     return Err(Fault::InvalidState);
                 }

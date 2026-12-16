@@ -13,7 +13,7 @@ use jillclimb_utf16::SourceText;
 
 pub use jillclimb_parse_context::EvalScope;
 pub use jillclimb_parse_core::{GrammarSyntax, LiteralSyntax, ParseError, RegExpSyntax};
-pub use jillclimb_parse_regexp::{PatternAccess, PatternGrammar, PatternHost, PatternSlot};
+pub use jillclimb_parse_regexp::{PatternAccess, PatternHost, PatternSlot};
 pub use jillclimb_syntax::{Id, Kind, Legacy, Node, NodeHost, Span};
 
 /// Scratch for the iterative grammar. Both views must expose the same
@@ -63,21 +63,6 @@ pub trait ParseHost: GrammarAccess + PatternAccess<PatternError = Self::GrammarE
 impl<H> ParseHost for H where
     H: GrammarAccess + PatternAccess<PatternError = <H as GrammarAccess>::GrammarError>
 {
-}
-
-/// Optional syntax restrictions for tools checking earlier editions.
-/// Unrelated productions, evaluation and bytecode always use current semantics.
-#[derive(Clone, Copy, Debug)]
-pub struct SyntaxFeatures {
-    pub class_fields: bool,
-    pub patterns: PatternGrammar,
-}
-
-impl SyntaxFeatures {
-    pub const CURRENT: Self = Self {
-        class_fields: true,
-        patterns: PatternGrammar::CURRENT,
-    };
 }
 
 pub struct Tree<B> {
@@ -428,35 +413,13 @@ pub fn parse<H>(
 where
     H: ParseHost,
 {
-    parse_with_features(
-        host,
-        budget,
-        source,
-        module,
-        strict,
-        SyntaxFeatures::CURRENT,
-    )
-}
-
-/// Restrict class and pattern grammar without changing the source or goal.
-pub fn parse_with_features<H>(
-    host: &H,
-    budget: &mut Budget,
-    source: &str,
-    module: bool,
-    strict: bool,
-    features: SyntaxFeatures,
-) -> impl Future<Output = Result<Tree<H::ParseNodes>, ParseError<H::GrammarError>>> + Send
-where
-    H: ParseHost,
-{
     parse_in(
         host,
         budget,
         source.into(),
         module,
         strict,
-        (EvalScope::Global, features),
+        EvalScope::Global,
         |_, _| Ok(false),
     )
 }
@@ -473,15 +436,7 @@ pub fn parse_eval<'s, H>(
 where
     H: ParseHost,
 {
-    parse_in(
-        host,
-        budget,
-        source.into(),
-        false,
-        strict,
-        (eval, SyntaxFeatures::CURRENT),
-        private,
-    )
+    parse_in(host, budget, source.into(), false, strict, eval, private)
 }
 
 async fn parse_in<H>(
@@ -490,7 +445,7 @@ async fn parse_in<H>(
     text: SourceText<'_>,
     module: bool,
     strict: bool,
-    (eval, features): (EvalScope, SyntaxFeatures),
+    eval: EvalScope,
     private: impl Fn(&mut Budget, &str) -> Result<bool, Fault<H::GrammarError>> + Send,
 ) -> Result<Tree<H::ParseNodes>, ParseError<H::GrammarError>>
 where
@@ -511,25 +466,12 @@ where
     let syntax = tree
         .syntax(host, &mut memory, module)
         .map_err(Fault::widen)?;
-    if !features.class_fields {
-        for node in syntax {
-            memory.spend(host, Resource::ParseWork, 1)?;
-            if matches!(
-                node.kind,
-                Kind::Field | Kind::PrivateIdentifier | Kind::StaticBlock
-            ) {
-                let offset = usize::try_from(node.span.start).map_err(|_| Fault::Overflow)?;
-                return Err(ParseError::Syntax(offset));
-            }
-        }
-    }
     if forest.patterns {
-        pin!(jillclimb_parse_regexp::check_in(
+        pin!(jillclimb_parse_regexp::check(
             host,
             &mut memory,
             text,
-            syntax,
-            features.patterns
+            syntax
         ))
         .await?;
     }

@@ -82,7 +82,6 @@ impl Script {
         Self {
             source,
             grants: Grants {
-                eval: eval.is_some(),
                 print: print.is_some(),
             },
             progress,
@@ -154,9 +153,7 @@ fn stress() -> Result<()> {
             cases.push((path.to_owned(), script));
         }
     }
-    // This shell reports a catchable range error for deeply nested eval.
-    // Apply the same admission limit to every script in the profile.
-    let subject = Subject::with_compilation_depth(8192)?;
+    let subject = Subject::new()?;
     run(cases, |script| script.observe(&subject))
 }
 

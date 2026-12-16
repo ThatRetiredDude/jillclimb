@@ -7,7 +7,7 @@ use std::fs;
 use std::path::Path;
 
 use jillclimb_observations::{Outcome, Result};
-use jillclimb_subject::{Code, CompileOptions, Grants, Observed, Session, Subject};
+use jillclimb_subject::{Code, CompileOptions, Grants, Observed, Subject};
 
 const INVENTORY: &str = include_str!("vendor/ladybird/assertions.tsv");
 const RECORDER: &str = include_str!("recorder.js");
@@ -72,12 +72,8 @@ impl Script {
     }
 
     fn evaluate(&self, subject: &Subject, setup: &Code) -> Vec<Outcome> {
-        let grants = Grants {
-            print: true,
-            ..Grants::default()
-        };
-        let run = subject.run(grants, |session| {
-            install_shell(session)?;
+        let run = subject.run(Grants { print: true }, |session| {
+            session.install_iterator_shell()?;
             let Observed::Object(close) = session.execute(setup)? else {
                 return Err(jillclimb_subject::Error::Setup(
                     "missing LibJS recorder".into(),
@@ -226,22 +222,9 @@ impl Record<'_> {
     }
 }
 
-fn install_shell(session: &Session<'_>) -> std::result::Result<(), jillclimb_subject::Error> {
-    // Use a real error subclass for the shell's stack exhaustion. A
-    // RangeError from another operation cannot satisfy its matcher.
-    let Observed::Object(prototype) = session.script(
-        "class InternalError extends Error {}\n\
-         Object.defineProperty(InternalError.prototype, 'name', {value:'InternalError', writable:true, configurable:true});"
-    )? else {
-        return Err(jillclimb_subject::Error::Setup("missing stack error prototype".into()));
-    };
-    session.limit_calls(1024, Some(&prototype))?;
-    session.install_iterator_shell()
-}
-
 fn check(subject: &Subject, probe: &str) -> Option<Outcome> {
     let run = subject.run(Grants::default(), |session| {
-        install_shell(session)?;
+        session.install_iterator_shell()?;
         session.script(probe)
     });
     match run.result {

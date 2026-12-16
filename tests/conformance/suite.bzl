@@ -15,7 +15,7 @@ _baseline = rule(
     attrs = {"cases": attr.string_list(mandatory = True)},
 )
 
-def suite(name, src, count, digest, title = None, paths = {}, data = [], compile_data = [], known_failures = [], proposal_inventory = None, exceptions = {}, shards = None, deps = [], mode = None, upstream = True):
+def suite(name, src, count, digest, title = None, paths = {}, data = [], compile_data = [], known_failures = [], proposal_inventory = None, exceptions = {}, shards = None, deps = [], mode = None, upstream = True, staging_count = 0):
     """Run every case, checking the complete ID inventory even in strict mode."""
     baseline = name + "_baseline"
     _baseline(name = baseline, cases = known_failures)
@@ -30,7 +30,7 @@ def suite(name, src, count, digest, title = None, paths = {}, data = [], compile
     tags = ["cpu:4"] if shards else []
     if upstream:
         lanes = 4 if shards else 1
-        describe(name, title, count, shards or 1, proposal_inventory[0] if proposal_inventory else 0, lanes = lanes)
+        describe(name, title, count, shards or 1, proposal_inventory[0] if proposal_inventory else 0, lanes = lanes, staging = staging_count)
         resources = upstream_resources(lanes)
         data = data + resources.data
         env.update(resources.env)

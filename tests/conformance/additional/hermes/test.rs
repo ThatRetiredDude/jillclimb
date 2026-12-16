@@ -231,7 +231,7 @@ fn hermes() -> jillclimb_observations::Result<()> {
     if hash.finish() != CHECK_DIGEST {
         return Err("Hermes FileCheck inventory changed".into());
     }
-    let subject = Subject::without_intl()?;
+    let subject = Subject::new()?;
     jillclimb_observations::run(cases, |(script, guard_shift)| {
         script.evaluate(&subject, guard_shift)
     })
