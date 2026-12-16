@@ -297,6 +297,9 @@ where
     R: Reader,
 {
     Jobs::read_snapshot(host, budget, input, timers, |input, ready, jobs| {
+        if ready != 0 {
+            heap.index_job_realms(input)?;
+        }
         for _ in 0..ready {
             read_ready(input, heap, jobs, &valid_bigint)?;
         }
@@ -608,7 +611,16 @@ where
     H: HeapHost,
     R: Reader,
 {
-    let expected = jillclimb_function_realm::job(heap, source, handler, || input.check())?;
+    let expected = if let Some(target) = handler
+        && !matches!(
+            heap.object_at(target.index())?,
+            Some(ObjectKind::Await { .. })
+        ) {
+        input.check()?;
+        heap.indexed_job_realm(target)?
+    } else {
+        jillclimb_function_realm::job(heap, source, handler, || input.check())?
+    };
     if expected.is_some_and(|realm| realm != captured) {
         return Err(SnapshotError::Invalid);
     }

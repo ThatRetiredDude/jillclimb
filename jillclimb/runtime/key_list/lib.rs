@@ -21,25 +21,18 @@ pub struct List {
 impl List {
     /// Run only after the last indexed read. A later getter's throw takes
     /// precedence over earlier duplicate keys. Strings are interned.
-    pub fn distinct<H>(
+    pub async fn distinct<H>(
         host: &H,
         budget: &mut Budget,
-        heap: &Heap<H>,
+        heap: &mut Heap<H>,
         mut keys: Keys,
     ) -> Result<Option<Self>, Fault<H::Error>>
     where
         H: HeapHost,
     {
         keys.rewind();
-        let mut cursor = keys;
-        let mut length = 0usize;
-        while let Some(key) = cursor.next(host, budget, heap)? {
-            if includes(host, budget, heap, cursor, key)? {
-                return Ok(None);
-            }
-            length = length.checked_add(1).ok_or(Fault::Overflow)?;
-        }
-        Ok(Some(Self { keys, length }))
+        let length = pin!(keys.index(host, budget, heap)).await?;
+        Ok(length.map(|length| Self { keys, length }))
     }
 
     pub const fn keys(self) -> Keys {
@@ -50,17 +43,17 @@ impl List {
         self.length
     }
 
-    pub fn contains<H>(
+    pub fn match_key<H>(
         self,
         host: &H,
         budget: &mut Budget,
-        heap: &Heap<H>,
+        heap: &mut Heap<H>,
         key: PropertyKey,
     ) -> Result<bool, Fault<H::Error>>
     where
         H: HeapHost,
     {
-        includes(host, budget, heap, self.keys, key)
+        self.keys.match_key(host, budget, heap, key)
     }
 
     /// Publish in trap order, including interleaved strings and symbols.
@@ -81,6 +74,7 @@ impl List {
         let mut keys = self.keys;
         let length = u32::try_from(self.length).map_err(|_| Fault::Overflow)?;
         for index in 0..length {
+            budget.enter(host).await?;
             let key = keys
                 .next(host, budget, &batch)?
                 .ok_or(Fault::InvalidState)?;
@@ -125,26 +119,6 @@ impl Array {
 
     pub const fn length(self) -> u32 {
         self.length
-    }
-
-    /// Search all captured keys, independently of descriptor traversal.
-    pub fn contains<H>(
-        mut self,
-        host: &H,
-        budget: &mut Budget,
-        heap: &Heap<H>,
-        key: PropertyKey,
-    ) -> Result<bool, Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
-        self.next = 0;
-        while let Some(candidate) = self.next(host, budget, heap)? {
-            if candidate == key {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     /// Acquire the same temporary list used for ordinary own properties.
@@ -211,22 +185,4 @@ impl Array {
         self.next = self.next.checked_add(1).ok_or(Fault::Overflow)?;
         Ok(Some(key))
     }
-}
-
-fn includes<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &Heap<H>,
-    mut keys: Keys,
-    wanted: PropertyKey,
-) -> Result<bool, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    while let Some(key) = keys.next(host, budget, heap)? {
-        if wanted == key {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }

@@ -329,10 +329,7 @@ impl<H: HeapHost> Heap<H> {
                     Err(error) => return Err(error),
                 };
             let mut fresh = Storage::accepted(buffer, slots);
-            if let Err(error) = fresh.copy_prefix_from(host, guard, &self.slots, self.cursor.slots)
-            {
-                return Err(error.widen());
-            }
+            pin!(fresh.copy_prefix_from(host, guard, &self.slots, self.cursor.slots)).await?;
             fresh
         };
         let units = if units == 0 {
@@ -344,10 +341,7 @@ impl<H: HeapHost> Heap<H> {
                     Err(error) => return Err(error),
                 };
             let mut fresh = Storage::accepted(buffer, units);
-            if let Err(error) = fresh.copy_prefix_from(host, guard, &self.units, self.cursor.units)
-            {
-                return Err(error.widen());
-            }
+            pin!(fresh.copy_prefix_from(host, guard, &self.units, self.cursor.units)).await?;
             fresh
         };
         if let Err(stop) = guard.poll(host) {
@@ -1401,7 +1395,8 @@ impl<H: HeapHost> Heap<H> {
             realm: self.realm(),
             kind,
             prototype,
-            prototype_state: PrototypeState::Checked,
+            state: ObjectState::Checked,
+            callback_realm: self.realm(),
             extensible: true,
             last: None,
             private: None,
@@ -2583,32 +2578,31 @@ impl<H: HeapHost> Heap<H> {
         Ok((keys, self.key_count(host, budget, keys)?))
     }
 
+    pub async fn own_key_count_funded(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        id: ObjectId,
+    ) -> Result<usize, Fault<H::Error>> {
+        let mut keys = self.own_keys(host, budget, id)?;
+        let mut count = keys.virtual_count()?;
+        while keys.exports.is_some() || keys.head.is_some() {
+            budget.charge_fuel(host, 1).await?;
+            keys.count_one(self, &mut count)?;
+        }
+        Ok(count)
+    }
+
     fn key_count(
         &self,
         host: &H,
         budget: &mut Budget,
-        keys: OwnKeys,
+        mut keys: OwnKeys,
     ) -> Result<usize, Fault<H::Error>> {
-        let id = keys.id;
-        let mut count = offset(keys.units)?
-            .checked_add(usize::from(keys.virtual_length))
-            .ok_or(Fault::Overflow)?;
-        let mut exports = keys.exports;
-        while let Some(index) = exports {
+        let mut count = keys.virtual_count()?;
+        while keys.exports.is_some() || keys.head.is_some() {
             budget.charge(host, Resource::Fuel, 1)?;
-            exports = self.namespace_entry(id, index)?.next;
-            count = count.checked_add(1).ok_or(Fault::Overflow)?;
-        }
-        let mut next = keys.head;
-        while let Some(index) = next {
-            budget.charge(host, Resource::Fuel, 1)?;
-            let Entry::Property(property) = self.slot(index)? else {
-                return Err(Fault::InvalidState);
-            };
-            next = property.previous_for(id, index)?;
-            if property.descriptor.is_some() {
-                count = count.checked_add(1).ok_or(Fault::Overflow)?;
-            }
+            keys.count_one(self, &mut count)?;
         }
         Ok(count)
     }
@@ -3461,7 +3455,7 @@ impl<H: HeapHost> Heap<H> {
         let slots = self.slots()?;
         for (index, slot) in slots.iter().enumerate() {
             let record = match slot.0 {
-                Entry::Empty | Entry::Pending(..) => {
+                Entry::Empty | Entry::Pending(..) | Entry::Indexed { .. } => {
                     return Err(Fault::InvalidState.into());
                 }
                 Entry::ClassField(link) => Record::ClassField(link.field),
@@ -3812,7 +3806,8 @@ impl<H: HeapHost> Heap<H> {
                         realm,
                         kind,
                         prototype,
-                        prototype_state: PrototypeState::Unchecked,
+                        state: ObjectState::Unchecked,
+                        callback_realm: realm,
                         extensible,
                         last: None,
                         private: None,
@@ -3850,6 +3845,57 @@ impl<H: HeapHost> Heap<H> {
         self.check_prototypes(input)
     }
 
+    /// Before relinking ready jobs, compute the callback realm of each
+    /// bound function and proxy once. Both have strictly older targets,
+    /// so a single forward pass covers even shared suffixes. A revoked
+    /// proxy erases its target, not the realm saved in an existing job.
+    pub fn index_job_realms<R>(
+        &mut self,
+        input: &mut Decoder<'_, H, R>,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        for slot in 0..self.slot_count()? {
+            input.check()?;
+            let kind = self.object_at(slot)?;
+            let target = if let Some(ObjectKind::BoundFunction { target, .. }) = kind {
+                Some(target)
+            } else if let Some(ObjectKind::Proxy { slots, .. }) = kind {
+                slots.map(|link| link.target)
+            } else {
+                continue;
+            };
+            let realm = if let Some(target) = target {
+                if target.index() >= slot {
+                    return Err(SnapshotError::Invalid);
+                }
+                self.indexed_job_realm(target)?
+            } else {
+                None
+            };
+            let object = self.object_mut(ObjectId::new(slot))?;
+            if let Some(realm) = realm {
+                object.callback_realm = realm;
+                object.state = ObjectState::Checked;
+            } else {
+                object.state = ObjectState::Revoked;
+            }
+        }
+        Ok(())
+    }
+
+    /// Only valid while linking the ready queue, before guest code can
+    /// revoke a proxy. Internal await handlers need a separate source check.
+    pub fn indexed_job_realm(&self, target: ObjectId) -> Result<Option<RealmId>, Fault<H::Error>> {
+        let object = self.object(target)?;
+        Ok(match object.state {
+            ObjectState::Revoked => None,
+            ObjectState::Checked => Some(object.callback_realm),
+            ObjectState::Visiting | ObjectState::Unchecked => return Err(Fault::InvalidState),
+        })
+    }
+
     /// Each object has at most one prototype. Walk each new path twice:
     /// first to detect cycles, then to mark the entire path as checked.
     /// The unpublished heap doubles as scratch and is discarded on error.
@@ -3869,10 +3915,13 @@ impl<H: HeapHost> Heap<H> {
             input.check()?;
             let mut current = root;
             while let Some(HeapSlot(Entry::Object(object))) = slots.get_mut(current) {
-                match object.prototype_state {
-                    PrototypeState::Checked => break,
-                    PrototypeState::Visiting => return Err(SnapshotError::Invalid),
-                    PrototypeState::Unchecked => object.prototype_state = PrototypeState::Visiting,
+                match object.state {
+                    ObjectState::Checked => break,
+                    ObjectState::Revoked => {
+                        return Err(SnapshotError::Invalid);
+                    }
+                    ObjectState::Visiting => return Err(SnapshotError::Invalid),
+                    ObjectState::Unchecked => object.state = ObjectState::Visiting,
                 }
                 input.check()?;
                 let Some(parent) = object.prototype else {
@@ -3882,11 +3931,11 @@ impl<H: HeapHost> Heap<H> {
             }
             current = root;
             while let Some(HeapSlot(Entry::Object(object))) = slots.get_mut(current) {
-                if !matches!(object.prototype_state, PrototypeState::Visiting) {
+                if !matches!(object.state, ObjectState::Visiting) {
                     break;
                 }
                 input.check()?;
-                object.prototype_state = PrototypeState::Checked;
+                object.state = ObjectState::Checked;
                 let Some(parent) = object.prototype else {
                     break;
                 };
@@ -4101,7 +4150,7 @@ impl<H: HeapHost> Heap<H> {
                     check_bigint(cell.value, external)?;
                     self.check_value(cell.value)?;
                 }
-                Entry::Empty | Entry::Pending(..) => {
+                Entry::Empty | Entry::Pending(..) | Entry::Indexed { .. } => {
                     return Err(SnapshotError::Invalid);
                 }
                 Entry::Root(None)
@@ -5630,12 +5679,140 @@ impl Keys {
             .read()?
             .get(self.next)
             .ok_or(Fault::Capacity)?;
-        let Entry::Pending(key, _) = slot.0 else {
+        let (Entry::Pending(key, _) | Entry::Indexed { key, .. }) = slot.0 else {
             return Err(Fault::InvalidState);
         };
         budget.check(host)?;
         self.next = self.next.checked_add(1).ok_or(Fault::Overflow)?;
         Ok(Some(key))
+    }
+
+    // The ordered scratch slots also form a digital search tree. The low
+    // bit distinguishes strings and symbols; the rest are the interned ID.
+    // A lookup needs at most one node per bit plus the final leaf.
+    fn index_key<E>(
+        slots: &mut [HeapSlot],
+        key: PropertyKey,
+        insert: Option<usize>,
+    ) -> Result<bool, Fault<E>> {
+        if slots.is_empty() {
+            return Ok(false);
+        }
+        let mut bits = match key {
+            PropertyKey::String(id) => u64::from(id.index()) << 1,
+            PropertyKey::Symbol(id) => (u64::from(id.index()) << 1) | 1,
+        };
+        let mut at = 0;
+        for _ in 0..=u32::BITS + 1 {
+            let Entry::Indexed {
+                key: candidate,
+                children,
+                matched,
+            } = &mut slots.get_mut(at).ok_or(Fault::Capacity)?.0
+            else {
+                return Err(Fault::InvalidState);
+            };
+            if *candidate == key {
+                *matched = true;
+                return Ok(true);
+            }
+            let link = children
+                .get_mut(usize::from(bits & 1 != 0))
+                .ok_or(Fault::InvalidState)?;
+            bits >>= 1;
+            let Some(next) = *link else {
+                *link = insert;
+                return Ok(false);
+            };
+            at = next;
+        }
+        Err(Fault::InvalidState)
+    }
+
+    /// Index a complete trap result without changing its order or
+    /// reserving a second workspace. A staged descriptor is not a key list.
+    pub async fn index<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+    ) -> Result<Option<usize>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        self.check(heap)?;
+        let len = heap
+            .work
+            .used
+            .checked_sub(self.start)
+            .ok_or(Fault::InvalidState)?;
+        for at in 0..len {
+            budget.charge_fuel(host, 1).await?;
+            let rows = heap
+                .work
+                .slots
+                .write()?
+                .get_mut(self.start..heap.work.used)
+                .ok_or(Fault::Capacity)?;
+            let slot = rows.get_mut(at).ok_or(Fault::Capacity)?;
+            let (Entry::Pending(key, None) | Entry::Indexed { key, .. }) = slot.0 else {
+                return Err(Fault::InvalidState);
+            };
+            slot.0 = Entry::Indexed {
+                key,
+                children: [None; 2],
+                matched: false,
+            };
+            if at != 0 && Self::index_key(rows, key, Some(at))? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(len))
+    }
+
+    /// Mark a target key, leaving any extras in their original trap order.
+    pub fn match_key<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        key: PropertyKey,
+    ) -> Result<bool, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        self.check(heap)?;
+        budget.charge(host, Resource::Fuel, 1)?;
+        let rows = heap
+            .work
+            .slots
+            .write()?
+            .get_mut(self.start..heap.work.used)
+            .ok_or(Fault::Capacity)?;
+        Self::index_key(rows, key, None)
+    }
+
+    pub async fn first_unmatched<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+    ) -> Result<Option<PropertyKey>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        self.check(heap)?;
+        for at in self.start..heap.work.used {
+            budget.charge_fuel(host, 1).await?;
+            let slot = heap.work.slots.read()?.get(at).ok_or(Fault::Capacity)?;
+            let Entry::Indexed { key, matched, .. } = slot.0 else {
+                return Err(Fault::InvalidState);
+            };
+            if !matched {
+                return Ok(Some(key));
+            }
+        }
+        Ok(None)
     }
 
     /// Preserve a converted partial descriptor before any definition.
@@ -5729,6 +5906,55 @@ pub struct OwnKeys {
 }
 
 impl OwnKeys {
+    fn virtual_count<E>(&self) -> Result<usize, Fault<E>> {
+        offset(self.units)?
+            .checked_add(usize::from(self.virtual_length))
+            .ok_or(Fault::Overflow)
+    }
+
+    fn count_one<H>(&mut self, heap: &Heap<H>, count: &mut usize) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        if let Some(index) = self.exports {
+            self.exports = heap.namespace_entry(self.id, index)?.next;
+        } else {
+            let index = self.head.ok_or(Fault::InvalidState)?;
+            let Entry::Property(property) = heap.slot(index)? else {
+                return Err(Fault::InvalidState);
+            };
+            self.head = property.previous_for(self.id, index)?;
+            if property.descriptor.is_none() {
+                return Ok(());
+            }
+        }
+        *count = count.checked_add(1).ok_or(Fault::Overflow)?;
+        Ok(())
+    }
+
+    /// A single ordered key can require examining the whole property
+    /// chain. Keep the candidate and remaining prefix across fuel waits.
+    pub async fn next_funded<H>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+    ) -> Result<Option<PropertyKey>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        budget.charge_fuel(host, 1).await?;
+        let mut best = None;
+        if self.exports.is_none() && self.unit == self.units {
+            let mut next = self.head;
+            while let Some(index) = next {
+                budget.charge_fuel(host, 1).await?;
+                next = self.candidate(heap, index, None, &mut best)?;
+            }
+        }
+        self.emit(host, budget, heap, best)
+    }
+
     /// A virtual key that is not interned needs one spare slot and at
     /// most ten UTF-16 units. On failure the cursor does not advance.
     pub fn next<H>(
@@ -5741,6 +5967,24 @@ impl OwnKeys {
         H: HeapHost,
     {
         budget.charge(host, Resource::Fuel, 1)?;
+        let best = if self.exports.is_none() && self.unit == self.units {
+            self.stored(host, budget, heap, None)?
+        } else {
+            None
+        };
+        self.emit(host, budget, heap, best)
+    }
+
+    fn emit<H>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        best: Option<(Rank, PropertyKey)>,
+    ) -> Result<Option<PropertyKey>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
         if let Some(index) = self.exports {
             let entry = heap.namespace_entry(self.id, index)?;
             budget.check(host)?;
@@ -5757,7 +6001,6 @@ impl OwnKeys {
             self.unit = next;
             return Ok(Some(PropertyKey::String(id)));
         }
-        let best = self.stored(host, budget, heap, None)?;
         // Array and String length was created before any user property.
         if self.virtual_length && !matches!(best, Some((Rank::Index(_), _))) {
             let id = if let Some(id) = heap.find(host, budget, LENGTH)? {
@@ -5811,38 +6054,53 @@ impl OwnKeys {
         let mut next = self.head;
         while let Some(index) = next {
             budget.charge(host, Resource::Fuel, 1)?;
-            let Entry::Property(p) = heap.slot(index)? else {
-                return Err(Fault::InvalidState);
-            };
-            next = p.previous_for(self.id, index)?;
-            if p.descriptor.is_none() {
-                continue;
-            }
-            let rank = match p.key {
-                PropertyKey::String(name) => {
-                    if let Some(n) = array_index(heap.string(name)?) {
-                        Rank::Index(n)
-                    } else {
-                        Rank::Name(index)
-                    }
-                }
-                PropertyKey::Symbol(_) => Rank::Symbol(index),
-            };
-            let eligible = match bound {
-                None => self.after.is_none_or(|after| rank > after),
-                Some(IndexBound::From(start)) => matches!(rank, Rank::Index(n) if n >= start),
-                Some(IndexBound::Before(end)) => matches!(rank, Rank::Index(n) if n < end),
-            };
-            if eligible
-                && best.is_none_or(|(prior, _)| match bound {
-                    Some(IndexBound::Before(_)) => rank > prior,
-                    None | Some(IndexBound::From(_)) => rank < prior,
-                })
-            {
-                best = Some((rank, p.key));
-            }
+            next = self.candidate(heap, index, bound, &mut best)?;
         }
         Ok(best)
+    }
+
+    fn candidate<H>(
+        &self,
+        heap: &Heap<H>,
+        index: u32,
+        bound: Option<IndexBound>,
+        best: &mut Option<(Rank, PropertyKey)>,
+    ) -> Result<Option<u32>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let Entry::Property(p) = heap.slot(index)? else {
+            return Err(Fault::InvalidState);
+        };
+        let next = p.previous_for(self.id, index)?;
+        if p.descriptor.is_none() {
+            return Ok(next);
+        }
+        let rank = match p.key {
+            PropertyKey::String(name) => {
+                if let Some(n) = array_index(heap.string(name)?) {
+                    Rank::Index(n)
+                } else {
+                    Rank::Name(index)
+                }
+            }
+            PropertyKey::Symbol(_) => Rank::Symbol(index),
+        };
+        let eligible = match bound {
+            None => self.after.is_none_or(|after| rank > after),
+            Some(IndexBound::From(start)) => matches!(rank, Rank::Index(n) if n >= start),
+            Some(IndexBound::Before(end)) => matches!(rank, Rank::Index(n) if n < end),
+        };
+        if eligible
+            && best.is_none_or(|(prior, _)| match bound {
+                Some(IndexBound::Before(_)) => rank > prior,
+                None | Some(IndexBound::From(_)) => rank < prior,
+            })
+        {
+            *best = Some((rank, p.key));
+        }
+
+        Ok(next)
     }
 }
 
@@ -6984,6 +7242,11 @@ enum Entry {
     Empty,
     // Only permitted in Work, never in the copied or serialized heap.
     Pending(PropertyKey, Option<Partial>),
+    Indexed {
+        key: PropertyKey,
+        children: [Option<usize>; 2],
+        matched: bool,
+    },
     Root(Option<u32>),
     Realm(NonZeroU32),
     BoundArgument(Value),
@@ -7039,7 +7302,8 @@ struct Object {
     realm: RealmId,
     kind: ObjectKind,
     prototype: Option<ObjectId>,
-    prototype_state: PrototypeState,
+    state: ObjectState,
+    callback_realm: RealmId,
     extensible: bool,
     last: Option<u32>,
     private: Option<NonZeroU32>,
@@ -7064,12 +7328,13 @@ impl Object {
     }
 }
 
-// Only the decoder can create an unchecked forward edge.
+// Prototype validation finishes before job linking needs this scratch.
 #[derive(Clone, Copy)]
-enum PrototypeState {
+enum ObjectState {
     Unchecked,
     Visiting,
     Checked,
+    Revoked,
 }
 
 #[derive(Clone, Copy)]

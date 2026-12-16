@@ -1,6 +1,8 @@
 //! ECMA-262 `GetFunctionRealm` without calls, allocation or native recursion.
 #![no_std]
 
+use core::ops::ControlFlow;
+
 use jillclimb_await_pair::Handlers;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind, ProxyKind};
 use jillclimb_policy::{Budget, Fault, Resource};
@@ -10,6 +12,65 @@ use jillclimb_value::{ObjectId, RealmId};
 pub enum RealmCheck {
     Always,
     IfConstructor,
+}
+
+struct Chain {
+    target: ObjectId,
+    check: RealmCheck,
+    source: Option<ObjectId>,
+}
+
+impl Chain {
+    const fn job(source: ObjectId, target: ObjectId) -> Self {
+        Self {
+            target,
+            check: RealmCheck::Always,
+            source: Some(source),
+        }
+    }
+
+    fn step<H>(&mut self, heap: &Heap<H>) -> Result<ControlFlow<Option<RealmId>>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let target = self.target;
+        // Only a reaction directly issued by this promise can call an
+        // internal handler. Bound and proxy hops use ordinary heap access.
+        if let Some(promise) = self.source.take()
+            && matches!(
+                heap.object_at(target.index())?,
+                Some(ObjectKind::Await { .. })
+            )
+        {
+            let pair = Handlers::active(heap, target)?;
+            if pair.source != promise {
+                return Err(Fault::InvalidState);
+            }
+            return Ok(ControlFlow::Break(Some(pair.realm)));
+        }
+        let kind = heap.kind(target)?;
+        let next = if let ObjectKind::BoundFunction { target, .. } = kind {
+            target
+        } else if let ObjectKind::Proxy { kind, slots } = kind {
+            if self.check == RealmCheck::IfConstructor && kind != ProxyKind::Constructor {
+                return Ok(ControlFlow::Break(Some(heap.realm())));
+            }
+            self.check = RealmCheck::Always;
+            let Some(slots) = slots else {
+                return Ok(ControlFlow::Break(None));
+            };
+            slots.target
+        } else {
+            return Ok(ControlFlow::Break(Some(heap.realm_of(target)?)));
+        };
+        // Neither binding nor proxy creation can refer to a later object.
+        if next.index() >= target.index() {
+            return Err(Fault::InvalidState);
+        }
+
+        self.target = next;
+        Ok(ControlFlow::Continue(()))
+    }
 }
 
 /// Walk bound and proxy targets without recursion. `None` signals a
@@ -25,9 +86,17 @@ pub fn get<H>(
 where
     H: HeapHost,
 {
-    walk(heap, target, check, None, || {
-        budget.charge(host, Resource::Fuel, 1)
-    })
+    let mut chain = Chain {
+        target,
+        check,
+        source: None,
+    };
+    loop {
+        budget.charge(host, Resource::Fuel, 1)?;
+        if let ControlFlow::Break(realm) = chain.step(heap)? {
+            return Ok(realm);
+        }
+    }
 }
 
 /// Enqueue and restore use the same callback selection. Restore polls
@@ -47,55 +116,35 @@ where
         work()?;
         return Ok(Some(heap.realm_of(source)?));
     };
-    walk(heap, handler, RealmCheck::Always, Some(source), work)
-}
-
-fn walk<H, E>(
-    heap: &Heap<H>,
-    mut target: ObjectId,
-    mut check: RealmCheck,
-    mut source: Option<ObjectId>,
-    mut work: impl FnMut() -> Result<(), E>,
-) -> Result<Option<RealmId>, E>
-where
-    H: HeapHost,
-    E: From<Fault<H::Error>>,
-{
+    let mut chain = Chain::job(source, handler);
     loop {
         work()?;
-        // Only a reaction directly issued by this promise can call an
-        // internal handler. Bound and proxy hops use ordinary heap access.
-        if let Some(promise) = source.take()
-            && matches!(
-                heap.object_at(target.index())?,
-                Some(ObjectKind::Await { .. })
-            )
-        {
-            let pair = Handlers::active(heap, target)?;
-            if pair.source != promise {
-                return Err(Fault::InvalidState.into());
-            }
-            return Ok(Some(pair.realm));
+        if let ControlFlow::Break(realm) = chain.step(heap)? {
+            return Ok(realm);
         }
-        let kind = heap.kind(target)?;
-        let next = if let ObjectKind::BoundFunction { target, .. } = kind {
-            target
-        } else if let ObjectKind::Proxy { kind, slots } = kind {
-            if check == RealmCheck::IfConstructor && kind != ProxyKind::Constructor {
-                return Ok(Some(heap.realm()));
-            }
-            check = RealmCheck::Always;
-            let Some(slots) = slots else {
-                return Ok(None);
-            };
-            slots.target
-        } else {
-            return Ok(Some(heap.realm_of(target)?));
-        };
-        // Neither binding nor proxy creation can refer to a later object.
-        if next.index() >= target.index() {
-            return Err(Fault::InvalidState.into());
+    }
+}
+
+/// Resolve a callback without replaying any target hops after a refill.
+pub async fn job_funded<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    source: ObjectId,
+    handler: Option<ObjectId>,
+) -> Result<RealmId, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let Some(handler) = handler else {
+        budget.charge_fuel(host, 1).await?;
+        return heap.realm_of(source);
+    };
+    let mut chain = Chain::job(source, handler);
+    loop {
+        budget.charge_fuel(host, 1).await?;
+        if let ControlFlow::Break(realm) = chain.step(heap)? {
+            return Ok(realm.unwrap_or_else(|| heap.realm()));
         }
-        target = next;
     }
 }

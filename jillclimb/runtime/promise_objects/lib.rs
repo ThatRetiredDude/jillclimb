@@ -14,6 +14,37 @@ use jillclimb_promise_elements::{Element, Link};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_value::{ObjectId, PropertyKey, RealmId, StringId, Value};
 
+pub use jillclimb_function_realm::job_funded;
+
+struct Selector<'a, H: HeapHost> {
+    host: &'a H,
+    budget: &'a mut Budget,
+    heap: &'a Heap<H>,
+    source: ObjectId,
+    last: Option<(Option<ObjectId>, RealmId)>,
+}
+
+impl<H: HeapHost> jillclimb_jobs::RealmSelector<H::Error> for Selector<'_, H> {
+    async fn select(&mut self, handler: Option<ObjectId>) -> Result<RealmId, Fault<H::Error>> {
+        if let Some((prior, realm)) = self.last
+            && prior == handler
+        {
+            self.budget.charge_fuel(self.host, 1).await?;
+            return Ok(realm);
+        }
+        let realm = pin!(job_funded(
+            self.host,
+            self.budget,
+            self.heap,
+            self.source,
+            handler
+        ))
+        .await?;
+        self.last = Some((handler, realm));
+        Ok(realm)
+    }
+}
+
 /// The constructed object and its callable resolving functions.
 #[derive(Clone, Copy, Debug)]
 pub struct Capability {
@@ -268,29 +299,40 @@ where
     })
 }
 
-/// `NewPromiseReactionJob` and `NewPromiseResolveThenableJob` select
-/// the callback's realm at enqueue time. A revoked proxy falls back
-/// to the current realm. A reaction with no handler has no mandated
-/// job realm and runs in the source promise's realm.
-pub fn job_realm<H>(
+/// The heap and source promise are stable until commit. Cache repeated
+/// handlers only within this selection: a proxy can be revoked between
+/// settlements, and an internal handler belongs to exactly one source.
+pub async fn settle<H>(
     host: &H,
     budget: &mut Budget,
-    heap: &Heap<H>,
-    source: ObjectId,
-    handler: Option<ObjectId>,
-) -> Result<RealmId, Fault<H::Error>>
+    heap: &mut Heap<H>,
+    jobs: &mut Jobs<H>,
+    promise: Promise,
+    pair: Resolver,
+    result: Settlement,
+) -> Result<(), Fault<H::Error>>
 where
-    H: HeapHost,
+    H: HeapHost + JobHost,
 {
-    let realm = jillclimb_function_realm::job(heap, source, handler, || {
-        budget.charge(host, Resource::Fuel, 1)
-    })?;
-    Ok(realm.unwrap_or_else(|| heap.realm()))
+    let count = usize::try_from(promise.dormant().count()).map_err(|_| Fault::Overflow)?;
+    budget.check_charge(host, Resource::Jobs, count)?;
+    let source = pair.promise();
+    let selector = Selector {
+        host,
+        budget,
+        heap,
+        source,
+        last: None,
+    };
+    let plan = pin!(jobs.prepare_settlement_async(promise, pair, result, selector)).await?;
+    heap.transition(host, budget, source, |budget| {
+        Ok(ObjectKind::Promise(plan.commit(host, budget)?))
+    })
 }
 
 /// Commit a single `PerformPromiseThen` with any staged result capability
 /// or handlers. The caller must first reserve one job slot.
-pub fn attach<H>(
+pub async fn attach<H>(
     host: &H,
     budget: &mut Budget,
     batch: Batch<'_, H>,
@@ -312,7 +354,7 @@ where
     let realm = if let Some(result) = promise.result() {
         budget.check_charge(host, Resource::Jobs, 1)?;
         let (handler, _) = reactions.selected(result);
-        job_realm(host, budget, &batch, source, handler)?
+        pin!(job_funded(host, budget, &batch, source, handler)).await?
     } else {
         RealmId::PRIMARY
     };

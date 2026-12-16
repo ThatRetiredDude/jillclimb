@@ -46,7 +46,7 @@ impl Properties {
     }
 
     /// Estimate storage before suspension. Read properties afresh in the result batch.
-    fn required<H>(
+    async fn required<H>(
         self,
         host: &H,
         budget: &mut Budget,
@@ -57,7 +57,7 @@ impl Properties {
         H: HeapHost,
     {
         let (count, virtual_keys) = if let Value::Object(id) = target {
-            let count = heap.own_key_count(host, budget, id)?;
+            let count = heap.own_key_count_funded(host, budget, id).await?;
             let kind = heap.kind(id)?;
             let virtual_keys = if let ObjectKind::String(text) = kind {
                 heap.string(text)?
@@ -325,14 +325,14 @@ impl<'a, H: HeapHost> Output<'a, H> {
         })
     }
 
-    fn direct(
+    async fn direct(
         mut self,
         host: &H,
         budget: &mut Budget,
         object: ObjectId,
     ) -> Result<BuiltinStep, Fault<H::Error>> {
         let mut cursor = self.batch.own_keys(host, budget, object)?;
-        while let Some(key) = cursor.next(host, budget, &mut self.batch)? {
+        while let Some(key) = cursor.next_funded(host, budget, &mut self.batch).await? {
             if !self.selection.includes(key, true) {
                 continue;
             }
@@ -483,12 +483,12 @@ where
     if matches!(target, Value::Undefined | Value::Null) {
         return Ok(BuiltinStep::Error(ErrorKind::Type));
     }
-    let (slots, units) = selection.required(host, budget, heap, target)?;
+    let (slots, units) = selection.required(host, budget, heap, target).await?;
     pin!(heap.reserve(host, budget, slots, units)).await?;
     let mut batch = heap.batch();
     let object = to_object_in(host, budget, &mut batch, target)?.ok_or(Fault::InvalidState)?;
     let result = Output::new(host, budget, batch, selection)?;
-    result.direct(host, budget, object)
+    result.direct(host, budget, object).await
 }
 
 fn materialize<H>(

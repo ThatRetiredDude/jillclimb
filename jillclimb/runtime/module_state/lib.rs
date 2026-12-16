@@ -129,9 +129,7 @@ impl<H: ModuleStateHost> Modules<H> {
             let (buffer, mut memory) =
                 pin!(budget.storage(host, capacity, || host.module_state_buffer(capacity))).await?;
             let mut slots = Storage::accepted(buffer, capacity);
-            slots
-                .copy_prefix_from(host, &mut memory, &self.slots, self.len)
-                .map_err(Fault::widen)?;
+            pin!(slots.copy_prefix_from(host, &mut memory, &self.slots, self.len)).await?;
             memory.release(Resource::MemoryBytes, bytes)?;
             self.slots = slots;
             memory.keep();
@@ -924,7 +922,7 @@ where
 
 /// Rejection and synchronous completion of a pending ancestor cannot call
 /// guest code. Only enqueue the existing reactions, in registration order.
-pub fn settle<H>(
+pub async fn settle<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
@@ -944,12 +942,8 @@ where
         Ok(()) => Settlement::Fulfilled(Value::Undefined),
         Err(reason) => Settlement::Rejected(reason),
     };
-    let count = usize::try_from(state.dormant().count()).map_err(|_| Fault::Overflow)?;
-    budget.check_charge(host, Resource::Jobs, count)?;
-    let plan = jobs.prepare_settlement(state, pair, result, |handler| {
-        jillclimb_promise_objects::job_realm(host, budget, heap, id, handler)
-    })?;
-    heap.transition(host, budget, id, |budget| {
-        Ok(ObjectKind::Promise(plan.commit(host, budget)?))
-    })
+    pin!(jillclimb_promise_objects::settle(
+        host, budget, heap, jobs, state, pair, result
+    ))
+    .await
 }

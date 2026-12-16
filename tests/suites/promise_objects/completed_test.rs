@@ -218,7 +218,7 @@ fn invalid_reactions_rollback_the_native_handler() {
             rejected: reject.then_some(handler),
             capability: None,
         };
-        let result = attach(&Local, &mut budget, batch, &mut jobs, id, reactions);
+        let result = ready(attach(&Local, &mut budget, batch, &mut jobs, id, reactions));
         if id == source && fulfill && reject {
             result.unwrap();
             assert_eq!(

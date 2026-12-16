@@ -1,8 +1,6 @@
 //! Charged heap storage. The host supplies and owns each typed buffer.
 #![no_std]
 
-use core::convert::Infallible;
-
 use jillclimb_policy::{Budget, Cancellation, Fault, Host, Resource};
 
 /// Keep the extent that passed `Reservation::extend_storage`. Neither
@@ -57,20 +55,21 @@ impl<B> Storage<B> {
     /// Copy a published prefix into its replacement. Recheck both views
     /// after the storage service has returned. Keep the new buffer unpublished
     /// until every copy and the final cancellation check succeed.
-    pub fn copy_prefix_from<T>(
+    pub async fn copy_prefix_from<T, H>(
         &mut self,
-        cancel: &impl Cancellation,
+        host: &H,
         budget: &mut Budget,
         source: &Self,
         used: usize,
-    ) -> Result<(), Fault<Infallible>>
+    ) -> Result<(), Fault<H::Error>>
     where
         T: Copy,
+        H: Host,
         B: AsRef<[T]> + AsMut<[T]>,
     {
-        let source = source.read()?;
-        let prefix = source.get(..used).ok_or(Fault::Capacity)?;
-        copy(cancel, budget, prefix, self.write()?)
+        let prefix = source.read()?.get(..used).ok_or(Fault::Capacity)?;
+        let target = self.write()?.get_mut(..used).ok_or(Fault::Capacity)?;
+        copy_funded(host, budget, prefix, target).await
     }
 }
 
@@ -97,16 +96,17 @@ where
     Ok(())
 }
 
-/// Copy a rendered span in bounded pieces without replaying the prefix
-/// when a large capture or subject needs additional fuel.
-pub async fn copy_funded<H>(
+/// A long string or a growing heap can require copying the entire live
+/// prefix. Keep both buffers charged and the remaining range across waits.
+pub async fn copy_funded<H, T>(
     host: &H,
     budget: &mut Budget,
-    source: &[u16],
-    target: &mut [u16],
+    source: &[T],
+    target: &mut [T],
 ) -> Result<(), Fault<H::Error>>
 where
     H: Host,
+    T: Copy,
 {
     if source.len() != target.len() {
         return Err(Fault::Capacity);

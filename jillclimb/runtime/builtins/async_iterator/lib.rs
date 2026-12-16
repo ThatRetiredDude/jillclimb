@@ -272,7 +272,10 @@ impl Reaction {
             rejected,
             capability: Some(cap.callbacks),
         };
-        jillclimb_promise_objects::attach(host, budget, batch, jobs, source, reactions)
+        pin!(jillclimb_promise_objects::attach(
+            host, budget, batch, jobs, source, reactions
+        ))
+        .await
     }
 }
 

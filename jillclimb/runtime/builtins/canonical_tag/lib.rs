@@ -2,10 +2,14 @@
 
 #![no_std]
 
+use core::pin::pin;
+
 use core::cmp::Ordering;
 use core::fmt;
 
-use jillclimb_language_tag::{Keyword, LanguageField, LanguageTag, RegionKey, is_well_formed_type};
+use jillclimb_language_tag::{
+    Keyword, LanguageField, LanguageTag, RegionKey, Work, synchronous, type_with,
+};
 
 const EMPTY: Subtag = [0; 8];
 const UND: Subtag = *b"und\0\0\0\0\0";
@@ -65,9 +69,18 @@ impl Likely {
         self,
         tag: LanguageTag<'_>,
         output: Option<&mut [u16]>,
-        step: impl FnMut() -> Result<(), E>,
+        mut step: impl FnMut() -> Result<(), E>,
     ) -> Result<usize, Error<E>> {
-        Output::new(output, step).run(tag, Change::Likely(self))
+        synchronous(self.apply_with(tag, output, &mut step)).unwrap_or(Err(Error::Overflow))
+    }
+
+    pub async fn apply_with<E>(
+        self,
+        tag: LanguageTag<'_>,
+        output: Option<&mut [u16]>,
+        step: &mut impl Work<Error = E>,
+    ) -> Result<usize, Error<E>> {
+        pin!(Output::new(output, step).run(tag, Change::Likely(self))).await
     }
 
     fn replace(self, base: [Subtag; 3]) -> [Subtag; 3] {
@@ -103,15 +116,15 @@ impl RegionPreference {
     /// A separate regional override may have more specific service data.
     pub fn of<E>(
         tag: LanguageTag<'_>,
-        step: impl FnMut() -> Result<(), E>,
+        mut step: impl FnMut() -> Result<(), E>,
     ) -> Result<Self, Error<E>> {
-        let mut out = Output::new(None, step);
+        let mut out = Output::new(None, &mut step);
         let region = if let Some(code) = tag.region() {
             part(code)?
         } else if let Some(code) = out.subdivision(tag, RegionKey::Subdivision)? {
             code
         } else {
-            let mut id = out.identity(tag)?;
+            let mut id = synchronous(out.identity(tag)).unwrap_or(Err(Error::Overflow))?;
             out.likely(&mut id, Likely::Maximize)?;
             let [_, _, region] = id.base;
             region
@@ -152,9 +165,18 @@ impl<'a> Overrides<'a> {
         &mut self,
         field: LanguageField,
         text: &'a [u16],
-        step: impl FnMut() -> Result<(), E>,
+        mut step: impl FnMut() -> Result<(), E>,
     ) -> Result<bool, E> {
-        if !field.accepts(text, step)? {
+        synchronous(self.language_with(field, text, &mut step)).unwrap_or(Ok(false))
+    }
+
+    pub async fn language_with<E>(
+        &mut self,
+        field: LanguageField,
+        text: &'a [u16],
+        step: &mut impl Work<Error = E>,
+    ) -> Result<bool, E> {
+        if !pin!(field.accepts_with(text, step)).await? {
             return Ok(false);
         }
         let [language, script, region] = &mut self.base;
@@ -173,9 +195,18 @@ impl<'a> Overrides<'a> {
         &mut self,
         key: Keyword,
         text: &'a [u16],
-        step: impl FnMut() -> Result<(), E>,
+        mut step: impl FnMut() -> Result<(), E>,
     ) -> Result<bool, E> {
-        if !is_well_formed_type(text, step)? {
+        synchronous(self.keyword_with(key, text, &mut step)).unwrap_or(Ok(false))
+    }
+
+    pub async fn keyword_with<E>(
+        &mut self,
+        key: Keyword,
+        text: &'a [u16],
+        step: &mut impl Work<Error = E>,
+    ) -> Result<bool, E> {
+        if !pin!(type_with(text, step)).await? {
             return Ok(false);
         }
         for (name, slot) in KEYS.into_iter().zip(&mut self.keywords) {
@@ -193,9 +224,18 @@ impl<'a> Overrides<'a> {
         &self,
         tag: LanguageTag<'_>,
         output: Option<&mut [u16]>,
-        step: impl FnMut() -> Result<(), E>,
+        mut step: impl FnMut() -> Result<(), E>,
     ) -> Result<usize, Error<E>> {
-        Output::new(output, step).run(tag, Change::Options(self))
+        synchronous(self.apply_with(tag, output, &mut step)).unwrap_or(Err(Error::Overflow))
+    }
+
+    pub async fn apply_with<E>(
+        &self,
+        tag: LanguageTag<'_>,
+        output: Option<&mut [u16]>,
+        step: &mut impl Work<Error = E>,
+    ) -> Result<usize, Error<E>> {
+        pin!(Output::new(output, step).run(tag, Change::Options(self))).await
     }
 
     fn next_keyword(&self, previous: Option<Group<'_>>) -> Option<Group<'a>> {
@@ -246,17 +286,17 @@ impl<E: core::error::Error + 'static> core::error::Error for Error<E> {
 type Subtag = [u8; 8];
 type Rule = [Subtag; 8];
 
-struct Output<'a, F> {
+struct Output<'a, 's, F> {
     sink: Sink<'a>,
     len: usize,
-    step: F,
+    step: &'s mut F,
 }
 
-impl<'buf, E, F> Output<'buf, F>
+impl<'buf, 's, E, F> Output<'buf, 's, F>
 where
-    F: FnMut() -> Result<(), E>,
+    F: Work<Error = E>,
 {
-    fn new(output: Option<&'buf mut [u16]>, step: F) -> Self {
+    fn new(output: Option<&'buf mut [u16]>, step: &'s mut F) -> Self {
         Self {
             sink: output.map_or(Sink::Count, Sink::Write),
             len: 0,
@@ -264,19 +304,19 @@ where
         }
     }
 
-    fn run(&mut self, tag: LanguageTag<'_>, change: Change<'_>) -> Result<usize, Error<E>> {
-        self.tick()?;
-        self.language(tag, change)?;
+    async fn run(&mut self, tag: LanguageTag<'_>, change: Change<'_>) -> Result<usize, Error<E>> {
+        self.step.step().await.map_err(Error::Step)?;
+        pin!(self.language(tag, change)).await?;
         let options = match change {
             Change::Options(options) => Some(options),
             Change::None | Change::Transformed | Change::Likely(_) => None,
         };
-        self.extensions(tag.extensions(), options)?;
+        pin!(self.extensions(tag.extensions(), options)).await?;
         Ok(self.len)
     }
 
     fn tick(&mut self) -> Result<(), Error<E>> {
-        (self.step)().map_err(Error::Step)
+        self.step.tick().map_err(Error::Step)
     }
 
     fn byte(&mut self, byte: u8) -> Result<(), Error<E>> {
@@ -309,8 +349,9 @@ where
         Ok(())
     }
 
-    fn plain(&mut self, text: &[u16]) -> Result<(), Error<E>> {
+    async fn plain(&mut self, text: &[u16]) -> Result<(), Error<E>> {
         for subtag in subtags(text) {
+            self.step.step().await.map_err(Error::Step)?;
             self.append(&part(subtag)?)?;
         }
         Ok(())
@@ -325,16 +366,16 @@ where
         Ok(())
     }
 
-    fn known_variants(&mut self, text: &[u16]) -> Result<u64, Error<E>> {
+    async fn known_variants(&mut self, text: &[u16]) -> Result<u64, Error<E>> {
         let mut mask = 0;
         for raw in subtags(text) {
-            self.tick()?;
+            self.step.step().await.map_err(Error::Step)?;
             mask |= variant_mask(part(raw)?);
         }
         Ok(mask)
     }
 
-    fn identity(&mut self, tag: LanguageTag<'_>) -> Result<Id, Error<E>> {
+    async fn identity(&mut self, tag: LanguageTag<'_>) -> Result<Id, Error<E>> {
         let language = part(tag.language())?;
         let mut id = Id {
             base: [
@@ -342,7 +383,7 @@ where
                 part(tag.script().unwrap_or_default())?,
                 part(tag.region().unwrap_or_default())?,
             ],
-            variants: self.known_variants(tag.variants())?,
+            variants: pin!(self.known_variants(tag.variants())).await?,
         };
         self.aliases(&mut id)?;
         Ok(id)
@@ -359,7 +400,10 @@ where
         tag: LanguageTag<'_>,
         key: RegionKey,
     ) -> Result<Option<Subtag>, Error<E>> {
-        let Some(code) = tag.subdivision(key, &mut self.step).map_err(Error::Step)? else {
+        let Some(code) = tag
+            .subdivision(key, || self.step.tick())
+            .map_err(Error::Step)?
+        else {
             return Ok(None);
         };
         // Canonicalize "und-" plus the region independently of the tag.
@@ -372,8 +416,8 @@ where
         Ok((region != EMPTY).then_some(region))
     }
 
-    fn language(&mut self, tag: LanguageTag<'_>, change: Change<'_>) -> Result<(), Error<E>> {
-        let mut id = self.identity(tag)?;
+    async fn language(&mut self, tag: LanguageTag<'_>, change: Change<'_>) -> Result<(), Error<E>> {
+        let mut id = pin!(self.identity(tag)).await?;
         let mut variants = tag.variants();
         match change {
             Change::Likely(likely) => self.likely(&mut id, likely)?,
@@ -386,7 +430,7 @@ where
                 }
                 if let Some(replacement) = options.variants {
                     variants = replacement;
-                    id.variants = self.known_variants(replacement)?;
+                    id.variants = pin!(self.known_variants(replacement)).await?;
                 }
                 self.aliases(&mut id)?;
             }
@@ -408,12 +452,30 @@ where
             }
             self.append(&region)?;
         }
-        self.sorted_parts(variants, Some(id.variants))
+        pin!(self.sorted_parts(variants, Some(id.variants))).await
     }
 
     /// Repeated minimum selection preserves a sorted set of arbitrarily
     /// many variants or attributes without a guest-sized temporary buffer.
-    fn sorted_parts(&mut self, text: &[u16], variants: Option<u64>) -> Result<(), Error<E>> {
+    async fn sorted_parts(&mut self, text: &[u16], variants: Option<u64>) -> Result<(), Error<E>> {
+        // Canonical inputs, including tags in snapshots, are already
+        // in order. Stream them if alias replacement left the set intact.
+        let mut previous = EMPTY;
+        let mut present = 0;
+        let mut sorted = true;
+        for raw in subtags(text) {
+            self.step.step().await.map_err(Error::Step)?;
+            let current = part(raw)?;
+            if current <= previous {
+                sorted = false;
+                break;
+            }
+            previous = current;
+            present |= variant_mask(current);
+        }
+        if sorted && variants.is_none_or(|mask| mask == present) {
+            return pin!(self.plain(text)).await;
+        }
         let mut previous = EMPTY;
         loop {
             let mut next = None;
@@ -423,7 +485,7 @@ where
                 }
             };
             for raw in subtags(text) {
-                self.tick()?;
+                self.step.step().await.map_err(Error::Step)?;
                 let candidate = part(raw)?;
                 if variants.is_none() || variant_mask(candidate) == 0 {
                     consider(candidate);
@@ -431,7 +493,7 @@ where
             }
             if let Some(mut mask) = variants {
                 while mask != 0 {
-                    self.tick()?;
+                    self.step.step().await.map_err(Error::Step)?;
                     let index =
                         usize::try_from(mask.trailing_zeros()).map_err(|_| Error::Overflow)?;
                     consider(*VARIANTS.get(index).ok_or(Error::Overflow)?);
@@ -448,14 +510,14 @@ where
 
     /// Split before the next key or singleton. All subtags were already
     /// validated and are at most eight units long.
-    fn prefix<'a>(
+    async fn prefix<'a>(
         &mut self,
         text: &'a [u16],
         boundary: impl Fn(&[u16]) -> bool,
     ) -> Result<(&'a [u16], &'a [u16]), Error<E>> {
         let mut rest = text;
         while let Some((word, tail)) = split(rest) {
-            self.tick()?;
+            self.step.step().await.map_err(Error::Step)?;
             if boundary(word) {
                 break;
             }
@@ -466,7 +528,7 @@ where
         Ok((prefix.strip_suffix(&[HYPHEN]).unwrap_or(prefix), rest))
     }
 
-    fn next<'a>(
+    async fn next<'a>(
         &mut self,
         text: &'a [u16],
         list: List,
@@ -481,14 +543,14 @@ where
         };
         let mut rest = text;
         while let Some((raw, tail)) = split(rest) {
-            self.tick()?;
+            self.step.step().await.map_err(Error::Step)?;
             let key = part(raw)?;
             let private = list == List::Extensions && matches!(key, [b'x', ..]);
             let (body, next) = if private {
                 // Private-use subtags may themselves look like extension keys.
                 (tail, &[][..])
             } else {
-                self.prefix(tail, |s| s.len() == raw.len())?
+                pin!(self.prefix(tail, |s| s.len() == raw.len())).await?
             };
             let group = Group {
                 key,
@@ -496,8 +558,8 @@ where
                 private,
                 position: text.len().saturating_sub(rest.len()),
             };
-            if self.before(list, previous, Some(group))?
-                && self.before(list, Some(group), result)?
+            if pin!(self.before(list, previous, Some(group))).await?
+                && pin!(self.before(list, Some(group), result)).await?
             {
                 result = Some(group);
             }
@@ -514,8 +576,8 @@ where
                 private: false,
                 position: 0,
             };
-            if self.before(list, previous, Some(group))?
-                && self.before(list, Some(group), result)?
+            if pin!(self.before(list, previous, Some(group))).await?
+                && pin!(self.before(list, Some(group), result)).await?
             {
                 result = Some(group);
             }
@@ -523,7 +585,7 @@ where
         Ok(result)
     }
 
-    fn before(
+    async fn before(
         &mut self,
         list: List,
         left: Option<Group<'_>>,
@@ -541,7 +603,7 @@ where
         let mut a = left.canonical_units();
         let mut b = right.canonical_units();
         loop {
-            self.tick()?;
+            self.step.step().await.map_err(Error::Step)?;
             let first = a.next();
             let second = b.next();
             if first != second {
@@ -553,40 +615,46 @@ where
         }
     }
 
-    fn extensions(
+    async fn extensions(
         &mut self,
         text: &[u16],
         options: Option<&Overrides<'_>>,
     ) -> Result<(), Error<E>> {
         let mut previous = None;
-        while let Some(group) = self.next(text, List::Extensions, previous, options)? {
+        loop {
+            let Some(group) = pin!(self.next(text, List::Extensions, previous, options)).await?
+            else {
+                break;
+            };
             previous = Some(group);
             let key = group.key;
             self.append(&key)?;
             match key {
                 [b'u', ..] => {
-                    let (attributes, fields) = self.prefix(group.body, |s| s.len() == 2)?;
-                    self.sorted_parts(attributes, None)?;
-                    self.fields(fields, List::Unicode, options)?;
+                    let (attributes, fields) =
+                        pin!(self.prefix(group.body, |s| s.len() == 2)).await?;
+                    pin!(self.sorted_parts(attributes, None)).await?;
+                    pin!(self.fields(fields, List::Unicode, options)).await?;
                 }
                 [b't', ..] => {
                     let (language, fields) =
-                        self.prefix(group.body, |s| matches!(s, [_, 0x30..=0x39]))?;
+                        pin!(self.prefix(group.body, |s| matches!(s, [_, 0x30..=0x39]))).await?;
                     if !language.is_empty() {
-                        let tag = LanguageTag::parse(language, &mut self.step)
+                        let tag = pin!(LanguageTag::parse_with(language, self.step))
+                            .await
                             .map_err(Error::Step)?
                             .ok_or(Error::Overflow)?;
-                        self.language(tag, Change::Transformed)?;
+                        pin!(self.language(tag, Change::Transformed)).await?;
                     }
-                    self.fields(fields, List::Transformed, None)?;
+                    pin!(self.fields(fields, List::Transformed, None)).await?;
                 }
-                _ => self.plain(group.body)?,
+                _ => pin!(self.plain(group.body)).await?,
             }
         }
         Ok(())
     }
 
-    fn fields(
+    async fn fields(
         &mut self,
         text: &[u16],
         list: List,
@@ -595,7 +663,10 @@ where
         // For duplicate ukeys, retain the first field. Duplicate tkeys
         // remain separate fields; tvalues cannot be empty.
         let mut previous = None;
-        while let Some(group) = self.next(text, list, previous, options)? {
+        loop {
+            let Some(group) = pin!(self.next(text, list, previous, options)).await? else {
+                break;
+            };
             previous = Some(group);
             let key = group.key;
             self.append(&key)?;
@@ -604,7 +675,7 @@ where
                     self.append(alias)?;
                 }
             } else if list != List::Unicode || !is_true(group.body) {
-                self.plain(group.body)?;
+                pin!(self.plain(group.body)).await?;
             }
         }
         Ok(())
@@ -739,20 +810,35 @@ impl Id {
 pub fn canonicalize<E>(
     tag: LanguageTag<'_>,
     output: Option<&mut [u16]>,
-    step: impl FnMut() -> Result<(), E>,
+    mut step: impl FnMut() -> Result<(), E>,
 ) -> Result<usize, Error<E>> {
-    Output::new(output, step).run(tag, Change::None)
+    synchronous(canonicalize_with(tag, output, &mut step)).unwrap_or(Err(Error::Overflow))
+}
+
+pub async fn canonicalize_with<E>(
+    tag: LanguageTag<'_>,
+    output: Option<&mut [u16]>,
+    step: &mut impl Work<Error = E>,
+) -> Result<usize, Error<E>> {
+    pin!(Output::new(output, step).run(tag, Change::None)).await
 }
 
 /// The zero-padded primary language after all compound and simple aliases.
 /// Language matching does not require materializing the remaining subtags.
 pub fn language<E>(
     tag: LanguageTag<'_>,
-    step: impl FnMut() -> Result<(), E>,
+    mut step: impl FnMut() -> Result<(), E>,
+) -> Result<[u8; 8], Error<E>> {
+    synchronous(language_with(tag, &mut step)).unwrap_or(Err(Error::Overflow))
+}
+
+pub async fn language_with<E>(
+    tag: LanguageTag<'_>,
+    step: &mut impl Work<Error = E>,
 ) -> Result<[u8; 8], Error<E>> {
     let mut output = Output::new(None, step);
     output.tick()?;
-    let [language, _, _] = output.identity(tag)?.base;
+    let [language, _, _] = pin!(output.identity(tag)).await?.base;
     Ok(if language == EMPTY { UND } else { language })
 }
 
@@ -768,9 +854,9 @@ pub fn is_canonical<E>(
     let mut writer = Output {
         sink: Sink::Compare(Some(text)),
         len: 0,
-        step,
+        step: &mut step,
     };
-    writer.run(tag, Change::None)?;
+    synchronous(writer.run(tag, Change::None)).unwrap_or(Err(Error::Overflow))?;
     Ok(matches!(writer.sink, Sink::Compare(Some([]))))
 }
 
@@ -778,14 +864,14 @@ pub fn is_canonical<E>(
 /// absent. Unrecognized languages need not have a likely script.
 pub fn writing_system<E>(
     tag: LanguageTag<'_>,
-    step: impl FnMut() -> Result<(), E>,
+    mut step: impl FnMut() -> Result<(), E>,
 ) -> Result<Option<[u8; 4]>, Error<E>> {
-    let mut out = Output::new(None, step);
+    let mut out = Output::new(None, &mut step);
     out.tick()?;
     let script = if let Some(script) = tag.script() {
         part(script)?
     } else {
-        let id = out.identity(tag)?;
+        let id = synchronous(out.identity(tag)).unwrap_or(Err(Error::Overflow))?;
         let Some([_, script, _]) = maximize(id.base) else {
             return Ok(None);
         };

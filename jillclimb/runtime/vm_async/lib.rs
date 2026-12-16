@@ -134,7 +134,7 @@ where
                 }
             };
             pin!(self.jobs.reserve(self.host, budget)).await?;
-            jillclimb_promise_objects::attach(
+            pin!(jillclimb_promise_objects::attach(
                 self.host,
                 budget,
                 self.heap.batch(),
@@ -145,7 +145,8 @@ where
                     rejected: None,
                     capability: Some(top.callbacks),
                 },
-            )?;
+            ))
+            .await?;
             top.promise
         } else {
             cap.promise
@@ -224,7 +225,15 @@ where
             rejected: Some(reject),
             capability: None,
         };
-        jillclimb_promise_objects::attach(host, view.budget, batch, self.jobs, source, reactions)?;
+        pin!(jillclimb_promise_objects::attach(
+            host,
+            view.budget,
+            batch,
+            self.jobs,
+            source,
+            reactions
+        ))
+        .await?;
         pin!(self.suspensions.suspend(host, stack, owner)).await?;
         Ok(Flow::Complete(dst, Ok(result)))
     }

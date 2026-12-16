@@ -112,7 +112,8 @@ where
     if request.module_type().is_some() && !L::STATIC_IMPORT_ATTRIBUTES.contains(&"type") {
         return Err(Fault::MissingCapability(Capability::ModuleLoader));
     }
-    let expected = if let Some(row) = static_request(host, budget, &request)? {
+    let matched = pin!(static_request(host, budget, &request)).await?;
+    let expected = if let Some(row) = matched {
         let code = modules
             .edge(host, budget, CodeId(import.referrer), row)?
             .ok_or(Fault::Unsupported)?;
@@ -181,7 +182,7 @@ where
 
 /// Match the whole static request, including its decoded attribute. The
 /// resolver must grant the identity originally linked to this request.
-fn static_request<H>(
+async fn static_request<H>(
     host: &H,
     budget: &mut Budget,
     request: &DynamicRequest<'_>,
@@ -191,11 +192,11 @@ where
 {
     let source = request.referrer();
     for row in 0..source.sections().module_entries {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         let Some(name) = module_specifier(source, row) else {
             continue;
         };
-        if !same_text(host, budget, name, request.specifier())? {
+        if !same_text(host, budget, name, request.specifier()).await? {
             continue;
         }
         let next = row.checked_add(1).ok_or(Fault::Overflow)?;
@@ -222,12 +223,16 @@ where
                 budget,
                 source.text(a).ok_or(Fault::InvalidState)?,
                 &b"type".map(u16::from),
-            )? || !same_text(
-                host,
-                budget,
-                source.text(b).ok_or(Fault::InvalidState)?,
-                wanted,
-            )? {
+            )
+            .await?
+                || !same_text(
+                    host,
+                    budget,
+                    source.text(b).ok_or(Fault::InvalidState)?,
+                    wanted,
+                )
+                .await?
+            {
                 continue;
             }
         } else if request.module_type().is_some() {
@@ -238,7 +243,7 @@ where
     Ok(None)
 }
 
-fn same_text<H>(
+async fn same_text<H>(
     host: &H,
     budget: &mut Budget,
     units: impl ExactSizeIterator<Item = u16>,
@@ -251,7 +256,7 @@ where
         return Ok(false);
     }
     for (a, &b) in units.zip(expected) {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         if a != b {
             return Ok(false);
         }

@@ -11,6 +11,7 @@ interpreter_library(
         "//jillclimb/runtime/binary",
         "//jillclimb/runtime/builtins/canonical_tag",
         "//jillclimb/runtime/builtins/language_tag",
+        "//jillclimb/runtime/builtins/locale_list",
         "//jillclimb/runtime/call",
         "//jillclimb/runtime/coerce",
         "//jillclimb/runtime/heap",

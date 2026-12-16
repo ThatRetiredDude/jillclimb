@@ -14,7 +14,7 @@ use jillclimb_heap::{
 use jillclimb_intrinsic::ReflectMethod;
 use jillclimb_key_list::Array;
 use jillclimb_key_scope::KeyScope;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_to_object::to_object_in;
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
@@ -76,7 +76,7 @@ impl Resume {
                 }
             }
         }
-        scan.inspect(host, budget, heap)
+        scan.inspect(host, budget, heap).await
     }
 }
 
@@ -96,7 +96,7 @@ struct Scan {
 }
 
 impl Scan {
-    fn begin<H>(
+    async fn begin<H>(
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
@@ -117,7 +117,7 @@ impl Scan {
         let step = if initial.state.visited.is_none() {
             scan.request(heap, Request::Keys)
         } else {
-            scan.inspect(host, budget, heap)
+            scan.inspect(host, budget, heap).await
         };
         scope.finish(step)
     }
@@ -150,7 +150,7 @@ impl Scan {
         )
     }
 
-    fn inspect<H>(
+    async fn inspect<H>(
         mut self,
         host: &H,
         budget: &mut Budget,
@@ -159,15 +159,17 @@ impl Scan {
     where
         H: HeapHost,
     {
-        'keys: while let Some(name) =
-            self.pending
-                .next(host, budget, heap, self.initial.iterator)?
+        'keys: while let Some(name) = self
+            .pending
+            .next(host, budget, heap, self.initial.iterator)
+            .await?
         {
-            if self.initial.seen(host, budget, heap, name)? {
+            if self.initial.seen(host, budget, heap, name).await? {
                 continue;
             }
             let mut shadows = self.shadows.keys();
             while let Some(key) = shadows.next(host, budget, heap)? {
+                budget.enter(host).await?;
                 if key == PropertyKey::String(name) {
                     continue 'keys;
                 }
@@ -193,6 +195,7 @@ impl Scan {
         let mut slots = 1usize;
         let mut shadows = self.shadows.keys();
         while shadows.next(host, budget, heap)?.is_some() {
+            budget.enter(host).await?;
             slots = slots.checked_add(1).ok_or(Fault::Overflow)?;
         }
         if let Pending::Fresh(list) = self.pending {
@@ -204,6 +207,7 @@ impl Scan {
         cursor.state.object = Some(self.object);
         shadows.rewind();
         while let Some(key) = shadows.next(host, budget, &batch)? {
+            budget.enter(host).await?;
             let PropertyKey::String(hidden) = key else {
                 return Err(Fault::InvalidState);
             };
@@ -215,6 +219,7 @@ impl Scan {
                 cursor.state.pending = None;
                 let mut tail = None;
                 while let Some(key) = list.next(host, budget, &batch)? {
+                    budget.enter(host).await?;
                     cursor.append(host, budget, &mut batch, key, &mut tail)?;
                 }
             }
@@ -234,7 +239,7 @@ enum Pending {
 }
 
 impl Pending {
-    fn next<H>(
+    async fn next<H>(
         &mut self,
         host: &H,
         budget: &mut Budget,
@@ -249,13 +254,14 @@ impl Pending {
                 let Some(id) = *pending else {
                     return Ok(None);
                 };
-                budget.charge(host, Resource::Fuel, 1)?;
+                budget.charge_fuel(host, 1).await?;
                 let key = heap.for_in_key(iterator, id, ForInList::Pending)?;
                 *pending = key.next;
                 Ok(Some(key.name))
             }
             Self::Fresh(list) => {
                 while let Some(key) = list.next(host, budget, heap)? {
+                    budget.enter(host).await?;
                     if let PropertyKey::String(name) = key {
                         return Ok(Some(name));
                     }
@@ -275,7 +281,7 @@ struct Cursor {
 impl Cursor {
     /// One step can pass through several objects without yielding. Reserve
     /// enough for that case so the whole step can commit in one batch.
-    fn capacity<H>(
+    async fn capacity<H>(
         &self,
         host: &H,
         budget: &mut Budget,
@@ -290,7 +296,7 @@ impl Cursor {
         if self.state.pending.is_some() {
             let mut pending = self.state.pending;
             while let Some(id) = pending {
-                budget.charge(host, Resource::Fuel, 1)?;
+                budget.charge_fuel(host, 1).await?;
                 pending = heap.for_in_key(self.iterator, id, ForInList::Pending)?.next;
                 slots = slots.checked_add(1).ok_or(Fault::Overflow)?;
             }
@@ -303,7 +309,8 @@ impl Cursor {
             if requires_dispatch(kind) {
                 return Ok(None);
             }
-            let count = heap.own_key_count(host, budget, id)?;
+            budget.enter(host).await?;
+            let count = heap.own_key_count_funded(host, budget, id).await?;
             // Pending and visited lists use at most one record each per key.
             slots = slots
                 .checked_add(count.checked_mul(2).ok_or(Fault::Overflow)?)
@@ -327,7 +334,7 @@ impl Cursor {
         Ok(Some((slots, units)))
     }
 
-    fn capture<H>(
+    async fn capture<H>(
         &mut self,
         host: &H,
         budget: &mut Budget,
@@ -339,7 +346,7 @@ impl Cursor {
     {
         let mut keys = batch.own_keys(host, budget, object)?;
         let mut tail = None;
-        while let Some(key) = keys.next(host, budget, batch)? {
+        while let Some(key) = keys.next_funded(host, budget, batch).await? {
             self.append(host, budget, batch, key, &mut tail)?;
         }
         Ok(())
@@ -371,7 +378,7 @@ impl Cursor {
         Ok(())
     }
 
-    fn seen<H>(
+    async fn seen<H>(
         &self,
         host: &H,
         budget: &mut Budget,
@@ -383,7 +390,7 @@ impl Cursor {
     {
         let mut next = self.state.visited;
         while let Some(id) = next {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.charge_fuel(host, 1).await?;
             let key = heap.for_in_key(self.iterator, id, ForInList::Visited)?;
             if key.name == name {
                 return Ok(true);
@@ -414,7 +421,7 @@ impl Cursor {
         Ok(())
     }
 
-    fn advance<H>(
+    async fn advance<H>(
         &mut self,
         host: &H,
         budget: &mut Budget,
@@ -425,13 +432,16 @@ impl Cursor {
     {
         while let Some(object) = self.state.object {
             if self.state.pending.is_none() {
-                self.capture(host, budget, batch, object)?;
+                self.capture(host, budget, batch, object).await?;
             }
+            // Ordinary own keys are distinct. Newly visited names can
+            // shadow the next prototype, never another key in this list.
+            let earlier = *self;
             while let Some(id) = self.state.pending {
-                budget.charge(host, Resource::Fuel, 1)?;
+                budget.charge_fuel(host, 1).await?;
                 let key = batch.for_in_key(self.iterator, id, ForInList::Pending)?;
                 self.state.pending = key.next;
-                if self.seen(host, budget, batch, key.name)? {
+                if earlier.seen(host, budget, batch, key.name).await? {
                     continue;
                 }
                 let Some(desc) = batch.own(host, budget, object, PropertyKey::String(key.name))?
@@ -537,7 +547,7 @@ where
     }
     let initial = Cursor { iterator, state };
     if requires_dispatch(heap.kind(current)?) {
-        return Scan::begin(host, budget, heap, initial, current);
+        return Scan::begin(host, budget, heap, initial, current).await;
     }
     let mut cursor = initial;
     if pending.is_none() && visited.is_some() {
@@ -545,12 +555,12 @@ where
         // prototype now, after any change made by the intervening loop body.
         cursor.state.object = heap.prototype(current)?;
     }
-    let Some((slots, units)) = cursor.capacity(host, budget, heap)? else {
-        return Scan::begin(host, budget, heap, initial, current);
+    let Some((slots, units)) = cursor.capacity(host, budget, heap).await? else {
+        return Scan::begin(host, budget, heap, initial, current).await;
     };
     pin!(heap.reserve(host, budget, slots, units)).await?;
     let mut batch = heap.batch();
-    let value = cursor.advance(host, budget, &mut batch)?;
+    let value = cursor.advance(host, budget, &mut batch).await?;
     batch.commit_for_in(host, budget, iterator, cursor.state)?;
     Ok(Complete(Return(value)))
 }

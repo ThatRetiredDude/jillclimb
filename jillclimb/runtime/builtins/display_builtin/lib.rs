@@ -8,11 +8,12 @@ use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_coerce::Text;
 use jillclimb_display_names::Name;
 use jillclimb_display_style::{Fallback, Kind, LanguageDisplay, Locale, Settings, Style};
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, Render, Strings};
 use jillclimb_intl_option::{Options, Step};
 use jillclimb_intl_record::{Data, publish_record};
 use jillclimb_intrinsic::{DisplayNamesMethod, Intrinsic};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_locale_list::Fuel;
+use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_value::{ObjectId, Value};
 
 const PROTOTYPE: Intrinsic = Intrinsic::DisplayNamesPrototype;
@@ -262,11 +263,14 @@ impl<H: HeapHost> Context<'_, H> {
         };
         let host = self.host;
         let text = Text::new(value)?.ok_or(Fault::InvalidState)?;
-        let name =
-            jillclimb_display_names::of(settings, text.units(self.heap.strings()?)?, None, || {
-                self.budget.charge(host, Resource::Fuel, 1)
-            })
-            .map_err(jillclimb_locale_list::canonical_fault)?;
+        let name = pin!(jillclimb_display_names::of_with(
+            settings,
+            text.units(self.heap.strings()?)?,
+            None,
+            &mut Fuel::new(host, self.budget)
+        ))
+        .await
+        .map_err(jillclimb_locale_list::canonical_fault)?;
         let count = match name {
             Name::InvalidCode => return Ok(RANGE),
             Name::Undefined => {
@@ -276,17 +280,9 @@ impl<H: HeapHost> Context<'_, H> {
         };
         pin!(self.heap.reserve(host, self.budget, 1, count)).await?;
         let mut batch = self.heap.batch();
-        let id = batch.create_string(host, self.budget, count, |strings, dest, budget| {
-            let written =
-                jillclimb_display_names::of(settings, text.units(strings)?, Some(dest), || {
-                    budget.charge(host, Resource::Fuel, 1)
-                })
-                .map_err(jillclimb_locale_list::canonical_fault)?;
-            if written != name {
-                return Err(Fault::InvalidState);
-            }
-            Ok(count)
-        })?;
+        let id =
+            pin!(batch.create_string_async(host, self.budget, count, Display { settings, text }))
+                .await?;
         self.budget.check(host)?;
         batch.commit();
         Ok(CallStep::Complete(BuiltinStep::Return(Value::String(id))))
@@ -306,6 +302,37 @@ impl<H: HeapHost> Context<'_, H> {
         ];
         let entries = || fields.iter().copied().chain(language);
         pin!(publish_record(self.host, self.budget, self.heap, entries)).await
+    }
+}
+
+struct Display {
+    settings: Settings,
+    text: Text,
+}
+
+impl<H> Render<H> for Display
+where
+    H: Host,
+{
+    async fn render(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        strings: Strings<'_>,
+        output: Option<&mut [u16]>,
+    ) -> Result<usize, Fault<H::Error>> {
+        let name = pin!(jillclimb_display_names::of_with(
+            self.settings,
+            self.text.units(strings)?,
+            output,
+            &mut Fuel::new(host, budget)
+        ))
+        .await
+        .map_err(jillclimb_locale_list::canonical_fault)?;
+        let Name::Text(len) = name else {
+            return Err(Fault::InvalidState);
+        };
+        Ok(len)
     }
 }
 

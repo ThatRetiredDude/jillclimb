@@ -4,7 +4,9 @@
 use std::cmp::Ordering;
 use std::convert::Infallible;
 use std::error::Error;
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::task::{Context, Poll, Waker};
 
 use jillclimb_policy::{Budget, Cancellation, Fault, Limit, Policy, Resource, Stop};
 use jillclimb_stable_sort::{SortError, Step, slots, start};
@@ -17,6 +19,16 @@ impl Cancellation for Local {
     fn is_cancelled(&self) -> bool {
         self.0.load(Relaxed)
     }
+}
+
+fn finish<F>(future: F) -> F::Output
+where
+    F: Future,
+{
+    let Poll::Ready(value) = pin!(future).poll(&mut Context::from_waker(Waker::noop())) else {
+        panic!("standalone sort cannot request execution credit")
+    };
+    value
 }
 
 fn object(value: Value) -> usize {
@@ -45,7 +57,7 @@ fn seeded_stability() {
         let mut values = expected.clone();
         values.resize(capacity + 1, Value::Null);
         expected.sort_by_key(|item| keys[object(*item)]);
-        let mut step = start(&host, &mut budget, &mut values, len).unwrap();
+        let mut step = finish(start(&host, &mut budget, &mut values, len)).unwrap();
         while let Step::Compare {
             left,
             right,
@@ -53,9 +65,7 @@ fn seeded_stability() {
         } = step
         {
             let order = keys[object(left)].cmp(&keys[object(right)]);
-            step = resume
-                .accept(&host, &mut budget, &mut values, order)
-                .unwrap();
+            step = finish(resume.accept(&host, &mut budget, &mut values, order)).unwrap();
         }
         let Step::Done { first, count } = step else {
             panic!("sort did not finish")
@@ -73,19 +83,20 @@ fn workspace_bounds() {
     let mut budget = Budget::new(&Policy::default());
     let mut values = [Value::Null; 4];
     assert_eq!(slots(usize::MAX), None);
-    let overflow = start(&host, &mut budget, &mut values, usize::MAX).unwrap_err();
+    let overflow = finish(start(&host, &mut budget, &mut values, usize::MAX)).unwrap_err();
     assert_eq!(overflow, SortError::Overflow);
     assert_eq!(Fault::<Infallible>::from(overflow), Fault::Overflow);
-    let short = start(&host, &mut budget, &mut values[..3], 2).unwrap_err();
+    let short = finish(start(&host, &mut budget, &mut values[..3], 2)).unwrap_err();
     assert_eq!(short, SortError::Capacity);
     assert_eq!(Fault::<Infallible>::from(short), Fault::Capacity);
     assert!(short.source().is_none());
     assert_ne!(short.to_string(), overflow.to_string());
-    let Step::Compare { resume, .. } = start(&host, &mut budget, &mut values, 2).unwrap() else {
+    let Step::Compare { resume, .. } = finish(start(&host, &mut budget, &mut values, 2)).unwrap()
+    else {
         panic!("missing comparison")
     };
     assert!(matches!(
-        resume.accept(&host, &mut budget, &mut values[..3], Ordering::Equal),
+        finish(resume.accept(&host, &mut budget, &mut values[..3], Ordering::Equal)),
         Err(SortError::Capacity)
     ));
 }
@@ -99,20 +110,22 @@ fn stop_on_resume() {
     let mut policy = Policy::permissive();
     policy.set(Resource::Fuel, Limit::Finite(1));
     let mut budget = Budget::new(&policy);
-    let Step::Compare { resume, .. } = start(&host, &mut budget, &mut values, 2).unwrap() else {
+    let Step::Compare { resume, .. } = finish(start(&host, &mut budget, &mut values, 2)).unwrap()
+    else {
         panic!("missing comparison")
     };
     assert!(matches!(
-        resume.accept(&host, &mut budget, &mut values, Ordering::Equal),
+        finish(resume.accept(&host, &mut budget, &mut values, Ordering::Equal)),
         Err(SortError::Stopped(Stop::Exhausted(Resource::Fuel)))
     ));
     let mut budget = Budget::new(&Policy::permissive());
-    let Step::Compare { resume, .. } = start(&host, &mut budget, &mut values, 2).unwrap() else {
+    let Step::Compare { resume, .. } = finish(start(&host, &mut budget, &mut values, 2)).unwrap()
+    else {
         panic!("missing comparison")
     };
     host.0.store(true, Relaxed);
     assert!(matches!(
-        resume.accept(&host, &mut budget, &mut values, Ordering::Equal),
+        finish(resume.accept(&host, &mut budget, &mut values, Ordering::Equal)),
         Err(SortError::Stopped(Stop::Cancelled))
     ));
 }
@@ -128,7 +141,7 @@ fn inconsistent_comparison() {
         let mut values: Vec<_> = (0..len).map(|i| Value::Object(ObjectId::new(i))).collect();
         values.resize(capacity + 1, Value::Null);
         let mut budget = Budget::new(&Policy::permissive());
-        let mut state = start(&host, &mut budget, &mut values, count).unwrap();
+        let mut state = finish(start(&host, &mut budget, &mut values, count)).unwrap();
         let mut random = 0xc932_17afu32;
         loop {
             match state {
@@ -142,9 +155,7 @@ fn inconsistent_comparison() {
                     random ^= random >> 17;
                     random ^= random << 5;
                     let order = (random % 3).cmp(&1);
-                    state = resume
-                        .accept(&host, &mut budget, &mut values, order)
-                        .unwrap();
+                    state = finish(resume.accept(&host, &mut budget, &mut values, order)).unwrap();
                 }
                 Step::Done {
                     first,
@@ -177,11 +188,12 @@ fn exact_fuel_and_first_cause() {
             policy.set(Resource::Fuel, Limit::Finite(fuel));
             let mut budget = Budget::new(&policy);
             let mut values = [Value::Null, Value::Undefined, Value::Null, Value::Null];
-            let Step::Compare { resume, .. } = start(&host, &mut budget, &mut values, 2).unwrap()
+            let Step::Compare { resume, .. } =
+                finish(start(&host, &mut budget, &mut values, 2)).unwrap()
             else {
                 panic!("missing comparison")
             };
-            let result = resume.accept(&host, &mut budget, &mut values, Ordering::Greater);
+            let result = finish(resume.accept(&host, &mut budget, &mut values, Ordering::Greater));
             assert_eq!(budget.used(Resource::Fuel), fuel);
             if fuel == 4 {
                 assert!(matches!(result.unwrap(), Step::Done { first: 2, count: 2 }));
@@ -198,7 +210,7 @@ fn exact_fuel_and_first_cause() {
                 );
                 let cancelled = Local(AtomicBool::new(true));
                 assert!(matches!(
-                    resume.accept(&cancelled, &mut budget, &mut [], Ordering::Less),
+                    finish(resume.accept(&cancelled, &mut budget, &mut [], Ordering::Less)),
                     Err(SortError::Stopped(Stop::Exhausted(Resource::Fuel)))
                 ));
             }

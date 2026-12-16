@@ -8,10 +8,10 @@ use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_coerce::Text as Source;
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, Render, Strings};
 use jillclimb_intrinsic::{Intrinsic, JsonMethod};
 use jillclimb_json::{Kind, Member, ParseError, Slot, Text};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault, Host, Resource};
 use jillclimb_primitive::Hint;
 use jillclimb_property::Descriptor;
 use jillclimb_value::{PropertyKey, StringId, Value};
@@ -91,7 +91,7 @@ impl Layout {
         Ok(())
     }
 
-    fn measure<H>(
+    async fn measure<H>(
         host: &H,
         budget: &mut Budget,
         records: &[JsonRecord],
@@ -102,7 +102,7 @@ impl Layout {
         let mut layout = Self::default();
         for slot in records {
             let record = slot.parsed().ok_or(Fault::InvalidState)?;
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.charge_fuel(host, 1).await?;
             if !matches!(record.kind(), Kind::Array(_) | Kind::Object) {
                 layout.longest_token = layout.longest_token.max(record.span().len());
             }
@@ -120,6 +120,130 @@ impl Layout {
         }
         Ok(layout)
     }
+}
+
+struct Utf8<'a>(&'a [u8]);
+
+impl<'a> Utf8<'a> {
+    const BLOCK: usize = 256;
+
+    // A scalar crossing the boundary belongs to the next block. Never
+    // accept an incomplete scalar at the actual end of the input.
+    fn take(&mut self) -> Option<&'a str> {
+        let block = self.0.get(..self.0.len().min(Self::BLOCK))?;
+        let part = match str::from_utf8(block) {
+            Ok(part) => part,
+            Err(e) if e.error_len().is_none() && block.len() < self.0.len() => {
+                str::from_utf8(block.get(..e.valid_up_to())?).ok()?
+            }
+            Err(_) => return None,
+        };
+        if part.is_empty() {
+            return None;
+        }
+        self.0 = self.0.get(part.len()..)?;
+        Some(part)
+    }
+}
+
+impl<H: Host> Render<H> for Utf8<'_> {
+    async fn render(
+        mut self,
+        host: &H,
+        budget: &mut Budget,
+        _: Strings<'_>,
+        mut output: Option<&mut [u16]>,
+    ) -> Result<usize, Fault<H::Error>> {
+        let mut written = 0usize;
+        while !self.0.is_empty() {
+            let text = self.take().ok_or(Fault::InvalidState)?;
+            for unit in text.encode_utf16() {
+                budget.charge_fuel(host, 1).await?;
+                if let Some(dest) = output.as_deref_mut() {
+                    *dest.get_mut(written).ok_or(Fault::Capacity)? = unit;
+                }
+                written = written.checked_add(1).ok_or(Fault::Overflow)?;
+            }
+        }
+        Ok(written)
+    }
+}
+
+struct Fuel<'a, H> {
+    host: &'a H,
+    budget: &'a mut Budget,
+}
+
+impl<H: Host> jillclimb_json::Work for Fuel<'_, H> {
+    type Error = Fault<H::Error>;
+    async fn unit(&mut self) -> Result<(), Self::Error> {
+        self.budget.charge_fuel(self.host, 1).await
+    }
+}
+
+// Keep the destination private until the entire escape sequence and
+// the subsequent string-table lookup have finished.
+struct Decoded<'a> {
+    source: &'a Source,
+    text: Text,
+}
+
+impl<H: Host> Render<H> for Decoded<'_> {
+    async fn render(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        strings: Strings<'_>,
+        output: Option<&mut [u16]>,
+    ) -> Result<usize, Fault<H::Error>> {
+        if let Some(units) = output {
+            let source = self.source.units(strings)?;
+            if let Err(error) =
+                pin!(self.text.decode_with(source, units, Fuel { host, budget })).await
+            {
+                parse_error(error)?;
+                // Syntax was already checked using the same immutable string.
+                return Err(Fault::InvalidState);
+            }
+        }
+        Ok(self.text.units())
+    }
+}
+
+/// Strict UTF-8 input to `Realm::parse_json`. Check the encoding before
+/// reserving the string; a malformed tail must not publish its prefix.
+pub async fn input<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    bytes: &[u8],
+) -> Result<Option<StringId>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let mut rest = Utf8(bytes);
+    let mut units = 0usize;
+    while !rest.0.is_empty() {
+        let bound = rest.0.len().min(Utf8::BLOCK);
+        budget
+            .admit_fuel(host, bound)
+            .await
+            .map_err(jillclimb_policy::Stop::fault)?;
+        let Some(part) = rest.take() else {
+            budget.charge(host, Resource::Fuel, bound)?;
+            return Ok(None);
+        };
+        budget.charge(host, Resource::Fuel, part.len())?;
+        for scalar in part.chars() {
+            units = units
+                .checked_add(scalar.len_utf16())
+                .ok_or(Fault::Overflow)?;
+        }
+    }
+    pin!(heap.reserve(host, budget, 1, units)).await?;
+    Ok(Some(
+        pin!(heap.create_string_async(host, budget, units, Utf8(bytes))).await?,
+    ))
 }
 
 pub async fn call<H>(
@@ -383,9 +507,12 @@ where
     H: JsonHost,
 {
     let callbacks = work.callbacks();
-    let count = match jillclimb_json::measure_depth(source.units(heap.strings()?)?, || {
-        budget.charge(host, Resource::Fuel, 1)
-    }) {
+    let measured = pin!(jillclimb_json::measure_depth_with(
+        source.units(heap.strings()?)?,
+        Fuel { host, budget }
+    ))
+    .await;
+    let count = match measured {
         Ok((count, depth)) if depth <= host.max_json_depth() => count,
         Ok(_) => return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Range))),
         Err(ParseError::Syntax(at)) if callbacks => {
@@ -395,9 +522,13 @@ where
     };
     let range = pin!(work.extend(host, budget, count)).await?;
     let records = work.records_mut(host, budget, range.clone())?;
-    match jillclimb_json::parse(source.units(heap.strings()?)?, records, || {
-        budget.charge(host, Resource::Fuel, 1)
-    }) {
+    let parsed = pin!(jillclimb_json::parse_with(
+        source.units(heap.strings()?)?,
+        records,
+        Fuel { host, budget }
+    ))
+    .await;
+    match parsed {
         Ok(parsed) if parsed == count => {}
         Ok(_) => return Err(Fault::InvalidState),
         Err(ParseError::Syntax(at)) if callbacks => {
@@ -405,7 +536,7 @@ where
         }
         Err(error) => return Ok(CallStep::Complete(parse_error(error)?)),
     }
-    let mut layout = Layout::measure(host, budget, records)?;
+    let mut layout = pin!(Layout::measure(host, budget, records)).await?;
     let callback = if let Value::Object(object) = reviver
         && heap.kind(object)?.is_callable()
     {
@@ -426,7 +557,7 @@ where
     let mut batch = heap.batch();
     let base = range.start;
     let records = work.records_mut(host, budget, range)?;
-    let value = materialize(host, budget, &mut batch, source, records)?;
+    let value = pin!(materialize(host, budget, &mut batch, source, records)).await?;
     let step = if let Some(reviver) = callback {
         let text = source.intern(host, budget, &mut batch)?;
         pin!(jillclimb_json_revive::begin(
@@ -443,7 +574,7 @@ where
     Ok(step)
 }
 
-fn materialize<H>(
+async fn materialize<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
@@ -454,7 +585,7 @@ where
     H: HeapHost,
 {
     for position in 0..records.len() {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         let record = records
             .get_mut(position)
             .and_then(Slot::parsed_mut)
@@ -467,13 +598,22 @@ where
                     .units(heap.strings()?)?
                     .get(record.span())
                     .ok_or(Fault::InvalidState)?;
-                let number = jillclimb_number_parse::decimal(input, || {
-                    budget.charge(host, Resource::Fuel, 1)
-                })?
-                .ok_or(Fault::InvalidState)?;
-                Value::Number(number)
+                let mut number = jillclimb_number_parse::DecimalToken::start();
+                for &unit in input {
+                    budget.charge_fuel(host, 1).await?;
+                    number.push(unit).ok_or(Fault::InvalidState)?;
+                }
+                Value::Number(number.finish().ok_or(Fault::InvalidState)?)
             }
-            Kind::String(text) => Value::String(decode(host, budget, heap, source, text)?),
+            Kind::String(text) => Value::String(
+                pin!(heap.create_string_async(
+                    host,
+                    budget,
+                    text.units(),
+                    Decoded { source, text }
+                ))
+                .await?,
+            ),
             Kind::Array(length) => {
                 let prototype = heap.intrinsic(Intrinsic::ArrayPrototype)?;
                 let kind = ObjectKind::Array {
@@ -495,7 +635,16 @@ where
         record.value.initial = value;
         let (parent, key) = match record.member() {
             Member::Root => continue,
-            Member::Property { parent, key } => (parent, decode(host, budget, heap, source, key)?),
+            Member::Property { parent, key } => (
+                parent,
+                pin!(heap.create_string_async(
+                    host,
+                    budget,
+                    key.units(),
+                    Decoded { source, text: key }
+                ))
+                .await?,
+            ),
             Member::Element { parent, index } => (parent, heap.intern_index(host, budget, index)?),
         };
         record.value.name = Some(key);
@@ -536,27 +685,6 @@ where
         .initial)
 }
 
-fn decode<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    source: &Source,
-    text: Text,
-) -> Result<StringId, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    heap.create_string(host, budget, text.units(), |strings, units, budget| {
-        let source = source.units(strings)?;
-        if let Err(error) = text.decode(source, units, || budget.charge(host, Resource::Fuel, 1)) {
-            parse_error(error)?;
-            // Syntax was already checked using the same immutable string.
-            return Err(Fault::InvalidState);
-        }
-        Ok(text.units())
-    })
-}
-
 async fn raw<H>(
     host: &H,
     budget: &mut Budget,
@@ -568,7 +696,7 @@ where
     H: HeapHost,
 {
     let units = source.units(heap.strings()?)?;
-    if let Err(error) = jillclimb_json::raw(units, || budget.charge(host, Resource::Fuel, 1)) {
+    if let Err(error) = pin!(jillclimb_json::raw_with(units, Fuel { host, budget })).await {
         return parse_error(error);
     }
     let mut layout = Layout::raw();
@@ -619,10 +747,11 @@ where
         .units(heap.strings()?)?
         .get(..at)
         .ok_or(Fault::InvalidState)?;
-    budget.charge_fuel(host, at).await?;
     let mut bytes = 0_usize;
     for scalar in char::decode_utf16(units.iter().copied()) {
-        budget.check(host)?;
+        budget
+            .charge_fuel(host, scalar.as_ref().map_or(1, |c| c.len_utf16()))
+            .await?;
         bytes = bytes
             .checked_add(scalar.map_or(3, char::len_utf8))
             .ok_or(Fault::Overflow)?;

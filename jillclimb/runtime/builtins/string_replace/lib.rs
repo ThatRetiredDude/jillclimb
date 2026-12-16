@@ -6,9 +6,9 @@ use core::pin::pin;
 
 use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
 use jillclimb_coerce::Text;
-use jillclimb_heap::{Heap, HeapHost, Strings};
+use jillclimb_heap::{Heap, HeapHost, Render, Strings};
 use jillclimb_intrinsic::StringMethod;
-use jillclimb_policy::{Budget, Fault, Host, Resource, Stop};
+use jillclimb_policy::{Budget, Fault, Host, Stop};
 use jillclimb_strings::Search;
 use jillclimb_substitution::{Piece, Template};
 use jillclimb_value::{ObjectId, StringId, Value};
@@ -131,150 +131,88 @@ impl Replace<'_> {
     where
         H: HeapHost,
     {
-        let strings = heap.strings()?;
-        let input = self.input.units(strings)?;
-        let needle = self.needle.units(strings)?;
-        let mut plan = Render::default();
-        let mut next = Some(self.first);
-        let mut comparisons = 0usize;
-        while let Some(pos) = next {
-            budget.charge_fuel(host, 1).await?;
-            self.render(host, budget, strings, &mut plan, None, Some(pos))?;
-            next = if self.all {
-                let before = budget.used(Resource::Fuel);
-                let found = pin!(find(host, budget, input, needle, Some(pos))).await?;
-                let work = budget
-                    .used(Resource::Fuel)
-                    .checked_sub(before)
-                    .ok_or(Fault::InvalidState)?;
-                comparisons = comparisons.checked_add(work).ok_or(Fault::Overflow)?;
-                found
-            } else {
-                None
-            };
-        }
-        self.render(host, budget, strings, &mut plan, None, None)?;
-        if u32::try_from(plan.written).is_err() {
+        let len = pin!(self.render(host, budget, heap.strings()?, None)).await?;
+        if u32::try_from(len).is_err() {
             return Ok(WorkStep::Run(CallStep::Complete(BuiltinStep::Error(
                 ErrorKind::Range,
             ))));
         }
-        pin!(heap.reserve(host, budget, 1, plan.written)).await?;
-        // A string writer cannot suspend. Pay for its measured repeat searches
-        // before entering it and check the count even if a storage view changes.
-        budget.charge_fuel(host, comparisons).await?;
+        pin!(heap.reserve(host, budget, 1, len)).await?;
         let mut batch = heap.batch();
-        let result = batch.create_string(host, budget, plan.written, |strings, dest, budget| {
-            let input = self.input.units(strings)?;
-            let needle = self.needle.units(strings)?;
-            let mut cursor = Render::default();
-            let mut next = Some(self.first);
-            while let Some(pos) = next {
-                budget.charge(host, Resource::Fuel, 1)?;
-                self.render(host, budget, strings, &mut cursor, Some(dest), Some(pos))?;
-                next = if self.all
-                    && let Some(from) = position(input, needle, Some(pos))?
-                {
-                    jillclimb_strings::Text::new(input).search(
-                        Search::IndexOf,
-                        needle,
-                        from,
-                        || {
-                            comparisons = comparisons.checked_sub(1).ok_or(Fault::InvalidState)?;
-                            budget.check(host)
-                        },
-                    )?
-                } else {
-                    None
-                };
-            }
-            self.render(host, budget, strings, &mut cursor, Some(dest), None)?;
-            if comparisons != 0 || cursor.written != plan.written {
-                return Err(Fault::InvalidState);
-            }
-            Ok(cursor.written)
-        })?;
+        let result = pin!(batch.create_string_async(host, budget, len, self)).await?;
         budget.check(host)?;
         batch.commit();
         Ok(WorkStep::Run(CallStep::Complete(BuiltinStep::Return(
             Value::String(result),
         ))))
     }
+}
 
-    // A match emits the preceding gap and replacement. The terminal
-    // call emits the suffix and verifies the number of callback results.
-    fn render<H>(
-        &self,
+// Both passes can suspend inside a single replacement. Replay only the
+// immutable search and substitution, never a callback or conversion.
+impl<H: Host> Render<H> for &Replace<'_> {
+    async fn render(
+        self,
         host: &H,
         budget: &mut Budget,
         strings: Strings<'_>,
-        cursor: &mut Render,
         mut dest: Option<&mut [u16]>,
-        pos: Option<usize>,
-    ) -> Result<(), Fault<H::Error>>
-    where
-        H: Host,
-    {
+    ) -> Result<usize, Fault<H::Error>> {
         let input = self.input.units(strings)?;
         let needle = self.needle.units(strings)?;
-        let mut append = |text: &[u16], budget: &mut Budget| {
-            let end = cursor
-                .written
-                .checked_add(text.len())
-                .ok_or(Fault::Overflow)?;
+        let mut written = 0usize;
+        let mut append = async |text: &[u16], budget: &mut Budget| {
+            let end = written.checked_add(text.len()).ok_or(Fault::Overflow)?;
             if let Some(dest) = dest.as_deref_mut() {
-                let tail = dest.get_mut(cursor.written..end).ok_or(Fault::Capacity)?;
-                jillclimb_heap::copy(host, budget, text, tail)?;
+                let tail = dest.get_mut(written..end).ok_or(Fault::Capacity)?;
+                jillclimb_heap::copy_funded(host, budget, text, tail).await?;
             }
-            cursor.written = end;
+            written = end;
             Ok::<_, Fault<H::Error>>(())
         };
-        let Some(pos) = pos else {
-            if let Material::Literals(values) = self.material
-                && cursor.literal != values.len()
-            {
-                return Err(Fault::InvalidState);
-            }
-            return append(input.get(cursor.last..).ok_or(Fault::InvalidState)?, budget);
-        };
-        append(
-            input.get(cursor.last..pos).ok_or(Fault::InvalidState)?,
-            budget,
-        )?;
-        cursor.last = pos.checked_add(needle.len()).ok_or(Fault::Overflow)?;
-        match &self.material {
-            Material::Template(text) => {
-                let template = text.units(strings)?;
-                let mut scan = Template::new(0, false);
-                while let Some(piece) =
-                    scan.next(template, || budget.charge(host, Resource::Fuel, 1))?
-                {
-                    let text = match piece {
-                        Piece::Text(range) => template.get(range),
-                        Piece::Prefix => input.get(..pos),
-                        Piece::Match => Some(needle),
-                        Piece::Suffix => input.get(cursor.last..),
-                        Piece::Capture(_) | Piece::Named(_) => return Err(Fault::InvalidState),
-                    };
-                    append(text.ok_or(Fault::InvalidState)?, budget)?;
+        let mut last = 0;
+        let mut literal = 0usize;
+        let mut next = Some(self.first);
+        while let Some(pos) = next {
+            budget.charge_fuel(host, 1).await?;
+            append(input.get(last..pos).ok_or(Fault::InvalidState)?, budget).await?;
+            last = pos.checked_add(needle.len()).ok_or(Fault::Overflow)?;
+            match &self.material {
+                Material::Template(text) => {
+                    let template = text.units(strings)?;
+                    let mut scan = Template::new(0, false);
+                    while let Some(piece) = scan.next_funded(host, budget, template).await? {
+                        let text = match piece {
+                            Piece::Text(range) => template.get(range),
+                            Piece::Prefix => input.get(..pos),
+                            Piece::Match => Some(needle),
+                            Piece::Suffix => input.get(last..),
+                            Piece::Capture(_) | Piece::Named(_) => return Err(Fault::InvalidState),
+                        };
+                        append(text.ok_or(Fault::InvalidState)?, budget).await?;
+                    }
+                }
+                Material::Literals(values) => {
+                    let value = *values.get(literal).ok_or(Fault::Capacity)?;
+                    let text = Text::new(value)?.ok_or(Fault::InvalidState)?;
+                    append(text.units(strings)?, budget).await?;
+                    literal = literal.checked_add(1).ok_or(Fault::Overflow)?;
                 }
             }
-            Material::Literals(values) => {
-                let value = *values.get(cursor.literal).ok_or(Fault::Capacity)?;
-                let text = Text::new(value)?.ok_or(Fault::InvalidState)?;
-                append(text.units(strings)?, budget)?;
-                cursor.literal = cursor.literal.checked_add(1).ok_or(Fault::Overflow)?;
-            }
+            next = if self.all {
+                pin!(find(host, budget, input, needle, Some(pos))).await?
+            } else {
+                None
+            };
         }
-        Ok(())
+        if let Material::Literals(values) = self.material
+            && literal != values.len()
+        {
+            return Err(Fault::InvalidState);
+        }
+        append(input.get(last..).ok_or(Fault::InvalidState)?, budget).await?;
+        Ok(written)
     }
-}
-
-#[derive(Default)]
-struct Render {
-    last: usize,
-    literal: usize,
-    written: usize,
 }
 
 async fn find<H>(

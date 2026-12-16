@@ -295,7 +295,7 @@ impl<H: JsonHost> Work<H> {
         }
         let mut batch = heap.batch();
         let mut keys = batch.own_keys(host, budget, object)?;
-        while let Some(key) = keys.next(host, budget, &mut batch)? {
+        while let Some(key) = keys.next_funded(host, budget, &mut batch).await? {
             if let PropertyKey::String(name) = key
                 && batch
                     .own(host, budget, object, key)?

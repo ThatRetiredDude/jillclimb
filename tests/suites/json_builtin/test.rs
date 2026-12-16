@@ -1189,6 +1189,57 @@ fn first_reviver_stays_transactional() {
     }
 }
 
+/// Drop the future halfway through sizing, parsing and decoding the value.
+/// No phase can overspend, publish the object or retain the scratch array.
+#[test]
+fn json_dropped_while_waiting() {
+    let text = format!(r#"{{"k":"{}"}}"#, "\\u0061".repeat(1024));
+    let prepare = |policy: &Policy| {
+        let mut test = Fixture::new(policy);
+        let input = Value::String(test.source(&text));
+        ready(
+            test.heap
+                .reserve(&test.host, &mut test.budget, 8, text.len()),
+        )
+        .unwrap();
+        test.budget.start_execution();
+        (test, input)
+    };
+    for policy in [Policy::default(), Policy::permissive()] {
+        let start = prepare(&policy).0.budget.used(Resource::Fuel);
+        for pass in 0..3 {
+            let mut capped = policy.clone();
+            let limit = start + (pass * text.len()) + text.len() / 2;
+            capped.set(Resource::Fuel, jillclimb_policy::Limit::Finite(limit));
+            let (mut test, input) = prepare(&capped);
+            let slots = test.heap.slot_count().unwrap();
+            let memory = test.budget.used(Resource::MemoryBytes);
+            {
+                let args = [input];
+                let future = call(
+                    &test.host,
+                    &mut test.budget,
+                    &mut test.heap,
+                    JsonMethod::Parse,
+                    arguments(&args),
+                );
+                assert!(
+                    pin!(future)
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending()
+                );
+            }
+            let used = test.budget.used(Resource::Fuel);
+            assert!(
+                start < used && used <= limit,
+                "used: {used}, limit: {limit}"
+            );
+            assert_eq!(test.budget.used(Resource::MemoryBytes), memory);
+            assert_eq!(test.heap.slot_count().unwrap(), slots);
+        }
+    }
+}
+
 /// Exhaustion during scanning, decoding or property creation is terminal.
 /// No shorter fuel allowance can publish part of either kind of object.
 #[test]

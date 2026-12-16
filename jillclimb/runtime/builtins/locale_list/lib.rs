@@ -7,10 +7,10 @@ use core::pin::pin;
 use jillclimb_access::Get;
 use jillclimb_array_like::{array_from_list, create_index, length_of, list_capacity};
 use jillclimb_call::{BuiltinStep, ErrorKind};
-use jillclimb_canonical_tag::{Error, canonicalize};
+use jillclimb_canonical_tag::{Error, canonicalize_with};
 use jillclimb_coerce::Text;
-use jillclimb_heap::{Heap, HeapHost, ObjectKind, index_units};
-use jillclimb_language_tag::{Keyword, LanguageTag};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, Render, Strings, index_units};
+use jillclimb_language_tag::{Keyword, LanguageTag, Work};
 use jillclimb_number_locale::Locale;
 use jillclimb_numbering_system::System;
 use jillclimb_policy::{Budget, Fault, Host, Resource};
@@ -18,6 +18,34 @@ use jillclimb_to_object::to_object_in;
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
 pub use jillclimb_intl_available::Available;
+
+/// A subtag can be processed synchronously, but the number of subtags
+/// and the comparisons used to order them are guest-controlled.
+pub struct Fuel<'a, H> {
+    host: &'a H,
+    budget: &'a mut Budget,
+}
+
+impl<'a, H> Fuel<'a, H> {
+    pub const fn new(host: &'a H, budget: &'a mut Budget) -> Self {
+        Self { host, budget }
+    }
+}
+
+impl<H> Work for Fuel<'_, H>
+where
+    H: Host,
+{
+    type Error = Fault<H::Error>;
+
+    fn tick(&mut self) -> Result<(), Self::Error> {
+        self.budget.charge(self.host, Resource::Fuel, 1)
+    }
+
+    async fn step(&mut self) -> Result<(), Self::Error> {
+        self.budget.charge_fuel(self.host, 1).await
+    }
+}
 
 /// Resolved data locale and any supported numbering system requested
 /// through a Unicode extension. A caller may still override the digits.
@@ -149,17 +177,18 @@ impl List<'_> {
     {
         let mut size = Size::default();
         for index in 0..self.len() {
-            let source = match self.at(host, budget, heap, index).await? {
+            let source = match pin!(self.at(host, budget, heap, index)).await? {
                 Ok(Some(tag)) => tag,
                 Ok(None) => continue,
                 Err(error) => return Ok(Err(error)),
             };
             let text = source.units(heap.strings()?)?;
-            let Some(tag) = LanguageTag::parse(text, || budget.charge(host, Resource::Fuel, 1))?
-            else {
+            let mut fuel = Fuel::new(host, budget);
+            let Some(tag) = pin!(LanguageTag::parse_with(text, &mut fuel)).await? else {
                 return Ok(Err(ErrorKind::Range));
             };
-            let length = canonicalize(tag, None, || budget.charge(host, Resource::Fuel, 1))
+            let length = pin!(canonicalize_with(tag, None, &mut fuel))
+                .await
                 .map_err(canonical_fault)?;
             size.slots = size.slots.checked_add(1).ok_or(Fault::Overflow)?;
             size.units = size.units.checked_add(length).ok_or(Fault::Overflow)?;
@@ -226,24 +255,22 @@ impl List<'_> {
     where
         H: HeapHost,
     {
-        let Some(source) = self
-            .at(host, budget, heap, index)
+        let Some(source) = pin!(self.at(host, budget, heap, index))
             .await?
             .map_err(|_| Fault::InvalidState)?
         else {
             return Ok(None);
         };
-        let size = write_tag(host, budget, source.units(heap.strings()?)?, None)?;
+        let size = pin!(write_tag(
+            host,
+            budget,
+            source.units(heap.strings()?)?,
+            None
+        ))
+        .await?;
         // A filtered spelling must not occupy guest storage.
         let mut batch = heap.batch();
-        let id = batch.create_string(host, budget, size, |strings, units, budget| {
-            let input = source.units(strings)?;
-            let used = write_tag(host, budget, input, Some(units))?;
-            if used != size {
-                return Err(Fault::InvalidState);
-            }
-            Ok(used)
-        })?;
+        let id = pin!(batch.create_string_async(host, budget, size, Canonical(source))).await?;
         if let Some(service) = available
             && !service.matches(batch.string(id)?)
         {
@@ -261,6 +288,23 @@ struct Size {
     units: usize,
 }
 
+struct Canonical(Text);
+
+impl<H> Render<H> for Canonical
+where
+    H: HeapHost,
+{
+    async fn render(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        strings: Strings<'_>,
+        output: Option<&mut [u16]>,
+    ) -> Result<usize, Fault<H::Error>> {
+        pin!(write_tag(host, budget, self.0.units(strings)?, output)).await
+    }
+}
+
 /// Inspect an already selected request in canonical form. The temporary
 /// string cannot escape the batch, even if its inspection fails.
 pub async fn with_selected<H, T>(
@@ -275,7 +319,7 @@ where
 {
     budget.check(host)?;
     let Some(id) = selected else { return Ok(None) };
-    let len = write_tag(host, budget, heap.string(id)?, None)?;
+    let len = pin!(write_tag(host, budget, heap.string(id)?, None)).await?;
     pin!(heap.reserve(host, budget, 1, len)).await?;
     let mut scratch = heap.batch();
     let tag = List::Single(id)
@@ -354,8 +398,7 @@ where
     H: HeapHost,
 {
     let list = List::Prepared(tags);
-    let size = list
-        .measure(host, budget, heap)
+    let size = pin!(list.measure(host, budget, heap))
         .await?
         .map_err(|_| Fault::InvalidState)?;
     pin!(heap.reserve(host, budget, size.slots, size.units)).await?;
@@ -378,7 +421,7 @@ where
         Ok(list) => list,
         Err(error) => return Ok(BuiltinStep::Error(error)),
     };
-    let size = match list.measure(host, budget, heap).await? {
+    let size = match pin!(list.measure(host, budget, heap)).await? {
         Ok(size) => size,
         Err(error) => return Ok(BuiltinStep::Error(error)),
     };
@@ -507,7 +550,7 @@ where
 
 /// Validate the entire request, then obtain its canonical primary language.
 /// Invalid spellings return `None`. No temporary tag enters the heap.
-pub fn language<H>(
+pub async fn language<H>(
     host: &H,
     budget: &mut Budget,
     spelling: &[u16],
@@ -516,15 +559,17 @@ where
     H: Host,
 {
     budget.check(host)?;
-    let mut step = || budget.charge(host, Resource::Fuel, 1);
-    let Some(tag) = LanguageTag::parse(spelling, &mut step)? else {
+    let mut step = Fuel::new(host, budget);
+    let Some(tag) = pin!(LanguageTag::parse_with(spelling, &mut step)).await? else {
         return Ok(None);
     };
-    let language = jillclimb_canonical_tag::language(tag, step).map_err(canonical_fault)?;
+    let language = pin!(jillclimb_canonical_tag::language_with(tag, &mut step))
+        .await
+        .map_err(canonical_fault)?;
     Ok(Some(language))
 }
 
-fn write_tag<H>(
+async fn write_tag<H>(
     host: &H,
     budget: &mut Budget,
     input: &[u16],
@@ -533,9 +578,13 @@ fn write_tag<H>(
 where
     H: HeapHost,
 {
-    let mut step = || budget.charge(host, Resource::Fuel, 1);
-    let tag = LanguageTag::parse(input, &mut step)?.ok_or(Fault::InvalidState)?;
-    canonicalize(tag, output, step).map_err(canonical_fault)
+    let mut step = Fuel::new(host, budget);
+    let tag = pin!(LanguageTag::parse_with(input, &mut step))
+        .await?
+        .ok_or(Fault::InvalidState)?;
+    pin!(canonicalize_with(tag, output, &mut step))
+        .await
+        .map_err(canonical_fault)
 }
 
 /// Preserve terminal faults when measuring or writing locale data.

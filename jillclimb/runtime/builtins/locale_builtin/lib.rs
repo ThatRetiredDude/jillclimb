@@ -6,12 +6,13 @@ use core::pin::pin;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_canonical_tag::Likely;
 use jillclimb_coerce::to_boolean;
-use jillclimb_heap::{Heap, HeapHost, ObjectKind, Strings};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, Render, Strings};
 use jillclimb_intl_option::{Kind, Options, Step};
 use jillclimb_intrinsic::{Intrinsic, LocaleMethod};
 use jillclimb_language_tag::LanguageTag;
+use jillclimb_locale_list::Fuel;
 use jillclimb_locale_options::Settings;
-use jillclimb_policy::{Budget, Fault, Host, Resource};
+use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_value::{ObjectId, StringId, Value};
 
 const PROTOTYPE: Intrinsic = Intrinsic::LocalePrototype;
@@ -111,7 +112,7 @@ where
                     ..
                 }
             );
-            let progress = match self.accept(input, supplied)? {
+            let progress = match pin!(self.accept(input, supplied)).await? {
                 Ok(progress) => progress,
                 Err(error) => break BuiltinStep::Error(error),
             };
@@ -126,7 +127,7 @@ where
 
     /// Borrow the retained settings across runtime polls to keep full
     /// copies of the continuation off the native stack.
-    fn accept<'a>(
+    async fn accept<'a>(
         &mut self,
         input: &'a mut Input,
         mut supplied: Option<Value>,
@@ -137,11 +138,17 @@ where
                 let Some(options) = Options::coerce(*options) else {
                     return Ok(Err(ErrorKind::Type));
                 };
-                let settings =
-                    match Settings::new(self.host, self.budget, self.heap.strings()?, value)? {
-                        Ok(settings) => settings,
-                        Err(error) => return Ok(Err(error)),
-                    };
+                let settings = match pin!(Settings::new(
+                    self.host,
+                    self.budget,
+                    self.heap.strings()?,
+                    value
+                ))
+                .await?
+                {
+                    Ok(settings) => settings,
+                    Err(error) => return Ok(Err(error)),
+                };
                 *input = Input::Option(Progress {
                     prototype: *prototype,
                     options,
@@ -154,12 +161,14 @@ where
                 {
                     supplied = Some(Value::Boolean(to_boolean(self.heap, value)?));
                 }
-                if let Err(error) = progress.settings.accept(
+                if let Err(error) = pin!(progress.settings.accept(
                     self.host,
                     self.budget,
                     self.heap.strings()?,
-                    supplied,
-                )? {
+                    supplied
+                ))
+                .await?
+                {
                     return Ok(Err(error));
                 }
             }
@@ -196,12 +205,10 @@ where
         source: Source<'_>,
     ) -> Result<BuiltinStep, Fault<H::Error>> {
         let host = self.host;
-        let n = source.write(host, self.budget, self.heap.strings()?, None)?;
+        let n = pin!((&source).render(host, self.budget, self.heap.strings()?, None)).await?;
         pin!(self.heap.reserve(host, self.budget, 2, n)).await?;
         let mut batch = self.heap.batch();
-        let tag = batch.create_string(host, self.budget, n, |strings, dest, budget| {
-            source.write(host, budget, strings, Some(dest))
-        })?;
+        let tag = pin!(batch.create_string_async(host, self.budget, n, &source)).await?;
         let object =
             batch.create_object(host, self.budget, ObjectKind::Locale(tag), Some(prototype))?;
         self.budget.check(host)?;
@@ -243,24 +250,27 @@ enum Source<'a> {
     Likely(StringId, Likely),
 }
 
-impl Source<'_> {
-    fn write<H>(
-        &self,
+impl<H> Render<H> for &Source<'_>
+where
+    H: Host,
+{
+    async fn render(
+        self,
         host: &H,
         budget: &mut Budget,
         strings: Strings<'_>,
         output: Option<&mut [u16]>,
-    ) -> Result<usize, Fault<H::Error>>
-    where
-        H: Host,
-    {
+    ) -> Result<usize, Fault<H::Error>> {
         match *self {
-            Self::New(settings) => settings.write(host, budget, strings, output),
-            Self::Likely(id, form) => {
-                let mut step = || budget.charge(host, Resource::Fuel, 1);
+            Source::New(settings) => pin!(settings.write(host, budget, strings, output)).await,
+            Source::Likely(id, form) => {
+                let mut step = Fuel::new(host, budget);
                 let raw = strings.get(id).ok_or(Fault::InvalidState)?;
-                let tag = LanguageTag::parse(raw, &mut step)?.ok_or(Fault::InvalidState)?;
-                form.apply(tag, output, step)
+                let tag = pin!(LanguageTag::parse_with(raw, &mut step))
+                    .await?
+                    .ok_or(Fault::InvalidState)?;
+                pin!(form.apply_with(tag, output, &mut step))
+                    .await
                     .map_err(jillclimb_locale_options::fault)
             }
         }

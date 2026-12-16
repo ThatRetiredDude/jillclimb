@@ -1,6 +1,6 @@
 //! Allocation-free conversion of ECMAScript numerals.
 //!
-//! Each entry point charges once before examining each input unit, including
+//! Slice parsers charge once before examining each input unit, including
 //! separators and lookahead. The final rounding step has bounded input.
 #![no_std]
 
@@ -144,53 +144,11 @@ impl<'a, T: Copy + Into<u16>, E, F: FnMut() -> Result<(), E>> Cursor<'a, T, F> {
     }
 
     fn decimal(&mut self, mode: DecimalMode, digits: &mut Decimal) -> Result<Option<f64>, E> {
-        let mut any_digit = matches!(mode, DecimalMode::AfterZero);
-        let mut fraction = false;
-        while let Some(byte) = self.byte() {
-            if byte.is_ascii_digit() {
-                any_digit = true;
-                digits.push(byte, fraction);
-            } else if byte == b'.' && !fraction {
-                fraction = true;
-            } else {
-                break;
-            }
+        digits.any_digit = matches!(mode, DecimalMode::AfterZero);
+        while self.byte().is_some_and(|byte| digits.accept(byte)) {
             self.advance()?;
         }
-        if !any_digit {
-            return Ok(None);
-        }
-        let exponent = match self.exponent()? {
-            Some(exponent) => exponent,
-            // An incomplete exponent is outside parseFloat's longest prefix.
-            None if matches!(mode, DecimalMode::Prefix) => 0,
-            None => return Ok(None),
-        };
-        Ok(digits.finish(exponent))
-    }
-
-    fn exponent(&mut self) -> Result<Option<i128>, E> {
-        if !matches!(self.byte(), Some(b'e' | b'E')) {
-            return Ok(Some(0));
-        }
-        self.advance()?;
-        let negative = self.negative()?;
-        if !matches!(self.byte(), Some(b'0'..=b'9')) {
-            return Ok(None);
-        }
-        // The decimal point can move by at most the input slice length.
-        // An exponent saturated at i128::MAX still dominates that shift.
-        let mut exponent = 0_i128;
-        while let Some(byte @ b'0'..=b'9') = self.byte() {
-            let digit = i128::from(byte.saturating_sub(b'0'));
-            exponent = exponent.saturating_mul(10).saturating_add(digit);
-            self.advance()?;
-        }
-        Ok(Some(if negative {
-            exponent.saturating_neg()
-        } else {
-            exponent
-        }))
+        Ok(digits.magnitude(mode))
     }
 
     fn integer(&mut self, radix: u8, words: &mut [u64; 16]) -> Result<Option<f64>, E> {
@@ -280,7 +238,49 @@ enum DecimalMode {
     Prefix,
 }
 
+/// Signed decimal input split across fuel grants. The caller charges
+/// each unit before passing it here. No digit prefix needs to be replayed.
+pub struct DecimalToken {
+    digits: Decimal,
+    negative: Option<bool>,
+}
+
+impl DecimalToken {
+    pub const fn start() -> Self {
+        Self {
+            digits: Decimal::new(),
+            negative: None,
+        }
+    }
+
+    pub fn push(&mut self, unit: u16) -> Option<()> {
+        let byte = u8::try_from(unit).ok()?;
+        if self.negative.is_none() {
+            self.negative = Some(byte == b'-');
+            if matches!(byte, b'-' | b'+') {
+                return Some(());
+            }
+        }
+        self.digits.accept(byte).then_some(())
+    }
+
+    pub fn finish(mut self) -> Option<f64> {
+        let value = self.digits.magnitude(DecimalMode::Whole)?;
+        Some(if self.negative? { -value } else { value })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Part {
+    Integer,
+    Fraction,
+    ExponentSign,
+    Exponent { negative: bool, value: Option<i128> },
+}
+
 struct Decimal {
+    any_digit: bool,
+    part: Part,
     bytes: [u8; SIGNIFICANT],
     end: usize,
     shift: i128,
@@ -290,11 +290,81 @@ struct Decimal {
 impl Decimal {
     const fn new() -> Self {
         Self {
+            any_digit: false,
+            part: Part::Integer,
             bytes: [0; SIGNIFICANT],
             end: 0,
             shift: 0,
             sticky: false,
         }
+    }
+
+    // Return false without consuming a terminator. A prefix parse can
+    // still accept the mantissa when an exponent is incomplete.
+    fn accept(&mut self, byte: u8) -> bool {
+        match self.part {
+            Part::Integer | Part::Fraction => {
+                if byte.is_ascii_digit() {
+                    self.any_digit = true;
+                    self.push(byte, matches!(self.part, Part::Fraction));
+                } else if byte == b'.' && matches!(self.part, Part::Integer) {
+                    self.part = Part::Fraction;
+                } else if matches!(byte, b'e' | b'E') && self.any_digit {
+                    self.part = Part::ExponentSign;
+                } else {
+                    return false;
+                }
+            }
+            Part::ExponentSign if matches!(byte, b'+' | b'-') => {
+                self.part = Part::Exponent {
+                    negative: byte == b'-',
+                    value: None,
+                };
+            }
+            Part::ExponentSign | Part::Exponent { .. } => {
+                if !byte.is_ascii_digit() {
+                    return false;
+                }
+                let (negative, prior) = if let Part::Exponent { negative, value } = self.part {
+                    (negative, value.unwrap_or(0))
+                } else {
+                    (false, 0)
+                };
+                // Even a saturated exponent dominates any possible decimal shift.
+                let digit = i128::from(byte.saturating_sub(b'0'));
+                self.part = Part::Exponent {
+                    negative,
+                    value: Some(prior.saturating_mul(10).saturating_add(digit)),
+                };
+            }
+        }
+        true
+    }
+
+    fn magnitude(&mut self, mode: DecimalMode) -> Option<f64> {
+        if !self.any_digit {
+            return None;
+        }
+        let power = match self.part {
+            Part::Integer | Part::Fraction => 0,
+            Part::Exponent {
+                negative,
+                value: Some(n),
+            } => {
+                if negative {
+                    n.saturating_neg()
+                } else {
+                    n
+                }
+            }
+            Part::ExponentSign | Part::Exponent { value: None, .. } => {
+                if !matches!(mode, DecimalMode::Prefix) {
+                    return None;
+                }
+                0
+            }
+        };
+        self.finish(power)
     }
 
     fn push(&mut self, byte: u8, fraction: bool) {
@@ -408,17 +478,21 @@ fn divide(words: &mut [u64], divisor: u64) -> Option<u64> {
 
 /// Parse a complete signed decimal without whitespace, separators or Infinity.
 /// Callers such as JSON must also apply their own lexical restrictions.
-pub fn decimal<T, E>(input: &[T], charge: impl FnMut() -> Result<(), E>) -> Result<Option<f64>, E>
+pub fn decimal<T, E>(
+    input: &[T],
+    mut charge: impl FnMut() -> Result<(), E>,
+) -> Result<Option<f64>, E>
 where
     T: Copy + Into<u16>,
 {
-    let mut cursor = Cursor::new(input, false, charge)?;
-    let negative = cursor.negative()?;
-    let magnitude = cursor.decimal(DecimalMode::Whole, &mut Decimal::new())?;
-    if cursor.current.is_some() {
-        return Ok(None);
+    let mut token = DecimalToken::start();
+    for &unit in input {
+        charge()?;
+        if token.push(unit.into()).is_none() {
+            return Ok(None);
+        }
     }
-    Ok(magnitude.map(|value| if negative { -value } else { value }))
+    Ok(token.finish())
 }
 
 /// Convert a lexically valid, unsigned Number literal. Remove any radix

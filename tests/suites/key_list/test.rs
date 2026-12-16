@@ -26,11 +26,19 @@ fn identity_and_order() {
     for key in entries {
         ready(builder.push(&Local, &mut budget, &mut heap, key)).unwrap();
     }
-    let list = List::distinct(&Local, &mut budget, &heap, builder.keys())
-        .unwrap()
-        .unwrap();
+    let list = ready(List::distinct(
+        &Local,
+        &mut budget,
+        &mut heap,
+        builder.keys(),
+    ))
+    .unwrap()
+    .unwrap();
     assert_eq!(list.length(), 4);
-    assert!(list.contains(&Local, &mut budget, &heap, second).unwrap());
+    assert!(
+        list.match_key(&Local, &mut budget, &mut heap, second)
+            .unwrap()
+    );
     let array = ready(list.publish(&Local, &mut budget, &mut heap)).unwrap();
     assert_eq!(
         heap.prototype(array).unwrap(),
@@ -55,9 +63,14 @@ fn identity_and_order() {
     assert_eq!(cursor.next(&Local, &mut budget, &heap).unwrap(), None);
     ready(builder.push(&Local, &mut budget, &mut heap, first)).unwrap();
     assert!(
-        List::distinct(&Local, &mut budget, &heap, builder.keys())
-            .unwrap()
-            .is_none()
+        ready(List::distinct(
+            &Local,
+            &mut budget,
+            &mut heap,
+            builder.keys()
+        ))
+        .unwrap()
+        .is_none()
     );
     assert!(matches!(
         ready(list.publish(&Local, &mut budget, &mut heap)),

@@ -7,7 +7,7 @@ use core::cmp::Ordering;
 use core::error::Error;
 use core::fmt;
 
-use jillclimb_policy::{Budget, Cancellation, Fault, Resource, Stop};
+use jillclimb_policy::{Budget, Cancellation, Fault, Stop};
 use jillclimb_value::Value;
 
 #[derive(Clone, Copy, Debug)]
@@ -37,17 +37,17 @@ pub struct Resume {
 
 impl Resume {
     /// Accept a completed comparison. Equality takes the earlier item.
-    pub fn accept(
+    pub async fn accept(
         self,
         cancel: &impl Cancellation,
         budget: &mut Budget,
         values: &mut [Value],
         order: Ordering,
     ) -> Result<Step, SortError> {
-        self.merge(cancel, budget, values, Some(order))
+        self.merge(cancel, budget, values, Some(order)).await
     }
 
-    fn merge(
+    async fn merge(
         mut self,
         cancel: &impl Cancellation,
         budget: &mut Budget,
@@ -61,9 +61,9 @@ impl Resume {
             .split_at_mut_checked(self.count)
             .ok_or(SortError::Capacity)?;
         while self.width < self.count {
-            budget
-                .spend(cancel, Resource::Fuel, 1)
-                .map_err(SortError::Stopped)?;
+            // The winning side can exhaust a run. Admit every move,
+            // including the rest of the other run with no comparator.
+            budget.fuel(cancel, 1).await.map_err(SortError::Stopped)?;
             let (source, dest) = if self.upper {
                 (&*high, &mut *low)
             } else {
@@ -117,7 +117,7 @@ impl Resume {
     }
 }
 
-/// A merge step cannot call a host service or produce a guest exception.
+/// A merge may wait for fuel but cannot produce a guest exception.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SortError {
     Capacity,
@@ -168,7 +168,7 @@ pub const fn slots(count: usize) -> Option<usize> {
 
 /// The first `count` slots must contain the collected items. Any other
 /// slots are overwritten before being read. No borrows escape a step.
-pub fn start(
+pub async fn start(
     cancel: &impl Cancellation,
     budget: &mut Budget,
     values: &mut [Value],
@@ -183,4 +183,5 @@ pub fn start(
         upper: false,
     }
     .merge(cancel, budget, values, None)
+    .await
 }

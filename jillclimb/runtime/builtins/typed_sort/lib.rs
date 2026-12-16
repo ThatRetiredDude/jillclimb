@@ -56,7 +56,7 @@ impl Resume {
             .await?;
             match compared {
                 jillclimb_array_compare::Step::Compared(order) => {
-                    merge.accept(host, state.budget, slots, order)?
+                    merge.accept(host, state.budget, slots, order).await?
                 }
                 jillclimb_array_compare::Step::Invoke(step) => return Ok(self.invoke(merge, step)),
             }
@@ -71,7 +71,7 @@ impl Resume {
                     .await?
                     .ok_or(Fault::InvalidState)?;
             }
-            jillclimb_stable_sort::start(host, state.budget, slots, self.length)?
+            jillclimb_stable_sort::start(host, state.budget, slots, self.length).await?
         };
         loop {
             match step {
@@ -102,7 +102,7 @@ impl Resume {
                     } else {
                         pin!(numeric(state, left, right)).await?
                     };
-                    step = merge.accept(host, state.budget, slots, order)?;
+                    step = merge.accept(host, state.budget, slots, order).await?;
                 }
                 jillclimb_stable_sort::Step::Done { first, count } => {
                     let end = first.checked_add(count).ok_or(Fault::Overflow)?;

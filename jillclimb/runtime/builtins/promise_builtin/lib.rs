@@ -15,7 +15,7 @@ use jillclimb_jobs::{
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_promise_elements::Kind as Collection;
 use jillclimb_promise_objects::{
-    Capability, Functions, attach, capture, job_realm, new_capability, new_promise, with_resolvers,
+    Capability, Functions, attach, capture, job_funded, new_capability, new_promise, with_resolvers,
 };
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
@@ -165,6 +165,7 @@ enum Action {
     Iterate(jillclimb_promise_iterate::Task),
     Element(ObjectId, bool, Value),
     Adopt(Resolver, ObjectId, ObjectId, Delivery),
+    Settle(Promise, Resolver, Settlement, Delivery),
     Error(Next, ErrorKind),
 }
 
@@ -378,7 +379,7 @@ where
 
     /// Consume the shared resolving cell before invoking a then getter.
     fn resolve(
-        &mut self,
+        &self,
         pair: Resolver,
         outcome: Settlement,
         returns: Delivery,
@@ -404,7 +405,7 @@ where
                 },
             ));
         }
-        self.settle(promise, pair, outcome, returns)
+        Ok(Action::Settle(promise, pair, outcome, returns))
     }
 
     /// Reload reactions attached by a getter. With a data property the
@@ -414,27 +415,6 @@ where
         let mut promise = self.promise(pair.promise())?;
         promise.claim(pair);
         Ok(promise)
-    }
-
-    fn settle(
-        &mut self,
-        promise: Promise,
-        pair: Resolver,
-        outcome: Settlement,
-        returns: Delivery,
-    ) -> Result<Action, Fault<H::Error>> {
-        let count = usize::try_from(promise.dormant().count()).map_err(|_| Fault::Overflow)?;
-        self.budget.check_charge(self.host, Resource::Jobs, count)?;
-        let plan = self
-            .jobs
-            .prepare_settlement(promise, pair, outcome, |handler| {
-                job_realm(self.host, self.budget, self.heap, pair.promise(), handler)
-            })?;
-        self.heap
-            .transition(self.host, self.budget, pair.promise(), |budget| {
-                Ok(ObjectKind::Promise(plan.commit(self.host, budget)?))
-            })?;
-        Ok(returns.finish())
     }
 
     async fn read(
@@ -520,12 +500,12 @@ where
                     Next::Try(ctor) => {
                         self.capability(ctor, Purpose::Settle(Settlement::Rejected(reason), None))
                     }
-                    Next::Then { pair, returns, .. } => self.settle(
+                    Next::Then { pair, returns, .. } => Ok(Action::Settle(
                         self.resolving(pair)?,
                         pair,
                         Settlement::Rejected(reason),
                         returns,
-                    ),
+                    )),
                     Next::Forward
                     | Next::Capability { .. }
                     | Next::Settled(_)
@@ -573,12 +553,12 @@ where
                 if let Some(then) = self.callable(value)? {
                     return Ok(Action::Adopt(pair, target, then, returns));
                 }
-                self.settle(
+                Ok(Action::Settle(
                     self.resolving(pair)?,
                     pair,
                     Settlement::Fulfilled(Value::Object(target)),
                     returns,
-                )
+                ))
             }
             Next::CheckIdentity {
                 ctor,
@@ -689,17 +669,31 @@ where
                     return Ok(step.map_resume(|r| Resume(Next::Iterate(r))));
                 }
                 Action::Create(work) => pin!(self.create(work)).await,
+                Action::Settle(promise, pair, result, returns) => {
+                    pin!(jillclimb_promise_objects::settle(
+                        self.host,
+                        self.budget,
+                        self.heap,
+                        self.jobs,
+                        promise,
+                        pair,
+                        result
+                    ))
+                    .await?;
+                    Ok(returns.finish())
+                }
                 Action::Adopt(pair, target, then, returns) => {
                     self.budget.check_charge(self.host, Resource::Jobs, 1)?;
                     pin!(self.jobs.reserve(self.host, self.budget)).await?;
                     let mut promise = self.resolving(pair)?;
-                    let realm = job_realm(
+                    let realm = pin!(job_funded(
                         self.host,
                         self.budget,
                         self.heap,
                         pair.promise(),
                         Some(then),
-                    )?;
+                    ))
+                    .await?;
                     let callback = Callback {
                         function: then,
                         realm,
@@ -734,10 +728,6 @@ where
         if slots != 0 {
             pin!(self.heap.reserve(self.host, self.budget, slots, units)).await?;
         }
-        self.publish(work)
-    }
-
-    fn publish(&mut self, work: Create) -> Result<Action, Fault<H::Error>> {
         let mut batch = self.heap.batch();
         let action = match work {
             Create::Intrinsic(Purpose::Settle(result, original)) => {
@@ -748,10 +738,26 @@ where
             }
             Create::Intrinsic(purpose) => {
                 let cap = new_capability(self.host, self.budget, &mut batch)?;
-                return Self::complete(self.host, self.budget, self.jobs, batch, cap, purpose);
+                return pin!(Self::complete(
+                    self.host,
+                    self.budget,
+                    self.jobs,
+                    batch,
+                    cap,
+                    purpose
+                ))
+                .await;
             }
             Create::Captured(cap, purpose) => {
-                return Self::complete(self.host, self.budget, self.jobs, batch, cap, purpose);
+                return pin!(Self::complete(
+                    self.host,
+                    self.budget,
+                    self.jobs,
+                    batch,
+                    cap,
+                    purpose
+                ))
+                .await;
             }
             Create::Finally {
                 source,
@@ -805,7 +811,7 @@ where
 
     /// A native capability and an already captured pair have the same
     /// continuation. Keep an unpublished batch live through attachment.
-    fn complete(
+    async fn complete(
         host: &H,
         budget: &mut Budget,
         jobs: &mut Jobs<H>,
@@ -839,7 +845,7 @@ where
                     rejected: then.rejected,
                     capability: Some(cap.callbacks),
                 };
-                attach(host, budget, batch, jobs, then.source, reactions)?;
+                pin!(attach(host, budget, batch, jobs, then.source, reactions)).await?;
                 Ok(Action::returned(Value::Object(cap.promise)))
             }
             Purpose::WithResolvers => {

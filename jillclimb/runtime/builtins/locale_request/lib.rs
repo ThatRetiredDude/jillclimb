@@ -260,13 +260,14 @@ where
     let (object, index, length) = match &mut cursor.0 {
         Entries::Empty => return Ok(ListStep::End),
         Entries::Single(id) => {
-            return item(
+            return pin!(item(
                 host,
                 budget,
                 heap,
                 Cursor(Entries::Empty),
                 Value::String(*id),
-            );
+            ))
+            .await;
         }
         Entries::Indexed {
             object,
@@ -350,7 +351,7 @@ where
                 host, budget, heap, pending, result
             ))
             .await;
-            converted(host, budget, heap, cursor, step)
+            pin!(converted(host, budget, heap, cursor, step)).await
         }
     }
 }
@@ -366,7 +367,7 @@ where
     H: HeapHost,
 {
     if let Some(id) = jillclimb_locale_list::locale(heap, value)? {
-        return item(host, budget, heap, cursor, Value::String(id));
+        return pin!(item(host, budget, heap, cursor, Value::String(id))).await;
     }
     if !matches!(value, Value::Object(_)) {
         return Ok(TYPE);
@@ -379,10 +380,10 @@ where
         Hint::String
     ))
     .await;
-    converted(host, budget, heap, cursor, step)
+    pin!(converted(host, budget, heap, cursor, step)).await
 }
 
-fn converted<H>(
+async fn converted<H>(
     host: &H,
     budget: &mut Budget,
     heap: &Heap<H>,
@@ -394,7 +395,9 @@ where
 {
     match step {
         Err(fault) => Err(fault),
-        Ok(CallStep::Complete(BuiltinStep::Return(tag))) => item(host, budget, heap, cursor, tag),
+        Ok(CallStep::Complete(BuiltinStep::Return(tag))) => {
+            pin!(item(host, budget, heap, cursor, tag)).await
+        }
         Ok(call) => {
             Ok(ListStep::Invoke(call.map_resume(|pending| {
                 ListResume(After::Convert(cursor, pending))
@@ -403,7 +406,7 @@ where
     }
 }
 
-fn item<H>(
+async fn item<H>(
     host: &H,
     budget: &mut Budget,
     heap: &Heap<H>,
@@ -421,8 +424,12 @@ where
     let Some(text) = Text::new(tag)? else {
         return Ok(TYPE);
     };
-    let Some(language) =
-        jillclimb_locale_list::language(host, budget, text.units(heap.strings()?)?)?
+    let Some(language) = pin!(jillclimb_locale_list::language(
+        host,
+        budget,
+        text.units(heap.strings()?)?
+    ))
+    .await?
     else {
         return Ok(RANGE);
     };

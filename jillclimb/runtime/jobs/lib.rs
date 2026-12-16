@@ -22,6 +22,15 @@ pub trait JobHost: Host {
     ) -> impl Future<Output = Result<Self::JobBuffer, Self::Error>> + Send;
 }
 
+/// Borrow the resolver through a complete callback walk. Its future
+/// must stay transferable with the rest of the interpreter.
+pub trait RealmSelector<E> {
+    fn select(
+        &mut self,
+        handler: Option<ObjectId>,
+    ) -> impl Future<Output = Result<RealmId, Fault<E>>> + Send;
+}
+
 /// Reactions waiting for a promise and ready jobs share one arena. The
 /// promise owns a list of dormant reactions. Settlement appends the whole
 /// list to the FIFO after checking the job quota, without allocation.
@@ -152,26 +161,35 @@ impl<H: JobHost> Jobs<H> {
                 return Err(Fault::InvalidState);
             }
             while list.count != 0 {
-                let slot = slots.get_mut(index(list.first)?).ok_or(Fault::Capacity)?;
-                let Some(Payload::Job(queued)) = &mut slot.payload else {
-                    return Err(Fault::InvalidState);
-                };
-                let (source, handler) = match queued.job {
-                    Job::Reaction { promise, reactions } => (promise, reactions.selected(result).0),
-                    Job::ImportReaction(reaction) => (reaction.evaluation, None),
-                    Job::Thenable { .. } | Job::Import(_) | Job::Imported { .. } => {
-                        return Err(Fault::InvalidState);
-                    }
-                };
-                if source != pair.promise {
-                    return Err(Fault::InvalidState);
-                }
-                list = list.rest(slot.next).ok_or(Fault::InvalidState)?;
-                let realm = select(handler)?;
-                if matches!(queued.job, Job::ImportReaction(_)) && realm != RealmId::PRIMARY {
-                    return Err(Fault::InvalidState);
-                }
-                queued.realm = realm;
+                let (queued, handler) = list.selection(slots, pair.promise, result)?;
+                queued.stage(select(handler)?)?;
+            }
+        }
+        Ok(SettlementPlan {
+            jobs: self,
+            promise,
+            result,
+        })
+    }
+
+    /// The asynchronous selector can park on a single reaction or in
+    /// the middle of a callback chain. No queue links change until commit.
+    pub async fn prepare_settlement_async(
+        &mut self,
+        promise: Promise,
+        pair: Resolver,
+        result: Settlement,
+        mut selector: impl RealmSelector<H::Error> + Send,
+    ) -> Result<SettlementPlan<'_, H>, Fault<H::Error>> {
+        let mut list = promise.claimed(pair).ok_or(Fault::InvalidState)?;
+        if list.count != 0 {
+            let slots = self.slots.write()?;
+            if slots.is_empty() {
+                return Err(Fault::InvalidState);
+            }
+            while list.count != 0 {
+                let (queued, handler) = list.selection(slots, pair.promise, result)?;
+                queued.stage(pin!(selector.select(handler)).await?)?;
             }
         }
         Ok(SettlementPlan {
@@ -1249,6 +1267,14 @@ pub struct Queued {
 }
 
 impl Queued {
+    fn stage<E>(&mut self, realm: RealmId) -> Result<(), Fault<E>> {
+        if matches!(self.job, Job::ImportReaction(_)) && realm != RealmId::PRIMARY {
+            return Err(Fault::InvalidState);
+        }
+        self.realm = realm;
+        Ok(())
+    }
+
     /// Module loads and their completions belong to the primary realm.
     const fn primary(job: Job) -> Self {
         Self {
@@ -1660,6 +1686,31 @@ impl List {
         self.last = other.last;
         self.count = count;
         Ok(())
+    }
+
+    fn selection<'a, E>(
+        &mut self,
+        slots: &'a mut [JobSlot],
+        owner: ObjectId,
+        result: Settlement,
+    ) -> Result<(&'a mut Queued, Option<ObjectId>), Fault<E>> {
+        let slot = slots.get_mut(index(self.first)?).ok_or(Fault::Capacity)?;
+        let Some(Payload::Job(queued)) = &mut slot.payload else {
+            return Err(Fault::InvalidState);
+        };
+        let (source, handler) = match queued.job {
+            Job::Reaction { promise, reactions } => (promise, reactions.selected(result).0),
+            Job::ImportReaction(reaction) => (reaction.evaluation, None),
+            Job::Thenable { .. } | Job::Import(_) | Job::Imported { .. } => {
+                return Err(Fault::InvalidState);
+            }
+        };
+        if source != owner {
+            return Err(Fault::InvalidState);
+        }
+        *self = self.rest(slot.next).ok_or(Fault::InvalidState)?;
+
+        Ok((queued, handler))
     }
 
     fn rest(self, next: Option<u32>) -> Option<Self> {

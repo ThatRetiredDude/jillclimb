@@ -3,14 +3,15 @@
 
 #![no_std]
 
+use core::ops::Range;
 use core::pin::pin;
 
 use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{Heap, ObjectKind, Render, Strings};
 use jillclimb_intrinsic::{Intrinsic, ReflectMethod};
 use jillclimb_json_output::Member;
 use jillclimb_json_work::{Children, Entry, JsonHost, Key, Visit, Work};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_property::Descriptor;
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
@@ -57,7 +58,7 @@ impl Resume {
         Ok(visit)
     }
 
-    fn original_child<H>(
+    async fn original_child<H>(
         &self,
         host: &H,
         budget: &mut Budget,
@@ -77,7 +78,7 @@ impl Resume {
         let mut next = record.value.last;
         let mut before = self.frame;
         while let Some(relative) = next {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.charge_fuel(host, 1).await?;
             let position = self
                 .base
                 .checked_add(relative.get())
@@ -110,6 +111,32 @@ enum Read {
     Get,
     Got(Value),
     Next,
+}
+
+// This spelling is observable as context.source, including the original
+// quotes and escapes, not the decoded value.
+struct Token {
+    source: StringId,
+    span: Range<usize>,
+}
+
+impl<H: Host> Render<H> for Token {
+    async fn render(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        strings: Strings<'_>,
+        output: Option<&mut [u16]>,
+    ) -> Result<usize, Fault<H::Error>> {
+        let text = strings
+            .get(self.source)
+            .and_then(|s| s.get(self.span))
+            .ok_or(Fault::InvalidState)?;
+        if let Some(dest) = output {
+            pin!(jillclimb_heap::copy_funded(host, budget, text, dest)).await?;
+        }
+        Ok(text.len())
+    }
 }
 
 /// Reserve the wrapper and first context before the parse batch starts.
@@ -378,7 +405,7 @@ where
         let Value::Object(holder) = visit.value else {
             return Err(Fault::InvalidState);
         };
-        let original = state.original_child(host, budget, work, visit.original, name)?;
+        let original = pin!(state.original_child(host, budget, work, visit.original, name)).await?;
         let child = Visit {
             depth: visit.depth.checked_add(1).ok_or(Fault::Overflow)?,
             holder,
@@ -432,17 +459,9 @@ where
     let prototype = batch.intrinsic(Intrinsic::ObjectPrototype)?;
     let context = batch.create_object(host, budget, ObjectKind::Ordinary, Some(prototype))?;
     if let Some(span) = span {
-        let token = batch.create_string(host, budget, span.len(), |strings, dest, budget| {
-            let text = strings
-                .get(source)
-                .and_then(|s| s.get(span))
-                .ok_or(Fault::InvalidState)?;
-            for (dst, src) in dest.iter_mut().zip(text) {
-                budget.charge(host, Resource::Fuel, 1)?;
-                *dst = *src;
-            }
-            Ok(text.len())
-        })?;
+        let token =
+            pin!(batch.create_string_async(host, budget, span.len(), Token { source, span }))
+                .await?;
         let key = PropertyKey::String(batch.intern_str(host, budget, SOURCE)?);
         if !batch.define(
             host,

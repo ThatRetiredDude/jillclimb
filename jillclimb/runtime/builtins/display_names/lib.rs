@@ -1,11 +1,13 @@
 //! ECMA-402 display names with canonical code fallback.
 #![no_std]
 
+use core::pin::pin;
+
 use core::iter::once;
 
-use jillclimb_canonical_tag::{Error, canonicalize};
+use jillclimb_canonical_tag::{Error, canonicalize_with};
 use jillclimb_display_style::{Fallback, Kind, LanguageDisplay, Locale, Settings, Style};
-use jillclimb_language_tag::{LanguageField, LanguageTag, is_well_formed_type};
+use jillclimb_language_tag::{LanguageField, LanguageTag, Work, synchronous, type_with};
 use jillclimb_number_unit::Currency;
 
 const LABELS: &Labels = &include!("tables.in");
@@ -79,20 +81,20 @@ impl Names {
     }
 }
 
-struct Writer<'a, F> {
+struct Writer<'a, 's, F> {
     labels: &'static Tables,
     output: Option<&'a mut [u16]>,
     length: usize,
-    step: F,
+    step: &'s mut F,
 }
 
-impl<E, F> Writer<'_, F>
+impl<E, F> Writer<'_, '_, F>
 where
-    F: FnMut() -> Result<(), E>,
+    F: Work<Error = E>,
 {
     fn append(&mut self, units: impl Iterator<Item = u16>) -> Result<(), Error<E>> {
         for unit in units {
-            (self.step)().map_err(Error::Step)?;
+            self.step.tick().map_err(Error::Step)?;
             if let Some(storage) = &mut self.output {
                 *storage.get_mut(self.length).ok_or(Error::Capacity)? = unit;
             }
@@ -101,19 +103,22 @@ where
         Ok(())
     }
 
-    fn language(
+    async fn language(
         &mut self,
         input: &[u16],
         settings: Settings,
         display: LanguageDisplay,
     ) -> Result<Name, Error<E>> {
-        let Some(tag) = LanguageTag::parse(input, &mut self.step).map_err(Error::Step)? else {
+        let Some(tag) = pin!(LanguageTag::parse_with(input, self.step))
+            .await
+            .map_err(Error::Step)?
+        else {
             return Ok(Name::InvalidCode);
         };
         if !tag.extensions().is_empty() {
             return Ok(Name::InvalidCode);
         }
-        let length = canonicalize(tag, None, &mut self.step)?;
+        let length = pin!(canonicalize_with(tag, None, self.step)).await?;
         // The table bounds the set of translated identifiers. Arbitrarily
         // long, valid codes still get the full canonical fallback.
         if length > self.labels.language_width {
@@ -121,14 +126,15 @@ where
                 return Ok(Name::Undefined);
             }
             if let Some(output) = self.output.take() {
-                canonicalize(tag, Some(output), &mut self.step)?;
+                pin!(canonicalize_with(tag, Some(output), self.step)).await?;
             }
             return Ok(Name::Text(length));
         }
         let mut buffer = [0; LABELS.language_width];
         let code = buffer.get_mut(..length).ok_or(Error::Capacity)?;
-        canonicalize(tag, Some(code), &mut self.step)?;
-        let tag = LanguageTag::parse(code, &mut self.step)
+        pin!(canonicalize_with(tag, Some(code), self.step)).await?;
+        let tag = pin!(LanguageTag::parse_with(code, self.step))
+            .await
             .map_err(Error::Step)?
             .ok_or(Error::Overflow)?;
         if !self.localized(tag, display, settings.style)? {
@@ -181,7 +187,7 @@ where
         // Discover missing components before writing any part of the name.
         // In particular, a canonical fallback may be shorter than a label.
         for (names, code) in parts.clone() {
-            (self.step)().map_err(Error::Step)?;
+            self.step.tick().map_err(Error::Step)?;
             if names
                 .find(style, &code.iter().copied().map(lower))
                 .is_none()
@@ -218,7 +224,16 @@ pub fn of<E>(
     output: Option<&mut [u16]>,
     mut step: impl FnMut() -> Result<(), E>,
 ) -> Result<Name, Error<E>> {
-    step().map_err(Error::Step)?;
+    synchronous(of_with(settings, input, output, &mut step)).unwrap_or(Err(Error::Overflow))
+}
+
+pub async fn of_with<E>(
+    settings: Settings,
+    input: &[u16],
+    output: Option<&mut [u16]>,
+    step: &mut impl Work<Error = E>,
+) -> Result<Name, Error<E>> {
+    step.step().await.map_err(Error::Step)?;
     let labels = LABELS.tables(settings.locale);
     let mut writer = Writer {
         labels,
@@ -229,10 +244,10 @@ pub fn of<E>(
     let key = input.iter().copied().map(lower);
     let style = settings.style;
     let label = match settings.kind {
-        Kind::Language(display) => return writer.language(input, settings, display),
+        Kind::Language(display) => return pin!(writer.language(input, settings, display)).await,
         Kind::Region => {
-            if !LanguageField::Region
-                .accepts(input, &mut writer.step)
+            if !pin!(LanguageField::Region.accepts_with(input, writer.step))
+                .await
                 .map_err(Error::Step)?
             {
                 return Ok(Name::InvalidCode);
@@ -240,8 +255,8 @@ pub fn of<E>(
             labels.regions.find(style, &key)
         }
         Kind::Script => {
-            if !LanguageField::Script
-                .accepts(input, &mut writer.step)
+            if !pin!(LanguageField::Script.accepts_with(input, writer.step))
+                .await
                 .map_err(Error::Step)?
             {
                 return Ok(Name::InvalidCode);
@@ -252,7 +267,10 @@ pub fn of<E>(
                 .or_else(|| labels.scripts.find(style, &key))
         }
         Kind::Calendar => {
-            if !is_well_formed_type(input, &mut writer.step).map_err(Error::Step)? {
+            if !pin!(type_with(input, writer.step))
+                .await
+                .map_err(Error::Step)?
+            {
                 return Ok(Name::InvalidCode);
             }
             labels.calendars.find(style, &key)

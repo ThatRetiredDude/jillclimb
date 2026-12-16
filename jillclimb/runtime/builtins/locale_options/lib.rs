@@ -1,12 +1,15 @@
 //! Ordered, validated arguments of an Intl.Locale constructor.
 #![no_std]
 
+use core::pin::pin;
+
 use jillclimb_binary::to_uint32;
 use jillclimb_call::ErrorKind;
 use jillclimb_canonical_tag::{Error, Overrides};
 use jillclimb_coerce::Text;
 use jillclimb_heap::Strings;
-use jillclimb_language_tag::{Keyword, LanguageField, LanguageTag, weekday_name};
+use jillclimb_language_tag::{Keyword, LanguageField, LanguageTag, Work, weekday_name};
+use jillclimb_locale_list::Fuel;
 use jillclimb_policy::{Budget, Fault, Host, Resource};
 use jillclimb_value::{BigIntId, StringId, Value};
 
@@ -35,7 +38,7 @@ pub struct Settings {
 
 impl Settings {
     /// The caller has already performed any observable `ToPrimitive` step.
-    pub fn new<H>(
+    pub async fn new<H>(
         host: &H,
         budget: &mut Budget,
         strings: Strings<'_>,
@@ -49,7 +52,10 @@ impl Settings {
             return Ok(Err(ErrorKind::Type));
         };
         let units = text.units(strings)?;
-        if LanguageTag::parse(units, || budget.charge(host, Resource::Fuel, 1))?.is_none() {
+        if pin!(LanguageTag::parse_with(units, &mut Fuel::new(host, budget)))
+            .await?
+            .is_none()
+        {
             return Ok(Err(ErrorKind::Range));
         }
         Ok(Ok(Self {
@@ -72,7 +78,7 @@ impl Settings {
 
     /// None denotes a missing property. An explicit primitive undefined
     /// returned by an object's conversion still goes through `ToString`.
-    pub fn accept<H>(
+    pub async fn accept<H>(
         &mut self,
         host: &H,
         budget: &mut Budget,
@@ -96,9 +102,7 @@ impl Settings {
                 Saved::Day(day)
             } else {
                 let mut parsed = Overrides::default();
-                if !field.add(&mut parsed, units, || {
-                    budget.charge(host, Resource::Fuel, 1)
-                })? {
+                if !pin!(field.add(&mut parsed, units, &mut Fuel::new(host, budget))).await? {
                     return Ok(Err(ErrorKind::Range));
                 }
                 Saved::retain(value)?
@@ -109,7 +113,7 @@ impl Settings {
         Ok(Ok(()))
     }
 
-    pub fn write<H>(
+    pub async fn write<H>(
         &self,
         host: &H,
         budget: &mut Budget,
@@ -121,19 +125,23 @@ impl Settings {
     {
         let mut tag_literal = [0; 8];
         let units = self.tag.units(strings, &mut tag_literal)?;
-        let mut step = || budget.charge(host, Resource::Fuel, 1);
-        let tag = LanguageTag::parse(units, &mut step)?.ok_or(Fault::InvalidState)?;
+        let mut step = Fuel::new(host, budget);
+        let tag = pin!(LanguageTag::parse_with(units, &mut step))
+            .await?
+            .ok_or(Fault::InvalidState)?;
         let mut inline = [[0u16; 8]; ORDER.len()];
         let mut options = Overrides::default();
         for ((field, saved), literal) in ORDER.into_iter().zip(&self.fields).zip(&mut inline) {
             if let Some(value) = saved {
                 let units = value.units(strings, literal)?;
-                if !field.add(&mut options, units, &mut step)? {
+                if !pin!(field.add(&mut options, units, &mut step)).await? {
                     return Err(Fault::InvalidState);
                 }
             }
         }
-        options.apply(tag, output, step).map_err(fault)
+        pin!(options.apply_with(tag, output, &mut step))
+            .await
+            .map_err(fault)
     }
 }
 
@@ -160,22 +168,22 @@ impl Field {
         }
     }
 
-    fn add<'a, E>(
+    async fn add<'a, E>(
         self,
         options: &mut Overrides<'a>,
         units: &'a [u16],
-        step: impl FnMut() -> Result<(), E>,
+        step: &mut impl Work<Error = E>,
     ) -> Result<bool, E> {
         let is = |text: &str| units.iter().copied().eq(text.encode_utf16());
         match self {
-            Self::Base(field) => options.language(field, units, step),
+            Self::Base(field) => pin!(options.language_with(field, units, step)).await,
             Self::Key(Keyword::HourCycle) if !["h11", "h12", "h23", "h24"].into_iter().any(is) => {
                 Ok(false)
             }
             Self::Key(Keyword::CaseFirst) if !["upper", "lower", "false"].into_iter().any(is) => {
                 Ok(false)
             }
-            Self::Key(key) => options.keyword(key, units, step),
+            Self::Key(key) => pin!(options.keyword_with(key, units, step)).await,
         }
     }
 }

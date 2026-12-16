@@ -2,10 +2,37 @@
 
 #![no_std]
 
+use core::future::Future;
+use core::pin::pin;
+use core::task::{Context, Poll, Waker};
+
 const HYPHEN: u16 = 0x2d;
 const WEEKDAYS: [[u8; 3]; 7] = [
     *b"mon", *b"tue", *b"wed", *b"thu", *b"fri", *b"sat", *b"sun",
 ];
+
+/// A running guest can park between subtags or comparisons. Tools
+/// and snapshot validation instead supply a non-suspending debit.
+pub trait Work {
+    type Error;
+
+    fn tick(&mut self) -> Result<(), Self::Error>;
+
+    fn step(&mut self) -> impl Future<Output = Result<(), Self::Error>> {
+        async { self.tick() }
+    }
+}
+
+impl<E, F> Work for F
+where
+    F: FnMut() -> Result<(), E>,
+{
+    type Error = E;
+
+    fn tick(&mut self) -> Result<(), E> {
+        self()
+    }
+}
 
 /// A well-formed tag. Subtags retain the caller's spelling and order.
 #[derive(Clone, Copy, Debug)]
@@ -24,17 +51,24 @@ impl<'a> LanguageTag<'a> {
         units: &'a [u16],
         mut step: impl FnMut() -> Result<(), E>,
     ) -> Result<Option<Self>, E> {
-        step()?;
+        synchronous(Self::parse_with(units, &mut step)).unwrap_or(Ok(None))
+    }
+
+    pub async fn parse_with<E>(
+        units: &'a [u16],
+        step: &mut impl Work<Error = E>,
+    ) -> Result<Option<Self>, E> {
+        step.step().await?;
         if units.last() == Some(&HYPHEN) {
             return Ok(None);
         }
         let mut subtags = Subtags(units);
-        let Some(tag) = subtags.language_id(&mut step)? else {
+        let Some(tag) = pin!(subtags.language_id(step)).await? else {
             return Ok(None);
         };
         let mut seen = 0_u128;
         while !subtags.0.is_empty() {
-            step()?;
+            step.step().await?;
             let Some([unit]) = subtags.take_if(|s| s.len() == 1) else {
                 return Ok(None);
             };
@@ -48,18 +82,18 @@ impl<'a> LanguageTag<'a> {
             seen |= mask;
             if singleton == u16::from(b'x') {
                 // Every subsequent subtag, including any singleton, is private.
-                if !subtags.consume(|_| true, &mut step)? || !subtags.0.is_empty() {
+                if !pin!(subtags.consume(|_| true, step)).await? || !subtags.0.is_empty() {
                     return Ok(None);
                 }
             } else if singleton == u16::from(b't') {
-                if !subtags.transformed(&mut step)? {
+                if !pin!(subtags.transformed(step)).await? {
                     return Ok(None);
                 }
             } else if singleton == u16::from(b'u') {
-                if !subtags.consume(unicode_field, &mut step)? {
+                if !pin!(subtags.consume(unicode_field, step)).await? {
                     return Ok(None);
                 }
-            } else if !subtags.consume(|s| s.len() >= 2, &mut step)? {
+            } else if !pin!(subtags.consume(|s| s.len() >= 2, step)).await? {
                 return Ok(None);
             }
         }
@@ -120,7 +154,9 @@ impl<'a> LanguageTag<'a> {
                 unicode = lower(*singleton) == u16::from(b'u');
             } else if unicode && tag.iter().copied().map(lower).eq(name) {
                 let start = subtags.0;
-                subtags.consume(|s| s.len() >= 3, &mut step)?;
+                while subtags.take_if(|s| s.len() >= 3).is_some() {
+                    step()?;
+                }
                 let Some(value) = start.get(..start.len().saturating_sub(subtags.0.len())) else {
                     return Ok(None);
                 };
@@ -174,29 +210,29 @@ impl<'a> Subtags<'a> {
         Some(head)
     }
 
-    fn consume<E>(
+    async fn consume<E>(
         &mut self,
         test: impl Fn(&[u16]) -> bool,
-        step: &mut impl FnMut() -> Result<(), E>,
+        step: &mut impl Work<Error = E>,
     ) -> Result<bool, E> {
         let mut any = false;
         while self.take_if(&test).is_some() {
-            step()?;
+            step.step().await?;
             any = true;
         }
         Ok(any)
     }
 
-    fn language_id<E>(
+    async fn language_id<E>(
         &mut self,
-        step: &mut impl FnMut() -> Result<(), E>,
+        step: &mut impl Work<Error = E>,
     ) -> Result<Option<LanguageTag<'a>>, E> {
         let Some(language) = self.take_if(language) else {
             return Ok(None);
         };
         let script = self.take_if(script);
         let region = self.take_if(region);
-        let Some(variants) = self.variants(step)? else {
+        let Some(variants) = pin!(self.variants(step)).await? else {
             return Ok(None);
         };
         Ok(Some(LanguageTag {
@@ -208,23 +244,41 @@ impl<'a> Subtags<'a> {
         }))
     }
 
-    fn variants<E>(
+    async fn variants<E>(
         &mut self,
-        step: &mut impl FnMut() -> Result<(), E>,
+        step: &mut impl Work<Error = E>,
     ) -> Result<Option<&'a [u16]>, E> {
         let start = *self;
         let mut variants: &[u16] = &[];
+        let mut last: &[u16] = &[];
+        let mut ordered = true;
         while let Some(current) = self.take_if(variant) {
-            step()?;
-            for other in variants.split(|&unit| unit == HYPHEN) {
-                step()?;
-                if current
+            step.step().await?;
+            // Canonical locale records are already sorted. In that
+            // case checking the immediate predecessor suffices.
+            if ordered {
+                match last
                     .iter()
                     .copied()
                     .map(lower)
-                    .eq(other.iter().copied().map(lower))
+                    .cmp(current.iter().copied().map(lower))
                 {
-                    return Ok(None);
+                    core::cmp::Ordering::Less => last = current,
+                    core::cmp::Ordering::Equal => return Ok(None),
+                    core::cmp::Ordering::Greater => ordered = false,
+                }
+            }
+            if !ordered {
+                for other in variants.split(|&unit| unit == HYPHEN) {
+                    step.step().await?;
+                    if current
+                        .iter()
+                        .copied()
+                        .map(lower)
+                        .eq(other.iter().copied().map(lower))
+                    {
+                        return Ok(None);
+                    }
                 }
             }
             let Some(prefix) = start.0.get(..start.0.len().saturating_sub(self.0.len())) else {
@@ -235,18 +289,18 @@ impl<'a> Subtags<'a> {
         Ok(Some(variants))
     }
 
-    fn transformed<E>(&mut self, step: &mut impl FnMut() -> Result<(), E>) -> Result<bool, E> {
+    async fn transformed<E>(&mut self, step: &mut impl Work<Error = E>) -> Result<bool, E> {
         // A tkey ends in a digit and cannot be a language or region.
         let mut lookahead = *self;
         if lookahead.take_if(transform_key).is_none() {
-            step()?;
-            if self.language_id(step)?.is_none() {
+            step.step().await?;
+            if pin!(self.language_id(step)).await?.is_none() {
                 return Ok(false);
             }
         }
         while self.take_if(transform_key).is_some() {
-            step()?;
-            if !self.consume(|s| s.len() >= 3, step)? {
+            step.step().await?;
+            if !pin!(self.consume(|s| s.len() >= 3, step)).await? {
                 return Ok(false);
             }
         }
@@ -269,7 +323,15 @@ impl LanguageField {
         text: &[u16],
         mut step: impl FnMut() -> Result<(), E>,
     ) -> Result<bool, E> {
-        step()?;
+        synchronous(self.accepts_with(text, &mut step)).unwrap_or(Ok(false))
+    }
+
+    pub async fn accepts_with<E>(
+        self,
+        text: &[u16],
+        step: &mut impl Work<Error = E>,
+    ) -> Result<bool, E> {
+        step.step().await?;
         Ok(match self {
             Self::Language => language(text),
             Self::Script => script(text),
@@ -278,7 +340,7 @@ impl LanguageField {
                 let mut tags = Subtags(text);
                 !text.is_empty()
                     && text.last() != Some(&HYPHEN)
-                    && tags.variants(&mut step)?.is_some()
+                    && pin!(tags.variants(step)).await?.is_some()
                     && tags.0.is_empty()
             }
         })
@@ -318,6 +380,15 @@ pub enum RegionKey {
     Override,
 }
 
+/// Only for operations supplied with a synchronous callback. The
+/// blanket implementation above never parks. Do not retry a suspension.
+pub fn synchronous<T>(operation: impl Future<Output = T>) -> Option<T> {
+    match pin!(operation).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(value) => Some(value),
+        Poll::Pending => None,
+    }
+}
+
 /// Recognize the numeric spellings in ECMA-402 `WeekdayToUValue`.
 /// Preserve any other input so the caller can check its Unicode type.
 pub fn weekday_name(text: &[u16]) -> Option<[u8; 3]> {
@@ -345,12 +416,16 @@ pub fn is_well_formed_type<E>(
     input: &[u16],
     mut step: impl FnMut() -> Result<(), E>,
 ) -> Result<bool, E> {
-    step()?;
+    synchronous(type_with(input, &mut step)).unwrap_or(Ok(false))
+}
+
+pub async fn type_with<E>(input: &[u16], step: &mut impl Work<Error = E>) -> Result<bool, E> {
+    step.step().await?;
     if input.last() == Some(&HYPHEN) {
         return Ok(false);
     }
     let mut subtags = Subtags(input);
-    Ok(subtags.consume(|s| s.len() >= 3, &mut step)? && subtags.0.is_empty())
+    Ok(pin!(subtags.consume(|s| s.len() >= 3, step)).await? && subtags.0.is_empty())
 }
 
 fn language(units: &[u16]) -> bool {

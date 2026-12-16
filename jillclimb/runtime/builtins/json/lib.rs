@@ -5,9 +5,28 @@
 
 use core::error::Error;
 use core::fmt;
+use core::future::Future;
 use core::ops::Range;
+use core::pin::pin;
+use core::task::{Context, Poll, Waker};
 
 use jillclimb_utf16::Hex;
+
+/// Charge a consumed UTF-16 unit. A guest can park inside a token;
+/// standalone parsers use a synchronous callback instead.
+pub trait Work {
+    type Error;
+
+    fn unit(&mut self) -> impl Future<Output = Result<(), Self::Error>>;
+}
+
+impl<E, F: FnMut() -> Result<(), E>> Work for F {
+    type Error = E;
+
+    async fn unit(&mut self) -> Result<(), E> {
+        self()
+    }
+}
 
 /// An initialized parse record may share its slot type with other JSON work.
 pub trait Slot<T>: From<Record<T>> {
@@ -112,10 +131,20 @@ impl Text {
         output: &mut [u16],
         charge: impl FnMut() -> Result<(), E>,
     ) -> Result<(), ParseError<E>> {
+        synchronous(self.decode_with(source, output, charge))
+    }
+
+    /// Resume in the middle of an escape without overwriting earlier units.
+    pub async fn decode_with<E>(
+        self,
+        source: &[u16],
+        output: &mut [u16],
+        charge: impl Work<Error = E>,
+    ) -> Result<(), ParseError<E>> {
         let output = output.get_mut(..self.units).ok_or(ParseError::Capacity)?;
         let mut reader = Reader::new(source, charge);
         reader.at = self.start;
-        let text = reader.string(Some(output))?;
+        let text = pin!(reader.string(Some(output))).await?;
         if text != self {
             return Err(ParseError::Capacity);
         }
@@ -157,7 +186,7 @@ struct Reader<'a, F> {
     charge: F,
 }
 
-impl<'a, E, F: FnMut() -> Result<(), E>> Reader<'a, F> {
+impl<'a, E, F: Work<Error = E>> Reader<'a, F> {
     const fn new(source: &'a [u16], charge: F) -> Self {
         Self {
             source,
@@ -166,14 +195,14 @@ impl<'a, E, F: FnMut() -> Result<(), E>> Reader<'a, F> {
         }
     }
 
-    fn parse<T>(&mut self, records: &mut [impl Slot<T>]) -> Result<usize, ParseError<E>>
+    async fn parse<T>(&mut self, records: &mut [impl Slot<T>]) -> Result<usize, ParseError<E>>
     where
         T: Default,
     {
         let mut parent: Option<usize> = None;
         let mut count = 0usize;
         loop {
-            self.space()?;
+            self.space().await?;
             let member = if let Some(index) = parent {
                 let container = records
                     .get_mut(index)
@@ -184,15 +213,15 @@ impl<'a, E, F: FnMut() -> Result<(), E>> Reader<'a, F> {
                 } else {
                     b']'
                 };
-                if self.eat(close)? {
+                if self.eat(close).await? {
                     container.end = self.at;
                     parent = container.member.parent();
                     continue;
                 }
                 // A comma is required after the first child, including a container.
                 if index.checked_add(1) != Some(count) {
-                    self.require(b',')?;
-                    self.space()?;
+                    self.require(b',').await?;
+                    self.space().await?;
                 }
                 if let Kind::Array(length) = &mut container.kind {
                     let element = Member::Element {
@@ -202,10 +231,10 @@ impl<'a, E, F: FnMut() -> Result<(), E>> Reader<'a, F> {
                     *length = length.checked_add(1).ok_or(ParseError::Overflow)?;
                     element
                 } else {
-                    let key = self.string(None)?;
-                    self.space()?;
-                    self.require(b':')?;
-                    self.space()?;
+                    let key = pin!(self.string(None)).await?;
+                    self.space().await?;
+                    self.require(b':').await?;
+                    self.space().await?;
                     Member::Property { parent: index, key }
                 }
             } else if count == 0 {
@@ -216,7 +245,7 @@ impl<'a, E, F: FnMut() -> Result<(), E>> Reader<'a, F> {
                 return Err(self.invalid());
             };
             let start = self.at;
-            let kind = self.value()?;
+            let kind = pin!(self.value()).await?;
             if matches!(kind, Kind::Object | Kind::Array(_)) {
                 parent = Some(count);
             }
@@ -232,53 +261,53 @@ impl<'a, E, F: FnMut() -> Result<(), E>> Reader<'a, F> {
         }
     }
 
-    fn value(&mut self) -> Result<Kind, ParseError<E>> {
+    async fn value(&mut self) -> Result<Kind, ParseError<E>> {
         match self.peek() {
             Some(b'{') => {
-                self.read()?;
+                self.read().await?;
                 Ok(Kind::Object)
             }
             Some(b'[') => {
-                self.read()?;
+                self.read().await?;
                 Ok(Kind::Array(0))
             }
-            Some(b'"') => Ok(Kind::String(self.string(None)?)),
-            Some(b'n') => self.keyword(b"null", Kind::Null),
-            Some(b't') => self.keyword(b"true", Kind::Boolean(true)),
-            Some(b'f') => self.keyword(b"false", Kind::Boolean(false)),
-            Some(b'-' | b'0'..=b'9') => self.number(),
+            Some(b'"') => Ok(Kind::String(pin!(self.string(None)).await?)),
+            Some(b'n') => pin!(self.keyword(b"null", Kind::Null)).await,
+            Some(b't') => pin!(self.keyword(b"true", Kind::Boolean(true))).await,
+            Some(b'f') => pin!(self.keyword(b"false", Kind::Boolean(false))).await,
+            Some(b'-' | b'0'..=b'9') => pin!(self.number()).await,
             _ => Err(self.invalid()),
         }
     }
 
-    fn keyword(&mut self, word: &[u8], kind: Kind) -> Result<Kind, ParseError<E>> {
+    async fn keyword(&mut self, word: &[u8], kind: Kind) -> Result<Kind, ParseError<E>> {
         for &byte in word {
-            self.require(byte)?;
+            self.require(byte).await?;
         }
         Ok(kind)
     }
 
-    fn number(&mut self) -> Result<Kind, ParseError<E>> {
-        self.eat(b'-')?;
-        if !self.eat(b'0')? {
-            self.digits()?;
+    async fn number(&mut self) -> Result<Kind, ParseError<E>> {
+        self.eat(b'-').await?;
+        if !self.eat(b'0').await? {
+            self.digits().await?;
         }
-        if self.eat(b'.')? {
-            self.digits()?;
+        if self.eat(b'.').await? {
+            self.digits().await?;
         }
-        if self.eat(b'e')? || self.eat(b'E')? {
+        if self.eat(b'e').await? || self.eat(b'E').await? {
             if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.read()?;
+                self.read().await?;
             }
-            self.digits()?;
+            self.digits().await?;
         }
         Ok(Kind::Number)
     }
 
-    fn digits(&mut self) -> Result<(), ParseError<E>> {
+    async fn digits(&mut self) -> Result<(), ParseError<E>> {
         let start = self.at;
         while matches!(self.peek(), Some(b'0'..=b'9')) {
-            self.read()?;
+            self.read().await?;
         }
         if self.at == start {
             return Err(self.invalid());
@@ -286,18 +315,18 @@ impl<'a, E, F: FnMut() -> Result<(), E>> Reader<'a, F> {
         Ok(())
     }
 
-    fn string(&mut self, mut output: Option<&mut [u16]>) -> Result<Text, ParseError<E>> {
+    async fn string(&mut self, mut output: Option<&mut [u16]>) -> Result<Text, ParseError<E>> {
         let start = self.at;
-        self.require(b'"')?;
+        self.require(b'"').await?;
         let mut units = 0usize;
-        while !self.eat(b'"')? {
-            let unit = if self.eat(b'\\')? {
-                self.escape()?
+        while !self.eat(b'"').await? {
+            let unit = if self.eat(b'\\').await? {
+                self.escape().await?
             } else {
                 if matches!(self.peek(), Some(0..=0x1f)) {
                     return Err(self.invalid());
                 }
-                self.read()?
+                self.read().await?
             };
             if let Some(ref mut output) = output {
                 *output.get_mut(units).ok_or(ParseError::Capacity)? = unit;
@@ -307,23 +336,23 @@ impl<'a, E, F: FnMut() -> Result<(), E>> Reader<'a, F> {
         Ok(Text { start, units })
     }
 
-    fn escape(&mut self) -> Result<u16, ParseError<E>> {
+    async fn escape(&mut self) -> Result<u16, ParseError<E>> {
         let unit = match self.peek() {
-            Some(b'"' | b'\\' | b'/') => return self.read(),
+            Some(b'"' | b'\\' | b'/') => return self.read().await,
             Some(b'b') => 8,
             Some(b'f') => 12,
             Some(b'n') => 10,
             Some(b'r') => 13,
             Some(b't') => 9,
             Some(b'u') => {
-                self.read()?;
+                self.read().await?;
                 let mut value = 0u16;
                 for _ in 0..4 {
                     let digit = self
                         .peek()
                         .and_then(|byte| char::from(byte).to_digit(16))
                         .ok_or_else(|| self.invalid())?;
-                    self.read()?;
+                    self.read().await?;
                     value =
                         (value << 4) | u16::try_from(digit).map_err(|_| ParseError::Overflow)?;
                 }
@@ -331,37 +360,37 @@ impl<'a, E, F: FnMut() -> Result<(), E>> Reader<'a, F> {
             }
             _ => return Err(self.invalid()),
         };
-        self.read()?;
+        self.read().await?;
         Ok(unit)
     }
 
-    fn space(&mut self) -> Result<(), ParseError<E>> {
+    async fn space(&mut self) -> Result<(), ParseError<E>> {
         while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-            self.read()?;
+            self.read().await?;
         }
         Ok(())
     }
 
-    fn require(&mut self, expected: u8) -> Result<(), ParseError<E>> {
-        if self.read()? == u16::from(expected) {
+    async fn require(&mut self, expected: u8) -> Result<(), ParseError<E>> {
+        if self.read().await? == u16::from(expected) {
             Ok(())
         } else {
             Err(self.invalid())
         }
     }
 
-    fn eat(&mut self, expected: u8) -> Result<bool, ParseError<E>> {
+    async fn eat(&mut self, expected: u8) -> Result<bool, ParseError<E>> {
         if self.peek() == Some(expected) {
-            self.read()?;
+            self.read().await?;
             Ok(true)
         } else {
             Ok(false)
         }
     }
 
-    fn read(&mut self) -> Result<u16, ParseError<E>> {
+    async fn read(&mut self) -> Result<u16, ParseError<E>> {
         let unit = *self.source.get(self.at).ok_or_else(|| self.invalid())?;
-        (self.charge)().map_err(ParseError::Interrupted)?;
+        self.charge.unit().await.map_err(ParseError::Interrupted)?;
         self.at = self.at.checked_add(1).ok_or(ParseError::Overflow)?;
         Ok(unit)
     }
@@ -372,6 +401,17 @@ impl<'a, E, F: FnMut() -> Result<(), E>> Reader<'a, F> {
 
     const fn invalid(&self) -> ParseError<E> {
         ParseError::Syntax(self.at)
+    }
+}
+
+// Compilation and snapshot validation pass only ready debits. Poll the
+// same grammar once: neither caller can wait for execution credit.
+fn synchronous<T, E>(
+    operation: impl Future<Output = Result<T, ParseError<E>>>,
+) -> Result<T, ParseError<E>> {
+    match pin!(operation).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(value) => value,
+        Poll::Pending => Err(ParseError::Capacity),
     }
 }
 
@@ -391,22 +431,30 @@ pub fn measure_depth<E>(
     source: &[u16],
     charge: impl FnMut() -> Result<(), E>,
 ) -> Result<(usize, usize), ParseError<E>> {
+    synchronous(measure_depth_with(source, charge))
+}
+
+/// Preserve the delimiter count and depth while waiting for the next unit.
+pub async fn measure_depth_with<E>(
+    source: &[u16],
+    charge: impl Work<Error = E>,
+) -> Result<(usize, usize), ParseError<E>> {
     let mut reader = Reader::new(source, charge);
     let mut deepest = 0;
     let mut count = 1usize;
     let mut depth = 0usize;
-    reader.space()?;
+    reader.space().await?;
     if reader.at == source.len() {
         return Err(reader.invalid());
     }
     while reader.at < source.len() {
         match reader.peek() {
             Some(b'"') => {
-                reader.string(None)?;
+                pin!(reader.string(None)).await?;
             }
             Some(b'{' | b'[') => {
-                reader.read()?;
-                reader.space()?;
+                reader.read().await?;
+                reader.space().await?;
                 depth = depth.checked_add(1).ok_or(ParseError::Overflow)?;
                 deepest = deepest.max(depth);
                 if !matches!(reader.peek(), Some(b'}' | b']')) {
@@ -415,17 +463,17 @@ pub fn measure_depth<E>(
             }
             Some(b'}' | b']') => {
                 depth = depth.checked_sub(1).ok_or_else(|| reader.invalid())?;
-                reader.read()?;
+                reader.read().await?;
             }
             Some(b',') => {
                 if depth == 0 {
                     return Err(reader.invalid());
                 }
-                reader.read()?;
+                reader.read().await?;
                 count = count.checked_add(1).ok_or(ParseError::Overflow)?;
             }
             _ => {
-                reader.read()?;
+                reader.read().await?;
             }
         }
     }
@@ -445,14 +493,36 @@ pub fn parse<T, E>(
 where
     T: Default,
 {
-    Reader::new(source, charge).parse(records)
+    synchronous(parse_with(source, records, charge))
+}
+
+/// The parent chain and any partially decoded member stay in this future.
+pub async fn parse_with<T, E>(
+    source: &[u16],
+    records: &mut [impl Slot<T>],
+    charge: impl Work<Error = E>,
+) -> Result<usize, ParseError<E>>
+where
+    T: Default,
+{
+    pin!(Reader::new(source, charge).parse(records)).await
 }
 
 /// Check the primitive, unpadded JSON text required by `JSON.rawJSON`.
 /// Number tokens stay in their original spelling, even outside binary64 range.
 pub fn raw<E>(source: &[u16], charge: impl FnMut() -> Result<(), E>) -> Result<(), ParseError<E>> {
+    synchronous(raw_with(source, charge))
+}
+
+/// Validate a primitive using the same interruptible token reader.
+pub async fn raw_with<E>(
+    source: &[u16],
+    charge: impl Work<Error = E>,
+) -> Result<(), ParseError<E>> {
     let mut reader = Reader::new(source, charge);
-    if matches!(reader.value()?, Kind::Object | Kind::Array(_)) || reader.at != source.len() {
+    if matches!(pin!(reader.value()).await?, Kind::Object | Kind::Array(_))
+        || reader.at != source.len()
+    {
         return Err(reader.invalid());
     }
     Ok(())

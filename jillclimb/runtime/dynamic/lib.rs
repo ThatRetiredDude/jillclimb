@@ -79,16 +79,16 @@ impl Source<'_> {
     where
         H: DynamicCompiler,
     {
-        // Widen synchronous faults only on return. Otherwise each fallible
+        // Widen small internal faults only on return. Otherwise each fallible
         // check can reserve space for the host's error in the poll frame.
-        let size = match self.measure(host, budget) {
+        let size = match pin!(self.measure(host, budget)).await {
             Ok(Some(size)) => size,
             Ok(None) => return Ok(Err(Rejection::ArgumentType)),
             Err(fault) => return Err(fault.widen()),
         };
         let (mut buffer, mut memory) =
             pin!(jillclimb_guest_source::reserve(host, budget, size.len)).await?;
-        let source = match self.write(host, &mut memory, size, buffer.as_mut()) {
+        let source = match pin!(self.write(host, &mut memory, size, buffer.as_mut())).await {
             Ok(text) => text,
             Err(fault) => return Err(fault.widen()),
         };
@@ -175,21 +175,22 @@ impl Source<'_> {
         }))
     }
 
-    fn measure(
+    async fn measure(
         self,
         host: &(impl Cancellation + StringCompilationHost),
         budget: &mut Budget,
     ) -> Result<Option<Size>, Fault<Infallible>> {
         authorize(host, budget)?;
-        let Some(mut size) = self.encode(host, budget, SourceEncoding::Utf8, None)? else {
+        let Some(mut size) = pin!(self.encode(host, budget, SourceEncoding::Utf8, None)).await?
+        else {
             authorize(host, budget)?;
             return Ok(None);
         };
         if size.encoding == SourceEncoding::Surrogates {
             // Real private-use scalars before the first surrogate also need
             // escaping. Recount the whole framed source with that fixed mode.
-            size = self
-                .encode(host, budget, size.encoding, None)?
+            size = pin!(self.encode(host, budget, size.encoding, None))
+                .await?
                 .ok_or(Fault::InvalidState)?;
         }
         budget
@@ -199,7 +200,7 @@ impl Source<'_> {
         Ok(Some(size))
     }
 
-    fn write<'s>(
+    async fn write<'s>(
         self,
         host: &impl Cancellation,
         budget: &mut Budget,
@@ -207,7 +208,7 @@ impl Source<'_> {
         bytes: &'s mut [u8],
     ) -> Result<SourceText<'s>, Fault<Infallible>> {
         if bytes.len() != size.len
-            || self.encode(host, budget, size.encoding, Some(bytes))? != Some(size)
+            || pin!(self.encode(host, budget, size.encoding, Some(bytes))).await? != Some(size)
         {
             return Err(Fault::Capacity);
         }
@@ -325,7 +326,7 @@ impl Source<'_> {
 
     // Measure and write using the same primitive spellings and separators.
     // Any effectful coercion must have finished in the VM before either pass.
-    fn encode<H>(
+    async fn encode<H>(
         self,
         host: &H,
         budget: &mut Budget,
@@ -342,7 +343,9 @@ impl Source<'_> {
         };
         let mut parameters_end = 0;
         match self {
-            Self::Script(units) | Self::Eval { units, .. } => writer.units(host, budget, units)?,
+            Self::Script(units) | Self::Eval { units, .. } => {
+                pin!(writer.units(host, budget, units)).await?
+            }
             Self::Function {
                 kind,
                 strings,
@@ -355,25 +358,27 @@ impl Source<'_> {
                 } else {
                     (None, &[][..])
                 };
-                for (index, &value) in params.iter().enumerate() {
-                    budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)?;
+                let mut comma = false;
+                for &value in params {
+                    pin!(budget.fuel(host, 1)).await.map_err(Stop::fault)?;
                     let Some(text) = Text::new(value)? else {
                         return Ok(None);
                     };
-                    if index != 0 {
+                    if comma {
                         writer.append(b",")?;
                     }
-                    writer.units(host, budget, text.units(strings)?)?;
+                    comma = true;
+                    pin!(writer.units(host, budget, text.units(strings)?)).await?;
                 }
                 writer.append(b"\n)")?;
                 parameters_end = writer.len;
                 writer.append(b" {\n")?;
                 if let Some(body) = body {
-                    budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)?;
+                    pin!(budget.fuel(host, 1)).await.map_err(Stop::fault)?;
                     let Some(text) = Text::new(body)? else {
                         return Ok(None);
                     };
-                    writer.units(host, budget, text.units(strings)?)?;
+                    pin!(writer.units(host, budget, text.units(strings)?)).await?;
                 }
                 writer.append(b"\n}")?;
             }
@@ -516,7 +521,7 @@ struct Writer<'a> {
 }
 
 impl Writer<'_> {
-    fn units<H>(
+    async fn units<H>(
         &mut self,
         host: &H,
         budget: &mut Budget,
@@ -530,7 +535,7 @@ impl Writer<'_> {
             .projected(host, Resource::ParseWork, minimum)
             .map_err(Stop::fault)?;
         for ch in char::decode_utf16(units.iter().copied()) {
-            budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)?;
+            pin!(budget.fuel(host, 1)).await.map_err(Stop::fault)?;
             match ch {
                 Ok(scalar) if self.encoding.point(scalar) == u32::from(scalar) => {
                     self.append(scalar.encode_utf8(&mut [0; 4]).as_bytes())?;

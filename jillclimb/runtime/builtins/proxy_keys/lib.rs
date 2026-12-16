@@ -113,7 +113,7 @@ impl Phase {
                 let descriptor = jillclimb_proxy_trap::descriptor(host, budget, heap, value)?;
                 let fixed = descriptor.is_some_and(|d| !d.configurable);
                 if (fixed || !check.extensible)
-                    && !check.report.list.contains(host, budget, heap, key)?
+                    && !check.report.list.match_key(host, budget, heap, key)?
                 {
                     // §10.5.11 checks all non-configurable keys first,
                     // preserving the original order within both groups.
@@ -217,7 +217,7 @@ impl Read {
                 Resume(Phase::Element(self)),
             );
         }
-        let Some(list) = List::distinct(host, budget, heap, self.builder.keys())? else {
+        let Some(list) = List::distinct(host, budget, heap, self.builder.keys()).await? else {
             return Ok(TYPE_ERROR);
         };
         if list.length() != self.length {
@@ -273,7 +273,7 @@ impl Check {
                 Resume(Phase::Descriptor(self, key)),
             );
         }
-        if let Some(message) = self.violation(host, budget, heap)? {
+        if let Some(message) = self.violation(host, budget, heap).await? {
             // A target key can be a private symbol. Its description is
             // not an identifier and must not escape through a diagnostic.
             let id = if matches!(message.value, Value::Symbol(_)) {
@@ -288,7 +288,7 @@ impl Check {
         Ok(Complete(Return(Value::Object(array))))
     }
 
-    fn violation<H>(
+    async fn violation<H>(
         &self,
         host: &H,
         budget: &mut Budget,
@@ -320,15 +320,18 @@ impl Check {
             return Ok(None);
         }
         // On the error path only, find the first extra key in trap order.
-        let mut keys = self.report.list.keys();
-        while let Some(key) = keys.next(host, budget, heap)? {
-            if !self.keys.contains(host, budget, heap, key)? {
-                return Ok(Some(TypeMessage {
-                    before: "Proxy ownKeys: unexpected key '",
-                    value: key.value(),
-                    after,
-                }));
-            }
+        if let Some(key) = self
+            .report
+            .list
+            .keys()
+            .first_unmatched(host, budget, heap)
+            .await?
+        {
+            return Ok(Some(TypeMessage {
+                before: "Proxy ownKeys: unexpected key '",
+                value: key.value(),
+                after,
+            }));
         }
         Err(Fault::InvalidState)
     }

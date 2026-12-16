@@ -106,7 +106,7 @@ struct Sort {
 }
 
 impl Sort {
-    fn compared<H>(
+    async fn compared<H>(
         self,
         host: &H,
         budget: &mut Budget,
@@ -124,7 +124,7 @@ impl Sort {
                 } else {
                     order
                 };
-                Work::Merge(self, merge.accept(host, budget, registers, order)?)
+                Work::Merge(self, merge.accept(host, budget, registers, order).await?)
             }
             jillclimb_array_compare::Step::Invoke(step) => {
                 Work::Yield(step.map_resume(|next| Resume(Phase::Compare(self, merge, next))))
@@ -213,7 +213,8 @@ impl Work {
                 Self::Read(read) => {
                     if read.next == read.sort.length {
                         let step =
-                            jillclimb_stable_sort::start(host, budget, registers, read.count)?;
+                            jillclimb_stable_sort::start(host, budget, registers, read.count)
+                                .await?;
                         Self::Merge(read.sort, step)
                     } else {
                         let mode = if read.sort.input.copy {
@@ -259,7 +260,7 @@ impl Work {
                         second
                     ))
                     .await?;
-                    sort.compared(host, budget, registers, resume, step)?
+                    sort.compared(host, budget, registers, resume, step).await?
                 }
                 Self::Merge(sort, jillclimb_stable_sort::Step::Done { first, count }) => {
                     if sort.input.copy {
@@ -428,7 +429,7 @@ where
                 Ok(value)
             ))
             .await?;
-            sort.compared(host, budget, registers, merge, step)
+            sort.compared(host, budget, registers, merge, step).await
         }
         Phase::Writing(write, next) => {
             if !next.accepted(value)? {

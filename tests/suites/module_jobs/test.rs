@@ -67,6 +67,7 @@ impl Error for Diagnostic {
 }
 
 struct Services {
+    checks: AtomicUsize,
     pump: FuelPump<RealmSlot<FuelState>>,
     pause_job: AtomicBool,
     enabled: jillclimb_host::Imports,
@@ -79,6 +80,7 @@ struct Services {
 impl Services {
     fn new() -> Self {
         Self {
+            checks: AtomicUsize::new(0),
             pump: FuelPump::new(),
             pause_job: AtomicBool::new(false),
             enabled: jillclimb_host::Imports::new(true),
@@ -109,6 +111,7 @@ impl Host for Services {
     }
 
     fn cancelled(&self) -> bool {
+        self.checks.fetch_add(1, Relaxed);
         self.cancel.load(Relaxed)
     }
 }
@@ -2223,4 +2226,62 @@ fn rejected_async_dependency_precedes_later_siblings() {
         }
         assert_eq!(script(r, "effects"), Value::Number(11.0));
     }
+}
+
+/// Scanning a referrer's exports is interruptible even when the dynamic
+/// request has no static match and the host ultimately denies it.
+#[test]
+fn funded_referrer_search() {
+    let mut source = String::from("const x = 1; import('dep');");
+    for i in 0..256 {
+        source.push_str(&format!("export {{x as name{i}}};"));
+    }
+    let registry = [program(Goal::Module, &source)];
+    let host = Services::new();
+    let loader = Loader::default();
+    loader.deny.store(true, Relaxed);
+    let mut policy = Policy::default();
+    let original = Realm::new(&host, &policy);
+    run(pin!(original.execute_module(
+        ModuleKey(0),
+        &registry,
+        &loader
+    )))
+    .unwrap();
+    let mut image = Output::new(Encoding::Varint);
+    let saved = original.snapshot(&mut image).unwrap();
+    policy.set(
+        Resource::Fuel,
+        Limit::Finite(original.used(Resource::Fuel).unwrap()),
+    );
+    let live = run(pin!(Realm::restore(
+        &host,
+        &policy,
+        &saved,
+        &mut image.input()
+    )))
+    .unwrap();
+    let mut job = pin!(live.run_next_module_job(&registry, &loader));
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut peak = 0;
+    loop {
+        host.checks.store(0, Relaxed);
+        let result = job.as_mut().poll(&mut cx);
+        peak = peak.max(host.checks.load(Relaxed));
+        if let Poll::Ready(done) = result {
+            assert!(matches!(
+                done,
+                Err(ExecutionError::Fault(Fault::MissingCapability(
+                    Capability::ModuleLoader
+                )))
+            ));
+            break;
+        }
+        assert_eq!(loader.calls.load(Relaxed), 0);
+        let ticket = host.pump.request().unwrap();
+        assert_eq!(ticket.request().resource, Resource::Fuel);
+        ticket.grant(ticket.request().minimum).unwrap();
+    }
+    assert_eq!(loader.calls.load(Relaxed), 1);
+    assert!(peak < 128, "peak: {peak}");
 }

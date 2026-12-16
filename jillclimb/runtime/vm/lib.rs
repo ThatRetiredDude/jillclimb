@@ -761,13 +761,10 @@ impl<'h, H: Runtime> Realm<'h, H> {
         let host = self.host;
         state.budget.check(host)?;
         let mut frame = state.budget.reserve(host, Resource::Frames, 1)?;
-        pin!(frame.fuel(host, bytes.len()))
-            .await
-            .map_err(jillclimb_policy::Stop::fault)?;
         let heap = pin!(self.heap(&mut frame, &mut state.heap)).await?;
-        let step = if let Ok(text) = str::from_utf8(bytes) {
-            pin!(heap.reserve(host, &mut frame, 1, text.len())).await?;
-            let input = Value::String(heap.intern_str(host, &mut frame, text)?);
+        let input = pin!(jillclimb_json_builtin::input(host, &mut frame, heap, bytes)).await?;
+        let step = if let Some(id) = input {
+            let input = Value::String(id);
             changes.mark();
             pin!(jillclimb_builtin::dispatch(
                 host,
@@ -1096,14 +1093,15 @@ impl<'h, H: Runtime> Realm<'h, H> {
                 }
             };
             let heap = state.heap.as_mut().ok_or(Fault::InvalidState)?;
-            jillclimb_module_state::settle(
+            pin!(jillclimb_module_state::settle(
                 host,
                 &mut state.budget,
                 heap,
                 &mut state.jobs,
                 id,
                 completion,
-            )?;
+            ))
+            .await?;
             if internal {
                 jillclimb_module_state::observe(heap, id)?;
             }
