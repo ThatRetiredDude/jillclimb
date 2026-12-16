@@ -1,31 +1,49 @@
-//! Run the strict conformance suites and publish their standalone HTML report.
+//! Run the strict conformance suites and publish scores and case metadata as JSON.
 #![forbid(unsafe_code)]
 
 use std::env;
 use std::fs;
 use std::io::{BufReader, BufWriter, Write};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use anyhow::{Context, Result, ensure};
 use clap::{Arg, ArgAction};
 use jillclimb_report::Run;
+use serde_json::{Value, json};
 
 const CATALOG: &str = include_str!("catalog.json");
 
 // Build events include environment variables. Keep them private and publish
-// only the finished HTML, by atomic rename on the destination filesystem.
+// only finished JSON, by atomic rename on the destination filesystem.
 struct Staging(PathBuf);
 
 impl Staging {
-    fn new(parent: &Path) -> Result<Self> {
-        let path = parent.join(format!(".conformance-{}", std::process::id()));
+    fn new(destination: &Path, name: &str) -> Result<Self> {
+        let parent = destination
+            .parent()
+            .context("output path has no parent directory")?;
+        let path = parent.join(format!(".{name}-{}", std::process::id()));
         fs::DirBuilder::new()
             .mode(0o700)
             .create(&path)
             .with_context(|| format!("cannot create staging directory {}", path.display()))?;
         Ok(Self(path))
+    }
+
+    fn save(&self, value: &Value, destination: &Path, mode: u32) -> Result<()> {
+        let path = self.0.join("report");
+        let file = fs::File::options()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&path)?;
+        let mut out = BufWriter::new(file);
+        serde_json::to_writer_pretty(&mut out, value)?;
+        out.flush()?;
+        fs::rename(path, destination)?;
+        Ok(())
     }
 }
 
@@ -39,20 +57,29 @@ impl Drop for Staging {
 
 fn main() -> Result<ExitCode> {
     let args = clap::Command::new("report")
-        .about("Run the optimized strict conformance suites and write a standalone HTML table")
+        .about("Run the optimized strict conformance suites and write scores and case metadata as JSON")
         .arg(
             Arg::new("output")
                 .long("output")
                 .short('o')
                 .value_name("FILE")
                 .value_parser(clap::value_parser!(PathBuf))
-                .default_value("conformance.html"),
+                .default_value("conformance.json"),
         )
         .arg(
-            Arg::new("no-comparisons")
-                .long("no-comparisons")
-                .action(ArgAction::SetTrue)
-                .help("Skip native JavaScript shell replays of missed cases"),
+            Arg::new("commit")
+                .long("commit")
+                .value_name("SHA")
+                .help("Identify the tested revision with its full Git commit hash"),
+        )
+        .arg(
+            Arg::new("comparisons")
+                .long("comparisons")
+                .value_name("FILE")
+                .value_parser(clap::value_parser!(PathBuf))
+                .help(
+                    "Replay misses in native shells and write separate private JSON (Linux x86-64)",
+                ),
         )
         .arg(
             Arg::new("fresh")
@@ -65,10 +92,24 @@ fn main() -> Result<ExitCode> {
         .context("use bazel run //tests/conformance:report")?;
     let root = env::var_os("BUILD_WORKSPACE_DIRECTORY").context("missing Bazel workspace")?;
     let path = Path::new(&cwd).join(args.get_one::<PathBuf>("output").unwrap());
-    let staging = Staging::new(
-        path.parent()
-            .context("output path has no parent directory")?,
-    )?;
+    let commit = args.get_one::<String>("commit").map(String::as_str);
+    if let Some(sha) = commit {
+        ensure!(
+            sha.len() == 40 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "expected a 40-character lowercase commit hash"
+        );
+    }
+    let comparisons = args
+        .get_one::<PathBuf>("comparisons")
+        .map(|p| Path::new(&cwd).join(p));
+    if let Some(file) = &comparisons {
+        ensure!(
+            cfg!(all(target_os = "linux", target_arch = "x86_64")),
+            "comparisons require Linux x86-64"
+        );
+        ensure!(file != &path, "use a separate file for comparisons");
+    }
+    let staging = Staging::new(&path, "conformance")?;
     let events = staging.0.join("events");
     let mut command = Command::new("bazel");
     command
@@ -99,7 +140,7 @@ fn main() -> Result<ExitCode> {
         matches!(status.code(), Some(0 | 3)),
         "incomplete conformance run ({status})"
     );
-    let mut run = Run::read(BufReader::new(fs::File::open(&events)?), CATALOG)?;
+    let run = Run::read(BufReader::new(fs::File::open(&events)?), CATALOG)?;
     ensure!(
         run.passed() == status.success(),
         "report disagrees with the Bazel exit status"
@@ -108,48 +149,50 @@ fn main() -> Result<ExitCode> {
         !args.get_flag("fresh") || run.cached() == 0,
         "--fresh reused cached shards"
     );
-    let cases = run.misses();
-    if !cases.is_empty()
-        && !args.get_flag("no-comparisons")
-        && cfg!(all(target_os = "linux", target_arch = "x86_64"))
-    {
-        // Keep native shells inside a separate Bazel test, including when the
-        // primary grades were cached. No guest source or observations cross over.
-        let peers = staging.0.join("peers");
-        let requests = staging.0.join("cases.json");
-        fs::write(&requests, serde_json::to_vec(&cases)?)?;
-        let mut replay = Command::new("bazel");
-        replay
-            .current_dir(root)
-            .env("JILLCLIMB_MISSES", &requests)
-            .args([
-                "test",
-                "-c",
-                "opt",
-                "--repo_env=JILLCLIMB_MISSES",
-                "--test_arg=--exact",
-                "--test_arg=replay",
-                "--nozip_undeclared_test_outputs",
-                "--nobuild_event_json_file_path_conversion",
-                "--build_event_json_file",
-            ])
-            .arg(&peers);
-        if args.get_flag("fresh") {
-            replay.arg("--nocache_test_results");
-        }
-        let status = replay.arg("//tests/conformance/report:compare").status()?;
-        ensure!(status.success(), "incomplete engine comparison ({status})");
-        run.attach_comparisons(BufReader::new(fs::File::open(peers)?))?;
+    if let Some(file) = comparisons {
+        let private = Staging::new(&file, "comparisons")?;
+        let observations = compare(&run, &private, Path::new(&root), args.get_flag("fresh"))?;
+        private.save(&observations, &file, 0o600)?;
     }
-    let page = staging.0.join("report");
-    let mut out = BufWriter::new(fs::File::create(&page)?);
-    run.write_html(&mut out)?;
-    out.flush()?;
-    fs::rename(page, &path)?;
+    staging.save(&run.summary(commit), &path, 0o644)?;
     println!("Conformance report saved to {}", path.display());
     Ok(if run.passed() {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(3)
     })
+}
+
+fn compare(run: &Run, staging: &Staging, root: &Path, fresh: bool) -> Result<Value> {
+    let cases = run.misses();
+    if cases.is_empty() {
+        return Ok(json!({}));
+    }
+    // Keep native shells inside a separate Bazel test, including when the
+    // primary grades were cached. No guest source or observations cross over.
+    let peers = staging.0.join("peers");
+    let requests = staging.0.join("cases.json");
+    fs::write(&requests, serde_json::to_vec(&cases)?)?;
+    let mut replay = Command::new("bazel");
+    replay
+        .current_dir(root)
+        .env("JILLCLIMB_MISSES", &requests)
+        .args([
+            "test",
+            "-c",
+            "opt",
+            "--repo_env=JILLCLIMB_MISSES",
+            "--test_arg=--exact",
+            "--test_arg=replay",
+            "--nozip_undeclared_test_outputs",
+            "--nobuild_event_json_file_path_conversion",
+            "--build_event_json_file",
+        ])
+        .arg(&peers);
+    if fresh {
+        replay.arg("--nocache_test_results");
+    }
+    let status = replay.arg("//tests/conformance/report:compare").status()?;
+    ensure!(status.success(), "incomplete engine comparison ({status})");
+    run.comparisons(BufReader::new(fs::File::open(peers)?))
 }

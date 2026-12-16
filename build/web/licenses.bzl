@@ -131,7 +131,7 @@ _CARGO_TEXTS = {
 }
 
 def _write_notices(ctx):
-    out = ctx.actions.declare_file("NOTICES.txt")
+    out = ctx.actions.declare_file(ctx.label.name + "_assets/NOTICES.txt")
     args = ctx.actions.args()
     args.add(out)
     bundle = ctx.attr.bundle
@@ -140,7 +140,8 @@ def _write_notices(ctx):
     inputs = [project_notice]
 
     rust = bundle[_RustInfo]
-    for license in bundle[_LicensesInfo].licenses.to_list() + rust.licenses:
+    licenses = depset(transitive = [bundle[_LicensesInfo].licenses, ctx.attr.conformance[_LicensesInfo].licenses])
+    for license in licenses.to_list() + rust.licenses:
         # rules_license lists only the applicable kinds, not alternatives.
         spdx = " AND ".join([kind.name for kind in license.license_kinds])
         inputs.append(license.license_text)
@@ -195,7 +196,7 @@ def _browser_site_impl(ctx):
     # Publish exactly the inputs covered by the notice, plus the notice.
     notices = _write_notices(ctx)
     site = ctx.actions.declare_directory(ctx.label.name)
-    inputs = ctx.files.bundle + [notices]
+    inputs = ctx.files.bundle + [ctx.file.conformance, notices]
     args = ctx.actions.args()
     args.add(site.path)
     args.add_all(inputs)
@@ -215,6 +216,7 @@ browser_site = rule(
     implementation = _browser_site_impl,
     attrs = {
         "bundle": attr.label(mandatory = True, providers = [BrowserBundleInfo], aspects = [_licenses_aspect, _rust_aspect]),
+        "conformance": attr.label(mandatory = True, allow_single_file = [".json"], aspects = [_licenses_aspect]),
         "_assemble": attr.label(default = "//build/web:assemble_site", cfg = "exec", executable = True),
         "_writer": attr.label(default = "//build/web:write_notices", cfg = "exec", executable = True),
     },

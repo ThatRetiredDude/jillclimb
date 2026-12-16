@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 
 use jillclimb_disputed_matches::DisputedMatches;
-use jillclimb_exceptions::Exceptions;
+use jillclimb_exceptions::{Exceptions, finish_grade};
 use jillclimb_profile_worker::{Failure, Supervisor, Worker};
 use jillclimb_subject::{Error, Fault, Grants, Observed, Session, Subject};
 
@@ -313,13 +313,14 @@ impl Report {
         {
             return Err("missing or invalid observations".into());
         }
-        if self.unexpected_passes != 0 || self.unexpected_failures != 0 {
-            return Err("observations differ from suite expectations".into());
-        }
-        if self.inventory.strict && self.failures != 0 {
-            return Err("known failures remain".into());
-        }
-        Ok(())
+        let failure = if self.unexpected_passes != 0 || self.unexpected_failures != 0 {
+            Some("observations differ from suite expectations")
+        } else if self.inventory.strict && self.failures != 0 {
+            Some("known failures remain")
+        } else {
+            None
+        };
+        finish_grade(self.inventory.strict, failure)
     }
 }
 

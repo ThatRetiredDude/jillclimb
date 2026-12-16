@@ -4,6 +4,11 @@ load(":known_failures.bzl", "KNOWN_FAILURES")
 load(":resources.bzl", "upstream_capacity")
 load(":suite.bzl", "suite")
 
+exports_files(
+    ["run_shard.sh"],
+    visibility = ["//tests/conformance:__subpackages__"],
+)
+
 alias(
     name = "report",
     testonly = True,

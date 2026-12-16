@@ -119,6 +119,27 @@ fn verdicts() {
     }
 }
 
+/// Strict report actions can carry a known failure, but neither a host
+/// fault nor a failed final worker check is a grade.
+#[test]
+fn report_grades() {
+    for mode in ["single", "fault", "exit-final"] {
+        let mut probe = Probe::new(mode, "b\n");
+        let grade = probe.dir.join("grade");
+        probe
+            .peer
+            .env_remove("TEST_TARGET")
+            .env("ADDITIONAL_STRICT", "1")
+            .env("JILLCLIMB_REPORT_GRADE", &grade);
+        probe.run(mode == "single");
+        if mode == "single" {
+            assert_eq!(fs::read_to_string(grade).unwrap(), "FAILED");
+        } else {
+            assert!(!grade.exists());
+        }
+    }
+}
+
 /// Implementation details neither earn credit nor require an exact match.
 /// Both modes still require a complete and valid comparison.
 #[test]

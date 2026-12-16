@@ -48,6 +48,12 @@ filegroup(
     package_metadata = ["//:license"],
 )
 
+filegroup(
+    name = "no_results",
+    srcs = ["local/conformance.json"],
+    package_metadata = ["//:license"],
+)
+
 browser_bundle(
     name = "bundle",
     srcs = [":ui"],
@@ -59,6 +65,15 @@ browser_bundle(
 browser_site(
     name = "site",
     bundle = ":bundle",
+    conformance = ":no_results",
+    tags = ["manual"],
+)
+
+browser_site(
+    name = "site_with_conformance",
+    testonly = True,
+    bundle = ":bundle",
+    conformance = "//tests/conformance/report:summary",
     tags = ["manual"],
 )
 
@@ -74,7 +89,28 @@ sh_test(
     name = "site_test",
     size = "small",
     srcs = ["site_test.sh"],
-    args = ["$(rootpath :site)"],
-    data = [":site"],
+    args = [
+        "$(rootpath :site)",
+        "$(rootpath :no_results)",
+    ],
+    data = [
+        ":no_results",
+        ":site",
+    ],
+    tags = ["manual"],
+)
+
+sh_test(
+    name = "site_with_conformance_test",
+    size = "small",
+    srcs = ["site_test.sh"],
+    args = [
+        "$(rootpath :site_with_conformance)",
+        "$(rootpath //tests/conformance/report:summary)",
+    ],
+    data = [
+        ":site_with_conformance",
+        "//tests/conformance/report:summary",
+    ],
     tags = ["manual"],
 )

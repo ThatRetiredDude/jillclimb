@@ -597,33 +597,171 @@ function noticeEntries(source) {
   return items;
 }
 
-let loadingNotices = false;
-get("licenses").onclick = async event => {
-  const notices = get("notices");
-  // Keep the direct file link for new tabs and browsers without modal dialogs.
-  if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || !notices.showModal) return;
-  event.preventDefault();
-  notices.showModal();
-  const text = get("notices-text");
-  if (!text.hidden || loadingNotices) return;
-  loadingNotices = true;
-  const status = get("notices-status");
-  status.textContent = "Loading licenses…";
-  try {
-    const response = await fetch(event.currentTarget.href);
-    // A static site may return its HTML entry point for a missing file.
-    if (!response.ok || response.headers.get("Content-Type")?.startsWith("text/html")) throw new Error();
-    const body = await response.text();
-    if (!body.trim()) throw new Error();
-    text.replaceChildren(...noticeEntries(body));
-    text.hidden = false;
-    status.textContent = "";
-  } catch {
-    status.textContent = "could not load licenses; reopen this dialog to retry";
-  } finally {
-    loadingNotices = false;
+function caseList(profile, label, cases) {
+  if (!cases.length) return element("p", "", label);
+  const details = element("details");
+  const summary = element("summary", "", label);
+  summary.ariaLabel = profile + ": " + label;
+  details.append(summary);
+  // A proposal inventory can contain thousands of cases.
+  details.ontoggle = () => {
+    if (!details.open || summary.nextSibling) return;
+    const list = element("ul");
+    for (const {id, reason} of cases) {
+      const entry = element("li");
+      entry.append(element("code", "", id));
+      if (reason) entry.append(element("p", "", reason));
+      list.append(entry);
+    }
+    details.append(list);
+  };
+  return details;
+}
+
+function showScores(content, source) {
+  const report = JSON.parse(source);
+  if (report === null) {
+    content.textContent = "This build has no conformance results. To include them, run mise run web-with-conformance.";
+    return;
   }
-};
+  const {profiles, started, commit, cachedShards} = report;
+  const count = profiles.filter(p => p.strict).length;
+  const date = new Date(started).toISOString().slice(0, 10);
+  get("strict-count").textContent = `${count} of ${profiles.length} profiles passed strict grading`;
+  const revision = get("tested-revision");
+  revision.textContent = `Native test report · ${date} UTC`;
+  if (cachedShards) revision.append(` · ${cachedShards} cached shard${cachedShards === 1 ? "" : "s"}`);
+  if (commit) {
+    const hash = element("code", "", commit.slice(0, 8));
+    hash.title = commit;
+    revision.append(" · ", hash);
+  }
+
+  const percent = new Intl.NumberFormat("en-US", {style: "percent", maximumFractionDigits: 5});
+  const ratio = score => `${score.passed.toLocaleString("en-US")} / ${score.total.toLocaleString("en-US")}`;
+  const categories = {
+    CONFLICT: "Conflicting requirements",
+    EXCEPTION: "Accepted gaps (won’t fix)",
+    XFAIL: "TODOs (will fix)",
+    FAIL: "Unexpected failures",
+    ERROR: "Runner errors",
+    XPASS: "Unexpected passes (review baseline)",
+  };
+  const totals = {CONFLICT: 0, EXCEPTION: 0, XFAIL: 0};
+  // Put failing grades first, then profiles with reviewed misses.
+  const rank = p => !p.strict ? 0 : p.required.cases.length ? 1 : 2;
+  profiles.sort((a, b) => rank(a) - rank(b));
+  const rows = [];
+  for (const {title, source, required, strict, proposals, excluded, replays} of profiles) {
+    const row = element("tr");
+    const name = element("th");
+    name.scope = "row";
+    const link = element("a", "", title);
+    if (!source.startsWith("https://github.com/")) throw new Error();
+    link.href = source;
+    link.target = "_blank";
+    link.rel = "noopener";
+    name.append(link);
+    // Rounding must not turn a single miss in a large profile into a perfect score.
+    const rate = percent.format(required.passed / required.total);
+    const missed = required.passed !== required.total;
+    row.append(name, element("td", "", ratio(required)),
+      element("td", missed ? "missed" : "", missed && rate === "100%" ? "<100%" : rate),
+      element("td", strict ? "passed" : "error", strict ? "Passed" : "Failed"));
+    rows.push(row);
+
+    const notes = element("td");
+    notes.colSpan = 4;
+    if (replays > 1) {
+      notes.append(element("p", "", `Each assertion passed ${replays} runs and counts once.`));
+    }
+    for (const [verdict, label] of Object.entries(categories)) {
+      const cases = required.cases.filter(c => c.verdict === verdict);
+      if (!cases.length) continue;
+      if (verdict in totals) totals[verdict] += cases.length;
+      notes.append(caseList(title, `${label} · ${cases.length}`, cases));
+    }
+    if (excluded.total) {
+      const ungraded = excluded.cases.filter(c => c.verdict === "IMPLEMENTATION_DETAIL");
+      const failed = excluded.cases.filter(c => c.verdict !== "IMPLEMENTATION_DETAIL");
+      if (ungraded.length) notes.append(caseList(title, `Engine-specific error text · ${ungraded.length} ungraded`, ungraded));
+      if (failed.length) notes.append(caseList(title, `Incomplete checks · ${failed.length} failed`, failed));
+    }
+    if (proposals.total) {
+      const misses = proposals.cases.length.toLocaleString("en-US");
+      notes.append(caseList(title,
+        `Unfinished proposals (before Stage 4) · ${ratio(proposals)} passed · ${misses} missed (not graded)`,
+        proposals.cases));
+    }
+    if (notes.childElementCount) {
+      const details = element("tr", "cases");
+      details.append(notes);
+      rows.push(details);
+    }
+  }
+  get("conflicts").textContent = totals.CONFLICT;
+  get("gaps").textContent = totals.EXCEPTION;
+  get("todos").textContent = totals.XFAIL;
+  get("profiles").replaceChildren(...rows);
+}
+
+function reportDialog(linkId, id, render) {
+  const link = get(linkId);
+  const modal = get(id);
+  const content = get(id + "-text");
+  const status = modal.querySelector('[role="status"]');
+  const file = modal.querySelector("a[download]").href;
+  if (!modal.showModal) {
+    link.href = file;
+    return;
+  }
+
+  let loading = false;
+  async function show() {
+    modal.showModal();
+    if (!content.hidden || loading) return;
+    loading = true;
+    status.textContent = `Loading ${link.textContent}…`;
+    try {
+      const response = await fetch(file);
+      // A static site may return its HTML entry point for a missing file.
+      if (!response.ok || response.headers.get("Content-Type")?.startsWith("text/html")) throw new Error();
+      const body = await response.text();
+      if (!body.trim()) throw new Error();
+      render(content, body);
+      content.hidden = false;
+      status.textContent = "";
+    } catch {
+      status.textContent = `could not load ${link.textContent}; reopen this dialog to retry`;
+    } finally {
+      loading = false;
+    }
+  }
+
+  link.onclick = event => {
+    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    if (link.hash) history.pushState({report: id}, "", link.hash);
+    show();
+  };
+  if (link.hash) {
+    function sync() {
+      if (location.hash === link.hash) show();
+      else modal.close();
+    }
+    modal.onclose = () => {
+      if (modal.open || location.hash !== link.hash) return;
+      // Undo an in-page click, but never send a direct visitor back to the blog.
+      if (history.state?.report === id) history.back();
+      else history.replaceState(history.state, "", location.pathname + location.search);
+    };
+    window.addEventListener("hashchange", sync);
+    sync();
+  }
+}
+
+reportDialog("conformance-link", "scores", showScores);
+reportDialog("licenses", "notices", (content, source) => content.replaceChildren(...noticeEntries(source)));
 
 function showTip(node, path) {
   const name = tips.length > 1 ? branchName(path) + " · " : "";

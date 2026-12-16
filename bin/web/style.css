@@ -101,9 +101,10 @@ h1 { margin: 0; font: 700 28px Georgia, serif; letter-spacing: -.055em; }
 #reset, dialog button { border-color: var(--rule); }
 #reset svg { width: 16px; }
 #views { display: none; }
-#licenses, #notices a { font-size: 13px; text-underline-offset: 3px; }
-#licenses { color: var(--muted); padding: 8px 0 8px 8px; }
-#licenses:hover, #notices a { color: var(--accent); }
+.header-links { display: flex; align-items: center; gap: 16px; margin-left: 8px; }
+.header-links a, .report a { font-size: 13px; text-underline-offset: 3px; }
+.header-links a { color: var(--muted); padding-block: 8px; }
+.header-links a:hover, .report a { color: var(--accent); }
 
 main {
   flex: 1;
@@ -499,18 +500,61 @@ dialog {
 dialog::backdrop { background: #24292150; }
 dialog p { margin: 0; }
 dialog form { justify-content: end; margin-top: 24px; }
-#notices { width: 760px; max-width: 94vw; max-height: 90dvh; padding: var(--side); }
-#notices[open] { display: flex; flex-direction: column; }
-#notices form, #notices footer { justify-content: space-between; margin-top: 0; }
-#notices footer { display: flex; flex-wrap: wrap; gap: 8px 16px; }
-#notices-status:not(:empty) { margin: 16px 0; color: var(--muted); }
-#notices-text {
+.report { width: 760px; max-width: 94vw; max-height: 90dvh; padding: var(--side); }
+.report[open], #scores-text:not([hidden]) { display: flex; flex-direction: column; min-height: 0; }
+.report form, .report footer { justify-content: space-between; margin-top: 0; }
+.report footer, .score-summary { display: flex; flex-wrap: wrap; gap: 8px 16px; }
+.report [role=status]:not(:empty) { margin: 16px 0; color: var(--muted); }
+.report-scroll {
   overflow: auto;
   overscroll-behavior: contain;
   margin: 16px 0;
   border: 1px solid var(--edge);
   border-radius: 8px;
 }
+#scores-text { margin-top: 12px; font-size: 13px; color: var(--muted); }
+.score-summary { justify-content: space-between; }
+.score-summary strong, #case-counts strong { color: var(--ink); font-weight: 550; }
+#tested-revision code { font-family: var(--mono); }
+#case-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 24px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--edge);
+}
+#scores table {
+  width: 100%;
+  border-spacing: 0;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  color: var(--ink);
+}
+#scores :is(th, td) { padding: 10px 14px; }
+#scores th { font-weight: 550; }
+#scores thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--panel);
+  color: var(--muted);
+  border-bottom: 1px solid var(--rule);
+}
+#scores th:first-child { text-align: left; }
+#profiles tr + tr:not(.cases) > * { border-top: 1px solid var(--edge); }
+#profiles tr:not(.cases):hover { background: var(--panel); }
+#scores th a { color: inherit; text-decoration-color: var(--rule); }
+#scores th a:hover, #scores .missed { color: var(--accent); }
+#scores .passed { color: var(--green); }
+#scores .cases td { padding-top: 0; text-align: left; color: var(--muted); }
+.cases summary { position: relative; padding: 3px 0 3px 18px; }
+.cases summary::before { left: 3px; top: 9px; }
+.cases details[open] summary { color: var(--accent); }
+.cases ul { list-style: none; padding: 0 0 0 18px; margin: 0; overflow-wrap: anywhere; }
+.cases li { padding: 8px 0; }
+.cases li + li { border-top: 1px solid var(--edge); }
+.cases code { color: var(--ink); font: 12px/1.5 var(--mono); }
+.cases li p { margin-top: 3px; }
 #notices-text p {
   padding: 10px 14px;
   color: var(--muted);
@@ -541,15 +585,18 @@ dl > div { display: flex; align-items: center; justify-content: space-between; g
 dd { margin: 0; white-space: nowrap; }
 kbd { font: 12px var(--mono); padding: 2px 5px; border: 1px solid var(--rule); border-radius: 4px; }
 
+@media (width < 880px) {
+  .subtitle { display: none; }
+}
 @media (width < 760px) {
   header { display: grid; grid-template-columns: auto auto 1fr auto auto; padding-bottom: 0; }
   main { grid-template-columns: minmax(0, 1fr); }
-  .subtitle, .inspecting #console, body:not(.inspecting) aside, .bar { display: none; }
+  .inspecting #console, body:not(.inspecting) aside, .bar { display: none; }
   aside { border: none; }
-  #views { display: flex; grid-column: 1 / 4; gap: 20px; }
+  .header-links { grid-column: 1 / -1; margin: 0; }
+  #views { display: flex; margin-right: auto; gap: 20px; }
   #views button { height: 42px; border-radius: 0; padding: 0; color: var(--muted); }
   #views button[aria-pressed=true] { color: var(--accent); border-bottom: 2px solid; }
-  #licenses { grid-column: 4 / -1; justify-self: end; }
   #status { margin-right: 0; }
   #log article { grid-template-columns: 28px minmax(0, 1fr); }
   #log article:not(:last-child)::before { left: 14px; }
@@ -560,11 +607,29 @@ kbd { font: 12px var(--mono); padding: 2px 5px; border: 1px solid var(--rule); b
   .metrics svg { height: 32px; }
   .composer { padding-bottom: 12px; }
 }
+@media (width < 660px) {
+  #scores thead { position: absolute; clip-path: inset(50%); }
+  #scores :is(table, tbody) { display: block; }
+  #scores tr { display: grid; grid-template-columns: 1fr auto auto; gap: 6px 12px; padding: 12px; }
+  #profiles tr + tr:not(.cases) { border-top: 1px solid var(--edge); }
+  #scores :is(th, td) { padding: 0; border: none; }
+  #profiles tr + tr:not(.cases) > * { border: none; }
+  #scores tr.cases { display: block; padding-top: 0; }
+  #scores .cases td { display: block; }
+  #scores th { grid-column: 1 / -1; }
+  #scores td:nth-child(2) { text-align: left; }
+  #scores td::before { display: block; color: var(--muted); font-size: 11px; }
+  #scores td:nth-child(2)::before { content: "Passed / required"; }
+  #scores td:nth-child(3)::before { content: "Raw rate"; }
+  #scores td:nth-child(4)::before { content: "Strict"; }
+}
 @media (width < 520px) {
   :root { --gutter: 14px; --code: 13px; }
   header { gap: 5px; }
   h1 { font-size: 22px; }
   .mark { width: 28px; }
+  .header-links, #views { gap: 10px; }
+  .header-links :is(a, button) { font-size: 12px; }
   #status { font-size: 11px; }
   #reset { padding: 0 8px; height: 30px; }
   #reset svg { display: none; }

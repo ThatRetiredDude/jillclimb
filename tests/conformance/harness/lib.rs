@@ -11,7 +11,7 @@ use std::time::SystemTime;
 
 use jillclimb_case_worker::Worker;
 use jillclimb_disputed_matches::DisputedMatches;
-use jillclimb_exceptions::Exceptions;
+use jillclimb_exceptions::{Exceptions, finish_grade};
 use jillclimb_worker_limits::Workers;
 
 pub use jillclimb_disputed_matches::Dispute;
@@ -32,6 +32,7 @@ pub struct Suite {
     seen: BTreeSet<String>,
     proposals: Proposals,
     requests: Requests,
+    interrupted: bool,
     unsupported: bool,
     passed: usize,
     xfailed: usize,
@@ -76,6 +77,7 @@ impl Suite {
             seen: BTreeSet::new(),
             proposals: Proposals::default(),
             requests: Requests::None,
+            interrupted: false,
             unsupported: false,
             passed: 0,
             xfailed: 0,
@@ -95,7 +97,17 @@ impl Suite {
 
     fn receive(&mut self, lane: usize, mode: &str) -> Result<String> {
         let reply = self.workers[lane].receive()?;
-        self.requests = self.requests.observe(&reply);
+        // Keep the per-case verdict for diagnostics, but a later worker
+        // cannot make a crashed or resource-starved run publishable.
+        let interrupted = matches!(reply.as_str(), "crash" | "host-resource");
+        self.interrupted |= interrupted;
+        self.requests = if self.requests == Requests::TimedOut || reply == "timeout" {
+            Requests::TimedOut
+        } else if self.requests == Requests::Interrupted || interrupted {
+            Requests::Interrupted
+        } else {
+            Requests::Complete
+        };
         // A generic failure can stand for an incomplete or faulted
         // execution. Neither it nor a missing prerequisite is evidence.
         self.eligible &= reply != "failure";
@@ -228,15 +240,19 @@ impl Suite {
         self.exceptions.validate(|id| self.seen.contains(id))?;
         self.exceptions.report()?;
         self.proposals.finish()?;
-        if self.failed != 0 || self.xpassed != 0 {
-            return Err("results differ from suite expectations".into());
-        }
-        match env::var("JILLCLIMB_STRICT") {
-            Err(env::VarError::NotPresent) => Ok(()),
-            Ok(value) if value == "1" && self.xfailed == 0 => Ok(()),
-            Ok(value) if value == "1" => Err("known failures remain".into()),
-            _ => Err("unset JILLCLIMB_STRICT or set it to 1".into()),
-        }
+        let strict = match env::var("JILLCLIMB_STRICT") {
+            Err(env::VarError::NotPresent) => false,
+            Ok(value) if value == "1" => true,
+            _ => return Err("unset JILLCLIMB_STRICT or set it to 1".into()),
+        };
+        let failure = if self.failed != 0 || self.xpassed != 0 {
+            Some("results differ from suite expectations")
+        } else if strict && self.xfailed != 0 {
+            Some("known failures remain")
+        } else {
+            None
+        };
+        finish_grade(strict && !self.interrupted, failure)
     }
 }
 
@@ -290,18 +306,6 @@ enum Requests {
     Complete,
     Interrupted,
     TimedOut,
-}
-
-impl Requests {
-    fn observe(self, reply: &str) -> Self {
-        if self == Self::TimedOut || reply == "timeout" {
-            Self::TimedOut
-        } else if self == Self::Interrupted || matches!(reply, "crash" | "host-resource") {
-            Self::Interrupted
-        } else {
-            Self::Complete
-        }
-    }
 }
 
 /// Each Test262 or Promises/A+ case expects a single request and an exact reply.

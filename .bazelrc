@@ -37,9 +37,9 @@ build:hermetic --sandbox_add_mount_pair=../../../../../external/+sandbox_root+sa
 build --@rules_rust//rust/settings:rustfmt.toml=//:rustfmt.toml
 test --test_env=USER=sandbox
 test --test_output=errors
-# Only conformance test runfiles consume this value. Recheck the cgroup
-# outside the test namespace, where its controllers may be hidden.
-test --workspace_status_command="/bin/bash build/upstream_memory.sh"
+# The conformance runners also run as build actions. Measure the cgroup
+# outside the sandbox, where its controllers may be hidden.
+build --workspace_status_command="/bin/bash build/upstream_memory.sh"
 # Reserve eternal for upstream inventories. A shard may run many long
 # requests with independent wall deadlines. Keep the other three defaults.
 test --test_timeout=-1,-1,-1,172800

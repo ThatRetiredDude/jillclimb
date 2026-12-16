@@ -29,8 +29,9 @@ def suite(name, src, count, digest, title = None, paths = {}, data = [], compile
         env["PROPOSAL_INVENTORY"] = "%d:%s" % proposal_inventory
     tags = ["cpu:4"] if shards else []
     if upstream:
-        describe(name, title, count, shards or 1, proposal_inventory[0] if proposal_inventory else 0)
-        resources = upstream_resources(4 if shards else 1)
+        lanes = 4 if shards else 1
+        describe(name, title, count, shards or 1, proposal_inventory[0] if proposal_inventory else 0, lanes = lanes)
+        resources = upstream_resources(lanes)
         data = data + resources.data
         env.update(resources.env)
         tags.extend(resources.tags)

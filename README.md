@@ -429,31 +429,43 @@ lint cannot bound an entire call chain.
 
 ## Run conformance and coverage
 
-To generate an offline HTML table of the pinned profiles, run
+To build the JSON used by the [browser demo](bin/README.md#conformance),
+run `bazel build //tests/conformance/report:summary`. Bazel runs each
+optimized strict shard as a build action and writes the combined report to
+`bazel-bin/tests/conformance/report/conformance.json`. It can reuse unchanged
+shards across commits. A failed grade appears in the report; incomplete
+shards fail the build.
+
+To report on a `bazel test` invocation instead, run
 
 ```sh
 bazel run //tests/conformance:report
 ```
 
 The target runs the optimized strict tests with Bazel on your PATH and
-writes `conformance.html` in the directory where you ran the command.
+writes `conformance.json` in the directory where you ran the command.
 Bazel may reuse cached test results. To rerun every shard and choose a
 destination, use
 
 ```sh
-bazel run //tests/conformance:report -- --fresh --output /tmp/conformance.html
+bazel run //tests/conformance:report -- --fresh --output /tmp/conformance.json
 ```
 
-The table separates the strict grade from the raw rate. Each profile name
-links to its upstream tests at the revision Bazel pinned. Expand a profile's
-misses to see the case IDs, observations and review reasons. Unfinished
-proposals have their own totals. The report records the Bazel invocation
-and cache use. A complete run with failing grades writes the table and
-exits with an error. If results are missing or inconsistent, the command
-fails and leaves any previous file intact.
+The report records the run time, each profile's pinned source, strict
+grade and raw counts. It includes case IDs, verdicts and review reasons
+for misses, and identifies stale baselines and ungraded checks. Unfinished
+proposals have their own totals. Test sources, raw observations and Bazel
+events stay out of the site.
 
-On Linux x86-64 the report also replays raw misses, including reviewed
-exceptions and proposal misses, in a separate Bazel test. It uses the
+The build records the Git revision when available. For `bazel run`, use
+`--commit` with a full Git hash to identify the tested revision. A complete
+run with failing grades writes the report and exits with status 3. If
+results are missing or inconsistent, the command fails and leaves any
+previous file intact.
+
+On Linux x86-64, add `--comparisons /tmp/peers.json` after `--` to replay
+raw misses, including reviewed exceptions and proposal misses, in a
+separate Bazel test. Keep this per-case file private. The replay uses the
 [pinned shells](tests/oracles/engines.MODULE.bazel): Node for V8, Bun
 for JavaScriptCore and the standalone SpiderMonkey shell. These are
 observations, not grades. For example, a syntax error may be the expected
@@ -463,8 +475,8 @@ SpiderMonkey also exposes trees for the paired inputs.
 The adapters cover Test262, the TC39 parser and selected JerryScript,
 mjsunit and ChakraCore cases. Unsupported cases and host limitations
 are labeled, not counted as engine failures. The native shells have
-host access. Review the pinned inputs before running them, use an
-isolated environment, or pass `--no-comparisons` after `--` to skip them.
+host access. Review the pinned inputs before requesting comparisons or
+run them in an isolated environment.
 
 The JavaScript conformance workers use `Policy::permissive()` for fuel
 and storage. Run them with external process supervision. Bazel sets a

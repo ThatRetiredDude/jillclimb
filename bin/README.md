@@ -115,11 +115,29 @@ last only until reload. **Reset** replaces all branches with the example.
 Treat the serving origin as trusted: its scripts can read or replace the
 saved data. The guest cannot access browser storage.
 
+### Conformance
+
+Run `mise run web-with-conformance` to build the demo with
+[conformance results](../README.md#run-conformance-and-coverage) in
+`bazel-bin/bin/web/site_with_conformance/`. Run
+`bazel test //bin/web:site_with_conformance_test` to smoke-test that directory.
+Ordinary `mise run web` builds skip the suites and include no scores.
+
+Append `#conformance` to the demo URL to open **Conformance** directly.
+It shows native test results, not tests run in the browser.
+Each profile links to its pinned source and uses its own units. Expand a
+category to see case IDs and review notes. Conflicting requirements
+(`CONFLICT`) and accepted gaps (`EXCEPTION`, won’t fix) lower the raw
+rate but can pass strict grading. Known bugs (`XFAIL`, will fix) fail
+strict grading. Unexpected failures, runner errors and unexpected passes
+stay separate. The site does not ship test sources or raw observations.
+
 ### Licenses and distribution
 
 **Licenses** lets you expand individual entries or download the site's
 `NOTICES.txt`. Both views use the same file. To build just that file, run
-`bazel build //bin/web:notices`. Bazel walks the inputs to `//bin/web:bundle`,
+`bazel build //bin/web:notices`. Bazel checks the first-party report, not
+the test suites that produced it. It walks the inputs to `//bin/web:bundle`,
 including the Wasm engine's resolved Rust toolchain. It reads Cargo's SPDX
 expressions and license texts for the configured crates. Review new license
 expressions before extending the generator.
@@ -140,8 +158,9 @@ Keep the CLI in `build/web/tools.MODULE.bazel` in sync with the `wasm-bindgen`
 crate and the Rust license pins in `MODULE.bazel` in sync with the toolchain.
 Run `bazel test //build/web:all //bin/web:site_test` to check the site.
 
-To publish the standalone page, copy all of `bazel-bin/bin/web/site/`,
-including `NOTICES.txt`, to a static directory such as `/jillclimb/`.
+To publish the page, use a clean checkout and copy the entire site directory
+(`site_with_conformance/` or `site/`), including `NOTICES.txt`, to a static
+directory such as `/jillclimb/`.
 Serve `.wasm` as `application/wasm` with compression and `.txt` as UTF-8 text.
 
 ```html

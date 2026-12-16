@@ -1,15 +1,15 @@
-//! Render strict conformance results from one Bazel invocation, including cached shards.
+//! Summarize strict conformance results from declared build outputs or a Bazel test invocation.
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::BufRead;
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail, ensure};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const PRIMARY: &str = "case\tverdict\tobservation";
 const SUPPLEMENTAL: &str = "ordinal\tcase\tverdict\toutcome\tobservation";
@@ -20,9 +20,7 @@ pub type Comparisons = BTreeMap<String, BTreeMap<String, [String; 3]>>;
 
 /// A completed test invocation with every shard accounted for.
 pub struct Run {
-    invocation: String,
     started: String,
-    actions: usize,
     cached: usize,
     profiles: Vec<Profile>,
 }
@@ -43,10 +41,8 @@ impl Run {
                     start.is_none() && s["command"] == "test",
                     "expected one Bazel test invocation"
                 );
-                start = Some((
-                    text(s, "uuid")?.to_owned(),
-                    text(s, "startTime")?.to_owned(),
-                ));
+                text(s, "uuid")?;
+                start = Some(text(s, "startTime")?.to_owned());
             } else if let Some(s) = event.get("optionsParsed") {
                 ensure!(!strict, "duplicate test options");
                 let flags = s["cmdLine"].as_array().context("missing test flags")?;
@@ -88,9 +84,12 @@ impl Run {
                 let label = text(key, "label")?.to_owned();
                 let config = text(&key["configuration"], "id")?.to_owned();
                 let index = number(key, "shard")?;
-                let result = (config, passed(s, "status")?, outputs(s)?);
+                let result = Shard {
+                    passed: passed(s, "status")?,
+                    files: outputs(s)?,
+                };
                 ensure!(
-                    shards.insert((label, index), result).is_none(),
+                    shards.insert((label, index), (config, result)).is_none(),
                     "duplicate test shard"
                 );
                 cached += usize::from(
@@ -98,13 +97,11 @@ impl Run {
                 );
             }
         }
-        let (invocation, started) = start.context("missing test invocation")?;
+        let started = start.context("missing test invocation")?;
         let success = finish.context("missing build result")?;
         ensure!(strict, "report requires -c opt --config=strict");
         let mut run = Self {
-            invocation,
             started,
-            actions: shards.len(),
             cached,
             profiles: Vec::new(),
         };
@@ -117,22 +114,20 @@ impl Run {
                 count == number(&spec, "shards")?,
                 "wrong shard count for {label}"
             );
-            let mut files = Vec::new();
-            let mut all_passed = true;
+            let mut results = Vec::new();
             for shard in 1..=count {
-                let (id, pass, out) = shards
+                let (id, result) = shards
                     .remove(&(label.to_owned(), shard))
                     .with_context(|| format!("missing {label} shard {shard}"))?;
                 ensure!(id == config, "mixed configurations for {label}");
-                all_passed &= pass;
-                files.push(out);
+                results.push(result);
             }
+            let profile = Profile::read(&spec, &results).with_context(|| label.to_owned())?;
             ensure!(
-                ok == all_passed,
+                ok == profile.ok,
                 "shard results disagree with the summary for {label}"
             );
-            run.profiles
-                .push(Profile::read(&spec, &files, ok).with_context(|| label.to_owned())?);
+            run.profiles.push(profile);
         }
         ensure!(
             shards.is_empty() && summaries.is_empty() && !run.profiles.is_empty(),
@@ -153,23 +148,26 @@ impl Run {
         self.profiles.iter().all(|p| p.ok)
     }
 
+    /// Publish scores and reviewed case metadata, never observations,
+    /// comparison results or build events.
+    pub fn summary(&self, commit: Option<&str>) -> Value {
+        let profiles: Vec<_> = self.profiles.iter().map(Profile::summary).collect();
+        json!({"commit":commit, "started":self.started, "cachedShards":self.cached, "profiles":profiles})
+    }
+
     /// Use only validated IDs. In particular, XPASS is a stale baseline, not a miss.
     pub fn misses(&self) -> Vec<(&str, &str)> {
         let mut cases = Vec::new();
         for profile in &self.profiles {
-            for score in [&profile.required, &profile.proposals] {
-                for detail in &score.details {
-                    if detail.verdict != "XPASS" {
-                        cases.push((profile.label.as_str(), detail.id.as_str()));
-                    }
-                }
+            for miss in profile.misses() {
+                cases.push((profile.label.as_str(), miss.id.as_str()));
             }
         }
         cases
     }
 
     /// Read only the replay action from this invocation, not stale files in testlogs.
-    pub fn attach_comparisons(&mut self, events: impl BufRead) -> Result<()> {
+    pub fn comparisons(&self, events: impl BufRead) -> Result<Value> {
         let mut results: Option<Comparisons> = None;
         for line in events.lines() {
             let event: Value = serde_json::from_str(&line?)?;
@@ -188,146 +186,41 @@ impl Run {
             }
         }
         let mut results = results.context("missing comparison action")?;
-        for profile in &mut self.profiles {
-            for score in [&mut profile.required, &mut profile.proposals] {
-                for detail in &mut score.details {
-                    if detail.verdict != "XPASS" {
-                        let peers = results
-                            .get_mut(&profile.label)
-                            .and_then(|cases| cases.remove(&detail.id))
-                            .with_context(|| format!("missing comparison for {}", detail.id))?;
-                        ensure!(
-                            peers.iter().all(|s| !s.trim().is_empty()),
-                            "empty engine observation"
-                        );
-                        detail.peers = Some(peers);
-                    }
-                }
+        let mut comparisons = json!({});
+        for profile in &self.profiles {
+            for miss in profile.misses() {
+                let peers = results
+                    .get_mut(&profile.label)
+                    .and_then(|cases| cases.remove(&miss.id))
+                    .with_context(|| format!("missing comparison for {}", miss.id))?;
+                ensure!(
+                    peers.iter().all(|s| !s.trim().is_empty()),
+                    "empty engine observation"
+                );
+                comparisons[&profile.label][&miss.id] = json!({
+                    "verdict": miss.verdict,
+                    "reason": miss.reason,
+                    "jillclimb": miss.observation,
+                    "v8": peers[0],
+                    "javascriptcore": peers[1],
+                    "spidermonkey": peers[2],
+                });
             }
         }
         ensure!(
             results.values().all(BTreeMap::is_empty),
             "unexpected engine comparison"
         );
-        Ok(())
-    }
-
-    /// Write a self-contained document. Guest-controlled text never becomes markup.
-    pub fn write_html(&self, html: &mut impl Write) -> io::Result<()> {
-        let n = self.profiles.len();
-        let strict = self.profiles.iter().filter(|p| p.ok).count();
-        let perfect = self
-            .profiles
-            .iter()
-            .filter(|p| p.required.misses() == 0)
-            .count();
-        let conflicts: usize = self.profiles.iter().map(|p| p.required.conflicts).sum();
-        let exceptions: usize = self.profiles.iter().map(|p| p.required.exceptions).sum();
-        let misses: usize = self.profiles.iter().map(|p| p.required.misses()).sum();
-        let other = misses - conflicts - exceptions;
-        let conflicts = quantity(conflicts, "conflict", "conflicts");
-        let exceptions = quantity(
-            exceptions,
-            "other reviewed exception",
-            "other reviewed exceptions",
-        );
-        let other = quantity(other, "unreviewed miss", "unreviewed misses");
-        let misses = digits(misses);
-        let mut details = self.profiles.iter().flat_map(|profile| {
-            profile
-                .required
-                .details
-                .iter()
-                .chain(&profile.proposals.details)
-        });
-        let comparisons = match details.find(|d| d.verdict != "XPASS") {
-            Some(d) if d.peers.is_some() => {
-                "<p>Expand a miss to compare Node 24.23.0 (V8), Bun 1.4.5 (JavaScriptCore) and SpiderMonkey 140.8.0. These are shell observations, not grades: some tests expect an error.</p>"
-            }
-            Some(_) => "<p>Other engines were not run.</p>",
-            None => "",
-        };
-        let css = include_str!("page.css");
-        let started = escape(&self.started);
-        let when = started
-            .trim_end_matches('Z')
-            .split('.')
-            .next()
-            .unwrap_or_default()
-            .replace('T', " ");
-        write!(
-            html,
-            r##"<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
-<title>Conformance results · jillclimb</title>
-<style>{css}</style>
-</head>
-<body>
-<main>
-<header><strong>jillclimb</strong><time datetime="{started}">{when} UTC</time></header>
-<h1>Conformance results</h1>
-<dl>
-<div><dt>Passed strict grading</dt><dd>{strict} <small>/ {n}</small></dd></div>
-<div><dt>Profiles at 100% raw</dt><dd>{perfect} <small>/ {n}</small></dd></div>
-<div><dt>Required misses</dt><dd>{misses}</dd></div>
-</dl>
-<p class="breakdown">{conflicts} · {exceptions} · {other}</p>
-<p>Reviewed mismatches pass strict grading but count as raw misses. Each profile uses its own units.</p>
-<p><strong>Test262 cutoff: Stage 4.</strong> Published standards and finished proposals count toward the required score. Tests tagged for unfinished proposals still run and appear separately below. Untagged tests, including Annex B and staging, stay required. <a href="https://github.com/tc39/proposals/tree/442c38c9d02aafadd1e2cb43416c777427adf121">Pinned TC39 registry</a></p>
-{comparisons}
-<section>
-<div class="heading">
-<h2 id="required">Required profiles</h2>
-<label><input type="checkbox" id="gaps"> Gaps only</label>
-</div>
-<table aria-labelledby="required">
-<thead><tr><th scope="col">Profile</th><th scope="col">Passed / required</th><th scope="col">Raw rate</th><th scope="col">Misses</th><th scope="col">Strict</th></tr></thead>
-"##
-        )?;
-        let mut rows: Vec<_> = self.profiles.iter().collect();
-        // Keep failures and reviewed misses visible before fully passing profiles.
-        rows.sort_by_key(|p| (p.ok, p.required.misses() == 0));
-        for p in rows {
-            p.row(html)?;
-        }
-        html.write_all(b"</table>")?;
-        if n == strict && n == perfect {
-            html.write_all(b"<p class=\"no-gaps\">All profiles passed every required case.</p>")?;
-        }
-        html.write_all(b"</section>")?;
-        for p in &self.profiles {
-            let name = escape(&p.title);
-            let s = &p.proposals;
-            if s.total > 0 {
-                write!(
-                    html,
-                    "<section class=\"proposal\"><h2>Unfinished proposals · {}</h2>\
-                    <p><strong>{} / {} passed ({})</strong> · {} missed. These modes are outside the required score.</p>",
-                    p.source_link(),
-                    digits(s.passed),
-                    digits(s.total),
-                    s.rate(),
-                    digits(s.misses())
-                )?;
-                s.details(html, &name, &p.label)?;
-                html.write_all(b"</section>")?;
-            }
-        }
-        write!(
-            html,
-            "<footer>Optimized Bazel test · {} · {} cached<br>Invocation <code>{}</code></footer>\n</main></body></html>\n",
-            quantity(self.actions, "action", "actions"),
-            self.cached,
-            escape(&self.invocation)
-        )
+        Ok(comparisons)
     }
 }
 
 type Files = BTreeMap<String, PathBuf>;
+
+struct Shard {
+    files: Files,
+    passed: bool,
+}
 
 struct Profile {
     title: String,
@@ -337,11 +230,11 @@ struct Profile {
     replays: usize,
     required: Score,
     proposals: Score,
-    ungraded: Score,
+    excluded: Score,
 }
 
 impl Profile {
-    fn read(spec: &Value, shards: &[Files], ok: bool) -> Result<Self> {
+    fn read(spec: &Value, shards: &[Shard]) -> Result<Self> {
         let counts = spec["count_files"]
             .as_array()
             .context("missing count file list")?;
@@ -354,20 +247,20 @@ impl Profile {
             title: text(spec, "title")?.to_owned(),
             source: source.to_owned(),
             label: text(spec, "label")?.to_owned(),
-            ok,
+            ok: shards.iter().all(|s| s.passed),
             replays: counts.len(),
             required: Score::default(),
             proposals: Score::default(),
-            ungraded: Score::default(),
+            excluded: Score::default(),
         };
         if !counts.is_empty() {
             ensure!(
-                ok && shards.len() == 1,
+                p.ok && shards.len() == 1,
                 "incomplete required assertion suite"
             );
             for name in counts {
                 let file = name.as_str().context("invalid count file name")?;
-                let count = contents(&shards[0], file)?.parse::<usize>()?;
+                let count = contents(&shards[0].files, file)?.parse::<usize>()?;
                 ensure!(
                     count > 0 && (p.required.total == 0 || p.required.total == count),
                     "assertion counts differ or are zero"
@@ -392,13 +285,7 @@ impl Profile {
         }
         let mut seen = HashSet::new();
         for shard in shards {
-            let results = contents(shard, "results.tsv")?;
-            let reviews = if shard.contains_key("exceptions.tsv") {
-                contents(shard, "exceptions.tsv")?
-            } else {
-                EXCEPTIONS.to_owned()
-            };
-            p.record(&results, &reviews, &mut seen, &mut ungraded)?;
+            p.record(shard, &mut seen, &mut ungraded)?;
         }
         ensure!(
             p.required.total > 0
@@ -412,11 +299,16 @@ impl Profile {
 
     fn record(
         &mut self,
-        results: &str,
-        reviews: &str,
+        shard: &Shard,
         seen: &mut HashSet<String>,
         ungraded: &mut HashSet<&str>,
     ) -> Result<()> {
+        let results = contents(&shard.files, "results.tsv")?;
+        let reviews = if shard.files.contains_key("exceptions.tsv") {
+            contents(&shard.files, "exceptions.tsv")?
+        } else {
+            EXCEPTIONS.to_owned()
+        };
         ensure!(results.ends_with('\n'), "truncated results.tsv");
         ensure!(
             reviews == EXCEPTIONS || reviews.ends_with('\n'),
@@ -448,6 +340,8 @@ impl Profile {
             Some(SUPPLEMENTAL) => true,
             _ => bail!("invalid results.tsv header"),
         };
+        let before = seen.len();
+        let mut strict = true;
         for row in rows {
             let mut fields = row.split('\t');
             if ordered {
@@ -483,7 +377,7 @@ impl Profile {
                     ),
                     "invalid implementation detail result for {id}"
                 );
-                &mut self.ungraded
+                &mut self.excluded
             } else if matches!(kind, "PROPOSAL_PASS" | "PROPOSAL_FAIL") {
                 &mut self.proposals
             } else {
@@ -495,16 +389,17 @@ impl Profile {
             };
             score.total += 1;
             let reason = match kind {
-                "IMPLEMENTATION_DETAIL" if outcome == Some("mismatch") => {
-                    "The observation differs from the upstream expectation."
-                }
-                "PASS" | "PROPOSAL_PASS" | "IMPLEMENTATION_DETAIL" => {
+                "PASS" | "PROPOSAL_PASS" => {
                     ensure!(
                         outcome.is_none_or(|k| k == "pass"),
                         "outcome contradicts pass verdict for {id}"
                     );
                     score.passed += 1;
                     continue;
+                }
+                "IMPLEMENTATION_DETAIL" => {
+                    score.passed += usize::from(outcome == Some("pass"));
+                    outcome.unwrap_or_default()
                 }
                 "PROPOSAL_FAIL" => "",
                 "EXCEPTION" | "CONFLICT" => {
@@ -517,81 +412,62 @@ impl Profile {
                             && outcome.is_none_or(|k| k == "mismatch"),
                         "exception does not match result for {id}"
                     );
-                    score.conflicts += usize::from(kind == "CONFLICT");
-                    score.exceptions += usize::from(kind == "EXCEPTION");
                     reason
                 }
                 "FAIL" | "XFAIL" | "XPASS" | "ERROR" => {
-                    ensure!(!self.ok, "strict grading accepted {kind} for {id}");
+                    strict = false;
+                    // Only known host classifications may be published as reasons.
+                    ensure!(
+                        outcome.is_none_or(|value| matches!(
+                            (kind, value),
+                            ("XPASS", "pass")
+                                | ("ERROR", "infrastructure")
+                                | (
+                                    "FAIL" | "XFAIL",
+                                    "mismatch" | "unsupported" | "ambiguous" | "quota" | "timeout"
+                                )
+                        )),
+                        "invalid outcome for {id}"
+                    );
                     score.passed += usize::from(kind == "XPASS");
-                    outcome.unwrap_or("")
+                    outcome.unwrap_or_default()
                 }
                 _ => bail!("unknown verdict {kind} for {id}"),
             };
-            score.details.push(Detail {
+            score.cases.push(Detail {
                 id: id.to_owned(),
                 verdict: kind.to_owned(),
                 observation: observed.to_owned(),
                 reason: reason.to_owned(),
-                peers: None,
             });
         }
+        ensure!(seen.len() > before, "empty results.tsv");
+        ensure!(
+            strict == shard.passed,
+            "shard grade disagrees with results.tsv"
+        );
         ensure!(notes.is_empty(), "exception has no matching result");
         Ok(())
     }
 
-    fn source_link(&self) -> String {
-        format!(
-            r#"<a href="{}">{}</a>"#,
-            escape(&self.source),
-            escape(&self.title)
-        )
+    fn misses(&self) -> impl Iterator<Item = &Detail> {
+        self.required
+            .cases
+            .iter()
+            .chain(&self.proposals.cases)
+            .filter(|case| case.verdict != "XPASS")
     }
 
-    fn row(&self, html: &mut impl Write) -> io::Result<()> {
-        let score = &self.required;
-        let class = if !self.ok {
-            "failed"
-        } else if score.misses() > 0 {
-            "reviewed"
-        } else {
-            "perfect"
-        };
-        let grade = if self.ok { "Passed" } else { "Failed" };
-        write!(
-            html,
-            r#"<tbody class="{class}">
-<tr class="score"><th scope="row">{}</th><td data-label="Passed / required">{} / {}</td>
-<td data-label="Raw rate">{}</td><td class="misses" data-label="Misses">{}</td><td class="grade" data-label="Strict">{grade}</td></tr>"#,
-            self.source_link(),
-            digits(score.passed),
-            digits(score.total),
-            score.rate(),
-            digits(score.misses())
-        )?;
-        if self.replays > 1 {
-            write!(
-                html,
-                r#"<tr><td colspan="5" class="explain"><small>Each assertion passed {} runs and counts once.</small></td></tr>"#,
-                self.replays
-            )?;
-        }
-        if !score.details.is_empty() {
-            html.write_all(b"<tr><td colspan=\"5\" class=\"explain\">")?;
-            score.details(html, &escape(&self.title), &self.label)?;
-            html.write_all(b"</td></tr>")?;
-        }
-        if self.ungraded.total > 0 {
-            write!(
-                html,
-                r#"<tr><td colspan="5" class="explain"><small>Excluded from grading: {} checking implementation-specific error text.</small>"#,
-                quantity(self.ungraded.total, "case", "cases"),
-            )?;
-            self.ungraded
-                .details(html, &escape(&self.title), &self.label)?;
-            html.write_all(b"</td></tr>")?;
-        }
-        html.write_all(b"</tbody>\n")
+    fn summary(&self) -> Value {
+        json!({
+            "title": self.title,
+            "source": self.source,
+            "strict": self.ok,
+            "replays": self.replays,
+            "required": self.required.summary(),
+            "proposals": self.proposals.summary(),
+            "excluded": self.excluded.summary(),
+        })
     }
 }
 
@@ -599,87 +475,20 @@ impl Profile {
 struct Score {
     passed: usize,
     total: usize,
-    conflicts: usize,
-    exceptions: usize,
-    details: Vec<Detail>,
+    cases: Vec<Detail>,
 }
 
 impl Score {
-    fn misses(&self) -> usize {
-        self.total - self.passed
-    }
-
-    fn rate(&self) -> String {
-        if self.passed == self.total {
-            return "100%".into();
-        }
-        let percent = 100.0 * self.passed as f64 / self.total as f64;
-        let rate = format!("{percent:.5}");
-        if rate == "100.00000" {
-            return "&lt;100%".into();
-        }
-        format!("{}%", rate.trim_end_matches('0').trim_end_matches('.'))
-    }
-
-    fn details(&self, html: &mut impl Write, name: &str, label: &str) -> io::Result<()> {
-        if self.details.is_empty() {
-            return Ok(());
-        }
-        let mut categories = Vec::new();
-        let other = self.details.len() - self.conflicts - self.exceptions;
-        for (n, one, many) in [
-            (self.conflicts, "conflict", "conflicts"),
-            (self.exceptions, "exception", "exceptions"),
-            (other, "case", "cases"),
-        ] {
-            if n > 0 {
-                categories.push(quantity(n, one, many));
+    fn summary(&self) -> Value {
+        let mut cases = Vec::new();
+        for case in &self.cases {
+            let mut entry = json!({"id": case.id, "verdict": case.verdict});
+            if !case.reason.is_empty() {
+                entry["reason"] = json!(case.reason);
             }
+            cases.push(entry);
         }
-        let summary = categories.join(" · ");
-        write!(
-            html,
-            "<details class=\"cases\"><summary aria-label=\"{name}, {summary}\">{summary}</summary><code>{}</code><ul>",
-            escape(label)
-        )?;
-        let mut sorted: Vec<_> = self.details.iter().collect();
-        sorted.sort_by_key(|d| (&d.verdict, &d.id));
-        for d in sorted {
-            write!(
-                html,
-                "<li><strong>{}</strong> <code>{}</code>",
-                escape(&d.verdict),
-                escape(&d.id)
-            )?;
-            if !d.reason.is_empty() {
-                write!(html, "<p>{}</p>", escape(&d.reason))?;
-            }
-            if let Some(peers) = &d.peers {
-                write!(
-                    html,
-                    "<p><b>jillclimb</b>: <code>{}</code></p>",
-                    escape(&d.observation)
-                )?;
-                for (name, result) in ["V8 (Node)", "JavaScriptCore (Bun)", "SpiderMonkey"]
-                    .iter()
-                    .zip(peers)
-                {
-                    write!(
-                        html,
-                        "<p><b>{name}</b>: <code>{}</code></p>",
-                        escape(result)
-                    )?;
-                }
-            } else {
-                write!(
-                    html,
-                    "<details><summary>Observation</summary><code>{}</code></details>",
-                    escape(&d.observation)
-                )?;
-            }
-            html.write_all(b"</li>")?;
-        }
-        html.write_all(b"</ul></details>")
+        json!({"passed": self.passed, "total": self.total, "cases": cases})
     }
 }
 
@@ -688,7 +497,84 @@ struct Detail {
     verdict: String,
     observation: String,
     reason: String,
-    peers: Option<[String; 3]>,
+}
+
+/// A build action has the complete set of declared inputs, not test events
+/// or cache statistics. Only the revision and build time belong in the site.
+pub fn aggregate(
+    catalog: &str,
+    stable: &str,
+    volatile: &str,
+    directories: &[PathBuf],
+) -> Result<Value> {
+    let commit = status(stable, "STABLE_JILLCLIMB_COMMIT")?;
+    if let Some(sha) = commit {
+        ensure!(
+            sha.len() == 40 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "expected a 40-character lowercase commit hash"
+        );
+    }
+    let started = status(volatile, "BUILD_TIMESTAMP")?
+        .context("missing build timestamp")?
+        .parse::<u64>()?
+        .checked_mul(1000)
+        .context("invalid build timestamp")?;
+    let mut inputs = directories.iter();
+    let mut profiles = Vec::new();
+    for spec in serde_json::from_str::<Vec<Value>>(catalog)? {
+        let label = text(&spec, "label")?;
+        let (_, target) = label.split_once(':').context("invalid test label")?;
+        let mut shards = Vec::new();
+        for index in 0..number(&spec, "shards")? {
+            let expected = format!("{target}.{index}");
+            let dir = inputs
+                .next()
+                .with_context(|| format!("missing {expected}"))?;
+            ensure!(
+                dir.file_name().and_then(|s| s.to_str()) == Some(expected.as_str()),
+                "expected {expected}, got {}",
+                dir.display()
+            );
+            let mut files = Files::new();
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                if let Some(name) = entry.file_name().to_str() {
+                    files.insert(name.to_owned(), entry.path());
+                }
+            }
+            let passed = match contents(&files, "grade")?.as_str() {
+                "PASSED" | "PASSED\n" => true,
+                "FAILED" | "FAILED\n" => false,
+                _ => bail!("invalid grade for {expected}"),
+            };
+            shards.push(Shard { files, passed });
+        }
+        let profile = Profile::read(&spec, &shards).with_context(|| label.to_owned())?;
+        // Keep failed tests available for local diagnosis, but never publish
+        // infrastructure faults as conformance scores.
+        for score in [&profile.required, &profile.proposals, &profile.excluded] {
+            ensure!(
+                !score.cases.iter().any(|c| c.verdict == "ERROR"),
+                "infrastructure failure in {label}"
+            );
+        }
+        profiles.push(profile.summary());
+    }
+    ensure!(
+        !profiles.is_empty() && inputs.next().is_none(),
+        "suite inventory does not match the catalog"
+    );
+    Ok(json!({"commit":commit, "started":started, "profiles":profiles}))
+}
+
+fn status<'a>(data: &'a str, key: &str) -> Result<Option<&'a str>> {
+    let mut values = data.lines().filter_map(|line| {
+        let (name, value) = line.split_once(' ')?;
+        (name == key).then_some(value)
+    });
+    let value = values.next();
+    ensure!(values.next().is_none(), "duplicate workspace status {key}");
+    Ok(value)
 }
 
 fn text<'a>(object: &'a Value, key: &str) -> Result<&'a str> {
@@ -753,27 +639,4 @@ fn contents(files: &Files, name: &str) -> Result<String> {
         .get(name)
         .with_context(|| format!("missing test output {name}"))?;
     fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))
-}
-
-fn escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-}
-
-fn digits(n: usize) -> String {
-    let mut s = n.to_string();
-    let mut end = s.len();
-    while end > 3 {
-        end -= 3;
-        s.insert(end, ',');
-    }
-    s
-}
-
-fn quantity(n: usize, single: &str, multiple: &str) -> String {
-    let noun = if n == 1 { single } else { multiple };
-    format!("{} {noun}", digits(n))
 }

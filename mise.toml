@@ -7,6 +7,11 @@ description = "Build the time-travel REPL in bazel-bin/bin/web/site"
 dir = "{{config_root}}"
 run = "bazel build //bin/web:site"
 
+[tasks.web-with-conformance]
+description = "Build the demo with strict results in bazel-bin/bin/web/site_with_conformance"
+dir = "{{config_root}}"
+run = "bazel build //bin/web:site_with_conformance"
+
 [tasks.format]
 description = "Format Rust and Bazel sources throughout the checkout"
 dir = "{{config_root}}"

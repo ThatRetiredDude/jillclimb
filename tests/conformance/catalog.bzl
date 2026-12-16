@@ -1,6 +1,7 @@
 """Use the same suite lists and pinned inventories for testing and reporting."""
 
 load("//tests/conformance/additional:profiles.bzl", "STRICT_PROFILES")
+load(":results.bzl", "suite_results")
 
 PRIMARY = [
     "//tests/conformance:test262",
@@ -12,6 +13,8 @@ PRIMARY = [
     "//tests/conformance/wasm:core",
     "//tests/conformance/wasm_js:api",
 ]
+
+PROFILES = PRIMARY + STRICT_PROFILES
 
 _Profile = provider(fields = ["entry"])
 
@@ -39,7 +42,7 @@ _profile = rule(
     },
 )
 
-def describe(name, title, count = 0, shards = 1, proposals = 0, count_files = [], implementation_details = []):
+def describe(name, title, count = 0, shards = 1, proposals = 0, count_files = [], implementation_details = [], lanes = 1):
     """Register a case inventory or mandatory, independently counted replays."""
     if bool(count) == bool(count_files) or not title:
         fail("expected a title and either a case count or assertion counts")
@@ -60,6 +63,18 @@ def describe(name, title, count = 0, shards = 1, proposals = 0, count_files = []
         visibility = ["//tests/conformance/report:__pkg__"],
     )
 
+    # Reading the catalog alone must not execute the suites.
+    suite_results(
+        name = name + "_results",
+        suite = ":" + name,
+        shards = shards,
+        count_files = count_files,
+        lanes = lanes,
+        tags = ["manual"],
+        testonly = True,
+        visibility = ["//tests/conformance/report:__pkg__"],
+    )
+
 def _catalog_impl(ctx):
     entries = []
     for target in ctx.attr.profiles:
@@ -74,7 +89,7 @@ catalog = rule(
     attrs = {
         "sources": attr.string_dict(mandatory = True),
         "profiles": attr.label_list(
-            default = [p + "_profile" for p in PRIMARY + STRICT_PROFILES],
+            default = [p + "_profile" for p in PROFILES],
             providers = [_Profile],
         ),
     },

@@ -1,4 +1,4 @@
-//! Render small Bazel invocations through the same interface as the report command.
+//! Summarize small Bazel invocations through the same interface as the report command.
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
@@ -8,7 +8,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use anyhow::Result;
-use jillclimb_report::Run;
+use jillclimb_report::{Run, aggregate};
 use serde_json::{Value, json};
 
 const PRIMARY: &str = "case\tverdict\tobservation\n";
@@ -74,6 +74,96 @@ impl Fixture {
     }
 }
 
+/// Declared shards carry their own grades, not a profile-wide pass flag.
+/// Only complete test failures, not infrastructure faults, can reach the site.
+#[test]
+fn declared_shards() -> Result<()> {
+    let mut f = Fixture::new("declared", 2, 0)?;
+    f.spec["shards"] = json!(2);
+    let catalog = json!([f.spec]).to_string();
+    let dirs = [f.dir.join("t.0"), f.dir.join("t.1")];
+    let [first, second] = &dirs;
+    fs::create_dir(first)?;
+    fs::create_dir(second)?;
+    fs::write(first.join("grade"), "PASSED")?;
+    fs::write(
+        first.join("results.tsv"),
+        format!("{PRIMARY}a\tCONFLICT\tx\n"),
+    )?;
+    fs::write(
+        first.join("exceptions.tsv"),
+        format!("{EXCEPTIONS}a\tCONFLICT\tx\treviewed\n"),
+    )?;
+    fs::write(second.join("grade"), "FAILED\n")?;
+    fs::write(
+        second.join("results.tsv"),
+        format!("{PRIMARY}b\tXFAIL\tprivate\n"),
+    )?;
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let stable = format!("BUILD_USER private\nSTABLE_JILLCLIMB_COMMIT {sha}\n");
+    let run = |inputs: &[PathBuf]| aggregate(&catalog, &stable, "BUILD_TIMESTAMP 1234\n", inputs);
+    let report = run(&dirs)?;
+    assert_eq!(report["commit"], sha);
+    assert_eq!(report["started"], 1_234_000);
+    assert!(report.get("cachedShards").is_none());
+    assert!(!report.to_string().contains("private"));
+    let profile = &report["profiles"][0];
+    assert_eq!(profile["strict"], false);
+    assert_eq!(
+        profile["required"],
+        json!({"passed":0, "total":2, "cases":[
+            {"id":"a","verdict":"CONFLICT","reason":"reviewed"},
+            {"id":"b","verdict":"XFAIL"},
+        ]})
+    );
+    run(&dirs[..1]).unwrap_err();
+    run(&[second.clone(), first.clone()]).unwrap_err();
+    run(&[first.clone(), second.clone(), second.clone()]).unwrap_err();
+    fs::write(first.join("grade"), "FAILED")?;
+    run(&dirs).unwrap_err();
+    fs::write(first.join("grade"), "PASSED\n")?;
+    fs::write(second.join("grade"), "PASSED")?;
+    run(&dirs).unwrap_err();
+    fs::write(second.join("grade"), "FAILED")?;
+    fs::write(
+        second.join("results.tsv"),
+        format!("{PRIMARY}b\tERROR\tx\n"),
+    )?;
+    run(&dirs).unwrap_err();
+    Ok(())
+}
+
+/// Replay counts and a timestamp are required even for an unstamped build.
+#[test]
+fn declared_replays() -> Result<()> {
+    let mut f = Fixture::new("declared-replays", 0, 0)?;
+    f.spec["count_files"] = json!(["first", "second"]);
+    let catalog = json!([f.spec]).to_string();
+    let dirs = [f.dir.join("t.0")];
+    let dir = &dirs[0];
+    fs::create_dir(dir)?;
+    fs::write(dir.join("first"), "321")?;
+    let run = |stable, volatile| aggregate(&catalog, stable, volatile, &dirs);
+    let timestamp = "BUILD_TIMESTAMP 1234";
+    fs::write(dir.join("grade"), "PASSED")?;
+    run("", timestamp).unwrap_err();
+    fs::write(dir.join("second"), "321")?;
+    let report = run("", timestamp)?;
+    assert!(report["commit"].is_null());
+    assert_eq!(report["profiles"][0]["replays"], 2);
+    assert_eq!(report["profiles"][0]["required"]["passed"], 321);
+    run("STABLE_JILLCLIMB_COMMIT unknown", timestamp).unwrap_err();
+    run("", "").unwrap_err();
+    run("", "BUILD_TIMESTAMP 1\nBUILD_TIMESTAMP 2").unwrap_err();
+    for grade in ["FAILED", "PASSED\n\n", ""] {
+        fs::write(dir.join("grade"), grade)?;
+        run("", timestamp).unwrap_err();
+    }
+    fs::remove_file(dir.join("grade"))?;
+    run("", timestamp).unwrap_err();
+    Ok(())
+}
+
 /// Strict grading, raw passes and unfinished proposals have separate denominators.
 #[test]
 fn reviewed_misses() -> Result<()> {
@@ -86,25 +176,24 @@ fn reviewed_misses() -> Result<()> {
     f.file("exceptions.tsv", &reasons)?;
     let run = f.read()?;
     assert!(run.passed());
-    let html = render(&run)?;
-    let upstream = format!(
-        r#"<a href="{}">Demo</a>"#,
-        f.spec["source"].as_str().unwrap()
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    assert_eq!(
+        run.summary(Some(commit)),
+        json!({
+            "commit": commit,
+            "started": "2026-01-01T04:40:00Z",
+            "cachedShards": 1,
+            "profiles": [{
+                "title":"Demo", "source": f.spec["source"], "strict":true, "replays":0,
+                "required":{"passed":1,"total":3,"cases":[
+                    {"id":"b","verdict":"CONFLICT","reason":"opposite expectations"},
+                    {"id":"c","verdict":"EXCEPTION","reason":"different programs"},
+                ]},
+                "proposals":{"passed":1,"total":2,"cases":[{"id":"e","verdict":"PROPOSAL_FAIL"}]},
+                "excluded":{"passed":0,"total":0,"cases":[]},
+            }]
+        })
     );
-    assert_eq!(html.matches(&upstream).count(), 2);
-    for text in [
-        "1 / 3",
-        "Test262 cutoff: Stage 4",
-        "Other engines were not run",
-        "unfinished proposals still run",
-        "https://github.com/tc39/proposals/tree/442c38c9d02aafadd1e2cb43416c777427adf121",
-        "33.33333%",
-        "1 / 2 passed",
-        "1 conflict · 1 exception",
-        "different programs",
-    ] {
-        assert!(html.contains(text));
-    }
     for bad in [
         reasons.replace("different programs", " "),
         reasons.replace("bad", "changed"),
@@ -145,15 +234,17 @@ fn implementation_details() -> Result<()> {
     let run = f.read()?;
     assert!(run.passed());
     assert_eq!(run.misses(), [("//demo:t", "d")]);
-    let html = render(&run)?;
-    for value in [
-        "1 / 2",
-        "50%",
-        "Excluded from grading: 2 cases",
-        "other wording",
-    ] {
-        assert!(html.contains(value), "{value}");
-    }
+    let profile = &run.summary(None)["profiles"][0];
+    assert_eq!(profile["required"]["passed"], 1);
+    assert_eq!(profile["required"]["total"], 2);
+    assert_eq!(
+        profile["excluded"],
+        json!({"passed":1,"total":2,"cases":[
+            {"id":"b","verdict":"IMPLEMENTATION_DETAIL","reason":"pass"},
+            {"id":"c","verdict":"IMPLEMENTATION_DETAIL","reason":"mismatch"},
+        ]})
+    );
+    assert!(!profile.to_string().contains("other wording"));
     for bad in [
         rows.replace("IMPLEMENTATION_DETAIL\tpass", "PASS\tpass"),
         rows.replace(
@@ -171,7 +262,12 @@ fn implementation_details() -> Result<()> {
     let failed = f.read()?;
     assert!(!failed.passed());
     assert_eq!(failed.misses(), [("//demo:t", "d")]);
-    assert!(render(&failed)?.contains("infrastructure"));
+    let profile = &failed.summary(None)["profiles"][0];
+    assert_eq!(profile["strict"], false);
+    assert_eq!(
+        profile["excluded"]["cases"][1],
+        json!({"id":"c","verdict":"ERROR","reason":"infrastructure"})
+    );
     Ok(())
 }
 
@@ -200,9 +296,6 @@ fn upstream_links() -> Result<()> {
         f.spec["source"] = bad;
         assert!(f.read().is_err());
     }
-    f.spec["source"] = json!("https://github.com/example/project/\"&");
-    let html = render(&f.read()?)?;
-    assert!(html.contains("project/&quot;&amp;"));
     Ok(())
 }
 
@@ -222,7 +315,7 @@ fn comparisons() -> Result<()> {
         &format!("{EXCEPTIONS}b\tCONFLICT\tx\tconflict\n"),
     )?;
     f.fail();
-    let mut run = f.read()?;
+    let run = f.read()?;
     assert_eq!(
         run.misses(),
         [("//demo:t", "b"), ("//demo:t", "d"), ("//demo:t", "e")]
@@ -241,33 +334,30 @@ fn comparisons() -> Result<()> {
         "d": ["TypeError", "SyntaxError", "Unavailable: exit 1"]
     }});
     fs::write(&path, replies.to_string())?;
-    run.attach_comparisons(event.as_bytes())?;
+    let before = run.summary(None);
+    let comparisons = run.comparisons(event.as_bytes())?;
     assert!(!run.passed());
-    let html = render(&run)?;
-    for text in [
-        "2 / 4",
-        "0 / 1 passed",
-        "&lt;script&gt;",
-        "Unavailable: exit 1",
-        "shell observations, not grades",
-        "timed out",
-    ] {
-        assert!(html.contains(text));
-    }
-    for name in [
-        "jillclimb",
-        "V8 (Node)",
-        "JavaScriptCore (Bun)",
-        "SpiderMonkey",
-    ] {
-        assert_eq!(html.matches(&format!("<b>{name}</b>")).count(), 3);
-    }
+    assert_eq!(before, run.summary(None));
+    assert_eq!(before["profiles"][0]["required"]["passed"], 2);
+    assert_eq!(before["profiles"][0]["proposals"]["passed"], 0);
+    assert_eq!(
+        before["profiles"][0]["required"]["cases"][1],
+        json!({"id":"c","verdict":"XPASS"})
+    );
+    assert!(!before.to_string().contains("<script>"));
+    let cases = &comparisons["//demo:t"];
+    assert_eq!(cases["b"]["reason"], "conflict");
+    assert_eq!(cases["b"]["jillclimb"], "x");
+    assert_eq!(cases["d"]["spidermonkey"], "Unavailable: exit 1");
+    assert_eq!(cases["e"]["v8"], "<script>");
+    assert_eq!(cases["e"]["javascriptcore"], "timed out");
+    assert_eq!(cases["e"]["verdict"], "PROPOSAL_FAIL");
     replies["//demo:t"]["a"] = replies["//demo:t"]["b"].clone();
     fs::write(&path, replies.to_string())?;
-    f.read()?.attach_comparisons(event.as_bytes()).unwrap_err();
+    f.read()?.comparisons(event.as_bytes()).unwrap_err();
     replies["//demo:t"].as_object_mut().unwrap().remove("b");
     fs::write(&path, replies.to_string())?;
-    f.read()?.attach_comparisons(event.as_bytes()).unwrap_err();
+    f.read()?.comparisons(event.as_bytes()).unwrap_err();
     Ok(())
 }
 
@@ -283,21 +373,23 @@ fn failed_grade() -> Result<()> {
     f.fail();
     let run = f.read()?;
     assert!(!run.passed());
-    let html = render(&run)?;
-    for v in [
-        "1 / 4",
-        "3 unreviewed misses",
-        "XPASS",
-        "XFAIL",
-        "timeout",
-        "infrastructure",
-    ] {
-        assert!(html.contains(v));
-    }
+    let profile = &run.summary(None)["profiles"][0];
+    assert_eq!(profile["strict"], false);
+    assert_eq!(
+        profile["required"],
+        json!({"passed":1,"total":4,"cases":[
+            {"id":"a","verdict":"XPASS","reason":"pass"},
+            {"id":"b","verdict":"XFAIL","reason":"mismatch"},
+            {"id":"c","verdict":"FAIL","reason":"timeout"},
+            {"id":"d","verdict":"ERROR","reason":"infrastructure"},
+        ]})
+    );
     for corrupt in [
         results.replace("1\tb", "2\tb"),
         results.replace("ERROR", "SKIP"),
         results.replace("0\ta", "0\tb"),
+        results.replace("timeout", "private observation"),
+        results.replace("infrastructure", "pass"),
     ] {
         f.file("results.tsv", &corrupt)?;
         assert!(f.read().is_err());
@@ -305,31 +397,30 @@ fn failed_grade() -> Result<()> {
     Ok(())
 }
 
-/// Small deficits remain visible. No case, review or observation can inject markup.
+/// Only the exception ID and reviewed reason accompany the raw counts.
 #[test]
-fn rendering() -> Result<()> {
+fn public_metadata() -> Result<()> {
     let mut f = Fixture::new("markup", 25_000, 0)?;
-    f.spec["title"] = json!("<script>");
     let mut results = format!("{PRIMARY}<img>\tEXCEPTION\t</code>\n");
     for i in 1..25_000 {
-        writeln!(results, "{i}\tPASS\tok")?;
+        writeln!(results, "ordinary-{i}\tPASS\tok")?;
     }
     f.file("results.tsv", &results)?;
     f.file(
         "exceptions.tsv",
         &format!("{EXCEPTIONS}<img>\tEXCEPTION\t</code>\t&'\"\n"),
     )?;
-    let html = render(&f.read()?)?;
-    assert!(!html.contains("<script>") && !html.contains("<img>"));
-    for v in [
-        "24,999 / 25,000",
-        "99.996%",
-        "&lt;script&gt;",
-        "&lt;img&gt;",
-        "&lt;/code&gt;",
-        "&amp;&#39;&quot;",
-    ] {
-        assert!(html.contains(v));
+    let summary = f.read()?.summary(None);
+    let required = &summary["profiles"][0]["required"];
+    assert_eq!(required["passed"], 24_999);
+    assert_eq!(required["total"], 25_000);
+    assert_eq!(
+        required["cases"],
+        json!([{"id":"<img>","verdict":"EXCEPTION","reason":"&'\""}])
+    );
+    let data = summary.to_string();
+    for private in ["ordinary-", "</code>", "//demo:t", "private-data"] {
+        assert!(!data.contains(private));
     }
     Ok(())
 }
@@ -346,7 +437,10 @@ fn assertion_counts() -> Result<()> {
         assert!(f.read().is_err());
     }
     f.file("second", "321")?;
-    assert!(render(&f.read()?)?.contains("321 / 321"));
+    let profile = &f.read()?.summary(None)["profiles"][0];
+    assert_eq!(profile["replays"], 2);
+    assert_eq!(profile["required"]["passed"], 321);
+    assert_eq!(profile["required"]["total"], 321);
     f.fail();
     assert!(f.read().is_err());
     Ok(())
@@ -364,7 +458,7 @@ fn bazel_invocation() -> Result<()> {
     let run = f.read()?;
     assert!(run.passed());
     assert_eq!(run.cached(), 1);
-    assert!(!render(&run)?.contains("private-data"));
+    assert!(run.summary(None)["commit"].is_null());
     for i in 0..f.events.len() {
         let entry = f.events.remove(i);
         assert!(f.read().is_err());
@@ -403,14 +497,8 @@ fn shard_inventory() -> Result<()> {
     fs::write(&path, format!("{SUPPLEMENTAL}1\tb\tPASS\tpass\tok\n"))?;
     let run = f.read()?;
     assert_eq!(run.cached(), 1);
-    assert!(render(&run)?.contains("2 / 2"));
+    assert_eq!(run.summary(None)["profiles"][0]["required"]["passed"], 2);
     f.events[2]["id"]["testResult"]["configuration"]["id"] = json!("another");
     assert!(f.read().is_err());
     Ok(())
-}
-
-fn render(run: &Run) -> Result<String> {
-    let mut text = Vec::new();
-    run.write_html(&mut text)?;
-    Ok(String::from_utf8(text)?)
 }

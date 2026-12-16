@@ -1,6 +1,6 @@
 #!/bin/bash
-# Emit only the smallest enclosing cgroup v2 maximum. No host identifiers,
-# membership paths or unrelated workspace status enter test runfiles.
+# The capacity rule extracts only the smallest enclosing cgroup v2 maximum.
+# No host identifiers or membership paths enter the test runfiles.
 
 cgroup_maximum() {
     local LC_ALL=C root=$1 membership=$2 path group controllers value minimum=max
@@ -37,4 +37,8 @@ cgroup_maximum() {
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     maximum=$(cgroup_maximum /sys/fs/cgroup /proc/self/cgroup 2>/dev/null) || maximum=unavailable
     printf 'STABLE_JILLCLIMB_CGROUP_MAX %s\n' "$maximum"
+    # Stamp the report, not the binaries or the expensive per-shard actions.
+    if commit=$(git rev-parse --verify HEAD 2>/dev/null); then
+        printf 'STABLE_JILLCLIMB_COMMIT %s\n' "$commit"
+    fi
 fi

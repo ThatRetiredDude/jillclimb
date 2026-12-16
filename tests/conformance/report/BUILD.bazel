@@ -1,6 +1,7 @@
 load("@conformance_sources//:sources.bzl", "SOURCES")
 load("//build:rust.bzl", "host_binary", "host_library", "host_test")
-load("//tests/conformance:catalog.bzl", "catalog")
+load("//tests/conformance:catalog.bzl", "PROFILES", "catalog")
+load("//tests/conformance:results.bzl", "conformance_report")
 load("//tests/oracles:engines.bzl", "BROWSER_ENGINES", "PLATFORMS")
 
 catalog(
@@ -8,11 +9,33 @@ catalog(
     sources = SOURCES,
 )
 
+# Only the first-party JSON is distributed. The result actions and test
+# executables are producers, not source inputs to the browser's license walk.
+conformance_report(
+    name = "summary",
+    testonly = True,
+    package_metadata = ["//:license"],
+    results = [profile + "_results" for profile in PROFILES],
+    tags = ["manual"],
+    visibility = ["//bin/web:__pkg__"],
+)
+
+host_binary(
+    name = "aggregate",
+    testonly = True,
+    src = "aggregate.rs",
+    compile_data = [":catalog"],
+    deps = [
+        ":report",
+        "@crates//anyhow",
+        "@crates//serde_json",
+    ],
+)
+
 host_library(
     name = "report",
     testonly = True,
     src = "lib.rs",
-    compile_data = ["page.css"],
     deps = [
         "@crates//anyhow",
         "@crates//serde_json",

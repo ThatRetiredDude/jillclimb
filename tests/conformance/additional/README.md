@@ -84,7 +84,7 @@ The linked manifests pin upstream revisions, file digests and notices. See each 
 | 23 | [`instant_addition`](instant_addition/pins.MODULE.bazel) | 10,472 | TC39 Temporal polyfill instant arithmetic snapshots |
 | 24 | [`moment`](moment/pins.MODULE.bazel) | 431,870 | Moment Timezone 2026f local fields and offsets by zone |
 
-For grading, run original JavaScript only in the interpreter. The [shared host](subject/lib.rs) exposes only the requested test services. Shell directives and downloaded harness sources have no authority to run host commands. Use the [host verdicts](observations/lib.rs) for accounting. The [HTML report](../../../README.md#run-conformance-and-coverage) separately replays selected misses in native shells unless you pass `--no-comparisons`. Those observations never affect grading.
+For grading, run original JavaScript only in the interpreter. The [shared host](subject/lib.rs) exposes only the requested test services. Shell directives and downloaded harness sources have no authority to run host commands. Use the [host verdicts](observations/lib.rs) for accounting. The [report](../../../README.md#run-conformance-and-coverage) can replay selected misses in native shells with `--comparisons FILE`. Those private observations never affect grading.
 
 - [SpiderMonkey](non262/pins.MODULE.bazel) and [JavaScriptCore](jsc/pins.MODULE.bazel) fetch originals for local testing. Keep the sources out of the checkout and evidence archives while redistribution rights are unresolved.
 - [TestFloat](../../../build/testfloat/BUILD.bazel) documents the separate offline generator and frozen output hashes. The guest performs its own arithmetic. IEEE exception flags have no JavaScript equivalent.

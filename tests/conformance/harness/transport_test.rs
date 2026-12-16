@@ -186,6 +186,50 @@ fn probe(
     Ok(child)
 }
 
+/// A strict build can publish a failed grade, but an incomplete run
+/// cannot publish any grade and a Bazel test must still fail.
+#[test]
+fn report_grades() -> Result<()> {
+    let dir = Path::new(&env::var("TEST_TMPDIR")?).join("grades");
+    fs::create_dir(&dir)?;
+    let grade = dir.join("grade");
+    let baseline = dir.join("baseline");
+    let run = |control: &str| -> Result<Command> {
+        let mut command = probe(&dir, 0, SMALL)?;
+        command
+            .arg(control)
+            .env_remove("TEST_TARGET")
+            .env("JILLCLIMB_STRICT", "1")
+            .env("JILLCLIMB_REPORT_GRADE", &grade)
+            .env("BASELINE", &baseline);
+        Ok(command)
+    };
+    for (control, known, expected) in [
+        ("ordinary", "", "PASSED"),
+        ("failure", "", "FAILED"),
+        ("failure", "1\n", "FAILED"),
+        ("ordinary", "1\n", "FAILED"),
+        ("timeout", "", "FAILED"),
+    ] {
+        fs::write(&baseline, known)?;
+        let output = run(control)?.output()?;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(fs::read_to_string(&grade)?, expected);
+        fs::remove_file(&grade)?;
+    }
+    fs::write(&baseline, "")?;
+    for output in [
+        run("failure")?.env("TEST_TARGET", "//probe").output()?,
+        run("ordinary")?.env_remove("JILLCLIMB_STRICT").output()?,
+        run("skipped")?.output()?,
+        run("interruptions")?.output()?,
+    ] {
+        assert!(!output.status.success(), "{output:?}");
+        assert!(!grade.exists());
+    }
+    Ok(())
+}
+
 /// Every shard checks all declarations. Only the owner reports the
 /// matched exception, and a timeout cannot match even verbatim.
 #[test]

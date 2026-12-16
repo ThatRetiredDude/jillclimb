@@ -1,4 +1,4 @@
-//! Exact, reasoned exceptions shared by the conformance graders.
+//! Reviewed exceptions and final grades shared by the conformance harnesses.
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
@@ -113,4 +113,25 @@ struct Entry {
     observation: String,
     reason: String,
     matched: bool,
+}
+
+/// A report action needs the grade as data. Never let a test environment
+/// override turn a failing Bazel test into a successful one.
+pub fn finish_grade(complete_and_strict: bool, failure: Option<&str>) -> Result<()> {
+    if env::var_os("TEST_TARGET").is_none()
+        && let Some(path) = env::var_os("JILLCLIMB_REPORT_GRADE")
+    {
+        if !complete_and_strict || !Path::new(&path).is_absolute() {
+            return Err("report grade requires a complete strict run and an absolute path".into());
+        }
+        let grade = if failure.is_some() {
+            b"FAILED"
+        } else {
+            b"PASSED"
+        };
+        File::create_new(path)?.write_all(grade)?;
+    } else if let Some(message) = failure {
+        return Err(message.into());
+    }
+    Ok(())
 }

@@ -26,11 +26,14 @@
       <svg viewBox="0 0 24 24"><path d="M3 5v6h6M3 11a9 9 0 1 1 2 7"/></svg>
       Reset
     </button>
-    <div id="views" role="group" aria-label="Workspace view">
-      <button aria-controls="console" aria-pressed="true">Console</button>
-      <button aria-controls="inspector" aria-pressed="false">Variables</button>
+    <div class="header-links">
+      <div id="views" role="group" aria-label="Workspace view">
+        <button aria-controls="console" aria-pressed="true">Console</button>
+        <button aria-controls="inspector" aria-pressed="false">Variables</button>
+      </div>
+      <a id="conformance-link" href="#conformance" aria-haspopup="dialog">Conformance</a>
+      <a id="licenses" href="./NOTICES.txt?v=BUILD" aria-haspopup="dialog">Licenses</a>
     </div>
-    <a id="licenses" href="./NOTICES.txt?v=BUILD" aria-haspopup="dialog">Licenses</a>
   </header>
 
   <main>
@@ -128,13 +131,44 @@
     <form method="dialog"><button autofocus>Close</button></form>
   </dialog>
 
-  <dialog id="notices" aria-labelledby="notices-title">
+  <dialog class="report" id="scores" aria-labelledby="scores-title">
+    <form method="dialog">
+      <h2 id="scores-title">Conformance</h2>
+      <button autofocus>Close</button>
+    </form>
+    <p role="status"></p>
+    <div id="scores-text" hidden>
+      <div class="score-summary">
+        <strong id="strict-count"></strong>
+        <span id="tested-revision"></span>
+      </div>
+      <div class="report-scroll" role="region" aria-label="Conformance results" tabindex="0">
+        <div id="case-counts">
+          <span><strong id="conflicts"></strong> conflicting requirements</span>
+          <span><strong id="gaps"></strong> accepted gaps (won’t fix)</span>
+          <span><strong id="todos"></strong> TODOs (will fix)</span>
+        </div>
+        <table>
+          <thead>
+            <tr><th>Profile</th><th>Passed / required</th><th>Raw rate</th><th>Strict</th></tr>
+          </thead>
+          <tbody id="profiles"></tbody>
+        </table>
+      </div>
+      <footer>
+        <p>Conflicts and accepted gaps count as raw misses, not strict failures.</p>
+        <a href="./conformance.json?v=BUILD" download>Download JSON</a>
+      </footer>
+    </div>
+  </dialog>
+
+  <dialog class="report" id="notices" aria-labelledby="notices-title">
     <form method="dialog">
       <h2 id="notices-title">Open source licenses</h2>
       <button autofocus>Close</button>
     </form>
-    <p id="notices-status" role="status"></p>
-    <div id="notices-text" role="region" aria-label="License text" tabindex="0" hidden></div>
+    <p role="status"></p>
+    <div id="notices-text" class="report-scroll" role="region" aria-label="License text" tabindex="0" hidden></div>
     <footer>
       <a href="./NOTICES.txt?v=BUILD" download>Download all notices (.txt)</a>
       <a href="./NOTICES.txt?v=BUILD" target="_blank" rel="noopener">Open plain text in a new tab</a>
