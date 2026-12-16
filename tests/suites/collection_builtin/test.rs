@@ -208,7 +208,7 @@ fn basic_map_and_entries() {
     t.rejects(
         Method::Map,
         call(Value::Null, &[]),
-        "cannot call `Map` constructor without new",
+        "construct Map with 'new'",
     );
     let map = t.construct(Method::Map, Intrinsic::Map);
     assert!(
@@ -216,11 +216,7 @@ fn basic_map_and_entries() {
             .set_prototype(&Local, &mut t.budget, object(map), None)
             .unwrap()
     );
-    t.rejects(
-        Method::SetSize,
-        call(map, &[]),
-        "object does not contain required internal slot `Set`",
-    );
+    t.rejects(Method::SetSize, call(map, &[]), "expected a Set receiver");
     assert_eq!(
         t.invoke(
             Method::MapSet,
@@ -373,7 +369,7 @@ fn callback_mutation() {
     t.rejects(
         Method::MapGetOrInsertComputed,
         call(map, &args[..1]),
-        "method `Map.prototype.getOrInsertComputed` called with non-callable callback function",
+        "Map.prototype.getOrInsertComputed: callback must be a function",
     );
     let each_args = [Value::Object(callback), Value::Null];
     let c = call(map, &each_args);

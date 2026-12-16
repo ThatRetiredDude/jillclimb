@@ -31,7 +31,7 @@ impl Profiler {
         let mode = match env::var_os("JILLCLIMB_SIMULATE") {
             None => Mode::Instructions,
             Some(value) if value == "1" => Mode::Simulate,
-            Some(_) => return Err("invalid JILLCLIMB_SIMULATE".into()),
+            Some(_) => return Err("unset JILLCLIMB_SIMULATE or set it to 1".into()),
         };
         let loader = env::current_dir()?.join(path);
         let sample = env::current_dir()?.join(env::var("JILLCLIMB_SAMPLE")?);

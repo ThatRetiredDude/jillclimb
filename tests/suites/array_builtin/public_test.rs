@@ -359,7 +359,7 @@ fn invalid_length_diagnostic() {
     check(
         r#"
         const range = RangeError;
-        const a = [5, 6], message = "Array length must be assigned a finite positive integer";
+        const a = [5, 6], message = "array length must be an integer from 0 to 4,294,967,295";
         globalThis.RangeError = () => { throw 1; };
         let calls = 0, last;
         const value = { [Symbol.toPrimitive](hint) {
@@ -397,7 +397,7 @@ fn length_failure_order() {
         let overflow = false;
         try { a.splice(max, 0, "last"); } catch (e) {
             overflow = e instanceof RangeError &&
-                e.message === "Array length must be assigned a finite positive integer";
+                e.message === "array length must be an integer from 0 to 4,294,967,295";
         }
         Object.defineProperty(a, "length", { writable: false });
         const token = {}, value = { valueOf() { throw token; } };

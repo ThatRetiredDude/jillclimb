@@ -828,7 +828,10 @@ fn grammar_rejection() {
             error.source().unwrap().downcast_ref::<GrammarSyntax>(),
             Some(&cause)
         );
-        assert_eq!(error.to_string(), "Invalid shorthand property initializer");
+        assert_eq!(
+            error.to_string(),
+            "shorthand defaults belong in destructuring patterns"
+        );
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
 
         assert!(budget.used(Resource::ParseWork) >= source.len());

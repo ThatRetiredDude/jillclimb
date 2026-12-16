@@ -25,7 +25,7 @@ fn diagnostics() {
         function offset(source, expected) {
             try { JSON.parse(source); }
             catch (e) {
-                return e instanceof SyntaxError && e.message === 'invalid json (at offset ' + expected + ')';
+                return e instanceof SyntaxError && e.message === 'invalid JSON at byte ' + expected;
             }
             return false;
         }

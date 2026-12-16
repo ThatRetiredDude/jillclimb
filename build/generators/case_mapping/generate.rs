@@ -7,7 +7,9 @@ use std::fs::read_to_string;
 
 fn main() {
     let mut args = args_os().skip(1);
-    let mut read = || read_to_string(args.next().expect("UCD path")).expect("UCD file");
+    let mut read = || {
+        read_to_string(args.next().expect("missing UCD file path")).expect("cannot read UCD file")
+    };
     let unicode = read();
     let special = read();
     let folding = read();
@@ -86,13 +88,13 @@ fn rows(data: &str) -> impl Iterator<Item = Vec<&str>> {
 }
 
 fn hex(code: &str) -> u32 {
-    u32::from_str_radix(code, 16).expect("UCD code point")
+    u32::from_str_radix(code, 16).expect("invalid hexadecimal code point in UCD file")
 }
 
 fn units(mapping: &str) -> Vec<u16> {
     let mut units = Vec::new();
     for code in mapping.split_whitespace() {
-        let point = char::from_u32(hex(code)).expect("UCD mapping scalar");
+        let point = char::from_u32(hex(code)).expect("invalid Unicode scalar in case mapping");
         units.extend_from_slice(point.encode_utf16(&mut [0; 2]));
     }
     assert!(units.len() <= 3);

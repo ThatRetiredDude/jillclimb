@@ -27,7 +27,7 @@ impl Engine {
             Self::Jsc => "JSC",
             Self::SpiderMonkey => "SPIDERMONKEY",
         };
-        let dir = PathBuf::from(env::var_os("TEST_TMPDIR").context("Missing test directory")?);
+        let dir = PathBuf::from(env::var_os("TEST_TMPDIR").context("missing TEST_TMPDIR")?);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = dir.join(format!("{id}.cjs"));
         let log = path.with_extension("out");
@@ -43,7 +43,7 @@ impl Engine {
                 "1",
                 "10",
             ])
-            .arg(env::var_os(name).context("Missing engine")?);
+            .arg(env::var_os(name).context("missing engine path")?);
         match self {
             Self::V8 => {
                 command.args(["--permission", "--experimental-vm-modules", "--no-warnings"]);
@@ -77,7 +77,7 @@ impl Engine {
             "shell {status}: {}",
             observation.lines().next().unwrap_or("")
         );
-        ensure!(!observation.is_empty(), "No observation");
+        ensure!(!observation.is_empty(), "shell produced no output");
         Ok(observation.chars().take(500).collect())
     }
 }

@@ -41,7 +41,8 @@ JerryScript — Apache License 2.0
 Ladybird LibJS — BSD 2-Clause
   tests/conformance/additional/libjs/vendor/ladybird/
   assertions.tsv pairs upstream test names with jillclimb's assertion
-  counts and checks. See LICENSE.
+  counts and checks. error_messages.bzl lists the subset of names
+  that check engine diagnostics. See LICENSE.
 
 Moment Timezone — MIT
   tests/conformance/additional/moment/vendor/moment-timezone/

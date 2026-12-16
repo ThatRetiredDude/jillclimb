@@ -20,7 +20,7 @@
     // A Function constructor would incorrectly allow top-level return.
     if (check("return;") !== "SyntaxError" || check("throw 0;") !== "accepted" ||
         check("export {};") !== (isModule ? "accepted" : "SyntaxError"))
-        throw new Error("Expected a parse-only " + target + " compiler");
+        throw new Error("expected a parse-only " + target + " compiler");
     const results = sources.map(check);
     if (results.length === 1) {
         print(results[0]);

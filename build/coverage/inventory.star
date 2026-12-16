@@ -10,7 +10,7 @@ def format(target):
     if options.get("//build/panic_check:checking", False):
         return ""
     if "jillclimb_source_coverage" not in options["//command_line_option:features"]:
-        fail("expected --config=source_coverage")
+        fail("use --config=source_coverage or --config=branch_coverage")
     ps = providers(target)
     crate = [v for k, v in ps.items() if k.endswith("%CrateInfo")][0]
     deps = [v for k, v in ps.items() if k.endswith("%DepInfo")][0]

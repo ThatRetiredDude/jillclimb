@@ -168,15 +168,15 @@ where
                         Err(issue) => issue,
                     }
                 } else if matches!(value, Value::Symbol(_)) {
-                    Diagnostic::Type("Cannot convert symbol to number")
+                    Diagnostic::Type("iterator limit cannot be a symbol")
                 } else if matches!(value, Value::BigInt(_)) {
-                    Diagnostic::Type("Cannot convert BigInt to number")
+                    Diagnostic::Type("iterator limit cannot be a BigInt")
                 } else {
                     return Err(Fault::InvalidState);
                 }
             }
             CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)) => {
-                Diagnostic::Type("Cannot convert limit to a number")
+                Diagnostic::Type("cannot convert iterator limit to a number")
             }
             CallStep::Complete(error) => return self.invalid(iterator, error),
             CallStep::Call { .. } | CallStep::Forward { .. } => {

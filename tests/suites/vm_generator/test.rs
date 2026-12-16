@@ -157,7 +157,7 @@ fn resumption_diagnostics() {
         const original = TypeError.prototype;
         TypeError = () => { throw 1 };
         const sent = { [Symbol.toPrimitive]() { throw 2 } };
-        const brand = "Generator brand 'Iterator Helper' does not match generator brand '<empty>'";
+        const brand = "generator method cannot resume an iterator helper";
         let last;
         function rejected(receiver, message) {
             for (const method of [g.next, g.return, g.throw]) {
@@ -173,7 +173,7 @@ fn resumption_diagnostics() {
             return true;
         }
         const g = (function* () {
-            yield rejected(g, 'Generator is already executing');
+            yield rejected(g, 'cannot resume a running generator');
             return sent;
         })();
         const helper = [7].values().map(x => rejected(helper, brand) ? x : 0);

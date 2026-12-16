@@ -50,7 +50,7 @@ async function load() {
     return {turns: saved.turns, branch: 0, index: saved.index};
   }
   if (saved.version !== 2 || saved.count !== history.length) {
-    throw new Error("Invalid or incompatible timeline.");
+    throw new Error("invalid or incompatible timeline");
   }
   return {turns: history, branch: saved.branch, index: saved.index};
 }
@@ -87,7 +87,7 @@ function inspect(repl, turn) {
 
 function evaluate(repl, source) {
   // Bound the copy into Wasm before the host checks the UTF-8 byte length.
-  if (source.length > 64 * 1024) throw new Error("Script exceeds 64 KiB");
+  if (source.length > 64 * 1024) throw new Error("script exceeds 64 KiB");
   const output = JSON.parse(repl.run(source));
   const snapshot = new Blob([repl.save()]);
   const turn = {source, output, snapshot, memory: repl.memory(), fuel: repl.fuel()};
@@ -101,7 +101,7 @@ function readTips() {
     if ((i === 0 ? parent !== null : !Number.isInteger(parent) || parent < 0 || parent >= i)
         || !Number.isInteger(branch) || branch < 0 || branch > leaves.length
         || (branch < leaves.length && leaves[branch] !== parent)) {
-      throw new Error("Invalid timeline.");
+      throw new Error("invalid timeline branch");
     }
     leaves[branch] = i;
   }
@@ -114,7 +114,7 @@ async function restore(id, selected) {
   while (cursor != null && cursor !== id) cursor = turns[cursor].parent;
   const turn = turns[id];
   if (cursor == null || !(turn.snapshot instanceof Blob) || turn.snapshot.size > 16 * 1024 * 1024) {
-    throw new Error("Invalid checkpoint.");
+    throw new Error("cannot restore this checkpoint");
   }
   const repl = Session.restore(new Uint8Array(await turn.snapshot.arrayBuffer()));
   // Updating a preview is not a timeline edit. Don't invalidate another
@@ -177,15 +177,15 @@ async function change({type, sources, source, index: selection, branch: selected
     dirty.add(index);
   }
 
-  if (!db) return "Storage unavailable. Checkpoints last until reload.";
+  if (!db) return "storage unavailable; new checkpoints last until reload";
   try {
     const next = await save();
-    if (next === undefined) return "Another tab changed the timeline. This tab's changes aren't saved.";
+    if (next === undefined) return "another tab changed the timeline; this tab's changes are unsaved";
     revision = next;
     replacing = false;
     dirty.clear();
   } catch {
-    return "Couldn't save this change. Keep this tab open.";
+    return "could not save this change; keep this tab open";
   }
 }
 

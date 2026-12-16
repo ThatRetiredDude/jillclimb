@@ -131,23 +131,21 @@ where
         id
     } else {
         let reason = match call.receiver {
-            Value::Undefined => "undefined is not an object",
-            Value::Null => "null is not an object",
+            Value::Undefined => "setter received undefined as 'this'",
+            Value::Null => "setter received null as 'this'",
             Value::Boolean(_)
             | Value::Number(_)
             | Value::String(_)
             | Value::Symbol(_)
-            | Value::BigInt(_) => "This setter requires an object receiver",
+            | Value::BigInt(_) => "setter requires an object receiver",
             Value::Object(_) => match setter {
                 Setter::IteratorConstructor => {
-                    "Cannot write to non-writable property '[object IteratorPrototype]'.constructor"
+                    "cannot replace Iterator.prototype.constructor through its setter"
                 }
                 Setter::IteratorTag => {
-                    "Cannot write to non-writable property '[object IteratorPrototype]'[Symbol.toStringTag]"
+                    "cannot replace Iterator.prototype[Symbol.toStringTag] through its setter"
                 }
-                Setter::ErrorStack => {
-                    "Cannot replace the stack property of Error.prototype through its setter"
-                }
+                Setter::ErrorStack => "cannot replace Error.prototype.stack through its setter",
             },
         };
         let error = pin!(Diagnostic::Type(reason).create(host, budget, heap)).await?;

@@ -879,9 +879,9 @@ where
         if !kind.is_callable() {
             if matches!(kind, ObjectKind::Proxy { .. }) {
                 let message = if target.new_target.is_some() {
-                    "[object ProxyObject] is not a constructor"
+                    "proxy is not a constructor"
                 } else {
-                    "[object ProxyObject] is not a function"
+                    "proxy is not callable"
                 };
                 return Ok(Flow::Error(GuestError::Type(message)));
             }
@@ -901,9 +901,7 @@ where
             };
             if !constructor(target.callee)? {
                 return Ok(if matches!(kind, ObjectKind::Proxy { .. }) {
-                    Flow::Error(GuestError::Type(
-                        "[object ProxyObject] is not a constructor",
-                    ))
+                    Flow::Error(GuestError::Type("proxy is not a constructor"))
                 } else {
                     Flow::error(ErrorKind::Type)
                 });

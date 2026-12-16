@@ -489,6 +489,15 @@ qualify despite their labels in the pinned feature list. Other profiles
 keep their full inventories. Engine-specific tests do not consistently
 declare proposals and may exercise nonstandard behavior.
 
+Supplemental cases that require a particular engine's diagnostic text
+still run. The [profile declarations](tests/conformance/additional/README.md#inventory)
+list their exact IDs in `implementation_details`. Neither matching nor
+differing text counts toward the pass rate, required misses, strict
+grade or peer replay. See `IMPLEMENTATION_DETAIL` in `results.tsv` for
+the original comparison. An incomplete run still fails. Separate
+[integration tests](tests/suites/error_conditions) check exception types,
+timing and side effects without comparing the wording.
+
 Keep the [Unicode data](build/generators/ucd/ucd.MODULE.bazel) aligned with
 the pinned Test262 property and casing tests. Unicode 17 supplies the
 normalization, segmentation and collation inventories. Review their counts

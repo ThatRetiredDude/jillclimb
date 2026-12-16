@@ -63,12 +63,12 @@
   }
   function slot(object, kind) {
     const value = getSlot(object);
-    if (!value || value.kind !== kind) throw new TypeError("Wrong WebAssembly object");
+    if (!value || value.kind !== kind) throw new TypeError("incompatible WebAssembly object");
     return value;
   }
   function object(value) {
     if (value === null || (typeof value !== "object" && typeof value !== "function")) {
-      throw new TypeError("Expected an object");
+      throw new TypeError("expected an object");
     }
     return value;
   }
@@ -93,12 +93,12 @@
 
   function check(status) {
     if (status >= 0) return status;
-    if (status === -1) throw new CompileError("Invalid WebAssembly module");
-    if (status === -2) throw new LinkError("Incompatible WebAssembly import");
-    if (status === -4) throw new TypeError("Invalid WebAssembly argument");
+    if (status === -1) throw new CompileError("invalid WebAssembly module");
+    if (status === -2) throw new LinkError("incompatible WebAssembly import");
+    if (status === -4) throw new TypeError("invalid WebAssembly argument");
     if (status === -5) throw new RangeError("WebAssembly bounds exceeded");
     if (status === -6) throw exception(bridge(LAST_EXN));
-    if (status === -8) throw new CompileError("Incompatible WebAssembly builtin");
+    if (status === -8) throw new CompileError("incompatible WebAssembly built-in");
     throw new RuntimeError("WebAssembly trap");
   }
 
@@ -213,7 +213,7 @@
     }
     return arrays;
   }
-  function trap() { throw new RuntimeError("Invalid string operation"); }
+  function trap() { throw new RuntimeError("invalid WebAssembly string operation"); }
   function string(value) {
     if (typeof value !== "string") trap();
     return value;
@@ -273,7 +273,7 @@
     static exports(module) { return entries(module, false); }
     static customSections(module, sectionName) {
       const id = slot(module, MODULE).id;
-      if (arguments.length < 2) throw new TypeError("Missing section name");
+      if (arguments.length < 2) throw new TypeError("Module.customSections: missing section name");
       const key = `${sectionName}`;
       const result = list(), count = bridge(CUSTOM_COUNT, id);
       for (let i = 0; i < count; i++) {
@@ -313,18 +313,18 @@
       if (type & MUTABLE || base === V128 ||
           (base === I64 && typeof value !== "bigint") ||
           (base >= F64 && base !== I64 && typeof value !== "number")) {
-        throw new LinkError("Incompatible imported global");
+        throw new LinkError("incompatible imported WebAssembly global");
       }
       try {
         return newGlobal(type, false, value);
       } catch (error) {
         if (getPrototypeOf(error) === TypeError.prototype) {
-          throw new LinkError("Incompatible imported global");
+          throw new LinkError("incompatible imported WebAssembly global");
         }
         throw error;
       }
     }
-    throw new LinkError("Incompatible WebAssembly import");
+    throw new LinkError("incompatible WebAssembly import");
   }
   class Instance {
     constructor(module, imports = undefined) {
@@ -332,7 +332,9 @@
       if (imports !== undefined) object(imports);
       const args = list(INSTANTIATE, id);
       const count = bridge(IMPORT_COUNT, id);
-      if (count && imports === undefined) throw new TypeError("Missing imports");
+      if (count && imports === undefined) {
+        throw new TypeError("WebAssembly.Instance: missing imports");
+      }
       for (let i = 0; i < count; i++) {
         const hidden = m.hidden[i];
         let value = hidden;
@@ -385,12 +387,12 @@
   function exposed(type) {
     const base = type & 127;
     if (base === V128 || base === EXN || base === NOEXN) {
-      throw new TypeError("Value type is unavailable in JavaScript");
+      throw new TypeError("JavaScript cannot represent this WebAssembly type");
     }
     return base;
   }
   function defaultValue(type) {
-    if (type & NON_NULL) throw new TypeError("Missing non-null reference");
+    if (type & NON_NULL) throw new TypeError("missing value for a non-nullable reference");
     const base = exposed(type);
     if (base === I64) return 0n;
     if (base >= F64) return 0;
@@ -408,7 +410,7 @@
     else if (value === null && !(type & NON_NULL)) tag = NULL;
     else {
       const r = getSlot(value);
-      if (value === null) throw new TypeError("Expected non-null reference");
+      if (value === null) throw new TypeError("WebAssembly reference cannot be null");
       if (tag === FUNCREF && r && r.kind === FUNC) lo = r.id;
       else if ((tag === ANY || tag === EQ || tag === I31 || tag === EXTERN) &&
                typeof value === "number" && is(value, (value << 1) >> 1)) {
@@ -421,7 +423,7 @@
         tag = r.kind;
         lo = r.id;
       } else if (tag === ANY || tag === EXTERN) lo = externId(value);
-      else throw new TypeError("Incompatible WebAssembly reference");
+      else throw new TypeError("incompatible WebAssembly reference");
     }
     args[args.length] = tag;
     args[args.length] = lo;
@@ -444,7 +446,7 @@
   function sequence(types, input, args) {
     const items = list();
     for (const value of input) items[items.length] = value;
-    if (items.length !== types.length) throw new TypeError("Wrong number of values");
+    if (items.length !== types.length) throw new TypeError("wrong value count for this signature");
     for (let i = 0; i < types.length; i++) encode(args, types[i], items[i]);
   }
   function checkSignature(params, results) {
@@ -534,7 +536,7 @@
     if (kind === TAG) r.params = signature(SIGNATURE, TAG, id, 0);
     return r;
   }
-  function opaque() { throw new TypeError("Opaque WebAssembly object"); }
+  function opaque() { throw new TypeError("cannot modify an opaque WebAssembly object"); }
   function wrap(kind, id) {
     let object = cached[kind + ":" + id];
     if (object === undefined) {
@@ -573,7 +575,9 @@
     if (kind === TAG) append(bytes, [13, 3, 1, 0, 0]);
     append(bytes, [7, 4, 1, 0, kind, 0]);
     const id = bridge(PARSE, new Uint8Array(bytes));
-    if (id === -1 && (kind === TABLE || kind === MEMORY)) throw new RangeError("Invalid size");
+    if (id === -1 && (kind === TABLE || kind === MEMORY)) {
+      throw new RangeError("invalid WebAssembly table or memory size");
+    }
     check(id);
     modules[label] = id;
     return id;
@@ -585,7 +589,7 @@
   }
   function valueType(value) {
     const type = types[`${value}`];
-    if (type === undefined) throw new TypeError("Unknown WebAssembly value type");
+    if (type === undefined) throw new TypeError("unknown WebAssembly value type");
     return type;
   }
   function newGlobal(type, mutable, value) {
@@ -597,7 +601,7 @@
     if (type & NON_NULL) {
       const base = type & 127;
       if (base !== ANY && base !== EQ && base !== I31 && base !== EXTERN) {
-        throw new LinkError("Non-defaultable reference requires a WebAssembly.Global");
+        throw new LinkError("use a WebAssembly.Global for this non-nullable reference");
       }
       // Use ref.i31 (i32.const 0) as the non-null template initializer.
       append(body, [65, 0, 251, 28]);
@@ -627,7 +631,7 @@
     get value() { return globalValue(this); }
     set value(value) {
       const r = slot(this, GLOBAL);
-      if (!(r.type & MUTABLE)) throw new TypeError("Immutable WebAssembly global");
+      if (!(r.type & MUTABLE)) throw new TypeError("cannot set an immutable WebAssembly global");
       const args = list(GLOBAL_SET, r.id);
       encode(args, r.type, value);
       check(apply(bridge, undefined, args));
@@ -650,30 +654,36 @@
         if (!primitive(value)) value = apply(obj.toString, obj, []);
       }
     }
-    if (!primitive(value) || typeof value === "number") throw new TypeError("Expected bigint");
+    if (!primitive(value) || typeof value === "number") {
+      throw new TypeError("use a BigInt for an i64 index or size");
+    }
     const integer = BigInt(value);
-    if (integer < 0n || integer > 0xffffffffffffffffn) throw new TypeError("Invalid index");
+    if (integer < 0n || integer > 0xffffffffffffffffn) {
+      throw new TypeError("index or size is outside the unsigned 64-bit range");
+    }
     return integer;
   }
   function index(value, wide) {
     if (wide) return wideIndex(value);
     const n = trunc(+value);
-    if (!(n >= 0 && n <= 0xffffffff)) throw new TypeError("Invalid index");
+    if (!(n >= 0 && n <= 0xffffffff)) {
+      throw new TypeError("index or size is outside the unsigned 32-bit range");
+    }
     return n;
   }
   function bounds(descriptor, kind, element) {
     let shared = false;
     const address = descriptor.address;
     const type = address === undefined ? "i32" : `${address}`;
-    if (type !== "i32" && type !== "i64") throw new TypeError("Invalid address type");
+    if (type !== "i32" && type !== "i64") throw new TypeError("address must be 'i32' or 'i64'");
     const wide = type === "i64";
     const min = index(descriptor.initial, wide);
     const maximum = descriptor.maximum;
     const max = maximum === undefined ? undefined : index(maximum, wide);
-    if (max !== undefined && min > max) throw new RangeError("Initial exceeds maximum");
+    if (max !== undefined && min > max) throw new RangeError("initial size exceeds maximum");
     if (kind === MEMORY) {
       shared = !!descriptor.shared;
-      if (shared && max === undefined) throw new TypeError("Shared memory needs a maximum");
+      if (shared && max === undefined) throw new TypeError("shared memory requires a maximum size");
     }
     const body = kind === TABLE ? list(1, element) : list(1);
     const flags = (wide ? 4 : 0) | (shared ? 2 : 0) | (max === undefined ? 0 : 1);
@@ -686,13 +696,17 @@
     const n = index(x, r.type & WIDE);
     const args = list(op, r.id, Number(n));
     encode(args, r.type, value === undefined ? defaultValue(r.type) : value);
-    if (n > Number.MAX_SAFE_INTEGER) throw new RangeError("Table bounds exceeded");
+    if (n > Number.MAX_SAFE_INTEGER) {
+      throw new RangeError("table index or size exceeds the safe integer range");
+    }
     return check(apply(bridge, undefined, args));
   }
   class Table {
     constructor(descriptor, value = undefined) {
       const type = valueType(object(descriptor).element);
-      if (type !== FUNCREF && type !== EXTERN) throw new TypeError("Invalid element type");
+      if (type !== FUNCREF && type !== EXTERN) {
+        throw new TypeError("WebAssembly.Table: element must be 'anyfunc' or 'externref'");
+      }
       const module = bounds(descriptor, TABLE, type);
       const args = list(TABLE_SET, 0, 0);
       encode(args, type, value === undefined ? defaultValue(type) : value);
@@ -720,7 +734,7 @@
     get(x) {
       const r = slot(this, TABLE);
       const n = index(x, r.type & WIDE);
-      if (n >= bridge(TABLE_LENGTH, r.id)) throw new RangeError("Table bounds exceeded");
+      if (n >= bridge(TABLE_LENGTH, r.id)) throw new RangeError("Table.get: index out of bounds");
       check(bridge(TABLE_GET, r.id, Number(n)));
       return read(0);
     }
@@ -765,7 +779,9 @@
     grow(delta) {
       const r = slot(this, MEMORY);
       const amount = Number(index(delta, r.wide));
-      if (amount > Number.MAX_SAFE_INTEGER) throw new RangeError("Invalid memory size");
+      if (amount > Number.MAX_SAFE_INTEGER) {
+        throw new RangeError("Memory.grow: page count exceeds the safe integer range");
+      }
       if (r.buffer) check(bridge(MEMORY_IN, r.id, r.buffer));
       const previous = check(bridge(MEMORY_GROW, r.id, amount));
       if (r.buffer) refresh(r);
@@ -800,7 +816,7 @@
   class Exception {
     constructor(tag, payload, options = undefined) {
       const r = slot(tag, TAG);
-      if (tag === jsTag) throw new TypeError("Reserved tag");
+      if (tag === jsTag) throw new TypeError("WebAssembly.Exception: cannot use WebAssembly.JSTag");
       const args = list(EXN_NEW, r.id);
       sequence(r.params, object(payload), args);
       if (options !== undefined && options !== null) object(options).traceStack;
@@ -817,8 +833,8 @@
     getArg(tag, i) {
       const id = slot(this, EXCEPTION).id, r = slot(tag, TAG);
       const n = index(i, false);
-      if (bridge(EXN_TAG, id) !== r.id) throw new TypeError("Wrong tag");
-      if (n >= r.params.length) throw new RangeError("Exception index out of bounds");
+      if (bridge(EXN_TAG, id) !== r.id) throw new TypeError("Exception.getArg: tag does not match");
+      if (n >= r.params.length) throw new RangeError("Exception.getArg: index out of bounds");
       exposed(r.params[n]);
       check(bridge(EXN_READ, id));
       return read(n);

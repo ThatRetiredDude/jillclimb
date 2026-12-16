@@ -21,7 +21,7 @@ pub const UNITS: usize = "valuewritableenumerableconfigurable".len();
 /// `ArraySetLength` accepts all `u32` lengths, including zero despite the
 /// traditional wording of this diagnostic.
 pub const INVALID_ARRAY_LENGTH: Diagnostic =
-    Diagnostic::Range("Array length must be assigned a finite positive integer");
+    Diagnostic::Range("array length must be an integer from 0 to 4,294,967,295");
 
 /// Reflect returns false for a rejected definition. Object throws instead.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -1,4 +1,5 @@
 load("//tests/conformance/additional:suite.bzl", "additional_suite")
+load(":vendor/ladybird/error_messages.bzl", "ERROR_MESSAGE_CASES")
 
 additional_suite(
     name = "libjs",
@@ -10,6 +11,7 @@ additional_suite(
     count = 362,
     digest = "2ad90689e491ffc25680e69aa7d1a7f9e7ae5d9bb70ce634f9f239b68d927dcd",
     fixtures = "@additional_libjs",
+    implementation_details = ERROR_MESSAGE_CASES,
     known_failures = [],
     title = "Ladybird LibJS",
 )

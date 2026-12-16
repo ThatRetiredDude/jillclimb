@@ -36,6 +36,7 @@ impl Fixture {
         ];
         let spec = json!({
             "title":"Demo", "label":"//demo:t", "shards":1, "count":count, "proposals":proposals, "count_files":[],
+            "implementation_details":[],
             "source":"https://github.com/tc39/test262/tree/b0f0d0972a66d8d35665c16edba725889faef15b/test",
         });
         Ok(Self { dir, events, spec })
@@ -114,6 +115,63 @@ fn reviewed_misses() -> Result<()> {
         f.file("exceptions.tsv", &bad)?;
         assert!(f.read().is_err());
     }
+    Ok(())
+}
+
+/// Engine-specific expectations are visible but cannot earn credit, add
+/// misses, trigger peer replay or hide an interrupted worker.
+#[test]
+fn implementation_details() -> Result<()> {
+    let mut f = Fixture::new("implementation", 4, 0)?;
+    let rows = format!(
+        "{SUPPLEMENTAL}0\ta\tPASS\tpass\tok\n1\tb\tIMPLEMENTATION_DETAIL\tpass\tok\n\
+         2\tc\tIMPLEMENTATION_DETAIL\tmismatch\tother wording\n3\td\tCONFLICT\tmismatch\tx\n"
+    );
+    f.file("results.tsv", &rows)?;
+    f.file(
+        "exceptions.tsv",
+        &format!("{EXCEPTIONS}d\tCONFLICT\tx\treviewed\n"),
+    )?;
+    for ids in [
+        json!([]),
+        json!(["a", "b"]),
+        json!(["b", "c", "c"]),
+        json!(["b", "c", "missing"]),
+    ] {
+        f.spec["implementation_details"] = ids;
+        assert!(f.read().is_err());
+    }
+    f.spec["implementation_details"] = json!(["b", "c"]);
+    let run = f.read()?;
+    assert!(run.passed());
+    assert_eq!(run.misses(), [("//demo:t", "d")]);
+    let html = render(&run)?;
+    for value in [
+        "1 / 2",
+        "50%",
+        "Excluded from grading: 2 cases",
+        "other wording",
+    ] {
+        assert!(html.contains(value), "{value}");
+    }
+    for bad in [
+        rows.replace("IMPLEMENTATION_DETAIL\tpass", "PASS\tpass"),
+        rows.replace(
+            "IMPLEMENTATION_DETAIL\tmismatch",
+            "IMPLEMENTATION_DETAIL\ttimeout",
+        ),
+    ] {
+        f.file("results.tsv", &bad)?;
+        assert!(f.read().is_err());
+    }
+    let interrupted = rows.replace("IMPLEMENTATION_DETAIL\tmismatch", "ERROR\tinfrastructure");
+    f.file("results.tsv", &interrupted)?;
+    assert!(f.read().is_err());
+    f.fail();
+    let failed = f.read()?;
+    assert!(!failed.passed());
+    assert_eq!(failed.misses(), [("//demo:t", "d")]);
+    assert!(render(&failed)?.contains("infrastructure"));
     Ok(())
 }
 

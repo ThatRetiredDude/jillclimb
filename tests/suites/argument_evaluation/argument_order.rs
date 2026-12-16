@@ -76,7 +76,7 @@ fn primitive_callee_after_arguments() {
             try { fn(); return false; } catch (e) {
                 const d = Object.getOwnPropertyDescriptor(e, "message");
                 const ok = Object.getPrototypeOf(e) === type.prototype && e !== last && d !== undefined &&
-                    d.value === "Function expected" && d.configurable && d.writable &&
+                    d.value === "expected a function" && d.configurable && d.writable &&
                     !d.enumerable;
                 last = e;
                 return ok;

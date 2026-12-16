@@ -41,15 +41,15 @@ impl Run {
             if let Some(s) = event.get("started") {
                 ensure!(
                     start.is_none() && s["command"] == "test",
-                    "Expected one test invocation"
+                    "expected one Bazel test invocation"
                 );
                 start = Some((
                     text(s, "uuid")?.to_owned(),
                     text(s, "startTime")?.to_owned(),
                 ));
             } else if let Some(s) = event.get("optionsParsed") {
-                ensure!(!strict, "Repeated test options");
-                let flags = s["cmdLine"].as_array().context("Missing test flags")?;
+                ensure!(!strict, "duplicate test options");
+                let flags = s["cmdLine"].as_array().context("missing test flags")?;
                 let last = |prefix: &str| {
                     flags
                         .iter()
@@ -60,11 +60,11 @@ impl Run {
                 strict = last("--compilation_mode=") == Some("--compilation_mode=opt")
                     && last("--test_env=JILLCLIMB_STRICT") == Some("--test_env=JILLCLIMB_STRICT=1");
             } else if let Some(s) = event.get("finished") {
-                ensure!(finish.is_none(), "Repeated build result");
+                ensure!(finish.is_none(), "duplicate build result");
                 finish = Some(match text(&s["exitCode"], "name")? {
                     "SUCCESS" => true,
                     "TESTS_FAILED" => false,
-                    status => bail!("Build did not complete: {status}"),
+                    status => bail!("build did not complete: {status}"),
                 });
             } else if let Some(s) = event.get("testSummary") {
                 let key = &event["id"]["testSummary"];
@@ -77,13 +77,13 @@ impl Run {
                 );
                 ensure!(
                     summaries.insert(label, result).is_none(),
-                    "Duplicate test summary"
+                    "duplicate test summary"
                 );
             } else if let Some(s) = event.get("testResult") {
                 let key = &event["id"]["testResult"];
                 ensure!(
                     key["attempt"] == 1 && key["run"] == 1,
-                    "Expected one attempt per shard"
+                    "expected one attempt per shard"
                 );
                 let label = text(key, "label")?.to_owned();
                 let config = text(&key["configuration"], "id")?.to_owned();
@@ -91,16 +91,16 @@ impl Run {
                 let result = (config, passed(s, "status")?, outputs(s)?);
                 ensure!(
                     shards.insert((label, index), result).is_none(),
-                    "Duplicate test shard"
+                    "duplicate test shard"
                 );
                 cached += usize::from(
                     s["cachedLocally"] == true || s["executionInfo"]["cachedRemotely"] == true,
                 );
             }
         }
-        let (invocation, started) = start.context("Missing invocation")?;
-        let success = finish.context("Missing build result")?;
-        ensure!(strict, "Missing optimized strict configuration");
+        let (invocation, started) = start.context("missing test invocation")?;
+        let success = finish.context("missing build result")?;
+        ensure!(strict, "report requires -c opt --config=strict");
         let mut run = Self {
             invocation,
             started,
@@ -112,32 +112,35 @@ impl Run {
             let label = text(&spec, "label")?;
             let (config, count, ok) = summaries
                 .remove(label)
-                .with_context(|| format!("Missing summary for {label}"))?;
+                .with_context(|| format!("missing summary for {label}"))?;
             ensure!(
                 count == number(&spec, "shards")?,
-                "Wrong shard count for {label}"
+                "wrong shard count for {label}"
             );
             let mut files = Vec::new();
             let mut all_passed = true;
             for shard in 1..=count {
                 let (id, pass, out) = shards
                     .remove(&(label.to_owned(), shard))
-                    .with_context(|| format!("Missing {label} shard {shard}"))?;
-                ensure!(id == config, "Mixed configurations for {label}");
+                    .with_context(|| format!("missing {label} shard {shard}"))?;
+                ensure!(id == config, "mixed configurations for {label}");
                 all_passed &= pass;
                 files.push(out);
             }
-            ensure!(ok == all_passed, "Inconsistent Bazel status for {label}");
+            ensure!(
+                ok == all_passed,
+                "shard results disagree with the summary for {label}"
+            );
             run.profiles
                 .push(Profile::read(&spec, &files, ok).with_context(|| label.to_owned())?);
         }
         ensure!(
             shards.is_empty() && summaries.is_empty() && !run.profiles.is_empty(),
-            "Unexpected suite inventory"
+            "suite inventory does not match the catalog"
         );
         ensure!(
             run.passed() == success,
-            "Bazel build and suite results disagree"
+            "suite results disagree with the Bazel build status"
         );
         Ok(run)
     }
@@ -176,7 +179,7 @@ impl Run {
                         && event["id"]["testResult"]["label"]
                             == "//tests/conformance/report:compare"
                         && result["status"] == "PASSED",
-                    "Unexpected comparison action"
+                    "expected one successful comparison action"
                 );
                 results = Some(serde_json::from_str(&contents(
                     &outputs(result)?,
@@ -184,7 +187,7 @@ impl Run {
                 )?)?);
             }
         }
-        let mut results = results.context("Missing comparison action")?;
+        let mut results = results.context("missing comparison action")?;
         for profile in &mut self.profiles {
             for score in [&mut profile.required, &mut profile.proposals] {
                 for detail in &mut score.details {
@@ -192,10 +195,10 @@ impl Run {
                         let peers = results
                             .get_mut(&profile.label)
                             .and_then(|cases| cases.remove(&detail.id))
-                            .with_context(|| format!("Missing comparison for {}", detail.id))?;
+                            .with_context(|| format!("missing comparison for {}", detail.id))?;
                         ensure!(
                             peers.iter().all(|s| !s.trim().is_empty()),
-                            "Empty observation"
+                            "empty engine observation"
                         );
                         detail.peers = Some(peers);
                     }
@@ -204,7 +207,7 @@ impl Run {
         }
         ensure!(
             results.values().all(BTreeMap::is_empty),
-            "Unrequested comparison"
+            "unexpected engine comparison"
         );
         Ok(())
     }
@@ -334,17 +337,18 @@ struct Profile {
     replays: usize,
     required: Score,
     proposals: Score,
+    ungraded: Score,
 }
 
 impl Profile {
     fn read(spec: &Value, shards: &[Files], ok: bool) -> Result<Self> {
         let counts = spec["count_files"]
             .as_array()
-            .context("Missing count file list")?;
+            .context("missing count file list")?;
         let source = text(spec, "source")?;
         ensure!(
             source.starts_with("https://github.com/"),
-            "Invalid upstream source"
+            "expected a GitHub source URL"
         );
         let mut p = Self {
             title: text(spec, "title")?.to_owned(),
@@ -354,23 +358,37 @@ impl Profile {
             replays: counts.len(),
             required: Score::default(),
             proposals: Score::default(),
+            ungraded: Score::default(),
         };
         if !counts.is_empty() {
             ensure!(
                 ok && shards.len() == 1,
-                "Incomplete mandatory assertion suite"
+                "incomplete required assertion suite"
             );
             for name in counts {
-                let file = name.as_str().context("Invalid count file")?;
+                let file = name.as_str().context("invalid count file name")?;
                 let count = contents(&shards[0], file)?.parse::<usize>()?;
                 ensure!(
                     count > 0 && (p.required.total == 0 || p.required.total == count),
-                    "Assertion counts differ or are empty"
+                    "assertion counts differ or are zero"
                 );
                 p.required.passed = count;
                 p.required.total = count;
             }
             return Ok(p);
+        }
+        // Check exact IDs, not just a count: an incorrect verdict must not
+        // silently remove a different test from the required score.
+        let mut ungraded = HashSet::new();
+        for value in spec["implementation_details"]
+            .as_array()
+            .context("missing implementation detail list")?
+        {
+            let id = value.as_str().context("invalid implementation detail ID")?;
+            ensure!(
+                ungraded.insert(id),
+                "duplicate implementation detail ID {id}"
+            );
         }
         let mut seen = HashSet::new();
         for shard in shards {
@@ -380,79 +398,110 @@ impl Profile {
             } else {
                 EXCEPTIONS.to_owned()
             };
-            p.record(&results, &reviews, &mut seen)?;
+            p.record(&results, &reviews, &mut seen, &mut ungraded)?;
         }
         ensure!(
             p.required.total > 0
+                && ungraded.is_empty()
                 && seen.len() == number(spec, "count")?
                 && p.proposals.total == number(spec, "proposals")?,
-            "Case or proposal inventory incomplete"
+            "case inventory does not match the catalog"
         );
         Ok(p)
     }
 
-    fn record(&mut self, results: &str, reviews: &str, seen: &mut HashSet<String>) -> Result<()> {
-        ensure!(results.ends_with('\n'), "Truncated results file");
+    fn record(
+        &mut self,
+        results: &str,
+        reviews: &str,
+        seen: &mut HashSet<String>,
+        ungraded: &mut HashSet<&str>,
+    ) -> Result<()> {
+        ensure!(results.ends_with('\n'), "truncated results.tsv");
         ensure!(
             reviews == EXCEPTIONS || reviews.ends_with('\n'),
-            "Truncated exception file"
+            "truncated exceptions.tsv"
         );
         let mut notes = BTreeMap::new();
         let mut lines = reviews.lines();
         ensure!(
             lines.next() == Some(EXCEPTIONS),
-            "Invalid exceptions header"
+            "invalid exceptions.tsv header"
         );
         for line in lines {
             let fields: Vec<_> = line.split('\t').collect();
             let [id, kind, observation, reason] = fields[..] else {
-                bail!("Malformed exception")
+                bail!("malformed exceptions.tsv row")
             };
             ensure!(
                 !reason.trim().is_empty() && !observation.trim().is_empty(),
-                "Empty exception for {id}"
+                "missing exception reason or observation for {id}"
             );
             ensure!(
                 notes.insert(id, (kind, observation, reason)).is_none(),
-                "Duplicate exception for {id}"
+                "duplicate exception for {id}"
             );
         }
         let mut rows = results.lines();
         let ordered = match rows.next() {
             Some(PRIMARY) => false,
             Some(SUPPLEMENTAL) => true,
-            _ => bail!("Invalid results header"),
+            _ => bail!("invalid results.tsv header"),
         };
         for row in rows {
             let mut fields = row.split('\t');
             if ordered {
-                let ordinal = fields.next().context("Missing ordinal")?.parse::<usize>()?;
-                ensure!(ordinal == seen.len(), "Unexpected case ordinal {ordinal}");
+                let ordinal = fields
+                    .next()
+                    .context("missing case ordinal")?
+                    .parse::<usize>()?;
+                ensure!(ordinal == seen.len(), "unexpected case ordinal {ordinal}");
             }
-            let id = fields.next().context("Missing case ID")?;
+            let id = fields.next().context("missing case ID")?;
             ensure!(
                 !id.is_empty() && seen.insert(id.to_owned()),
-                "Duplicate or empty case ID {id}"
+                "duplicate or empty case ID {id}"
             );
-            let kind = fields.next().context("Missing verdict")?;
+            let kind = fields.next().context("missing verdict")?;
             let outcome = if ordered {
-                Some(fields.next().context("Missing outcome")?)
+                Some(fields.next().context("missing outcome")?)
             } else {
                 None
             };
-            let observed = fields.next().context("Missing observation")?;
-            ensure!(fields.next().is_none(), "Extra columns for {id}");
-            let score = if matches!(kind, "PROPOSAL_PASS" | "PROPOSAL_FAIL") {
+            let observed = fields.next().context("missing observation")?;
+            ensure!(fields.next().is_none(), "extra columns for {id}");
+            let score = if ungraded.remove(id) {
+                ensure!(
+                    matches!(
+                        (kind, outcome),
+                        ("IMPLEMENTATION_DETAIL", Some("pass" | "mismatch"))
+                            | (
+                                "FAIL",
+                                Some("unsupported" | "ambiguous" | "quota" | "timeout")
+                            )
+                            | ("ERROR", Some("infrastructure"))
+                    ),
+                    "invalid implementation detail result for {id}"
+                );
+                &mut self.ungraded
+            } else if matches!(kind, "PROPOSAL_PASS" | "PROPOSAL_FAIL") {
                 &mut self.proposals
             } else {
+                ensure!(
+                    kind != "IMPLEMENTATION_DETAIL",
+                    "unexpected exclusion for {id}"
+                );
                 &mut self.required
             };
             score.total += 1;
             let reason = match kind {
-                "PASS" | "PROPOSAL_PASS" => {
+                "IMPLEMENTATION_DETAIL" if outcome == Some("mismatch") => {
+                    "The observation differs from the upstream expectation."
+                }
+                "PASS" | "PROPOSAL_PASS" | "IMPLEMENTATION_DETAIL" => {
                     ensure!(
                         outcome.is_none_or(|k| k == "pass"),
-                        "Inconsistent pass for {id}"
+                        "outcome contradicts pass verdict for {id}"
                     );
                     score.passed += 1;
                     continue;
@@ -461,23 +510,23 @@ impl Profile {
                 "EXCEPTION" | "CONFLICT" => {
                     let (verdict, expected, reason) = notes
                         .remove(id)
-                        .with_context(|| format!("Missing reason for {id}"))?;
+                        .with_context(|| format!("missing exception for {id}"))?;
                     ensure!(
                         kind == verdict
                             && observed == expected
                             && outcome.is_none_or(|k| k == "mismatch"),
-                        "Exception differs from result for {id}"
+                        "exception does not match result for {id}"
                     );
                     score.conflicts += usize::from(kind == "CONFLICT");
                     score.exceptions += usize::from(kind == "EXCEPTION");
                     reason
                 }
                 "FAIL" | "XFAIL" | "XPASS" | "ERROR" => {
-                    ensure!(!self.ok, "Strict grading accepted {kind} for {id}");
+                    ensure!(!self.ok, "strict grading accepted {kind} for {id}");
                     score.passed += usize::from(kind == "XPASS");
                     outcome.unwrap_or("")
                 }
-                _ => bail!("Unknown verdict {kind} for {id}"),
+                _ => bail!("unknown verdict {kind} for {id}"),
             };
             score.details.push(Detail {
                 id: id.to_owned(),
@@ -487,7 +536,7 @@ impl Profile {
                 peers: None,
             });
         }
-        ensure!(notes.is_empty(), "Exception without matching result");
+        ensure!(notes.is_empty(), "exception has no matching result");
         Ok(())
     }
 
@@ -530,6 +579,16 @@ impl Profile {
         if !score.details.is_empty() {
             html.write_all(b"<tr><td colspan=\"5\" class=\"explain\">")?;
             score.details(html, &escape(&self.title), &self.label)?;
+            html.write_all(b"</td></tr>")?;
+        }
+        if self.ungraded.total > 0 {
+            write!(
+                html,
+                r#"<tr><td colspan="5" class="explain"><small>Excluded from grading: {} checking implementation-specific error text.</small>"#,
+                quantity(self.ungraded.total, "case", "cases"),
+            )?;
+            self.ungraded
+                .details(html, &escape(&self.title), &self.label)?;
             html.write_all(b"</td></tr>")?;
         }
         html.write_all(b"</tbody>\n")
@@ -636,14 +695,14 @@ fn text<'a>(object: &'a Value, key: &str) -> Result<&'a str> {
     object[key]
         .as_str()
         .filter(|s| !s.is_empty())
-        .with_context(|| format!("Missing {key}"))
+        .with_context(|| format!("missing or invalid {key}"))
 }
 
 fn number(object: &Value, key: &str) -> Result<usize> {
     Ok(usize::try_from(
         object[key]
             .as_u64()
-            .with_context(|| format!("Missing {key}"))?,
+            .with_context(|| format!("missing or invalid {key}"))?,
     )?)
 }
 
@@ -651,7 +710,7 @@ fn passed(object: &Value, key: &str) -> Result<bool> {
     match text(object, key)? {
         "PASSED" => Ok(true),
         "FAILED" => Ok(false),
-        status => bail!("No complete test result ({status})"),
+        status => bail!("incomplete test result ({status})"),
     }
 }
 
@@ -660,13 +719,13 @@ fn outputs(result: &Value) -> Result<Files> {
     let mut files = Files::new();
     for file in result["testActionOutput"]
         .as_array()
-        .context("Missing test outputs")?
+        .context("missing test outputs")?
     {
         if let Some(name) = text(file, "name")?.strip_prefix("test.outputs/") {
             let path = local_file(text(file, "uri")?)?;
             ensure!(
                 files.insert(name.to_owned(), path).is_none(),
-                "Repeated output {name}"
+                "duplicate output {name}"
             );
         }
     }
@@ -677,12 +736,12 @@ fn local_file(uri: &str) -> Result<PathBuf> {
     let path = uri
         .strip_prefix("file://")
         .filter(|path| path.starts_with('/'))
-        .context("Report requires local test outputs")?;
+        .context("report requires local test outputs")?;
     let mut bytes = Vec::new();
     let mut chunks = path.split('%');
     bytes.extend_from_slice(chunks.next().unwrap().as_bytes());
     for chunk in chunks {
-        let hex = chunk.get(..2).context("Invalid file URI")?;
+        let hex = chunk.get(..2).context("incomplete escape in file URI")?;
         bytes.push(u8::from_str_radix(hex, 16)?);
         bytes.extend_from_slice(chunk[2..].as_bytes());
     }
@@ -690,8 +749,10 @@ fn local_file(uri: &str) -> Result<PathBuf> {
 }
 
 fn contents(files: &Files, name: &str) -> Result<String> {
-    let path = files.get(name).with_context(|| format!("Missing {name}"))?;
-    fs::read_to_string(path).with_context(|| format!("Read {}", path.display()))
+    let path = files
+        .get(name)
+        .with_context(|| format!("missing test output {name}"))?;
+    fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))
 }
 
 fn escape(s: &str) -> String {

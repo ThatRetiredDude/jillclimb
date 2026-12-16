@@ -679,7 +679,7 @@ impl Syntax {
             Self::AtomCharacter => "invalid atom character",
             Self::Quantifier => "invalid quantifier",
             Self::Backreference => "invalid backreference",
-            Self::Pattern => "invalid regular expression",
+            Self::Pattern => "invalid RegExp pattern or flags",
         }
     }
 }

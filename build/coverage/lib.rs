@@ -71,13 +71,13 @@ impl Action<'_> {
             return Err(format!("missing subprocess profile for PID {id}").into());
         }
         if raw.len() != children.len() {
-            return Err("unregistered child".into());
+            return Err("profile from an unregistered subprocess".into());
         }
         let declaration = dir.join("child.path");
         let children = if declaration.try_exists()? || !children.is_empty() {
             let program = fs::read_to_string(declaration)?;
             if children.is_empty() || children.values().any(|record| *record != program) {
-                return Err("missing or inconsistent child receipts".into());
+                return Err("missing or inconsistent subprocess launch records".into());
             }
             Some(Children { program, raw })
         } else {
@@ -159,7 +159,7 @@ impl Raw {
             + u128::from(counters) * 8
             + u128::from(names).next_multiple_of(8);
         if functions == 0 || counters == 0 || names == 0 || u128::from(size) != extent {
-            return Err("invalid raw profile extent".into());
+            return Err("invalid raw profile size or empty section".into());
         }
         // The extent check bounds the offset and total number of counters.
         // Match their sum against llvm-profdata after merging.
@@ -240,7 +240,7 @@ fn checksums(dir: &Path) -> Result<Vec<u8>> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         if !entry.file_type()?.is_file() {
-            return Err("non-file action output".into());
+            return Err("action outputs must be regular files".into());
         }
         if entry.file_name() != "SHA256SUMS" {
             names.push(entry.file_name());

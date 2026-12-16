@@ -159,7 +159,7 @@ impl Helper {
             Action::Close(completion) => completion,
             Action::Unequal => {
                 // IteratorZip creates the error before closing any remaining input.
-                let issue = Diagnostic::Type("Not enough iterator results in 'strict' mode");
+                let issue = Diagnostic::Type("strict zip: iterators have different lengths");
                 let id = pin!(issue.create(host, budget, heap)).await?;
                 BuiltinStep::Throw(Value::Object(id))
             }

@@ -71,7 +71,7 @@ fn stack_error_identity() {
             function take() { try { recurse(); } catch (error) { return error; } }
             const a = take(), b = take();
             a !== b && a instanceof Original && b instanceof Original &&
-                !(a instanceof RangeError) && a.message === 'Call stack size limit exceeded'
+                !(a instanceof RangeError) && a.message === 'call depth limit reached'
         ",
         )
     });

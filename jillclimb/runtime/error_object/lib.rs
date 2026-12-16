@@ -523,7 +523,7 @@ where
         }
         None => heap.intrinsic(Intrinsic::RangeErrorPrototype)?,
     };
-    let message = Message::Diagnostic("Call stack size limit exceeded");
+    let message = Message::Diagnostic("call depth limit reached");
     pin!(Details::Cause(None).publish(host, budget, heap, prototype, Some(message), None)).await
 }
 

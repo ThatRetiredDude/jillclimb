@@ -29,6 +29,7 @@ impl Probe {
         let dir = PathBuf::from(env::var("TEST_TMPDIR").unwrap()).join(id.to_string());
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("baseline"), baseline).unwrap();
+        fs::write(dir.join("implementation_details"), "").unwrap();
         fs::write(dir.join("exceptions"), "").unwrap();
         let mut peer = Command::new(env::var("PEER").unwrap());
         peer.env("CASE_COUNT", "3")
@@ -38,6 +39,7 @@ impl Probe {
             .env("ADDITIONAL_STRICT", "0")
             .env("TEST_UNDECLARED_OUTPUTS_DIR", &dir)
             .env("BASELINE", dir.join("baseline"))
+            .env("IMPLEMENTATION_DETAILS", dir.join("implementation_details"))
             .env("SUITE_EXCEPTIONS", dir.join("exceptions"))
             .env("PROBE", mode)
             .env_remove("JILLCLIMB_STRICT");
@@ -114,6 +116,51 @@ fn verdicts() {
         let mut probe = Probe::new("batch", baseline);
         probe.run(false);
         assert_eq!(probe.report(), expected);
+    }
+}
+
+/// Implementation details neither earn credit nor require an exact match.
+/// Both modes still require a complete and valid comparison.
+#[test]
+fn implementation_details() {
+    for strict in ["0", "1"] {
+        let mut probe = Probe::new("single", "");
+        probe.peer.env("ADDITIONAL_STRICT", strict);
+        fs::write(probe.dir.join("implementation_details"), "a\nb\n").unwrap();
+        let log = probe.run(true);
+        assert!(log.contains("PASS=1 XPASS=0 XFAIL=0 FAIL=0 ERROR=0 IMPLEMENTATION_DETAIL=2"));
+        let report = probe.report();
+        assert!(report.contains("0\ta\tIMPLEMENTATION_DETAIL\tpass\t"));
+        assert!(report.contains("1\tb\tIMPLEMENTATION_DETAIL\tmismatch\t"));
+        assert!(report.contains("2\tc\tPASS\tpass\t"));
+    }
+    for (mode, verdict) in [
+        ("reported-timeout", "FAIL\ttimeout"),
+        ("fault", "ERROR\tinfrastructure"),
+        ("empty", "ERROR\tinfrastructure"),
+    ] {
+        let mut probe = Probe::new(mode, "");
+        fs::write(probe.dir.join("implementation_details"), "b\n").unwrap();
+        probe.run(false);
+        assert!(probe.report().contains(&format!("1\tb\t{verdict}\t")));
+    }
+}
+
+/// Every excluded ID must exist and have exactly one grading policy.
+#[test]
+fn rejects_invalid_exclusions() {
+    for (mode, baseline, exceptions, ids) in [
+        ("single", "", "", "missing\n"),
+        ("single", "", "", "b\nb\n"),
+        ("single", "b\n", "", "b\n"),
+        ("single", "", "b\tCONFLICT\tx\tConflict\n", "b\n"),
+        ("disputes", "", "", "b\n"),
+    ] {
+        let mut probe = Probe::new(mode, baseline);
+        fs::write(probe.dir.join("implementation_details"), ids).unwrap();
+        fs::write(probe.dir.join("exceptions"), exceptions).unwrap();
+        assert!(!probe.run(false).contains("evaluating"));
+        assert!(!probe.dir.join("results.tsv").exists());
     }
 }
 

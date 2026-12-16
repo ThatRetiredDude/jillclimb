@@ -1,6 +1,6 @@
 # Supplemental upstream tests
 
-These 24 profiles measure separate operations. Report each numerator over its full inventory. Keep these results separate from the original six suites. A passing default run can include known failures.
+These 24 profiles measure separate operations. Report each numerator over its required cases, not the full inventory. Keep these results separate from the original six suites. A passing default run can include known failures.
 
 ## Run and inspect
 
@@ -33,6 +33,7 @@ Each test or shard writes `test.outputs/results.tsv` under its directory in `baz
 - Check every ordinal once, with no gaps. Each package’s `BUILD.bazel` pins the count and the SHA-256 of the ordered UTF-8 IDs, each followed by one newline. Each test validates the whole inventory and its baseline before running the assigned cases.
 - New profiles expect every case to pass. List exact bug IDs in `known_failures`. A legacy baseline can use `*` followed by `!id` entries for passing cases.
 - `PASS` and `XPASS` record an observed pass. `XFAIL` and `FAIL` record a failed comparison, unsupported or ambiguous result, quota exhaustion or timeout. `XPASS` and `FAIL` fail both targets until the baseline is reviewed. Strict also fails on `XFAIL`. `ERROR` means infrastructure failure. Errors, crashes, skipped tests and missing observations invalidate the run.
+- `IMPLEMENTATION_DETAIL` records an ungraded comparison. The outcome column still says `pass` or `mismatch`. Omit both from the numerator, denominator, misses and peer replays. Unsupported, ambiguous or interrupted work still fails the run.
 - [Reviewed exceptions](../../../README.md#reviewed-conformance-exceptions) identify an exact mismatch and a reason in the Bazel declaration. Both modes record `EXCEPTION` and `CONFLICT` as raw misses and include their reasons in `exceptions.tsv`. An unsupported or interrupted observation cannot match a declaration.
 - Shards with a disputed expectation also write `disputes.tsv`, keyed by case ID. It records the escaped observation, a reference and whether the dispute withheld a supported match. `results.tsv` already counts each dispute once. A withheld match is ambiguous. An existing miss or error retains its outcome.
 
@@ -49,6 +50,10 @@ Host allocation failure and incomplete execution still earn no credit.
 When an Acorn or regexpp negative specifies an older grammar for syntax supported today, the profile requires both rejection under the requested grammar and modern acceptance.
 
 ## Inventory
+
+The counts below include ungraded cases. When refreshing a pin, list exact IDs in the profile's `implementation_details` if passing depends on engine-generated diagnostic text, including substrings or printed transcripts. Keep checks of error types, user-supplied messages and standard error formatting graded. Do not also list an ID as a known failure, dispute or exception.
+
+Use the smallest independently graded unit: a named callback in [LibJS](libjs/BUILD.bazel), a sequence in [Boa](boa/BUILD.bazel), or a script in [ChakraCore](chakra/BUILD.bazel), [Duktape](duktape/BUILD.bazel), [Hermes](hermes/BUILD.bazel), [JavaScriptCore](jsc/BUILD.bazel) and [mjsunit](mjsunit/BUILD.bazel). When that unit mixes portable assertions with wording checks, cover the underlying behavior in [integration tests](../../suites/error_conditions) without depending on the text.
 
 The linked manifests pin upstream revisions, file digests and notices. See each package’s manifest, runner, helpers and notes for the mapping, exclusions and negative controls. ECMAScript does not guarantee compatibility with every upstream diagnostic, historical syntax rule or release of locale data. Overlaps and unscored checks stay separate.
 

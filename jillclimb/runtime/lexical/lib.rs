@@ -525,7 +525,7 @@ impl<H: HeapHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error>> Bin
                     Assignment::Done => Access::Value(value),
                     Assignment::Uninitialized => Access::Error(ErrorKind::Reference),
                     Assignment::Immutable => {
-                        let issue = Diagnostic::Type("Attempted to assign to readonly property.");
+                        let issue = Diagnostic::Type("cannot reassign an immutable binding");
                         let id = pin!(issue.create(self.host, self.budget, self.heap)).await?;
                         Access::Throw(Value::Object(id))
                     }

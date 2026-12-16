@@ -132,7 +132,7 @@ def _check_coverage(ctx, label, args, driver):
     if branch and not source and not ctx.configuration.is_tool_configuration():
         fail("%s needs source instrumentation for branch coverage" % label)
     if branch != nightly:
-        fail("%s must select the nightly compiler only with --config=branch_coverage" % label)
+        fail("%s: select nightly rustc and --config=branch_coverage together" % label)
     expected = ["-Cinstrument-coverage"] if source else []
     if branch and source:
         expected.append("-Zcoverage-options=branch")

@@ -235,7 +235,7 @@ struct Era<'a> {
 impl<'a> Era<'a> {
     fn read(fields: &[&'a str]) -> Self {
         let [standard, rules, _, rest @ ..] = fields else {
-            panic!("invalid Zone");
+            panic!("missing offset, rules or format in Zone record");
         };
         let until = rest.first().map(|year| {
             let year = year.parse().unwrap();

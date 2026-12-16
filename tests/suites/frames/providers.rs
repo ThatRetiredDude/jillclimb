@@ -218,7 +218,7 @@ fn language_call_limit() {
     let script = |src| run(compile(&Local, src, CompileOptions::default(), &policy)).unwrap();
     let nested = script(
         "function add(n) {return n ? 1 + add(n - 1) : 0;}\
-                         try { add(8) } catch (e) { e instanceof RangeError && e.message === 'Call stack size limit exceeded' }",
+                         try { add(8) } catch (e) { e instanceof RangeError && e.message === 'call depth limit reached' }",
     );
     let tail =
         script("'use strict'; function tail(n) {if (n) return tail(n - 1); return 42} tail(30)");

@@ -28,7 +28,7 @@ pub fn script(profile: &str, id: &str) -> Result<Option<String>> {
             inventory
                 .lines()
                 .any(|row| row.split_once('\t').is_some_and(|(name, _)| name == file)),
-            "Not a pinned {profile} fixture: {file}"
+            "not a pinned {profile} fixture: {file}"
         );
         Ok(fs::read_to_string(manifest.with_file_name(file))?)
     };

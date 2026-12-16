@@ -701,18 +701,18 @@ fn collection_diagnostics_use_intrinsics() {
         }
         for (const C of [Map, Set, WeakMap, WeakSet]) {
             const fake = new Proxy(new C(), traps);
-            const expected = 'object does not contain required internal slot `' + C.name + '`';
-            check(() => C(fake), 'cannot call `' + C.name + '` constructor without new');
+            const expected = 'expected a ' + C.name + ' receiver';
+            check(() => C(fake), 'construct ' + C.name + \" with 'new'\");
             check(() => C.prototype.has.call(fake, fake), expected);
             check(() => C.prototype.delete.call(null, fake), expected);
         }
         const map = new Map(), set = new Set();
         const poisonObject = new Proxy({}, traps);
         check(() => Set.prototype.union.call(map, poisonObject),
-              'object does not contain required internal slot `Set`');
+              'expected a Set receiver');
         for (const c of [map, set]) {
             check(() => c.forEach(poisonObject),
-                  'method `' + c.constructor.name + '.prototype.forEach` called with non-callable callback function');
+                  c.constructor.name + '.prototype.forEach: callback must be a function');
         }
         const next = map.keys().next;
         for (const invalid of [undefined, poisonObject, set.values()]) {
@@ -742,13 +742,13 @@ fn computed_insertion_validation_order() {
         const bad = new Proxy({}, {get() { throw 2; }});
         const rejected = WeakMap.prototype.getOrInsertComputed;
         let ok = reason(() => rejected.call(map, 0, bad)) ===
-                 'object does not contain required internal slot `WeakMap`';
+                 'expected a WeakMap receiver';
         ok = ok && reason(() => weak.getOrInsertComputed(Symbol.for('x'), bad)) ===
                    'weak collections require an object or an unregistered symbol';
         ok = ok && reason(() => weak.getOrInsertComputed(key, bad)) ===
-                   'method `WeakMap.prototype.getOrInsertComputed` called with non-callable callback function';
+                   'WeakMap.prototype.getOrInsertComputed: callback must be a function';
         ok = ok && reason(() => map.getOrInsertComputed(0, bad)) ===
-                   'method `Map.prototype.getOrInsertComputed` called with non-callable callback function';
+                   'Map.prototype.getOrInsertComputed: callback must be a function';
         const callable = Proxy.revocable(() => 3, {});
         callable.revoke();
         ok = ok && map.getOrInsertComputed(0, callable.proxy) === 11 &&

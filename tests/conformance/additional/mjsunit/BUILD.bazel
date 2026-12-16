@@ -18,5 +18,11 @@ additional_suite(
         ),
     },
     fixtures = "@additional_mjsunit",
+    # These assertThrows calls require V8's error text.
+    implementation_details = [
+        "es6/iteration-semantics",
+        "es6/regress-for-of-async-property",
+        "es6/regress-yield-expression-scope",
+    ],
     title = "V8 mjsunit",
 )

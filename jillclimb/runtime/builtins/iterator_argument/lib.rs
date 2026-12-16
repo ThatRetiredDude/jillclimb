@@ -39,10 +39,10 @@ impl Role {
             return Ok(Callback::Callable(id));
         }
         let detail = match self {
-            Self::Predicate => "predicate is not a function",
-            Self::Mapper => "mapper is not a function",
-            Self::Procedure => "procedure is not a function",
-            Self::Reducer => "reducer is not a function",
+            Self::Predicate => "predicate must be a function",
+            Self::Mapper => "mapper must be a function",
+            Self::Procedure => "procedure must be a function",
+            Self::Reducer => "reducer must be a function",
         };
         let id = pin!(Diagnostic::Type(detail).create(host, budget, heap)).await?;
         Ok(Callback::Rejected(id))
@@ -100,10 +100,10 @@ impl Rejection {
             Self::Object(value) => (value, " is not an object"),
             Self::StringOrObject(value) => (value, " is not a string or an object"),
             Self::Callable(value) => (value, " is not a function"),
-            Self::Options => return Ok("Options is not an object"),
-            Self::Mode(value) => (value, " is not a valid value for option mode"),
-            Self::Padding(value) => (value, " is not a valid value for option padding"),
-            Self::Next => return Ok("iterator.next() returned a non-object value"),
+            Self::Options => return Ok("options must be an object"),
+            Self::Mode(value) => (value, " is not a valid zip mode"),
+            Self::Padding(value) => (value, " is not valid padding for zip"),
+            Self::Next => return Ok("iterator.next(): expected an object"),
         };
         budget.charge(host, Resource::Fuel, 1)?;
         heap.check_value(value)?;
@@ -193,7 +193,7 @@ impl Count {
         Self::from_number(number).ok_or(if number < 0.0 {
             Diagnostic::Range("limit must not be negative")
         } else {
-            Diagnostic::Range("limit must be less than 2^53")
+            Diagnostic::Range("finite limit must be less than 2^53")
         })
     }
 
@@ -207,11 +207,11 @@ impl Count {
             Self::from_number(n).ok_or(if n < 0.0 {
                 Diagnostic::Range("skippedElements must not be negative")
             } else {
-                Diagnostic::Range("skippedElements must be less than 2^53")
+                Diagnostic::Range("skippedElements must be below 2^53 or Infinity")
             })
         } else {
             Err(Diagnostic::Type(
-                "skippedElements must be integral or infinite",
+                "skippedElements must be an integral Number or Infinity",
             ))
         }
     }
@@ -244,13 +244,13 @@ impl Width {
             jillclimb_length::array_length(n)
                 .and_then(NonZeroU32::new)
                 .ok_or(Diagnostic::Range(match self {
-                    Self::Chunk => "chunkSize must be between 1 and 2^32-1 inclusive",
-                    Self::Window => "windowSize must be between 1 and 2^32-1 inclusive",
+                    Self::Chunk => "chunkSize must be between 1 and 2^32-1",
+                    Self::Window => "windowSize must be between 1 and 2^32-1",
                 }))
         } else {
             Err(Diagnostic::Type(match self {
-                Self::Chunk => "chunkSize is not an integral Number",
-                Self::Window => "windowSize is not an integral Number",
+                Self::Chunk => "chunkSize must be an integral Number",
+                Self::Window => "windowSize must be an integral Number",
             }))
         }
     }

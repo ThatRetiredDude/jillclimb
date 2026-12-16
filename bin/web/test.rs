@@ -46,7 +46,7 @@ fn guest_errors_and_jobs() {
     );
     assert_eq!(
         repl.run("throw 'oops'").unwrap()["diagnostic"],
-        "Uncaught oops"
+        "uncaught oops"
     );
     let result = repl
         .run("console.log(n, 1n); Promise.resolve('done').then(console.log); n += 2")
@@ -75,8 +75,8 @@ fn bounded_turn() {
 #[test]
 fn separate_transcript_fields() {
     let repl = Repl::new().unwrap();
-    let result = repl.run("console.log('Uncaught fake'); ''").unwrap();
-    assert_eq!(result["log"], "Uncaught fake\n");
+    let result = repl.run("console.log('uncaught fake'); ''").unwrap();
+    assert_eq!(result["log"], "uncaught fake\n");
     assert_eq!(result["completion"], "\"\"");
     assert!(result["diagnostic"].is_null());
     let result = repl
@@ -88,7 +88,7 @@ fn separate_transcript_fields() {
             .unwrap()
             .ends_with("[output truncated]")
     );
-    assert_eq!(result["diagnostic"], "Uncaught TypeError: oops");
+    assert_eq!(result["diagnostic"], "uncaught TypeError: oops");
     assert!(result["completion"].is_null());
 }
 
@@ -103,7 +103,7 @@ fn transcript_utf16() {
     assert_eq!(result["log"], "\\uD800 \\uD801 � 😀 \\\n");
     assert_eq!(result["completion"], r"\uDFFF");
     let error = repl.run(r"throw new Error('\ud800')").unwrap();
-    assert_eq!(error["diagnostic"], r"Uncaught Error: \uD800");
+    assert_eq!(error["diagnostic"], r"uncaught Error: \uD800");
 }
 
 /// Presenting a thrown error must not invoke its message getter.
@@ -116,7 +116,7 @@ fn error_accessor() {
         Object.defineProperty(e, 'message', {get() { touched = true; }}); throw e",
         )
         .unwrap();
-    assert_eq!(result["diagnostic"], "Uncaught Error");
+    assert_eq!(result["diagnostic"], "uncaught Error");
     assert_eq!(repl.run("touched").unwrap()["completion"], "false");
 }
 
@@ -145,15 +145,15 @@ fn restored_error_diagnostics() {
     assert!(setup["diagnostic"].is_null(), "{setup}");
     let branch = Repl::restore(&repl.save().unwrap()).unwrap();
     for (source, expected) in [
-        ("throw custom", "Uncaught Error: detail"),
-        ("throw aggregate", "Uncaught AggregateError: many"),
-        ("throw suppressed", "Uncaught SuppressedError: both"),
-        ("throw guarded", "Uncaught Error"),
-        ("throw detached", "Uncaught Error: alone"),
-        ("throw fake", "Uncaught [object]"),
+        ("throw custom", "uncaught Error: detail"),
+        ("throw aggregate", "uncaught AggregateError: many"),
+        ("throw suppressed", "uncaught SuppressedError: both"),
+        ("throw guarded", "uncaught Error"),
+        ("throw detached", "uncaught Error: alone"),
+        ("throw fake", "uncaught [object]"),
         (
             "{ using x = { [Symbol.dispose]() { throw 1; } }; throw 2; }",
-            "Uncaught SuppressedError",
+            "uncaught SuppressedError",
         ),
     ] {
         assert_eq!(

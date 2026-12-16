@@ -24,7 +24,7 @@ impl Staging {
         fs::DirBuilder::new()
             .mode(0o700)
             .create(&path)
-            .with_context(|| format!("Create {}", path.display()))?;
+            .with_context(|| format!("cannot create staging directory {}", path.display()))?;
         Ok(Self(path))
     }
 }
@@ -32,7 +32,7 @@ impl Staging {
 impl Drop for Staging {
     fn drop(&mut self) {
         if let Err(error) = fs::remove_dir_all(&self.0) {
-            eprintln!("Could not remove {}: {error}", self.0.display());
+            eprintln!("cannot remove {}: {error}", self.0.display());
         }
     }
 }
@@ -62,10 +62,13 @@ fn main() -> Result<ExitCode> {
         )
         .get_matches();
     let cwd = env::var_os("BUILD_WORKING_DIRECTORY")
-        .context("Use bazel run //tests/conformance:report")?;
-    let root = env::var_os("BUILD_WORKSPACE_DIRECTORY").context("Missing Bazel workspace")?;
+        .context("use bazel run //tests/conformance:report")?;
+    let root = env::var_os("BUILD_WORKSPACE_DIRECTORY").context("missing Bazel workspace")?;
     let path = Path::new(&cwd).join(args.get_one::<PathBuf>("output").unwrap());
-    let staging = Staging::new(path.parent().context("Missing output parent")?)?;
+    let staging = Staging::new(
+        path.parent()
+            .context("output path has no parent directory")?,
+    )?;
     let events = staging.0.join("events");
     let mut command = Command::new("bazel");
     command
@@ -90,20 +93,20 @@ fn main() -> Result<ExitCode> {
             "//tests/conformance/additional:all_strict",
         ])
         .status()
-        .context("Start bazel test (run with mise's tools on PATH)")?;
+        .context("cannot start bazel test; put mise's tools on PATH")?;
     // Bazel exits 3 for a completed build with failing tests.
     ensure!(
         matches!(status.code(), Some(0 | 3)),
-        "Conformance run incomplete ({status})"
+        "incomplete conformance run ({status})"
     );
     let mut run = Run::read(BufReader::new(fs::File::open(&events)?), CATALOG)?;
     ensure!(
         run.passed() == status.success(),
-        "Bazel exit status differs from report"
+        "report disagrees with the Bazel exit status"
     );
     ensure!(
         !args.get_flag("fresh") || run.cached() == 0,
-        "Fresh run contained cached shards"
+        "--fresh reused cached shards"
     );
     let cases = run.misses();
     if !cases.is_empty()
@@ -135,7 +138,7 @@ fn main() -> Result<ExitCode> {
             replay.arg("--nocache_test_results");
         }
         let status = replay.arg("//tests/conformance/report:compare").status()?;
-        ensure!(status.success(), "Engine comparison incomplete ({status})");
+        ensure!(status.success(), "incomplete engine comparison ({status})");
         run.attach_comparisons(BufReader::new(fs::File::open(peers)?))?;
     }
     let page = staging.0.join("report");

@@ -43,7 +43,9 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
 
     let dir = PathBuf::from(env::var("TEST_UNDECLARED_OUTPUTS_DIR")?).join("llvm");
     if !dir.is_absolute() || dir.to_str().is_none_or(|s| s.contains('%')) {
-        return Err("invalid profile directory".into());
+        return Err(
+            "use an absolute UTF-8 path without '%' for TEST_UNDECLARED_OUTPUTS_DIR".into(),
+        );
     }
     let run = env::var("JILLCLIMB_COVERAGE_RUN").unwrap_or_default();
     let target = env::var("TEST_TARGET")?;
@@ -57,13 +59,13 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
         let worker = child
             .as_ref()
             .and_then(|p| p.to_str())
-            .ok_or("missing supplemental worker")?;
+            .ok_or("set PROFILE_WORKER to a UTF-8 path")?;
         // The explicit strict label is a symlink to the ordinary executable.
         let label = target.strip_suffix("_strict").unwrap_or(&target);
         if !profile_executable(label, worker)
             || fs::canonicalize(worker)? != fs::canonicalize(&binary)?
         {
-            return Err("supplemental worker must be the profile executable".into());
+            return Err("PROFILE_WORKER must name the profile executable".into());
         }
     } else if child.as_ref() == Some(&binary) {
         return Err("undeclared supplemental worker".into());
@@ -72,7 +74,7 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
     File::create_new(dir.join("programs.sha256"))?
         .write_all(&sha256(&env::current_dir()?, names)?)?;
     if let Some(child) = child {
-        declare_child(&dir, child.to_str().ok_or("non-UTF-8 child")?)?;
+        declare_child(&dir, child.to_str().ok_or("subprocess path must be UTF-8")?)?;
         command.env(key, env::current_exe()?).env(DIRECTORY, &dir);
     }
     let mut test = command.spawn()?;

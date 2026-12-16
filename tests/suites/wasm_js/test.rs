@@ -199,7 +199,7 @@ fn validate_with_options_does_not_retain_modules() {
             try {{ new WebAssembly.Module(bad, options); throw 1; }}
             catch (error) {{
                 if (!(error instanceof WebAssembly.CompileError) ||
-                    error.message !== "Incompatible WebAssembly builtin") throw error;
+                    error.message !== "incompatible WebAssembly built-in") throw error;
             }}
         }}
         WebAssembly.validate(bad)

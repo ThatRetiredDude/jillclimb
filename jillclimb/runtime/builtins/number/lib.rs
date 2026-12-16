@@ -187,7 +187,7 @@ pub enum FormatError {
 impl fmt::Display for FormatError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::InvalidRadix => "radix outside 2..=36",
+            Self::InvalidRadix => "radix must be between 2 and 36",
             Self::NonFinite => "finite Number required for digit extraction",
             Self::Capacity(_) => "Number output buffer too small",
             Self::Representation => "Number digit representation failure",

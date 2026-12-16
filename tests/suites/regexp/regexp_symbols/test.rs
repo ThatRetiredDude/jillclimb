@@ -269,7 +269,7 @@ fn rejected_calls_keep_history() {
         .unwrap()
     };
     let key: Vec<_> = "message".encode_utf16().collect();
-    let text: Vec<_> = "RegExp.prototype[Symbol.search] method called on incompatible value"
+    let text: Vec<_> = "RegExp search: receiver must be an object"
         .encode_utf16()
         .collect();
     let prototype = f.heap.intrinsic(Intrinsic::TypeErrorPrototype).unwrap();

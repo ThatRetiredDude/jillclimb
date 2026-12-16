@@ -331,21 +331,21 @@ fn property_trap_diagnostics() {
                 previous = e;
                 const d = Object.getOwnPropertyDescriptor(e, 'message');
                 return trace === order && d.writable && d.configurable && !d.enumerable &&
-                    d.value.includes(op + ' trap') && d.value.includes(reason) &&
+                    d.value.startsWith('Proxy ' + op + ':') && d.value.includes(reason) &&
                     !d.value.includes('secret-name');
             }
             return false;
         }
         answer = +0;
-        if (!reject('get', key, 'non-writable', 'gd') ||
-            !reject('set', key, 'non-writable', 'sd') ||
+        if (!reject('get', key, 'frozen property', 'gd') ||
+            !reject('set', key, 'frozen property', 'sd') ||
             !reject('has', key, 'non-configurable', 'hd') ||
             !reject('deleteProperty', key, 'non-configurable', 'rd')) throw 1;
         if (!Reflect.set(outer, key, -0)) throw 2;
         Object.defineProperty(raw, 'secret-name', {get: undefined, set: undefined});
         answer = poison;
-        if (!reject('get', 'secret-name', 'undefined get', 'gd') ||
-            !reject('set', 'secret-name', 'undefined set', 'sd')) throw 3;
+        if (!reject('get', 'secret-name', 'without a getter', 'gd') ||
+            !reject('set', 'secret-name', 'no setter', 'sd')) throw 3;
         answer = undefined;
         Reflect.get(outer, 'secret-name') === undefined
     "],
@@ -380,7 +380,7 @@ fn prototype_trap_diagnostics() {
             try { Reflect[op](outer, marker); }
             catch (e) {
                 return trace === order && e instanceof TypeError &&
-                    e.message.includes(op + ' trap') && e.message.includes(reason);
+                    e.message.startsWith('Proxy ' + op + ':') && e.message.includes(reason);
             }
             return false;
         }
@@ -428,7 +428,7 @@ fn successful_delete_and_hidden_own_property() {
             try { Reflect[op](outer, 'key'); }
             catch (e) {
                 if (trace === 'de' && e instanceof TypeError &&
-                    e.message.includes(op + ' trap') && e.message.includes('non-extensible')) ++rejects;
+                    e.message.startsWith('Proxy ' + op + ':') && e.message.includes('non-extensible')) ++rejects;
             }
         }
         erase = true;

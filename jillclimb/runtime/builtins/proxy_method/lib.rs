@@ -391,70 +391,54 @@ impl Violation {
     const fn diagnostic(self) -> Diagnostic<'static> {
         macro_rules! message {
             ($trap:ident, $reason:literal) => {
-                concat!(
-                    "Proxy handler's ",
-                    stringify!($trap),
-                    " trap violates invariant: ",
-                    $reason
-                )
+                concat!("Proxy ", stringify!($trap), ": ", $reason)
             };
         }
         Diagnostic::Type(match self {
-            Self::InvalidPrototype => message!(getPrototypeOf, "must return an object or null"),
+            Self::InvalidPrototype => message!(getPrototypeOf, "expected an object or null"),
             Self::PrototypeMismatch(Access::Get) => message!(
                 getPrototypeOf,
-                "cannot return a different prototype object for a non-extensible target"
+                "wrong prototype for a non-extensible target"
             ),
             Self::PrototypeMismatch(Access::Set) => message!(
                 setPrototypeOf,
-                "the argument must match the prototype of the target if the target is non-extensible"
+                "cannot change a non-extensible target's prototype"
             ),
             Self::Extensibility => message!(
                 isExtensible,
-                "return value must match the target's extensibility"
+                "result disagrees with the target's extensibility"
             ),
-            Self::PreventExtensions => message!(
-                preventExtensions,
-                "cannot return true if the target object is extensible"
-            ),
-            Self::HiddenFixed(Omission::Has) => message!(
-                has,
-                "a property cannot be reported as non-existent if it exists on the target \
-                      as a non-configurable property"
-            ),
+            Self::PreventExtensions => {
+                message!(preventExtensions, "target remains extensible")
+            }
+            Self::HiddenFixed(Omission::Has) => {
+                message!(has, "cannot hide a non-configurable property")
+            }
             Self::HiddenFixed(Omission::Delete) => message!(
                 deleteProperty,
-                "cannot report a non-configurable own property of the target as deleted"
+                "cannot report a non-configurable property as deleted"
             ),
             Self::HiddenNonExtensible(Omission::Has) => message!(
                 has,
-                "a property cannot be reported as non-existent if it exists on the target \
-                      and the target is non-extensible"
+                "cannot hide an own property on a non-extensible target"
             ),
             Self::HiddenNonExtensible(Omission::Delete) => message!(
                 deleteProperty,
                 "cannot report an own property of a non-extensible target as deleted"
             ),
-            Self::Frozen(Access::Get) => message!(
-                get,
-                "the returned value must match the value on the target if the property exists on \
-                      the target as a non-writable, non-configurable own data property"
-            ),
-            Self::Frozen(Access::Set) => message!(
-                set,
-                "cannot return true for a property on the target which is a non-configurable, \
-                      non-writable own data property unless the assigned value is the same"
-            ),
+            Self::Frozen(Access::Get) => {
+                message!(get, "value must match the target's frozen property")
+            }
+            Self::Frozen(Access::Set) => {
+                message!(set, "cannot report a change to a frozen property")
+            }
             Self::MissingAccessor(Access::Get) => message!(
                 get,
-                "the returned value must be undefined if the property exists on the target as \
-                      a non-configurable accessor property with an undefined get attribute"
+                "expected undefined for a non-configurable accessor without a getter"
             ),
-            Self::MissingAccessor(Access::Set) => message!(
-                set,
-                "cannot return true for a property on the target which is a non-configurable \
-                      own accessor property with an undefined set attribute"
-            ),
+            Self::MissingAccessor(Access::Set) => {
+                message!(set, "non-configurable accessor has no setter")
+            }
         })
     }
 }

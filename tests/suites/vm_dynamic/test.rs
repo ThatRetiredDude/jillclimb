@@ -877,9 +877,9 @@ fn guest_grammar_errors() {
                 && descriptor.writable && descriptor.configurable;
         }
         alias === first && first !== second && first !== third && second !== third
-            && check(first, "The left-hand side of a for-of loop may not be 'async'.")
-            && check(second, "Invalid left-hand side in for-loop")
-            && check(third, "Invalid shorthand property initializer")
+            && check(first, "for-of: parenthesize 'async' to use it as the loop target")
+            && check(second, "loop target must be assignable")
+            && check(third, "shorthand defaults belong in destructuring patterns")
     "#,
     );
     for encoding in [Encoding::Fixed, Encoding::Varint] {
@@ -969,7 +969,7 @@ fn escaped_keyword_location() {
         try { eval(text); false }
         catch (e) {
             e instanceof SyntaxError &&
-            e.message === "Unexpected escaped characters in keyword token: '" + token + "'"
+            e.message === "escape sequence in reserved word '" + token + "'"
         }"#
         ),
         Value::Boolean(true)

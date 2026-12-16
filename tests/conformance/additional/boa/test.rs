@@ -1,7 +1,7 @@
 //! Boa's `Map` and `RegExp` language actions. One case is one ordered sequence of
 //! separate Script evaluations in a fresh context, as in `core/engine/src/lib.rs`.
 //! The pinned Rust files are input data only. Discard no JavaScript assertions.
-//! Native diagnostic text is Boa-specific and is still required for credit.
+//! Sequences that compare Boa's native diagnostics run without a grade.
 //! For early errors, render identified public compiler diagnostics in Boa's
 //! spelling. For runtime exceptions, read the original guest error's message.
 #![forbid(unsafe_code)]
@@ -28,7 +28,7 @@ struct Action {
 
 impl Action {
     // A missing intrinsic can also raise TypeError. Require a successful
-    // operation on a compatible input before crediting a negative assertion.
+    // operation on a compatible input before accepting a negative assertion.
     fn prerequisite(&self) -> Option<&'static str> {
         if self.source.contains("getOrInsertComputed") {
             Some("Map.prototype.getOrInsertComputed.call(new Map(), 'x', () => 1) === 1")
@@ -417,8 +417,8 @@ fn sequence(subject: &Subject, actions: &[Action]) -> Outcome {
     let mut trace = String::new();
     let run = subject.run(Grants::default(), |session| {
         // Continue after a diagnostic-only failure to observe the remaining
-        // scripts. The expected exception occurred. No later action can
-        // restore credit, and a subsequent host failure still invalidates.
+        // scripts. The expected exception occurred. Keep the mismatch visible,
+        // and let a subsequent host failure invalidate the run.
         let mut diagnostic = None;
         for action in actions {
             if diagnostic.is_some() {

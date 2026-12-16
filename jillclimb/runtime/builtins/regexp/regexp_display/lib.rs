@@ -65,7 +65,7 @@ where
     H: HeapHost,
 {
     let Value::String(id) = input else {
-        let detail = Diagnostic::Type("RegExp.escape requires a string argument");
+        let detail = Diagnostic::Type("RegExp.escape: expected a string");
         let error = pin!(detail.create(host, budget, heap)).await?;
         return Ok(BuiltinStep::Throw(Value::Object(error)));
     };

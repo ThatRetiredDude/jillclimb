@@ -12,20 +12,18 @@ const OBSERVE: &str = include_str!("observe.js");
 
 /// A positive case compares two trees, not just two successful parses.
 pub fn observe(id: &str, engine: Engine) -> Result<String> {
-    let (group, name) = id.split_once('/').context("Missing parser case group")?;
-    let stem = name
-        .strip_suffix(".js")
-        .context("Expected JavaScript input")?;
+    let (group, name) = id.split_once('/').context("missing parser case group")?;
+    let stem = name.strip_suffix(".js").context("expected a .js file")?;
     let module = stem.strip_suffix(".module");
     let digest = module.unwrap_or(stem);
     ensure!(
         matches!(group, "early" | "fail" | "pass")
             && digest.len() == 16
             && digest.bytes().all(|b| b.is_ascii_hexdigit()),
-        "Invalid parser case ID: {id}"
+        "invalid parser case ID: {id}"
     );
-    let manifest = PathBuf::from(env::var_os("PARSER_LICENSE").context("Missing parser data")?);
-    let root = manifest.parent().context("Missing parser directory")?;
+    let manifest = PathBuf::from(env::var_os("PARSER_LICENSE").context("missing PARSER_LICENSE")?);
+    let root = manifest.parent().context("missing parser directory")?;
     let mut sources = vec![fs::read_to_string(root.join(id))?];
     if group == "pass" {
         sources.push(fs::read_to_string(root.join("pass-explicit").join(name))?);

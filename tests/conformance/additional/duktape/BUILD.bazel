@@ -8,6 +8,11 @@ additional_suite(
     count = 46,
     digest = "cb0ee15bd327aad3266713710f9389c77e62cd288eec65a16c4fc619482f1f22",
     fixtures = "@additional_duktape",
+    # One test expects syntax error offsets; the other looks for cycle wording.
+    implementation_details = [
+        "tests/ecmascript/bi-json/test-bi-json-dec-error-offset.js",
+        "tests/ecmascript/bi-json/test-bi-json-enc-slowpath-loopdetect.js",
+    ],
     known_failures = [],
     title = "Duktape",
 )

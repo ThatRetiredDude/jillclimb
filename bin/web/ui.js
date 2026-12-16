@@ -431,7 +431,7 @@ function receive(message) {
     const reopenedTip = (pending === "init" || pending === "stop") && index === turns.length - 1;
     preview(index, pending === "run" || reopenedTip);
     if (pending === "stop" && !warning) {
-      hint(historyChanged ? "Saved history changed. Check the last result before retrying."
+      hint(historyChanged ? "saved history changed; check the last result before retrying"
         : "Stopped. Restored the saved checkpoint.");
     }
     if (pending === "run" || pending === "stop") input.focus({preventScroll: true});
@@ -456,7 +456,7 @@ function receive(message) {
         metric.querySelector("strong").textContent = "–";
         metric.querySelector("svg").replaceChildren();
       }
-      hint("Reset to retry with a fresh session.");
+      hint("reset to retry with a fresh session");
     }
   }
   pending = null;
@@ -471,7 +471,7 @@ function start(type, cursor) {
   worker.onmessage = event => receive(event.data);
   worker.onerror = event => {
     turns = [];
-    receive({type: "error", message: event.message || "Could not load the interpreter."});
+    receive({type: "error", message: event.message || "could not load the interpreter"});
   };
   send({type, sources, cursor});
 }
@@ -619,7 +619,7 @@ get("licenses").onclick = async event => {
     text.hidden = false;
     status.textContent = "";
   } catch {
-    status.textContent = "Couldn’t load the licenses. Reopen this dialog to try again.";
+    status.textContent = "could not load licenses; reopen this dialog to retry";
   } finally {
     loadingNotices = false;
   }

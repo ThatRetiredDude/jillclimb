@@ -101,7 +101,7 @@ impl<'a> Action<'a> {
                     let issue = match program.constant(property) {
                         Some(Constant::String(name)) => Issue::Destructure(name),
                         Some(Constant::Undefined) => {
-                            Issue::Type("Cannot destructure null or undefined value")
+                            Issue::Type("object pattern received null or undefined")
                         }
                         _ => return Err(Fault::InvalidState),
                     };
@@ -466,9 +466,9 @@ impl<'a> Action<'a> {
                 return Ok(Self::Direct(Step::Error(ErrorKind::Type)));
             }
             Some(ObjectCheck::Iterator) => Issue::Iterator(value),
-            Some(ObjectCheck::Close) => Issue::Type("iterator.return() did not return an object"),
+            Some(ObjectCheck::Close) => Issue::Type("iterator.return(): expected an object"),
             Some(ObjectCheck::Pattern) => {
-                Issue::Type("Iterator result interface is not an object.")
+                Issue::Type("destructuring: iterator and its results must be objects")
             }
             Some(_) => return Err(Fault::InvalidState),
         };
@@ -966,7 +966,7 @@ impl Issue {
             }
             Self::Iterator(value) => {
                 let message = jillclimb_error_object::TypeMessage {
-                    before: "Iterator result ",
+                    before: "iterator result ",
                     value,
                     after: " is not an object",
                 };
@@ -974,15 +974,9 @@ impl Issue {
             }
             Self::Destructure(key) => {
                 let units = program.text(key).ok_or(Fault::InvalidState)?;
-                let message = Diagnostic::Type("Cannot destructure property '");
-                pin!(message.with_units(
-                    host,
-                    budget,
-                    heap,
-                    units,
-                    "' from null or undefined value"
-                ))
-                .await?
+                let message = Diagnostic::Type("cannot extract '");
+                pin!(message.with_units(host, budget, heap, units, "' from null or undefined"))
+                    .await?
             }
             Self::MissingNext(start, end) => {
                 let start = usize::try_from(start).map_err(|_| Fault::Overflow)?;
@@ -994,7 +988,7 @@ impl Issue {
                 budget.charge_fuel(host, bytes.len()).await?;
                 let text = str::from_utf8(bytes).map_err(|_| Fault::InvalidState)?;
                 let units = program.source_encoding().text(text).units();
-                let message = Diagnostic::Type("undefined is not a function (near '...");
+                let message = Diagnostic::Type("iterator.next is undefined (near '...");
                 pin!(message.with_units(host, budget, heap, units, "...')")).await?
             }
         };
@@ -1157,7 +1151,7 @@ impl Expression {
     {
         let step = match self {
             Self::PrimitiveCallee => {
-                let issue = Diagnostic::Type("Function expected");
+                let issue = Diagnostic::Type("expected a function");
                 let id = pin!(issue.create(host, budget, heap)).await?;
                 return Ok(Step::Throw(Value::Object(id)));
             }

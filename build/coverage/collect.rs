@@ -127,7 +127,7 @@ impl<'a> Target<'a> {
             .split('\t')
             .collect::<Vec<_>>()
             .try_into()
-            .map_err(|_| "invalid inventory row")?;
+            .map_err(|_| "expected seven columns in objects.tsv")?;
         let shards = shards.parse()?;
         if !matches!(kind, "test" | "library" | "host" | "interpreter")
             || (kind == "test") != (shards != 0)
@@ -260,7 +260,7 @@ impl Collection {
             .trim_end()
             .to_owned();
         if run.is_empty() || run.contains(char::is_whitespace) {
-            return Err("expected an invocation ID".into());
+            return Err("expected a single invocation ID in run.txt".into());
         }
         let mut receipts = File::create_new(dir.join("receipts.tsv"))?;
         writeln!(
@@ -351,7 +351,7 @@ impl Collection {
             hits = hits.checked_add(raw.hits).ok_or("counter sum overflow")?;
         }
         if expected.is_empty() || output.try_exists()? {
-            return Err("empty collection or pre-existing merged profile".into());
+            return Err("no profiles to merge or coverage.profdata already exists".into());
         }
         checked(
             llvm("llvm-profdata")
@@ -365,7 +365,9 @@ impl Collection {
                 .args(["show", "--binary-ids"])
                 .arg(&output),
         )?)?;
-        let (_, ids) = summary.split_once("Binary IDs:").ok_or("no merged IDs")?;
+        let (_, ids) = summary
+            .split_once("Binary IDs:")
+            .ok_or("missing binary IDs in llvm-profdata output")?;
         let found = ids.split_whitespace().collect::<BTreeSet<_>>();
         let total = summary
             .lines()
@@ -392,11 +394,13 @@ impl Collection {
                 .insert(target.id.as_str(), (target.path, Vec::new()))
                 .is_some()
             {
-                return Err("ambiguous executable build ID".into());
+                return Err("multiple executables share a build ID".into());
             }
         }
         for raw in &self.raw {
-            let (_, profiles) = images.get_mut(raw.id.as_str()).ok_or("unknown build ID")?;
+            let (_, profiles) = images
+                .get_mut(raw.id.as_str())
+                .ok_or("no executable matches the profile's build ID")?;
             profiles.push(raw);
         }
         let dir = self.dir.join("functions");
@@ -464,11 +468,7 @@ struct Profile {
 }
 
 fn main() -> Result<()> {
-    let dir = PathBuf::from(
-        env::args_os()
-            .nth(1)
-            .ok_or("expected an evidence directory")?,
-    );
+    let dir = PathBuf::from(env::args_os().nth(1).ok_or("usage: collect EVIDENCE_DIR")?);
     let mut collection = Collection::new(dir.clone())?;
     let labels = fs::read_to_string(dir.join("targets.txt"))?;
     let configured = fs::read_to_string(dir.join("objects.tsv"))?;

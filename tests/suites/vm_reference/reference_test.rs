@@ -253,7 +253,7 @@ fn immutable_write_diagnostic() {
          const attr = Object.getOwnPropertyDescriptor(first, 'message');
          first instanceof original && second instanceof original && first !== second &&
              calls === 0 && effects === 2 && privateName === 'private value' &&
-             attr.value === 'Attempted to assign to readonly property.' &&
+             attr.value === 'cannot reassign an immutable binding' &&
              attr.value === second.message && attr.writable && attr.configurable && !attr.enumerable",
     );
     std::thread::Builder::new()
@@ -281,7 +281,7 @@ fn immutable_write_precedence() {
          let error;
          try { strict(); } catch (e) { error = e; }
          tdz instanceof ReferenceError && sloppy() === sloppy &&
-             error instanceof TypeError && error.message === 'Attempted to assign to readonly property.'",
+             error instanceof TypeError && error.message === 'cannot reassign an immutable binding'",
     );
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);

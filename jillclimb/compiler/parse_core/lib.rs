@@ -493,29 +493,25 @@ pub enum GrammarSyntax {
 impl GrammarSyntax {
     pub const fn message(self) -> &'static str {
         match self {
-            Self::AsyncForOf => "The left-hand side of a for-of loop may not be 'async'.",
-            Self::InvalidForTarget => "Invalid left-hand side in for-loop",
-            Self::ShorthandInitializer => "Invalid shorthand property initializer",
-            Self::InvalidPatternTarget => "Invalid destructuring assignment target.",
-            Self::ArrayRestInitializer => {
-                "Unexpected token '='. Expected a closing ']' following a rest element destructuring pattern."
-            }
-            Self::ArrayRestComma => {
-                "Unexpected token ','. Expected a closing ']' following a rest element destructuring pattern."
-            }
+            Self::AsyncForOf => "for-of: parenthesize 'async' to use it as the loop target",
+            Self::InvalidForTarget => "loop target must be assignable",
+            Self::ShorthandInitializer => "shorthand defaults belong in destructuring patterns",
+            Self::InvalidPatternTarget => "destructuring target must be assignable",
+            Self::ArrayRestInitializer => "rest elements cannot have default values",
+            Self::ArrayRestComma => "unexpected comma after rest element",
             Self::StrictEval {
                 shorthand_initializer: false,
-            } => "Cannot modify 'eval' in strict mode.",
+            } => "cannot assign to 'eval' in strict mode",
             Self::StrictEval {
                 shorthand_initializer: true,
-            } => "Unexpected token '='. Expected a ':' following the property name 'eval'.",
+            } => "use a different target for 'eval' in strict mode",
             Self::StrictArguments {
                 shorthand_initializer: false,
-            } => "Cannot modify 'arguments' in strict mode.",
+            } => "cannot assign to 'arguments' in strict mode",
             Self::StrictArguments {
                 shorthand_initializer: true,
-            } => "Unexpected token '='. Expected a ':' following the property name 'arguments'.",
-            Self::EscapedKeyword { .. } => "Unexpected escaped characters in keyword token",
+            } => "use a different target for 'arguments' in strict mode",
+            Self::EscapedKeyword { .. } => "escape sequence in reserved word",
         }
     }
 }

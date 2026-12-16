@@ -151,8 +151,10 @@ impl<H: JsonHost> Plan<'_, H> {
                     if self.cyclic(host, budget, object)? {
                         let result = if self.work.callbacks() {
                             let error = pin!(
-                                jillclimb_error_object::Diagnostic::Type("Cyclic object value")
-                                    .create(host, budget, heap)
+                                jillclimb_error_object::Diagnostic::Type(
+                                    "JSON.stringify: cyclic object"
+                                )
+                                .create(host, budget, heap)
                             )
                             .await?;
                             BuiltinStep::Throw(Value::Object(error))

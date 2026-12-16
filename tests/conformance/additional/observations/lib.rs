@@ -147,9 +147,15 @@ impl From<Error> for Outcome {
     }
 }
 
+enum Expectation {
+    Pass,
+    Fail,
+    ImplementationDetail,
+}
+
 struct Inventory {
     strict: bool,
-    expected_failure: Vec<bool>,
+    expectations: Vec<Expectation>,
     disputed: DisputedMatches,
     exceptions: Exceptions,
     assigned: Range<usize>,
@@ -166,15 +172,16 @@ impl Inventory {
             return Err(format!("inventory has {} cases, expected {count}", cases.len()).into());
         }
         let baseline = fs::read_to_string(env::var("BASELINE")?)?;
+        let details = fs::read_to_string(env::var("IMPLEMENTATION_DETAILS")?)?;
         let disputed = DisputedMatches::new(disputes)?;
         let exceptions = Exceptions::load()?;
-        let expected_failure = validate(cases, &digest, &baseline, &disputed, &exceptions)?;
+        let expectations = validate(cases, &digest, &baseline, &details, &disputed, &exceptions)?;
         if !is_worker() {
             println!("{suite} count={count} digest={digest} ordinals={assigned:?} strict={strict}");
         }
         Ok(Self {
             strict,
-            expected_failure,
+            expectations,
             disputed,
             exceptions,
             assigned,
@@ -189,6 +196,7 @@ struct Report {
     passes: usize,
     failures: usize,
     excepted: usize,
+    ungraded: usize,
     unexpected_passes: usize,
     unexpected_failures: usize,
     errors: usize,
@@ -208,6 +216,7 @@ impl Report {
             passes: 0,
             failures: 0,
             excepted: 0,
+            ungraded: 0,
             unexpected_passes: 0,
             unexpected_failures: 0,
             errors: 0,
@@ -230,10 +239,20 @@ impl Report {
         {
             result = Outcome::Ambiguous(std::mem::take(detail));
         }
-        let expected = self.inventory.expected_failure[index];
+        let expectation = &self.inventory.expectations[index];
+        let expected_failure = matches!(expectation, Expectation::Fail);
         let declared = self.inventory.exceptions.contains(id);
         let (verdict, count) = match &result {
-            Outcome::Pass(_) if expected || declared => ("XPASS", &mut self.unexpected_passes),
+            // Only completed comparisons are informational. Missing support,
+            // interrupted work and host faults must still fail the run.
+            Outcome::Pass(_) | Outcome::Mismatch(_)
+                if matches!(expectation, Expectation::ImplementationDetail) =>
+            {
+                ("IMPLEMENTATION_DETAIL", &mut self.ungraded)
+            }
+            Outcome::Pass(_) if expected_failure || declared => {
+                ("XPASS", &mut self.unexpected_passes)
+            }
             Outcome::Pass(_) => ("PASS", &mut self.passes),
             Outcome::Infrastructure(_) => ("ERROR", &mut self.errors),
             // Match the exact escaped observation printed in results.tsv.
@@ -253,7 +272,7 @@ impl Report {
             | Outcome::Ambiguous(_)
             | Outcome::Quota(_)
             | Outcome::Timeout(_) => {
-                if expected {
+                if expected_failure {
                     ("XFAIL", &mut self.failures)
                 } else {
                     ("FAIL", &mut self.unexpected_failures)
@@ -272,17 +291,19 @@ impl Report {
         self.file.flush()?;
         self.inventory.exceptions.report()?;
         println!(
-            "PASS={} XPASS={} XFAIL={} FAIL={} ERROR={} outcomes={:?}",
+            "PASS={} XPASS={} XFAIL={} FAIL={} ERROR={} IMPLEMENTATION_DETAIL={} outcomes={:?}",
             self.passes,
             self.unexpected_passes,
             self.failures,
             self.unexpected_failures,
             self.errors,
+            self.ungraded,
             self.outcomes,
         );
         let recorded = self.passes
             + self.failures
             + self.excepted
+            + self.ungraded
             + self.unexpected_passes
             + self.unexpected_failures
             + self.errors;
@@ -573,9 +594,10 @@ fn validate<T>(
     cases: &[(String, T)],
     digest: &str,
     baseline: &str,
+    implementation_details: &str,
     disputed: &DisputedMatches,
     declared: &Exceptions,
-) -> Result<Vec<bool>> {
+) -> Result<Vec<Expectation>> {
     if !baseline.is_empty() && !baseline.ends_with('\n') {
         return Err("unterminated baseline entry".into());
     }
@@ -594,6 +616,12 @@ fn validate<T>(
             return Err(format!("invalid or duplicate baseline entry {line:?}").into());
         }
     }
+    let mut ungraded = BTreeSet::new();
+    for id in implementation_details.lines() {
+        if !valid_id(id) || !ungraded.insert(id) {
+            return Err(format!("invalid or duplicate implementation detail {id:?}").into());
+        }
+    }
     let mut seen = BTreeSet::new();
     let mut hash = Sha256::new();
     let mut expected = Vec::with_capacity(cases.len());
@@ -607,7 +635,19 @@ fn validate<T>(
         if declared.contains(id) && (failure || disputed.contains(id)) {
             return Err(format!("overlapping exception: {id}").into());
         }
-        expected.push(failure);
+        expected.push(if ungraded.remove(id.as_str()) {
+            if failure || declared.contains(id) || disputed.contains(id) {
+                return Err(format!("overlapping implementation detail: {id}").into());
+            }
+            Expectation::ImplementationDetail
+        } else if failure {
+            Expectation::Fail
+        } else {
+            Expectation::Pass
+        });
+    }
+    if let Some(id) = ungraded.first() {
+        return Err(format!("unknown implementation detail {id:?}").into());
     }
     if let Some(id) = exceptions.first() {
         return Err(format!("unknown case in baseline {id:?}").into());
@@ -625,12 +665,14 @@ fn strict() -> Result<bool> {
     let target = match env::var("ADDITIONAL_STRICT")?.as_str() {
         "0" => false,
         "1" => true,
-        _ => return Err("invalid supplemental strict mode".into()),
+        _ => return Err("set ADDITIONAL_STRICT to 0 or 1".into()),
     };
     match env::var("JILLCLIMB_STRICT") {
         Err(env::VarError::NotPresent) => Ok(target),
         Ok(mode) if mode == "1" => Ok(true),
-        Ok(_) | Err(env::VarError::NotUnicode(_)) => Err("invalid strict mode".into()),
+        Ok(_) | Err(env::VarError::NotUnicode(_)) => {
+            Err("unset JILLCLIMB_STRICT or set it to 1".into())
+        }
     }
 }
 

@@ -1071,14 +1071,14 @@ fn rejects_inputs_without_guest_conversion() {
         reject(() => Iterator.from({[Symbol.iterator](){return null}}), 'null is not an object');
         for (let zip of [Iterator.zip, Iterator.zipKeyed]) {
             reject(() => zip(0, opaque), '0 is not an object');
-            reject(() => zip([], 1), 'Options is not an object');
+            reject(() => zip([], 1), 'options must be an object');
             reject(() => zip(opaque, {mode:'custom',get padding(){calls++}}),
-                   'custom is not a valid value for option mode');
-            reject(() => zip(opaque, {mode:opaque}), 'object is not a valid value for option mode');
+                   'custom is not a valid zip mode');
+            reject(() => zip(opaque, {mode:opaque}), 'object is not a valid zip mode');
             reject(() => zip(opaque, {mode:'longest',padding:23n}),
-                   'bigint is not a valid value for option padding');
+                   'bigint is not valid padding for zip');
             for (let bad of ['\udfff','\0','x'.repeat(256)]) {
-                reject(() => zip(opaque, {mode:bad}), 'string is not a valid value for option mode');
+                reject(() => zip(opaque, {mode:bad}), 'string is not a valid zip mode');
             }
         }
         calls === 0;
@@ -1118,7 +1118,7 @@ fn protocol_errors_survive_close_without_repeating_effects() {
         let last;
         try {h.next()} catch(e){last=e}
         first instanceof TypeError && second instanceof TypeError && last instanceof TypeError &&
-            last.message === 'iterator.next() returned a non-object value' && h.next().done;
+            last.message === 'iterator.next(): expected an object' && h.next().done;
         "#,
     );
 }
@@ -1144,7 +1144,7 @@ fn restored_failure_and_message_keep_their_identities_and_cost() {
         let actual;
         try { lazy.next(); } catch(e) { actual = e; }
         actual instanceof original && old === ref && actual !== ref && n === 1 &&
-            ref.message === 'Invalid is not a valid value for option mode' &&
+            ref.message === 'Invalid is not a valid zip mode' &&
             actual.message === 'Symbol(Symbol.isConcatSpreadable) is not an object' &&
             lazy.next().done;
         "#,

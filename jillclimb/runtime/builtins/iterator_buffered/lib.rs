@@ -277,7 +277,7 @@ impl<H: HeapHost> Context<'_, H> {
                     let opened = Record::direct(self.host, self.budget, self.heap, iterator)?;
                     return self.accept(Phase::Open(buffer), opened, 0);
                 }
-                Diagnostic::Type("undersized must be 'only-full' or 'allow-partial'")
+                Diagnostic::Type("undersized must be 'only-full', 'allow-partial' or undefined")
             }
             Err(issue) => issue,
         };

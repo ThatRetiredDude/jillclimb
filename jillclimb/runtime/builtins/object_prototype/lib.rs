@@ -141,7 +141,7 @@ where
                 Complete(Return(returned))
             } else {
                 let message = jillclimb_error_object::Diagnostic::Type(
-                    "Object's [[SetPrototypeOf]] method returned false",
+                    "object rejected the prototype change",
                 );
                 let error = pin!(message.create(host, budget, heap)).await?;
                 Complete(Throw(Value::Object(error)))

@@ -628,7 +628,7 @@ where
             .ok_or(Fault::Overflow)?;
     }
     // At most 20 decimal digits are needed for a 64-bit byte count.
-    let mut buffer = [0; 45];
+    let mut buffer = [0; 41];
     let message = offset_message(&mut buffer, bytes).ok_or(Fault::Capacity)?;
     let id = pin!(jillclimb_error_object::Diagnostic::Syntax(message).create(host, budget, heap))
         .await?;
@@ -636,9 +636,8 @@ where
 }
 
 fn offset_message(buffer: &mut [u8], mut bytes: usize) -> Option<&str> {
-    let prefix = b"invalid json (at offset ";
-    let mut end = buffer.len().checked_sub(1)?;
-    *buffer.get_mut(end)? = b')';
+    let prefix = b"invalid JSON at byte ";
+    let mut end = buffer.len();
     loop {
         end = end.checked_sub(1)?;
         *buffer.get_mut(end)? = b'0'.checked_add(u8::try_from(bytes.checked_rem(10)?).ok()?)?;

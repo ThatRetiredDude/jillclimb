@@ -109,32 +109,28 @@ enum Rejection {
 impl Rejection {
     const fn diagnostic(self) -> Diagnostic<'static> {
         Diagnostic::Type(match self {
-            Self::RequiresNew(Kind::Map) => "cannot call `Map` constructor without new",
-            Self::RequiresNew(Kind::Set) => "cannot call `Set` constructor without new",
-            Self::RequiresNew(Kind::WeakMap) => "cannot call `WeakMap` constructor without new",
-            Self::RequiresNew(Kind::WeakSet) => "cannot call `WeakSet` constructor without new",
+            Self::RequiresNew(Kind::Map) => "construct Map with 'new'",
+            Self::RequiresNew(Kind::Set) => "construct Set with 'new'",
+            Self::RequiresNew(Kind::WeakMap) => "construct WeakMap with 'new'",
+            Self::RequiresNew(Kind::WeakSet) => "construct WeakSet with 'new'",
             Self::ConstructMethod => "collection method is not a constructor",
-            Self::Receiver(Kind::Map) => "object does not contain required internal slot `Map`",
-            Self::Receiver(Kind::Set) => "object does not contain required internal slot `Set`",
-            Self::Receiver(Kind::WeakMap) => {
-                "object does not contain required internal slot `WeakMap`"
-            }
-            Self::Receiver(Kind::WeakSet) => {
-                "object does not contain required internal slot `WeakSet`"
-            }
+            Self::Receiver(Kind::Map) => "expected a Map receiver",
+            Self::Receiver(Kind::Set) => "expected a Set receiver",
+            Self::Receiver(Kind::WeakMap) => "expected a WeakMap receiver",
+            Self::Receiver(Kind::WeakSet) => "expected a WeakSet receiver",
             Self::IteratorReceiver => "incompatible collection iterator receiver",
             Self::WeakKey => "weak collections require an object or an unregistered symbol",
             Self::Callback(Callback::MapComputed) => {
-                "method `Map.prototype.getOrInsertComputed` called with non-callable callback function"
+                "Map.prototype.getOrInsertComputed: callback must be a function"
             }
             Self::Callback(Callback::WeakMapComputed) => {
-                "method `WeakMap.prototype.getOrInsertComputed` called with non-callable callback function"
+                "WeakMap.prototype.getOrInsertComputed: callback must be a function"
             }
             Self::Callback(Callback::MapForEach) => {
-                "method `Map.prototype.forEach` called with non-callable callback function"
+                "Map.prototype.forEach: callback must be a function"
             }
             Self::Callback(Callback::SetForEach) => {
-                "method `Set.prototype.forEach` called with non-callable callback function"
+                "Set.prototype.forEach: callback must be a function"
             }
         })
     }

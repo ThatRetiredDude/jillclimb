@@ -195,13 +195,13 @@ fn nullish_pattern_diagnostics() {
         try { ({ "\ud800": x = ++n } = null); throw 1 }
         catch(e) {
             if (!(e instanceof TypeError) ||
-                e.message !== "Cannot destructure property '\ud800' from null or undefined value")
+                e.message !== "cannot extract '\ud800' from null or undefined")
                 throw e;
         }
         try { ({ [++n]: x = ++n } = undefined); throw 2 }
         catch(e) {
             if (!(e instanceof TypeError) ||
-                e.message !== "Cannot destructure null or undefined value") throw e;
+                e.message !== "object pattern received null or undefined") throw e;
         }
         n"#,
         0.0,
@@ -220,7 +220,7 @@ fn missing_pattern_next() {
         try { [a, π] = it; throw 1 }
         catch(e) {
             if (!(e instanceof TypeError) ||
-                e.message !== "undefined is not a function (near '...[a, π]...')") throw e;
+                e.message !== "iterator.next is undefined (near '...[a, π]...')") throw e;
         }
         10 * reads + closes"#,
         21.0,
@@ -238,13 +238,13 @@ fn invalid_pattern_results() {
         try { [x] = it; throw 1 }
         catch(e) {
             if (!(e instanceof TypeError) || closes !== 0 || x !== 0 ||
-                e.message !== "Iterator result interface is not an object.") throw e;
+                e.message !== "destructuring: iterator and its results must be objects") throw e;
         }
         it.next = () => ({value: 7});
         try { [x] = it; throw 2 }
         catch(e) {
             if (!(e instanceof TypeError) || closes !== 1 || x !== 7 ||
-                e.message !== "Iterator result interface is not an object.") throw e;
+                e.message !== "destructuring: iterator and its results must be objects") throw e;
         }
         const marker = {}, obj = {set p(_) { throw marker }};
         try { [obj.p] = it; throw 3 }
@@ -252,7 +252,7 @@ fn invalid_pattern_results() {
         try { for (x of it) break; throw 4 }
         catch(e) {
             if (!(e instanceof TypeError) ||
-                e.message !== "iterator.return() did not return an object") throw e;
+                e.message !== "iterator.return(): expected an object") throw e;
         }
         closes"#,
         3.0,

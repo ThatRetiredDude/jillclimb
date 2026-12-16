@@ -1,0 +1,16 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "error_conditions_test",
+    size = "small",
+    src = "test.rs",
+    compile_data = [
+        "assert.js",
+        "builtins.js",
+        "destructuring.js",
+        "iteration.js",
+        "iterator_helpers.js",
+        "proxy.js",
+    ],
+    deps = ["//tests/conformance/additional/subject"],
+)

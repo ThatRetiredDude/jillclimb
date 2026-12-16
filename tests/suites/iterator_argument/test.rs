@@ -50,7 +50,7 @@ fn rejected_callbacks() {
                         throw 4;
                     const d = Object.getOwnPropertyDescriptor(error, 'message');
                     if (d.enumerable || !d.writable || !d.configurable ||
-                        d.value !== roles[name] + ' is not a function')
+                        d.value !== roles[name] + ' must be a function')
                         throw 5;
                     previous = error;
                     ++count;
@@ -102,7 +102,7 @@ fn nested_closes() {
             };
             let primary = false;
             try { Iterator.prototype.find.call(source, false); }
-            catch (error) { primary = error.message === 'predicate is not a function'; }
+            catch (error) { primary = error.message === 'predicate must be a function'; }
             primary && depth === 128
         ",
             )
@@ -127,9 +127,9 @@ fn limits() {
         const cases = [
             [NaN, RangeError, 'limit must not be NaN'],
             [-Infinity, RangeError, 'limit must not be negative'],
-            [2 ** 53, RangeError, 'limit must be less than 2^53'],
-            [Symbol('private'), TypeError, 'Cannot convert symbol to number'],
-            [1n, TypeError, 'Cannot convert BigInt to number']
+            [2 ** 53, RangeError, 'finite limit must be less than 2^53'],
+            [Symbol('private'), TypeError, 'iterator limit cannot be a symbol'],
+            [1n, TypeError, 'iterator limit cannot be a BigInt']
         ];
         for (const key of ['take', 'drop']) {
             for (const [x, kind, message] of cases) {
@@ -247,7 +247,7 @@ fn unequal_inputs() {
                 const d = Object.getOwnPropertyDescriptor(error, 'message');
                 return Object.getPrototypeOf(error) === original.prototype &&
                     !d.enumerable && d.configurable && d.writable &&
-                    d.value === "Not enough iterator results in 'strict' mode" &&
+                    d.value === "strict zip: iterators have different lengths" &&
                     helper.next().done && helper.return().done &&
                     trace === (first ? 'abrcxrbt' : 'avbrcxrat');
             }
@@ -300,8 +300,8 @@ fn join_conversion_errors() {
             }
             return true;
         }
-        const symbol = 'Cannot convert symbol to string';
-        const invalid = 'Cannot convert object to primitive value';
+        const symbol = 'iterator join: cannot convert a symbol to text';
+        const invalid = 'iterator join: cannot convert an object to text';
         verify(key, '', symbol) &&
             verify({[Symbol.toPrimitive](hint) {trace += hint; return key;}}, 'string', symbol) &&
             verify({[Symbol.toPrimitive]() {return {};}}, '', invalid) &&
@@ -319,8 +319,8 @@ fn abstract_constructor() {
         r#"
         const Original = Iterator, Bound = Original.bind(null), Type = TypeError;
         Iterator = TypeError = null;
-        const called = "Iterator constructor must be called with 'new'";
-        const direct = 'Abstract class Iterator cannot be constructed directly';
+        const called = "cannot call Iterator without 'new'";
+        const direct = 'subclass Iterator instead of constructing it directly';
         const poison = new Proxy({}, {get() {throw 1;}});
         let count = 0, previous;
         for (const [f, message] of [
@@ -365,7 +365,8 @@ fn detached_prototype_setters() {
                 try { set.call(receiver, marker); }
                 catch (e) {
                     const name = key === 'constructor' ? '.constructor' : '[Symbol.toStringTag]';
-                    const reason = receiver === home ? name : 'object';
+                    const reason = receiver === home ? name :
+                        receiver === undefined ? 'undefined' : receiver === null ? 'null' : 'object';
                     rejected = Object.getPrototypeOf(e) === original.prototype && e !== previous &&
                         e.message.includes(reason) && !e.message.includes('private-input');
                     previous = e;

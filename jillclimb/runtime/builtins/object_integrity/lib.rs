@@ -89,7 +89,7 @@ impl Request {
             Self::IsExtensible => return Ok(Complete(Return(Value::Boolean(status)))),
             Self::Prevent | Self::Set(_) if !status => {
                 let message = jillclimb_error_object::Diagnostic::Type(
-                    "Object's [[PreventExtensions]] method returned false",
+                    "could not prevent extensions on this object",
                 );
                 let error = pin!(message.create(host, budget, heap)).await?;
                 return Ok(Complete(Throw(Value::Object(error))));

@@ -55,7 +55,7 @@ fn own_key_diagnostics() {
         const replaced = new Proxy(target, {ownKeys() {return [key, "x"]}});
         try {Reflect.ownKeys(replaced); throw 9}
         catch (e) {
-            if (!(e instanceof TypeError) || !e.message.includes("skip property 'first'"))
+            if (!(e instanceof TypeError) || !e.message.includes("missing key 'first'"))
                 throw 10;
         }
         true
@@ -127,10 +127,10 @@ fn descriptor_conflicts() {
         const writable = Object.defineProperty({}, key, {writable: true});
         const locked = Object.defineProperty({}, key, {value: -0});
         verify(Object.preventExtensions({}), fixed, 'non-extensible', 'non-extensible') &&
-            verify({}, fixed, 'does not exist', 'does not already exist') &&
-            verify(open, fixed, 'configurable', 'already exists') &&
-            verify(writable, {writable: false}, 'non-writable', 'non-writable') &&
-            verify(locked, {value: +0}, 'invalid property', 'incompatible')
+            verify({}, fixed, 'missing', 'was not created') &&
+            verify(open, fixed, 'configurable', 'still configurable') &&
+            verify(writable, {writable: false}, 'still writable', 'still writable') &&
+            verify(locked, {value: +0}, 'descriptor conflicts', 'descriptor conflicts')
         ",
     );
 }
@@ -164,7 +164,7 @@ fn descriptor_effects() {
             Object.defineProperty(raw, key, {value: 1});
             return false;
         }, value: 1 };
-        if (!rejected('does not exist', 'goec')) throw 2;
+        if (!rejected('missing', 'goec')) throw 2;
         result = undefined;
         if (!rejected('non-configurable', 'go')) throw 3;
         result = {get enumerable() { log += 'a'; throw marker; }};

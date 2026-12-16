@@ -194,7 +194,7 @@ fn saturated_bounds_preserve_order_and_work_errors() {
 #[test]
 fn local_errors_have_no_host_cause() {
     for (cause, message) in [
-        (Syntax::Pattern, "invalid regular expression"),
+        (Syntax::Pattern, "invalid RegExp pattern or flags"),
         (Syntax::AtomCharacter, "invalid atom character"),
         (Syntax::Quantifier, "invalid quantifier"),
         (Syntax::Backreference, "invalid backreference"),

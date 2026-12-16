@@ -81,12 +81,7 @@ impl Script {
                 let actual = lines(run.output.iter().copied().filter(|u| *u != 0));
                 let expected = lines(self.expected.encode_utf16());
                 let normal = format!("normal {completion:?}");
-                if actual != expected
-                    && matches!(completion, Observed::Object(_))
-                    && self.locale_length(&actual)
-                {
-                    Outcome::Mismatch("normal object, borrowed toLocaleString used length 4".into())
-                } else if actual != expected {
+                if actual != expected {
                     Outcome::Mismatch(format!("{normal}, expected {:?}", self.expected))
                 } else if matches!(self.requirement, Requirement::SpliceApply) {
                     // A missing apply could itself produce the expected TypeError
@@ -119,19 +114,6 @@ impl Script {
             .copied()
             .eq(before.encode_utf16().chain("Test case 8\n".encode_utf16()))
     }
-
-    fn locale_length(&self, actual: &[u16]) -> bool {
-        if !matches!(self.requirement, Requirement::TypedLocale) {
-            return false;
-        }
-        let expected = self.expected.replace("\r\n", "\n");
-        let slot = "\n0.00,31.00\n";
-        expected.matches(slot).count() == 1
-            && actual
-                .iter()
-                .copied()
-                .eq(expected.replace(slot, "\n0,31,,\n").encode_utf16())
-    }
 }
 
 enum Requirement {
@@ -141,7 +123,6 @@ enum Requirement {
     SameThreadRealm,
     SpliceApply,
     InheritedShift,
-    TypedLocale,
 }
 
 // test/runtests.py replaces CR+LF by LF on both streams. Bare CR, empty
@@ -260,7 +241,6 @@ fn profile() -> Result<()> {
             "array_splice_515632.js" => Requirement::Framework,
             "shift_unshift.js" => Requirement::SameThreadRealm,
             "protoLookupWithGetters.js" => Requirement::InheritedShift,
-            "toLocaleString.js" => Requirement::TypedLocale,
             "array_splice.js" | "array_splice_double.js" => Requirement::SpliceApply,
             _ => Requirement::None,
         };

@@ -359,7 +359,7 @@ fn escape_type_check() {
         let step = realm
             .invoke(RegExpMethod::Escape, Value::Null, &[value])
             .unwrap();
-        realm.check_type_error(step, "RegExp.escape requires a string argument");
+        realm.check_type_error(step, "RegExp.escape: expected a string");
     }
     let result = realm
         .invoke(RegExpMethod::Escape, boxed, &[Value::String(input)])
@@ -376,17 +376,14 @@ fn escape_type_check() {
 #[test]
 fn diagnostic_boundaries() {
     for (method, message) in [
-        (
-            RegExpMethod::Escape,
-            "RegExp.escape requires a string argument",
-        ),
+        (RegExpMethod::Escape, "RegExp.escape: expected a string"),
         (
             RegExpMethod::Search,
-            "RegExp.prototype[Symbol.search] method called on incompatible value",
+            "RegExp search: receiver must be an object",
         ),
         (
             RegExpMethod::MatchAll,
-            "RegExp.prototype[Symbol.matchAll] method called on incompatible value",
+            "RegExp matchAll: receiver must be an object",
         ),
     ] {
         let mut policy = Policy::permissive();

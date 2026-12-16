@@ -27,7 +27,7 @@ where
 {
     budget.charge_fuel(host, 1).await?;
     if call.new_target.is_none() && method == ProxyMethod::Constructor {
-        let message = Diagnostic::Type("Proxy constructor must be called with 'new'");
+        let message = Diagnostic::Type("construct Proxy with 'new'");
         let id = pin!(message.create(host, budget, heap)).await?;
         return Ok(BuiltinStep::Throw(Value::Object(id)));
     }
@@ -36,15 +36,9 @@ where
     }
     let (Value::Object(target), Value::Object(handler)) = (call.arg(0), call.arg(1)) else {
         let (before, value) = if matches!(call.arg(0), Value::Object(_)) {
-            (
-                "Expected handler argument of Proxy constructor to be object, got ",
-                call.arg(1),
-            )
+            ("Proxy handler must be an object, got ", call.arg(1))
         } else {
-            (
-                "Expected target argument of Proxy constructor to be object, got ",
-                call.arg(0),
-            )
+            ("Proxy target must be an object, got ", call.arg(0))
         };
         let message = TypeMessage {
             before,

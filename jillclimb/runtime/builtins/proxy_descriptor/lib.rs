@@ -336,69 +336,46 @@ impl Violation {
     {
         macro_rules! message {
             (get, $reason:literal) => {
-                concat!(
-                    "Proxy handler's getOwnPropertyDescriptor trap violates invariant: ",
-                    $reason
-                )
+                concat!("Proxy getOwnPropertyDescriptor: ", $reason)
             };
             (define, $reason:literal) => {
-                concat!(
-                    "Proxy handler's defineProperty trap violates invariant: ",
-                    $reason
-                )
+                concat!("Proxy defineProperty: ", $reason)
             };
         }
         let message = match self {
-            Self::InvalidResult => message!(get, "must return an object or undefined"),
-            Self::HiddenFixed => message!(
-                get,
-                "cannot return undefined for a property on the target which is a \
-                 non-configurable property"
-            ),
-            Self::HiddenOnNonExtensible => message!(
-                get,
-                "cannot report a property as being undefined if it exists as an own property \
-                 of the target and the target is non-extensible"
-            ),
-            Self::Report(Conflict::NonExtensible) => message!(
-                get,
-                "cannot report a new property on a non-extensible target"
-            ),
-            Self::Report(Conflict::Incompatible) => message!(
-                get,
-                "invalid property descriptor for existing property on the target"
-            ),
+            Self::InvalidResult => message!(get, "expected an object or undefined"),
+            Self::HiddenFixed => message!(get, "cannot hide a non-configurable property"),
+            Self::HiddenOnNonExtensible => {
+                message!(get, "cannot hide a property on a non-extensible target")
+            }
+            Self::Report(Conflict::NonExtensible) => {
+                message!(get, "cannot add a property to a non-extensible target")
+            }
+            Self::Report(Conflict::Incompatible) => {
+                message!(get, "descriptor conflicts with the target property")
+            }
             Self::Report(Conflict::Missing | Conflict::Configurable) => message!(
                 get,
-                "cannot report target's property as non-configurable if the property does not \
-                 exist, or if it is configurable"
+                "reported a missing or configurable property as non-configurable"
             ),
-            Self::Report(Conflict::Writable) => message!(
-                get,
-                "cannot report a non-configurable writable data property as non-writable"
-            ),
-            Self::Define(Conflict::NonExtensible) => message!(
-                define,
-                "a property cannot be reported as being defined if the property does not \
-                 exist on the target and the target is non-extensible"
-            ),
-            Self::Define(Conflict::Incompatible) => {
-                message!(define, "incompatible descriptor for an existing property")
+            Self::Report(Conflict::Writable) => {
+                message!(get, "non-configurable property is still writable")
             }
-            Self::Define(Conflict::Missing) => message!(
-                define,
-                "a property cannot be defined as non-configurable if it does not already \
-                 exist on the target object"
-            ),
-            Self::Define(Conflict::Configurable) => message!(
-                define,
-                "a property cannot be defined as non-configurable if it already exists on the \
-                 target object as a configurable property"
-            ),
-            Self::Define(Conflict::Writable) => message!(
-                define,
-                "cannot report a non-configurable writable data property as non-writable"
-            ),
+            Self::Define(Conflict::NonExtensible) => {
+                message!(define, "cannot add a property to a non-extensible target")
+            }
+            Self::Define(Conflict::Incompatible) => {
+                message!(define, "descriptor conflicts with the target property")
+            }
+            Self::Define(Conflict::Missing) => {
+                message!(define, "non-configurable property was not created")
+            }
+            Self::Define(Conflict::Configurable) => {
+                message!(define, "property is still configurable")
+            }
+            Self::Define(Conflict::Writable) => {
+                message!(define, "non-configurable property is still writable")
+            }
         };
         let object = pin!(Diagnostic::Type(message).create(host, budget, heap)).await?;
         Ok(Complete(Throw(Value::Object(object))))

@@ -198,9 +198,9 @@ where
     H: HeapHost,
 {
     let issue = match target {
-        None => Diagnostic::Type("Iterator constructor must be called with 'new'"),
+        None => Diagnostic::Type("cannot call Iterator without 'new'"),
         Some(target) if target == heap.intrinsic(Intrinsic::Iterator)? => {
-            Diagnostic::Type("Abstract class Iterator cannot be constructed directly")
+            Diagnostic::Type("subclass Iterator instead of constructing it directly")
         }
         Some(target) => {
             let step = pin!(jillclimb_constructor_prototype::begin(

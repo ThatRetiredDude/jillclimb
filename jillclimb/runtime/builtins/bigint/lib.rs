@@ -411,9 +411,9 @@ impl<E> fmt::Display for Error<E> {
             Self::SizeOverflow => f.write_str("BigInt size exceeds the representation"),
             Self::ZeroDivisor => f.write_str("BigInt division by zero"),
             Self::NegativeExponent => f.write_str("negative BigInt exponent"),
-            Self::InvalidRadix => f.write_str("BigInt radix outside 2 through 36"),
+            Self::InvalidRadix => f.write_str("BigInt radix must be between 2 and 36"),
             Self::InvalidSyntax => f.write_str("invalid BigInt syntax"),
-            Self::NonIntegral => f.write_str("cannot convert non-integral Number to BigInt"),
+            Self::NonIntegral => f.write_str("cannot convert a non-integer Number to BigInt"),
         }
     }
 }

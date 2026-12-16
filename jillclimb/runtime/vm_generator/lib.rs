@@ -305,10 +305,10 @@ where
             kind,
             ObjectKind::IteratorHelper(_) | ObjectKind::JointIterator(_)
         ) {
-            "Generator brand 'Iterator Helper' does not match generator brand '<empty>'"
+            "generator method cannot resume an iterator helper"
         } else if let ObjectKind::Generator(state) = kind {
             match state {
-                GeneratorState::Executing => "Generator is already executing",
+                GeneratorState::Executing => "cannot resume a running generator",
                 GeneratorState::SuspendedStart
                 | GeneratorState::SuspendedYield
                 | GeneratorState::Completed => {

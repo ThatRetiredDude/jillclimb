@@ -615,7 +615,7 @@ fn execution_storage() {
             // publishing the fixed error message requires further growth.
             "let m = new Map(); m.set(m, 9);
              try { m.getOrInsertComputed(m, 'x'.repeat(32768)); false }
-             catch (e) { e instanceof TypeError && e.message.includes('non-callable') &&
+             catch (e) { e instanceof TypeError && e.message.includes('callback must be a function') &&
                          e.message.length < 128 && m.size === 1 && m.get(m) === 9 }",
             &["collection_buffer", "heap_slots", "string_units"],
         ),
@@ -674,7 +674,7 @@ fn execution_storage() {
               try { re = rhs = 'x'.repeat(16384); } catch (e) { binding = e; }
               pattern instanceof SyntaxError && pattern.message === 'invalid backreference' &&
                 binding instanceof TypeError &&
-                binding.message === 'Attempted to assign to readonly property.' &&
+                binding.message === 'cannot reassign an immutable binding' &&
                 rhs.length === 16384 && original === re && re.lastIndex === 1 &&
                 re.exec('-xy')[1] === 'y' && re.lastIndex === 3",
             &[

@@ -178,7 +178,7 @@ fn main() {
         .map(|p| fs::read_to_string(p).unwrap())
         .collect();
     let [cldr, tab, back, sources @ ..] = inputs.as_slice() else {
-        panic!("missing data")
+        panic!("expected timezone.xml, zone.tab and backzone")
     };
     Sources::read(cldr, tab, back, sources).write();
 }

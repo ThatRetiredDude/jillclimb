@@ -1932,7 +1932,7 @@ fn proxy_prototype_setters() {
             if applied {
                 assert_eq!(outcome, Return(success));
             } else {
-                r.diagnostic(outcome, "Object's [[SetPrototypeOf]] method returned false");
+                r.diagnostic(outcome, "object rejected the prototype change");
             }
         }
     }
@@ -2077,10 +2077,7 @@ fn proxy_integrity_short_circuits() {
         let CallStep::Complete(outcome) = r.resume(next, call, Ok(Value::Boolean(false))) else {
             panic!()
         };
-        r.diagnostic(
-            outcome,
-            "Object's [[PreventExtensions]] method returned false",
-        );
+        r.diagnostic(outcome, "could not prevent extensions on this object");
     }
     let step = r.begin(ObjectMethod::Seal, call);
     let next = r.request(step, Intrinsic::ReflectPreventExtensions, &[target]);
@@ -2213,10 +2210,7 @@ fn proxy_single_property() {
         if applied {
             assert_eq!(outcome, Return(proxy));
         } else {
-            r.diagnostic(
-                outcome,
-                "Object's [[DefineOwnProperty]] method returned false",
-            );
+            r.diagnostic(outcome, "object rejected the property definition");
         }
     }
     let getter = Value::Object(r.heap.intrinsic(Intrinsic::Object).unwrap());

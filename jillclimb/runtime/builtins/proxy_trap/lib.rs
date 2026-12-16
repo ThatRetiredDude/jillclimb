@@ -506,9 +506,7 @@ where
     H: HeapHost,
     R: Copy,
 {
-    let message = jillclimb_error_object::Diagnostic::Type(
-        "An operation was performed on a revoked Proxy object",
-    );
+    let message = jillclimb_error_object::Diagnostic::Type("cannot use a revoked proxy");
     let id = pin!(message.create(host, budget, heap)).await?;
     Ok(CallStep::Complete(BuiltinStep::Throw(Value::Object(id))))
 }

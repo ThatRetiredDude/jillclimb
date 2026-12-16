@@ -359,7 +359,7 @@ where
                 Complete(Return(target))
             } else {
                 let message = jillclimb_error_object::Diagnostic::Type(
-                    "Object's [[DefineOwnProperty]] method returned false",
+                    "object rejected the property definition",
                 );
                 let error = pin!(message.create(host, budget, heap)).await?;
                 Complete(Throw(Value::Object(error)))

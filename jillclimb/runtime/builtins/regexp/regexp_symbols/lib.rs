@@ -299,12 +299,8 @@ where
     H: HeapHost,
 {
     let detail = match TextProtocol::from_method(method) {
-        Some(TextProtocol::Search) => {
-            "RegExp.prototype[Symbol.search] method called on incompatible value"
-        }
-        Some(TextProtocol::MatchAll) => {
-            "RegExp.prototype[Symbol.matchAll] method called on incompatible value"
-        }
+        Some(TextProtocol::Search) => "RegExp search: receiver must be an object",
+        Some(TextProtocol::MatchAll) => "RegExp matchAll: receiver must be an object",
         None => return Ok(TYPE_ERROR),
     };
     let error = pin!(Diagnostic::Type(detail).create(host, budget, heap)).await?;

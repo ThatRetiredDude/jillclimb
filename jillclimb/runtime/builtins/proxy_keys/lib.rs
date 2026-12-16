@@ -197,9 +197,8 @@ impl Read {
         if let Some(value) = returned {
             // CreateListFromArrayLike rejects the first non-key immediately.
             let Some(key) = PropertyKey::from_value(value) else {
-                let message = Diagnostic::Type(
-                    "Proxy handler's ownKeys trap violates invariant: the type of each result list element is either String or Symbol",
-                );
+                let message =
+                    Diagnostic::Type("Proxy ownKeys: each key must be a string or symbol");
                 let id = pin!(message.create(host, budget, heap)).await?;
                 return Ok(Complete(Throw(Value::Object(id))));
             };
@@ -278,9 +277,7 @@ impl Check {
             // A target key can be a private symbol. Its description is
             // not an identifier and must not escape through a diagnostic.
             let id = if matches!(message.value, Value::Symbol(_)) {
-                let detail = Diagnostic::Type(
-                    "Proxy handler's ownKeys trap violates invariant for a Symbol key",
-                );
+                let detail = Diagnostic::Type("Proxy ownKeys: symbol keys do not match the target");
                 pin!(detail.create(host, budget, heap)).await?
             } else {
                 pin!(message.create(host, budget, heap)).await?
@@ -300,18 +297,18 @@ impl Check {
     where
         H: HeapHost,
     {
-        let after = "' of non-extensible object";
+        let after = "' for a non-extensible target";
         match self.missing {
             Some(Missing::Fixed(key)) => {
                 return Ok(Some(TypeMessage {
-                    before: "Proxy handler's ownKeys trap violates invariant: cannot skip non-configurable property '",
+                    before: "Proxy ownKeys: omitted non-configurable property '",
                     value: key.value(),
                     after: "'",
                 }));
             }
             Some(Missing::Configurable(key)) => {
                 return Ok(Some(TypeMessage {
-                    before: "Proxy handler's ownKeys trap violates invariant: cannot skip property '",
+                    before: "Proxy ownKeys: missing key '",
                     value: key.value(),
                     after,
                 }));
@@ -327,7 +324,7 @@ impl Check {
         while let Some(key) = keys.next(host, budget, heap)? {
             if !self.keys.contains(host, budget, heap, key)? {
                 return Ok(Some(TypeMessage {
-                    before: "Proxy handler's ownKeys trap violates invariant: cannot report new property '",
+                    before: "Proxy ownKeys: unexpected key '",
                     value: key.value(),
                     after,
                 }));

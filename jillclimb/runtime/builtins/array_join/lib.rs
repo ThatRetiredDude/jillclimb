@@ -22,7 +22,7 @@ use jillclimb_view_access::Views;
 
 const TYPE_ERROR: Step = Step::Run(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
 
-const NOT_CALLABLE: &str = "The value of the property 'toLocaleString' is not a Function object";
+const NOT_CALLABLE: &str = "element's toLocaleString must be a function";
 
 type Step = WorkStep<Resume>;
 

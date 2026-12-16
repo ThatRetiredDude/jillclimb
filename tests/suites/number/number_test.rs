@@ -220,7 +220,7 @@ fn formatting_errors_preserve_the_destination() {
     let invalid = radix(-12.75, 37, &mut buffer[..5]).unwrap_err();
     assert_eq!(invalid, FormatError::InvalidRadix);
     assert!(invalid.source().is_none());
-    assert_eq!(invalid.to_string(), "radix outside 2..=36");
+    assert_eq!(invalid.to_string(), "radix must be between 2 and 36");
     assert_eq!(buffer, untouched);
 
     for (value, base, spelling) in [

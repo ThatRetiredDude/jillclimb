@@ -86,7 +86,7 @@ impl Ideographs {
             "pinyin" => (44_470, 26),
             "stroke" => (102_037, 53),
             "zhuyin" => (41_309, 36),
-            _ => panic!("Unknown CLDR Chinese order"),
+            _ => panic!("unknown Chinese collation order in CLDR"),
         };
         assert_eq!((points.len(), contexts.len()), counts);
         Self {

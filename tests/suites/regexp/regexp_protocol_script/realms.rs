@@ -130,13 +130,13 @@ fn early_argument_errors() {
         for (const C of [RegExp, F.RegExp]) {
             const proto = C === RegExp ? local : foreign;
             const search = C.prototype[Symbol.search], all = C.prototype[Symbol.matchAll];
-            rejects(() => C.escape(subject), proto, 'RegExp.escape requires a string argument');
+            rejects(() => C.escape(subject), proto, 'RegExp.escape: expected a string');
             if (C.escape.call(subject, 'a') !== '\\x61') throw 3;
             for (const receiver of [null, undefined, false, 0, '', 1n, Symbol()]) {
                 rejects(() => search.call(receiver, subject), proto,
-                        'RegExp.prototype[Symbol.search] method called on incompatible value');
+                        'RegExp search: receiver must be an object');
                 rejects(() => all.call(receiver, subject), proto,
-                        'RegExp.prototype[Symbol.matchAll] method called on incompatible value');
+                        'RegExp matchAll: receiver must be an object');
             }
         }
         if (reads !== 0) throw 4;

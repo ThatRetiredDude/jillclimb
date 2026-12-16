@@ -91,14 +91,14 @@ fn mixed_arithmetic_after_conversion() {
         }
         let same = false;
         try { a / bad; } catch (e) { same = e === marker; }
-        const nan = 'Cannot convert NaN to BigInt';
+        const nan = 'cannot mix BigInt with NaN';
         same && a + b === '6private' &&
             rejects(() => a - b, nan) && rejects(() => b - a, nan) &&
             order === 'anumberadefaultbdefaultanumberbnumberbnumberanumber' &&
             rejects(() => 4n + undefined, nan) &&
-            rejects(() => -Infinity * 1n, 'Cannot convert infinity to BigInt') &&
-            rejects(() => 3n << '42', 'Cannot mix BigInt and Number') &&
-            rejects(() => 0.5 ** 1n, 'Cannot mix BigInt and Number') &&
+            rejects(() => -Infinity * 1n, 'cannot mix BigInt with infinity') &&
+            rejects(() => 3n << '42', 'cannot mix BigInt and Number') &&
+            rejects(() => 0.5 ** 1n, 'cannot mix BigInt and Number') &&
             6n == '6' && 6n < 7 && 2n + 3n === 5n
     ",
     );

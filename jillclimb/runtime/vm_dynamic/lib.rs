@@ -659,8 +659,7 @@ where
             let start = usize::try_from(start).map_err(|_| Fault::Overflow)?;
             let length = usize::try_from(length).map_err(|_| Fault::Overflow)?;
             let end = start.checked_add(length).ok_or(Fault::Overflow)?;
-            let diagnostic =
-                Diagnostic::Syntax("Unexpected escaped characters in keyword token: '");
+            let diagnostic = Diagnostic::Syntax("escape sequence in reserved word '");
             let error =
                 pin!(diagnostic.with_slice(host, budget, heap, source, start..end, "'")).await?;
             authorize(host, budget).map_err(Fault::widen)?;

@@ -355,18 +355,20 @@ where
             return Ok(TYPE_ERROR);
         };
         let reason = if number.is_nan() {
-            "Cannot convert NaN to BigInt"
+            "cannot mix BigInt with NaN"
         } else if number.is_infinite() {
-            "Cannot convert infinity to BigInt"
+            "cannot mix BigInt with infinity"
         } else {
-            "Cannot mix BigInt and Number"
+            "cannot mix BigInt and Number"
         };
         let error = pin!(Diagnostic::Type(reason).create(host, budget, heap)).await?;
         return Ok(BuiltinStep::Throw(Value::Object(error)));
     };
     if op == BinaryOp::Exponentiate && integers.get(rhs)?.negative() {
-        let error =
-            pin!(Diagnostic::Range("Exponent must be positive").create(host, budget, heap)).await?;
+        let error = pin!(
+            Diagnostic::Range("BigInt exponent cannot be negative").create(host, budget, heap)
+        )
+        .await?;
         return Ok(BuiltinStep::Throw(Value::Object(error)));
     }
     pin!(jillclimb_bigint_ops::binary(

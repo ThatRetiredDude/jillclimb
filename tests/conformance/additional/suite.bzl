@@ -5,16 +5,16 @@ load("//tests/conformance:catalog.bzl", "describe")
 load("//tests/conformance:exceptions.bzl", "exception_table")
 load("//tests/conformance:resources.bzl", "upstream_resources")
 
-def _baseline_impl(ctx):
+def _case_list_impl(ctx):
     for entry in ctx.attr.entries:
         if not entry or "\n" in entry or "\r" in entry or "\t" in entry:
-            fail("invalid baseline entry %r" % entry)
-    baseline = ctx.actions.declare_file(ctx.label.name + ".txt")
-    ctx.actions.write(baseline, "".join([entry + "\n" for entry in ctx.attr.entries]))
-    return [DefaultInfo(files = depset([baseline]))]
+            fail("invalid case list entry %r" % entry)
+    output = ctx.actions.declare_file(ctx.label.name + ".txt")
+    ctx.actions.write(output, "".join([entry + "\n" for entry in ctx.attr.entries]))
+    return [DefaultInfo(files = depset([output]))]
 
-_baseline = rule(
-    implementation = _baseline_impl,
+_case_list = rule(
+    implementation = _case_list_impl,
     attrs = {"entries": attr.string_list(mandatory = True)},
 )
 
@@ -38,21 +38,23 @@ _strict_test = rule(
     attrs = {"normal": attr.label(mandatory = True)},
 )
 
-def additional_suite(name, src, title, fixtures, count, digest, known_failures = [], shards = 1, size = "large", paths = {}, data = [], compile_data = [], deps = [], exceptions = {}):
+def additional_suite(name, src, title, fixtures, count, digest, known_failures = [], shards = 1, size = "large", paths = {}, data = [], compile_data = [], deps = [], exceptions = {}, implementation_details = []):
     """Require the same ordered inventory, fixtures and failures in both modes."""
     if shards < 1 or shards > count:
         fail("invalid profile shards or count")
-    describe(name + "_strict", title, count, shards)
+    describe(name + "_strict", title, count, shards, implementation_details = implementation_details)
     if len(digest) != 64 or [c for c in digest.elems() if c not in "0123456789abcdef"]:
         fail("expected lowercase SHA-256 of ordered LF-terminated IDs")
     if type(known_failures) == "string":
         baseline = known_failures
     else:
-        _baseline(name = name + "_baseline", entries = known_failures)
+        _case_list(name = name + "_baseline", entries = known_failures)
         baseline = ":" + name + "_baseline"
 
+    _case_list(name = name + "_implementation_details", entries = implementation_details)
     repo = fixtures + "//:"
     files = {"BASELINE": baseline, "UPSTREAM": repo + "manifest.tsv"}
+    files["IMPLEMENTATION_DETAILS"] = ":" + name + "_implementation_details"
     files["SUITE_EXCEPTIONS"] = exception_table(name, exceptions)
     resources = upstream_resources(1)
     env = {

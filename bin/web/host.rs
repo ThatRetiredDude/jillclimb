@@ -55,7 +55,7 @@ impl Repl {
     /// authorizes both the spent counters and the original console method.
     pub fn restore(mut bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() > MAX_SNAPSHOT || !bytes.starts_with(MAGIC) {
-            return Err("Invalid or incompatible browser checkpoint".into());
+            return Err("invalid or incompatible browser checkpoint".into());
         }
         bytes = &bytes[MAGIC.len()..];
         let log = ObjectId::new(u32::from_le_bytes(take(&mut bytes)?));
@@ -98,7 +98,7 @@ impl Repl {
     /// credit the caller discards this realm and keeps the last checkpoint.
     pub fn run(&self, source: &str) -> Result<Json, String> {
         if source.len() > MAX_SOURCE {
-            return Err("Script exceeds 64 KiB".into());
+            return Err("script exceeds 64 KiB".into());
         }
         let options = CompileOptions::default();
         let mut log = String::new();
@@ -120,7 +120,7 @@ impl Repl {
                         Ok(Value::Undefined) => {}
                         Ok(value) => completion = Some(self.result_text(value)?),
                         Err(ExecutionError::Exception(thrown)) => {
-                            diagnostic = Some(format!("Uncaught {}", self.result_text(thrown)?));
+                            diagnostic = Some(format!("uncaught {}", self.result_text(thrown)?));
                         }
                         Err(error) => return Err(error),
                     }
@@ -359,7 +359,7 @@ impl SnapshotWriter for Bounded {
     fn write(&mut self, atom: Atom) -> io::Result<()> {
         // The codec reserves at most eleven bytes for one field.
         if self.0.bytes().len() > MAX_SNAPSHOT - HEADER - 11 {
-            return Err(io::Error::other("Checkpoint exceeds 16 MiB"));
+            return Err(io::Error::other("checkpoint exceeds 16 MiB"));
         }
         self.0.write(atom).map_err(Into::into)
     }
@@ -368,7 +368,7 @@ impl SnapshotWriter for Bounded {
 fn take<const N: usize>(input: &mut &[u8]) -> Result<[u8; N], String> {
     let (word, rest) = input
         .split_first_chunk()
-        .ok_or("Truncated browser checkpoint")?;
+        .ok_or("truncated browser checkpoint")?;
     *input = rest;
     Ok(*word)
 }
@@ -381,7 +381,7 @@ where
 {
     match pin!(task).poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(result) => result.map_err(message),
-        Poll::Pending => Err("Guest fuel or memory limit reached".into()),
+        Poll::Pending => Err("guest fuel or memory limit reached".into()),
     }
 }
 

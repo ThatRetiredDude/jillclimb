@@ -93,7 +93,7 @@ impl Operation {
             Self::Reduce(_, Some(value)) => value,
             Self::Reduce(_, None) => {
                 return Err(Diagnostic::Type(
-                    "Reduce of empty array with no initial value",
+                    "empty iterator: reduce needs an initial value",
                 ));
             }
         })

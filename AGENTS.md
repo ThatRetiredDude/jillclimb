@@ -6,6 +6,12 @@ Implement current ECMA-262, ECMA-402 and WebAssembly Core 3.0. Keep lasting
 project constraints here, external requirements beside the code they govern,
 and executable invariants in tests.
 
+## Diagnostics
+
+Explain failures in short, original, lowercase prose with no final period.
+Name the operation or suggest a fix when useful. Keep identifier casing and
+substitutions unchanged. Preserve wording required by the specs or Test262.
+
 ## Build
 
 `mise` manages the project's tools. Builds and tests are driven by Bazel.

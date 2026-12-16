@@ -114,10 +114,13 @@ impl Join {
                     return self.accept(host, budget, heap, Part { value, width });
                 }
                 heap.check_value(value)?;
-                Some(Diagnostic::Type("Cannot convert symbol to string"))
+                Some(Diagnostic::Type(
+                    "iterator join: cannot convert a symbol to text",
+                ))
             }
-            BuiltinStep::Error(kind) => (kind == ErrorKind::Type)
-                .then_some(Diagnostic::Type("Cannot convert object to primitive value")),
+            BuiltinStep::Error(kind) => (kind == ErrorKind::Type).then_some(Diagnostic::Type(
+                "iterator join: cannot convert an object to text",
+            )),
             BuiltinStep::Throw(_) => None,
         };
         let error = if let Some(issue) = issue {

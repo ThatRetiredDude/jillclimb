@@ -8,7 +8,10 @@ use std::io;
 
 fn main() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
-    let source = fs::read_to_string(args.next().expect("DerivedCoreProperties.txt"))?;
+    let source = fs::read_to_string(
+        args.next()
+            .expect("missing path to DerivedCoreProperties.txt"),
+    )?;
     for property in ["ID_Start", "ID_Continue"] {
         let mut ranges = Vec::<(u32, u32)>::new();
         for line in source.lines() {
@@ -40,7 +43,7 @@ fn main() -> io::Result<()> {
             out.extend(first.to_le_bytes());
             out.extend((last + 1).to_le_bytes());
         }
-        fs::write(args.next().expect("output path"), out)?;
+        fs::write(args.next().expect("missing output path"), out)?;
     }
     Ok(())
 }

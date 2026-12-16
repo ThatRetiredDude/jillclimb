@@ -7,6 +7,15 @@ additional_suite(
     count = 39,
     digest = "fb6b95645f90ef8a84d8fc6adf3c66c1a603fce57f5f884e51d5c8d6a1f1b940",
     fixtures = "@additional_boa",
+    # Native error assertions compare rendered diagnostics or the thrown message.
+    implementation_details = [
+        "boa/map/get_or_insert_computed_requires_callable",
+        "boa/map/get_or_insert_computed_this_not_map",
+        "boa/map/not_a_function",
+        "boa/regexp/escape",
+        "boa/regexp/no_panic_on_parse_fail",
+        "boa/regexp/search",
+    ],
     known_failures = [],
     title = "Boa",
 )

@@ -15,26 +15,26 @@ const ENGINES: [Engine; 3] = [Engine::V8, Engine::Jsc, Engine::SpiderMonkey];
 const TEST262: &str = include_str!("test262.js");
 
 fn test262(id: &str) -> Result<String> {
-    let (file, mode) = id.rsplit_once(':').context("Missing Test262 mode")?;
+    let (file, mode) = id.rsplit_once(':').context("missing Test262 mode")?;
     ensure!(
         matches!(mode, "raw" | "module" | "sloppy" | "strict"),
-        "Invalid mode"
+        "invalid Test262 mode"
     );
     ensure!(
         Path::new(file)
             .components()
             .all(|part| matches!(part, Component::Normal(_)))
             && !file.contains("_FIXTURE"),
-        "Invalid Test262 path"
+        "invalid Test262 path"
     );
     let license = PathBuf::from(env::var("TEST262_LICENSE")?);
-    let root = license.parent().context("Missing Test262 root")?;
+    let root = license.parent().context("missing Test262 root directory")?;
     let path = root.join("test").join(file);
     let source = fs::read_to_string(&path)?;
     let meta = source
         .split_once("/*---")
         .and_then(|(_, s)| s.split_once("---*/"))
-        .context("Missing Test262 frontmatter")?
+        .context("missing Test262 frontmatter")?
         .0;
     let list = |field: &str| -> Vec<&str> {
         let mut lines = meta.lines().flat_map(|line| line.split('\r'));
@@ -63,19 +63,19 @@ fn test262(id: &str) -> Result<String> {
         for name in prelude.chain(list("includes:")) {
             ensure!(
                 !name.contains('/') && name.ends_with(".js"),
-                "Invalid harness file"
+                "invalid Test262 harness file name"
             );
             harness.push(fs::read_to_string(root.join("harness").join(name))?);
         }
     }
     let mut fixtures = serde_json::Map::new();
     if mode == "module" || source.contains("import") {
-        for entry in fs::read_dir(path.parent().context("Missing test directory")?)? {
+        for entry in fs::read_dir(path.parent().context("missing test directory")?)? {
             let entry = entry?;
             let name = entry
                 .file_name()
                 .into_string()
-                .map_err(|_| anyhow::anyhow!("Invalid fixture name"))?;
+                .map_err(|_| anyhow::anyhow!("fixture name is not UTF-8"))?;
             if name.contains("_FIXTURE") && name.ends_with(".js") {
                 fixtures.insert(
                     format!("./{name}"),
@@ -86,7 +86,7 @@ fn test262(id: &str) -> Result<String> {
     }
     if mode != "module" && list("features:").contains(&"dynamic-import") {
         // The imported version of a strict script has no injected directive.
-        let name = file.rsplit('/').next().context("Missing file name")?;
+        let name = file.rsplit('/').next().context("missing test file name")?;
         fixtures.insert(format!("./{name}"), source.clone().into());
     }
     let input = json!({
@@ -138,7 +138,7 @@ fn replay() -> Result<()> {
                 .or_default()
                 .insert(id, results)
                 .is_none(),
-            "Duplicate case"
+            "duplicate comparison case"
         );
     }
     let out = PathBuf::from(env::var("TEST_UNDECLARED_OUTPUTS_DIR")?).join("peers.json");
@@ -195,7 +195,7 @@ fn controls() -> Result<()> {
             ("chakra", "test/Array/protoLookupWithGetters.js"),
             ("chakra", "test/Array/toLocaleString.js"),
         ] {
-            let script = jillclimb_supplemental::script(profile, id)?.context("Missing fixture")?;
+            let script = jillclimb_supplemental::script(profile, id)?.context("missing fixture")?;
             let result = engine.run(&script)?;
             ensure!(
                 result.starts_with("mismatch:") || result.starts_with("threw "),
