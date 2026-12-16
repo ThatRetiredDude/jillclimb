@@ -131,7 +131,7 @@ fn pattern_view_must_match_reservation() {
                 Default::default,
             );
             assert!(matches!(
-                source.parse(&Local, &mut guard, &mut slots),
+                ready(source.parse(&Local, &mut guard, &mut slots)),
                 Err(Fault::Capacity)
             ));
             assert_eq!(guard.used(Resource::Fuel), fuel);
@@ -139,8 +139,7 @@ fn pattern_view_must_match_reservation() {
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
         let (prepared, mut slots, mut guard) = ready(source.reserve(&Local, &mut budget)).unwrap();
         assert!(
-            prepared
-                .parse(&Local, &mut guard, &mut slots)
+            ready(prepared.parse(&Local, &mut guard, &mut slots))
                 .unwrap()
                 .is_some()
         );
@@ -164,16 +163,14 @@ fn padded_pattern_limits() {
             assert_eq!(guard.used(Resource::Fuel), raw);
             let bytes = size_of_val(slots.as_slice());
             assert_eq!(guard.used(Resource::MemoryBytes), bytes);
-            measured
-                .parse_original(&Local, &mut guard, &mut slots)
-                .unwrap();
+            ready(measured.parse_original(&Local, &mut guard, &mut slots)).unwrap();
             (bytes, guard.used(Resource::Fuel))
         };
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
         let (measured, mut slots, mut guard) = ready(source.reserve(&Local, &mut budget)).unwrap();
         slots.resize_with(raw, Default::default);
         assert!(matches!(
-            measured.parse(&Local, &mut guard, &mut slots),
+            ready(measured.parse(&Local, &mut guard, &mut slots)),
             Err(Fault::Capacity)
         ));
         drop((slots, guard));
@@ -192,10 +189,11 @@ fn padded_pattern_limits() {
             policy.set(Resource::Fuel, Limit::Finite(work));
             let mut budget = Budget::new(&policy);
             let actual = match ready(source.reserve(&Local, &mut budget)) {
-                Ok((measured, mut slots, mut guard)) => measured
-                    .parse_original(&Local, &mut guard, &mut slots)
-                    .map(|_| ())
-                    .map_err(Fault::widen),
+                Ok((measured, mut slots, mut guard)) => {
+                    ready(measured.parse_original(&Local, &mut guard, &mut slots))
+                        .map(|_| ())
+                        .map_err(Fault::widen)
+                }
                 Err(error) => Err(error),
             };
             assert_eq!(actual, expected);
@@ -226,7 +224,7 @@ fn malformed_stored_pattern() {
         let memory = r.budget.used(Resource::MemoryBytes);
         let (saved, mut slots, mut guard) = ready(saved.reserve(&Local, &mut r.budget)).unwrap();
         assert!(matches!(
-            saved.parse_original(&Local, &mut guard, &mut slots),
+            ready(saved.parse_original(&Local, &mut guard, &mut slots)),
             Err(Fault::InvalidState)
         ));
         drop((slots, guard));

@@ -127,12 +127,13 @@ where
     ) -> Result<(), Fault<H::Error>> {
         let host = self.table.host;
         let owner = self.table.node(key)?.namespace.ok_or(Fault::InvalidState)?;
-        let mut next = search.names(self.table, self.budget, key)?;
+        let mut next = pin!(search.names(self.table, self.budget, key)).await?;
         while let Some(at) = next {
             self.budget.charge_fuel(host, 1).await?;
             next = self.table.row(at)?.next_name;
             let name = self.table.exported(at)?.ok_or(Fault::InvalidState)?;
-            let target = match search.resolve(self.table, self.budget, key, name)? {
+            let resolved = pin!(search.resolve(self.table, self.budget, key, name)).await?;
+            let target = match resolved {
                 Resolution::Binding(Binding::Local(remote)) => {
                     NamespaceTarget::Cell(pin!(self.cell(remote)).await?)
                 }

@@ -10,7 +10,7 @@ use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_import_permission::ImportHost;
 use jillclimb_jobs::{Import, Job, JobHost, Jobs};
 use jillclimb_module_graph::{
-    DynamicRequest, ModuleKey, ModuleLoader, ModuleResolution, module_specifier,
+    DynamicRequest, LinkError, ModuleKey, ModuleLoader, ModuleResolution, module_specifier,
 };
 use jillclimb_module_state::{ModuleStateHost, Modules};
 use jillclimb_policy::{Budget, Capability, Fault, Host, Resource};
@@ -45,7 +45,7 @@ where
 
 /// Inspect only the head of the FIFO. A loader grant is scoped to the
 /// primary realm, even if other ready jobs belong to secondary realms.
-pub fn pending<H>(jobs: &Jobs<H>) -> Result<Option<Import>, Fault<H::Error>>
+pub fn pending<H>(jobs: &Jobs<H>, imports: bool) -> Result<Option<Import>, Fault<H::Error>>
 where
     H: JobHost,
 {
@@ -58,13 +58,16 @@ where
     if queued.realm != RealmId::PRIMARY {
         return Err(Fault::InvalidState);
     }
+    // A restored FIFO can contain a request from a more permissive host.
+    if !imports {
+        return Err(Fault::MissingCapability(Capability::ModuleLoader));
+    }
     Ok(Some(import))
 }
 
 /// A restored load needs the current host's consent before a resolver can
 /// see its guest-controlled specifier. Generated code supplies its origin.
 pub fn request<'a, H>(
-    host: &H,
     programs: &'a Programs<H>,
     heap: &'a Heap<H>,
     import: Import,
@@ -72,7 +75,6 @@ pub fn request<'a, H>(
 where
     H: HeapHost + ProgramHost + ImportHost,
 {
-    jillclimb_import_permission::require(host.imports())?;
     let id = CodeId(import.referrer);
     if heap.realm_of(import.promise)? != RealmId::PRIMARY || programs.source_of(id)? != Some(id) {
         return Err(Fault::InvalidState);
@@ -106,7 +108,7 @@ where
     L: ModuleLoader<Error = H::Error>,
 {
     let Registry { modules, programs } = retained;
-    let request = request(host, programs, heap, import)?;
+    let request = request(programs, heap, import)?;
     if request.module_type().is_some() && !L::STATIC_IMPORT_ATTRIBUTES.contains(&"type") {
         return Err(Fault::MissingCapability(Capability::ModuleLoader));
     }
@@ -118,9 +120,7 @@ where
     } else {
         None
     };
-    jillclimb_import_permission::require(host.imports())?;
     let resolution = pin!(budget.host_call(host, || loader.resolve_dynamic(request))).await?;
-    jillclimb_import_permission::require(host.imports())?;
     let key = match resolution {
         ModuleResolution::Denied => return Err(Fault::MissingCapability(Capability::ModuleLoader)),
         ModuleResolution::Rejected(kind) => return Ok(Dispatch::Reject(kind)),
@@ -135,25 +135,48 @@ where
     if expected.is_some() && identity != expected {
         return Err(Fault::InvalidState);
     }
-    if let Some(identity) = identity {
+    let load = if let Some(identity) = identity {
         let found = programs.matching_module(host, budget, identity, target)?;
-        if let Some((code, shared)) = found
-            && let Some(load) = shared.outcome(code)
+        let Some(load) = found.and_then(|(code, shared)| shared.outcome(code)) else {
+            return Ok(Dispatch::Load(key));
+        };
+        load
+    } else {
+        let Some(load) = programs.loaded(host, budget, CodeId(import.referrer), import.name)?
+        else {
+            return Ok(Dispatch::Load(key));
+        };
+        target.admit(host, budget)?;
+        let current = target.borrowed().ok_or(Fault::Capacity)?;
+        if !programs
+            .borrowed(load.code)?
+            .identical(host, budget, &current)?
         {
-            return Ok(Dispatch::Cached(load));
+            return Err(Fault::InvalidState);
         }
-        return Ok(Dispatch::Load(key));
-    }
-    let Some(load) = programs.loaded(host, budget, CodeId(import.referrer), import.name)? else {
-        return Ok(Dispatch::Load(key));
+        load
     };
-    target.admit(host, budget)?;
-    let current = target.borrowed().ok_or(Fault::Capacity)?;
-    let previous = programs.borrowed(load.code)?;
-    if !previous.identical(host, budget, &current)? {
-        return Err(Fault::InvalidState);
+    if !modules.has_dependencies(host, budget, load.code)? {
+        return Ok(Dispatch::Cached(load));
     }
-    Ok(Dispatch::Cached(load))
+    let checked = pin!(jillclimb_module_graph::check_dependencies(
+        host,
+        budget,
+        registry,
+        loader,
+        (key, load.code),
+        programs,
+        |budget, parent, row| modules
+            .edge(host, budget, parent, row)?
+            .ok_or(Fault::InvalidState)
+    ))
+    .await;
+    budget.check(host)?;
+    match checked {
+        Ok(()) => Ok(Dispatch::Cached(load)),
+        Err(LinkError::Guest(kind)) => Ok(Dispatch::Reject(kind)),
+        Err(LinkError::Fault(error)) => Err(error),
+    }
 }
 
 /// Match the whole static request, including its decoded attribute. The

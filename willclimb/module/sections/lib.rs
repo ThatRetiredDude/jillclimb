@@ -2,6 +2,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::future::Future;
 use core::mem::size_of;
 
 use willclimb_decode::Reader;
@@ -32,16 +33,16 @@ macro_rules! sections {
                 $(self.$name <= bytes)&&+
             }
 
-            fn reserve<H>(
+            async fn reserve<H>(
                 &self,
                 image: &mut Image<H>,
-                meter: &mut Meter<'_, H>,
+                meter: &mut Meter<'_, H, impl Funding>,
             ) -> Result<(), Error>
             where
                 H: Storage,
             {
                 $(if self.$name > 0 {
-                    image.$name.reserve(meter, self.$name)?;
+                    image.$name.reserve(meter, self.$name).await?;
                 })+
                 Ok(())
             }
@@ -71,26 +72,46 @@ impl Default for Limits {
     }
 }
 
-pub struct Meter<'a, H> {
-    pub host: &'a H,
-    available: Limits,
+/// Guest-initiated parsing also needs credit from its owning store.
+/// Work is incremental; scratch is the total peak including both buffers
+/// during a resize. A zero peak requests no new reservation.
+pub trait Funding: Send {
+    fn fund(&mut self, work: usize, peak: usize) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
-impl<'a, H> Meter<'a, H>
+pub struct Meter<'a, H, F> {
+    pub host: &'a H,
+    funding: &'a mut F,
+    available: Limits,
+    bytes: usize,
+}
+
+impl<'a, H, F> Meter<'a, H, F>
 where
     H: Storage,
+    F: Funding,
 {
-    pub const fn new(host: &'a H, available: Limits) -> Self {
-        Self { host, available }
+    pub const fn new(host: &'a H, available: Limits, funding: &'a mut F) -> Self {
+        Self {
+            host,
+            available,
+            funding,
+            bytes: available.bytes,
+        }
     }
     pub const fn remaining(&self) -> Limits {
         self.available
     }
-    pub fn charge(&mut self, n: usize) -> Result<(), Error> {
+    pub async fn charge(&mut self, n: usize) -> Result<(), Error> {
+        self.admit(n, 0).await
+    }
+    async fn admit(&mut self, work: usize, peak: usize) -> Result<(), Error> {
         if self.host.cancelled() {
             return Err(Error::Cancelled);
         }
-        self.available.work = self.available.work.checked_sub(n).ok_or(Error::Limit)?;
+        let remaining = self.available.work.checked_sub(work).ok_or(Error::Limit)?;
+        self.funding.fund(work, peak).await?;
+        self.available.work = remaining;
         Ok(())
     }
 }
@@ -125,7 +146,11 @@ where
     pub fn truncate(&mut self, n: usize) {
         self.inner.truncate(n)
     }
-    fn reserve(&mut self, meter: &mut Meter<'_, H>, n: usize) -> Result<(), Error> {
+    async fn reserve(
+        &mut self,
+        meter: &mut Meter<'_, H, impl Funding>,
+        n: usize,
+    ) -> Result<(), Error> {
         let bytes = n.checked_mul(size_of::<T>()).ok_or(Error::Capacity)?;
         let old = self
             .capacity
@@ -136,17 +161,22 @@ where
             .bytes
             .checked_sub(bytes)
             .ok_or(Error::Limit)?;
-        meter.charge(self.capacity)?;
+        let peak = meter.bytes.checked_sub(remaining).ok_or(Error::Capacity)?;
+        meter.admit(self.capacity, peak).await?;
         self.inner.reserve(n).map_err(|_| Error::Allocation)?;
         self.capacity = n;
         meter.available.bytes = remaining.checked_add(old).ok_or(Error::Capacity)?;
         Ok(())
     }
-    pub fn push(&mut self, meter: &mut Meter<'_, H>, item: T) -> Result<(), Error> {
-        meter.charge(1)?;
+    pub async fn push(
+        &mut self,
+        meter: &mut Meter<'_, H, impl Funding>,
+        item: T,
+    ) -> Result<(), Error> {
+        meter.charge(1).await?;
         if self.slice().len() == self.capacity {
             let new = self.capacity.checked_mul(2).ok_or(Error::Capacity)?.max(1);
-            self.reserve(meter, new)?;
+            self.reserve(meter, new).await?;
         }
         self.inner.push(item).map_err(|_| Error::Allocation)
     }
@@ -194,7 +224,12 @@ impl<H> Image<H>
 where
     H: Storage,
 {
-    pub fn read(m: &mut Meter<'_, H>, bytes: &[u8], layout: &Layout) -> Result<Self, Error> {
+    pub async fn read(
+        m: &mut Meter<'_, H, impl Funding>,
+        bytes: &[u8],
+        layout: &Layout,
+    ) -> Result<Self, Error> {
+        m.charge(bytes.len()).await?;
         let host = m.host;
         let mut image = Self {
             bytes: Array::new(host),
@@ -222,15 +257,14 @@ where
             max_fixed_array: 0,
             max_body_bytes: 0,
         };
-        m.charge(bytes.len())?;
         let mut r = Reader::new(bytes, 0);
         if r.fixed::<8>()? != *b"\0asm\x01\0\0\0" {
             return Err(Error::Malformed);
         }
-        image.bytes.reserve(m, bytes.len())?;
-        layout.reserve(&mut image, m)?;
+        image.bytes.reserve(m, bytes.len()).await?;
+        layout.reserve(&mut image, m).await?;
         for &b in bytes {
-            image.bytes.push(m, b)?
+            image.bytes.push(m, b).await?
         }
         let mut last = 0;
         while !r.done() {
@@ -270,7 +304,7 @@ where
                         image.bodies = count;
                     }
                     for i in 0..count {
-                        image.entry(m, &mut s, id, i)?;
+                        image.entry(m, &mut s, id, i).await?;
                     }
                 }
             }
@@ -310,52 +344,52 @@ where
         }
     }
 
-    fn entry(
+    async fn entry(
         &mut self,
-        m: &mut Meter<'_, H>,
+        m: &mut Meter<'_, H, impl Funding>,
         r: &mut Reader<'_>,
         id: u8,
         i: usize,
     ) -> Result<(), Error> {
         match id {
-            1 => self.group(m, r),
+            1 => self.group(m, r).await,
             2 => {
                 let module = r.name()?;
                 let name = r.name()?;
                 let item = match r.byte()? {
                     0 => {
                         let i = self.funcs.next()?;
-                        self.function(m, r)?;
+                        self.function(m, r).await?;
                         Item::Func(i)
                     }
                     1 => {
                         let i = self.tables.next()?;
-                        self.table(m, r, false)?;
+                        self.table(m, r, false).await?;
                         Item::Table(i)
                     }
                     2 => {
                         let i = self.memories.next()?;
-                        self.memories.push(m, r.bounds()?)?;
+                        self.memories.push(m, r.bounds()?).await?;
                         Item::Memory(i)
                     }
                     3 => {
                         let i = self.globals.next()?;
-                        self.global(m, r, false)?;
+                        self.global(m, r, false).await?;
                         Item::Global(i)
                     }
                     4 => {
                         let i = self.tags.next()?;
-                        self.tag(m, r)?;
+                        self.tag(m, r).await?;
                         Item::Tag(i)
                     }
                     _ => return Err(Error::Malformed),
                 };
-                self.imports.push(m, Import { module, name, item })
+                self.imports.push(m, Import { module, name, item }).await
             }
-            3 => self.function(m, r),
-            4 => self.table(m, r, true),
-            5 => self.memories.push(m, r.bounds()?),
-            6 => self.global(m, r, true),
+            3 => self.function(m, r).await,
+            4 => self.table(m, r, true).await,
+            5 => self.memories.push(m, r.bounds()?).await,
+            6 => self.global(m, r, true).await,
             7 => {
                 let name = r.name()?;
                 let kind = r.byte()?;
@@ -371,30 +405,36 @@ where
                     4 => Item::Tag(idx),
                     _ => return Err(Error::Malformed),
                 };
-                self.exports.push(m, Export { name, item })
+                self.exports.push(m, Export { name, item }).await
             }
-            9 => self.element(m, r),
-            10 => self.body(m, r, i),
+            9 => self.element(m, r).await,
+            10 => self.body(m, r, i).await,
             11 => {
                 let flag = r.u32()?;
                 if flag > 2 {
                     return Err(Error::Malformed);
                 }
-                let mode = self.mode(m, r, flag)?;
-                self.data.push(
-                    m,
-                    Data {
-                        mode,
-                        bytes: r.string()?,
-                    },
-                )
+                let mode = self.mode(m, r, flag).await?;
+                self.data
+                    .push(
+                        m,
+                        Data {
+                            mode,
+                            bytes: r.string()?,
+                        },
+                    )
+                    .await
             }
-            13 => self.tag(m, r),
+            13 => self.tag(m, r).await,
             _ => Err(Error::Malformed),
         }
     }
 
-    fn group(&mut self, m: &mut Meter<'_, H>, r: &mut Reader<'_>) -> Result<(), Error> {
+    async fn group(
+        &mut self,
+        m: &mut Meter<'_, H, impl Funding>,
+        r: &mut Reader<'_>,
+    ) -> Result<(), Error> {
         let group = if r.peek()? == 0x4e {
             r.byte()?;
             self.types.span(r)?
@@ -418,13 +458,13 @@ where
             }
             let kind = match r.byte()? {
                 0x60 => Composite::Func {
-                    params: self.values(m, r)?,
-                    results: self.values(m, r)?,
+                    params: self.values(m, r).await?,
+                    results: self.values(m, r).await?,
                 },
                 0x5f => {
                     let span = self.fields.span(r)?;
                     for _ in 0..span.len {
-                        self.fields.push(m, r.field()?)?;
+                        self.fields.push(m, r.field()?).await?;
                     }
                     Composite::Struct(span)
                 }
@@ -432,18 +472,20 @@ where
                 _ => return Err(Error::Malformed),
             };
             let canonical = self.types.next()?;
-            self.types.push(
-                m,
-                Type {
-                    final_,
-                    supertype,
-                    group,
-                    kind,
-                    canonical,
-                    depth: 1,
-                    cost: 0,
-                },
-            )?;
+            self.types
+                .push(
+                    m,
+                    Type {
+                        final_,
+                        supertype,
+                        group,
+                        kind,
+                        canonical,
+                        depth: 1,
+                        cost: 0,
+                    },
+                )
+                .await?;
         }
         if group.len != 0 {
             self.types
@@ -454,37 +496,45 @@ where
         }
         Ok(())
     }
-    fn values(&mut self, m: &mut Meter<'_, H>, r: &mut Reader<'_>) -> Result<Span, Error> {
+    async fn values(
+        &mut self,
+        m: &mut Meter<'_, H, impl Funding>,
+        r: &mut Reader<'_>,
+    ) -> Result<Span, Error> {
         let span = self.values.span(r)?;
         for _ in 0..span.len {
-            self.values.push(m, r.valtype()?)?;
+            self.values.push(m, r.valtype()?).await?;
         }
         Ok(span)
     }
-    fn tag(&mut self, m: &mut Meter<'_, H>, r: &mut Reader<'_>) -> Result<(), Error> {
+    async fn tag(
+        &mut self,
+        m: &mut Meter<'_, H, impl Funding>,
+        r: &mut Reader<'_>,
+    ) -> Result<(), Error> {
         if r.byte()? != 0 {
             return Err(Error::Malformed);
         }
-        self.tags.push(m, r.u32()?)
+        self.tags.push(m, r.u32()?).await
     }
-    fn global(
+    async fn global(
         &mut self,
-        m: &mut Meter<'_, H>,
+        m: &mut Meter<'_, H, impl Funding>,
         r: &mut Reader<'_>,
         defined: bool,
     ) -> Result<(), Error> {
         let ty = r.valtype()?;
         let mutable = r.flag()?;
         let init = if defined {
-            Some(self.expr(m, r, false)?)
+            Some(self.expr(m, r, false).await?)
         } else {
             None
         };
-        self.globals.push(m, Global { ty, mutable, init })
+        self.globals.push(m, Global { ty, mutable, init }).await
     }
-    fn table(
+    async fn table(
         &mut self,
-        m: &mut Meter<'_, H>,
+        m: &mut Meter<'_, H, impl Funding>,
         r: &mut Reader<'_>,
         defined: bool,
     ) -> Result<(), Error> {
@@ -498,24 +548,35 @@ where
             return Err(Error::Malformed);
         }
         let init = if explicit {
-            Some(self.expr(m, r, false)?)
+            Some(self.expr(m, r, false).await?)
         } else {
             None
         };
-        self.tables.push(m, Table { ty, bounds, init })
+        self.tables.push(m, Table { ty, bounds, init }).await
     }
-    fn function(&mut self, m: &mut Meter<'_, H>, r: &mut Reader<'_>) -> Result<(), Error> {
-        self.funcs.push(
-            m,
-            Func {
-                ty: r.u32()?,
-                locals: Span::default(),
-                body: None,
-                declared: false,
-            },
-        )
+    async fn function(
+        &mut self,
+        m: &mut Meter<'_, H, impl Funding>,
+        r: &mut Reader<'_>,
+    ) -> Result<(), Error> {
+        self.funcs
+            .push(
+                m,
+                Func {
+                    ty: r.u32()?,
+                    locals: Span::default(),
+                    body: None,
+                    declared: false,
+                },
+            )
+            .await
     }
-    fn body(&mut self, m: &mut Meter<'_, H>, r: &mut Reader<'_>, i: usize) -> Result<(), Error> {
+    async fn body(
+        &mut self,
+        m: &mut Meter<'_, H, impl Funding>,
+        r: &mut Reader<'_>,
+        i: usize,
+    ) -> Result<(), Error> {
         let mut s = r.section()?;
         self.max_body_bytes = self.max_body_bytes.max(s.bytes.len().saturating_sub(s.pos));
         let locals = self.locals.span(&mut s)?;
@@ -523,15 +584,17 @@ where
         for _ in 0..locals.len {
             let count = s.u32()?;
             total = total.checked_add(count).ok_or(Error::Malformed)?;
-            self.locals.push(
-                m,
-                Local {
-                    count,
-                    ty: s.valtype()?,
-                },
-            )?;
+            self.locals
+                .push(
+                    m,
+                    Local {
+                        count,
+                        ty: s.valtype()?,
+                    },
+                )
+                .await?;
         }
-        let body = self.expr(m, &mut s, true)?;
+        let body = self.expr(m, &mut s, true).await?;
         if !s.done() {
             return Err(Error::Malformed);
         }
@@ -555,7 +618,12 @@ where
         }
         Ok(())
     }
-    fn mode(&mut self, m: &mut Meter<'_, H>, r: &mut Reader<'_>, flag: u32) -> Result<Mode, Error> {
+    async fn mode(
+        &mut self,
+        m: &mut Meter<'_, H, impl Funding>,
+        r: &mut Reader<'_>,
+        flag: u32,
+    ) -> Result<Mode, Error> {
         match flag {
             1 => Ok(Mode::Passive),
             3 => Ok(Mode::Declarative),
@@ -563,18 +631,22 @@ where
                 let index = if flag == 2 { r.u32()? } else { 0 };
                 Ok(Mode::Active {
                     index,
-                    offset: self.expr(m, r, false)?,
+                    offset: self.expr(m, r, false).await?,
                 })
             }
             _ => Err(Error::Malformed),
         }
     }
-    fn element(&mut self, m: &mut Meter<'_, H>, r: &mut Reader<'_>) -> Result<(), Error> {
+    async fn element(
+        &mut self,
+        m: &mut Meter<'_, H, impl Funding>,
+        r: &mut Reader<'_>,
+    ) -> Result<(), Error> {
         let flag = r.u32()?;
         if flag > 7 {
             return Err(Error::Malformed);
         }
-        let mode = self.mode(m, r, flag & 3)?;
+        let mode = self.mode(m, r, flag & 3).await?;
         let ty = if flag > 4 {
             r.reftype()?
         } else {
@@ -593,16 +665,16 @@ where
                 self.declare(idx)?;
                 Init::Func(idx)
             } else {
-                Init::Expr(self.expr(m, r, false)?)
+                Init::Expr(self.expr(m, r, false).await?)
             };
-            self.items.push(m, item)?;
+            self.items.push(m, item).await?;
         }
-        self.elements.push(m, Element { ty, mode, items })
+        self.elements.push(m, Element { ty, mode, items }).await
     }
 
-    fn expr(
+    async fn expr(
         &mut self,
-        m: &mut Meter<'_, H>,
+        m: &mut Meter<'_, H, impl Funding>,
         r: &mut Reader<'_>,
         body: bool,
     ) -> Result<usize, Error> {
@@ -611,7 +683,7 @@ where
         // close, replace the index with the matching end's byte offset.
         let mut top = usize::MAX;
         loop {
-            m.charge(1)?;
+            m.charge(1).await?;
             let pc = r.pos;
             let instr = r.instruction()?;
             if let (0xfb08, Immediate::Pair(_, n)) = (instr.op, instr.arg) {
@@ -638,16 +710,18 @@ where
                         ctrl.otherwise = Some(pc);
                     }
                     let i = self.controls.slice().len();
-                    self.controls.push(
-                        m,
-                        (
-                            pc,
-                            Control {
-                                end: top,
-                                otherwise: None,
-                            },
-                        ),
-                    )?;
+                    self.controls
+                        .push(
+                            m,
+                            (
+                                pc,
+                                Control {
+                                    end: top,
+                                    otherwise: None,
+                                },
+                            ),
+                        )
+                        .await?;
                     top = i;
                 }
                 (5, _) => {
@@ -680,7 +754,7 @@ where
                         if !matches!(r.bytes.get(*begin), Some(7 | 0x19)) {
                             break;
                         }
-                        m.charge(1)?;
+                        m.charge(1).await?;
                     }
                 }
                 (0xd2, Immediate::U32(i)) if !body => self.declare(i)?,

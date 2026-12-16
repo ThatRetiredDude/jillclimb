@@ -2,7 +2,6 @@
 
 #![no_std]
 
-use core::convert::Infallible;
 use core::error::Error;
 use core::future::{Future, ready};
 use core::pin::pin;
@@ -11,7 +10,6 @@ use jillclimb_bytecode::{
     BytecodeError, Constant, ConstantId, Goal, ModuleEntry, ModuleEntryId, Program,
 };
 use jillclimb_call::ErrorKind;
-use jillclimb_import_permission::ImportHost;
 use jillclimb_policy::{Budget, Capability, Fault, Host, Reservation, Resource, Stop};
 use jillclimb_table::{LinkError, ModuleKey, ModuleSlot, Position, Table, attribute};
 
@@ -70,7 +68,7 @@ pub enum ModuleResolution {
     Rejected(ErrorKind),
 }
 
-/// Every dependency inherits the root's admission requirements.
+/// Only a dynamic load requires a namespace for the entry itself.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum Root {
     Entry(ModuleKey),
@@ -81,13 +79,6 @@ impl Root {
     pub const fn key(self) -> ModuleKey {
         match self {
             Self::Entry(key) | Self::Import(key) => key,
-        }
-    }
-
-    pub fn check<E>(self, host: &impl ImportHost) -> Result<(), Fault<E>> {
-        match self {
-            Self::Entry(_) => Ok(()),
-            Self::Import(_) => jillclimb_import_permission::require(host.imports()),
         }
     }
 }
@@ -175,21 +166,25 @@ impl ModuleRequest<'_> {
         self.program.text(text)
     }
 
-    fn attributes_supported(
+    async fn attributes_supported<H>(
         &self,
+        host: &H,
+        budget: &mut Budget,
         supported: &[&str],
-        mut step: impl FnMut() -> Result<(), Fault<Infallible>>,
-    ) -> Result<bool, Fault<Infallible>> {
+    ) -> Result<bool, Fault<H::Error>>
+    where
+        H: Host,
+    {
         'attributes: for index in 0..self.attributes() {
-            step()?;
+            budget.charge_fuel(host, 1).await?;
             let (key, _) = self
                 .attribute(index)
                 .ok_or(Fault::Bytecode(BytecodeError::Module))?;
             'names: for name in supported {
-                step()?;
+                budget.charge_fuel(host, 1).await?;
                 let mut expected = name.encode_utf16();
                 for unit in key.clone() {
-                    step()?;
+                    budget.charge_fuel(host, 1).await?;
                     if expected.next() != Some(unit) {
                         continue 'names;
                     }
@@ -212,19 +207,18 @@ enum Dependency<'a> {
 }
 
 impl<'a> Dependency<'a> {
-    fn prepare<H, B>(
+    async fn prepare<H, B>(
         table: &'a mut Table<'_, H, B>,
         memory: &mut Budget,
-        root: Root,
         at: Position,
         specifier: ConstantId,
         supported: &[&str],
     ) -> Result<Self, LinkError<H::Error>>
     where
-        H: Host + ImportHost,
+        H: Host,
         B: AsRef<[u8]>,
     {
-        attributes(table, memory, at)?;
+        pin!(attributes(table, memory, at)).await?;
         let request = ModuleRequest {
             program: table.program(at.key)?.borrowed().ok_or(Fault::Capacity)?,
             specifier,
@@ -232,28 +226,19 @@ impl<'a> Dependency<'a> {
         };
         // InnerModuleLoading checks supported keys before reusing an
         // existing request or asking the host to load a dependency.
-        let known = request
-            .attributes_supported(supported, || {
-                memory
-                    .spend(table.host, Resource::Fuel, 1)
-                    .map_err(Stop::fault)
-            })
-            .map_err(Fault::widen)?;
-        if !known {
-            root.check(table.host)?;
+        if !pin!(request.attributes_supported(table.host, memory, supported)).await? {
             return Err(LinkError::Guest(ErrorKind::Syntax));
         }
-        if let Some(key) = previous(table, memory, at, specifier)? {
+        if let Some(key) = pin!(previous(table, memory, at, specifier)).await? {
             return Ok(Self::Loaded(key));
         }
-        root.check(table.host)?;
         Ok(Self::Resolve(request))
     }
 }
 
 /// Suspend between graph entries. The table holds the per-module cursors
 /// and parent links used by the depth-first walk.
-struct Traversal {
+pub struct Traversal {
     open: Option<ModuleKey>,
     current: Option<ModuleKey>,
     head: Option<ModuleKey>,
@@ -262,7 +247,7 @@ struct Traversal {
 }
 
 impl Traversal {
-    const fn new(root: ModuleKey) -> Self {
+    pub const fn new(root: ModuleKey) -> Self {
         Self {
             current: Some(root),
             open: None,
@@ -288,7 +273,7 @@ impl Traversal {
             memory.charge_fuel(host, 1).await?;
             if !table.node(key)?.active {
                 self.count = self.count.checked_add(1).ok_or(Fault::Overflow)?;
-                if table.node(key)?.instance.is_none() {
+                if table.node(key)?.instance.is_none() && table.node(key)?.cached.is_none() {
                     // Admit the reachable prefix before the next resolver
                     // call. Evaluation reuses the installed instances.
                     let program = table.program(key)?;
@@ -373,6 +358,72 @@ impl Traversal {
         }
         Ok(())
     }
+
+    pub fn first<E>(&self) -> Result<ModuleKey, Fault<E>> {
+        self.head.ok_or(Fault::InvalidState)
+    }
+
+    /// Yield each granted request before traversing its target. A cached
+    /// graph must check the grant before exposing further requests.
+    pub async fn resolve_next<H, B, L>(
+        &mut self,
+        table: &mut Table<'_, H, B>,
+        memory: &mut Reservation<'_>,
+        loader: &L,
+    ) -> Result<Option<(Position, ModuleKey)>, LinkError<H::Error>>
+    where
+        H: Host,
+        B: AsRef<[u8]>,
+        L: ModuleLoader<Error = H::Error>,
+    {
+        let host = table.host;
+        loop {
+            let step = pin!(self.advance(table, memory)).await?;
+            let Some((at, entry)) = step else {
+                break;
+            };
+            let key = at.key;
+            if let ModuleEntry::Request { specifier } = entry {
+                let input = pin!(Dependency::prepare(
+                    table,
+                    memory,
+                    at,
+                    specifier,
+                    L::STATIC_IMPORT_ATTRIBUTES
+                ))
+                .await?;
+                let target = match input {
+                    Dependency::Loaded(key) => key,
+                    Dependency::Resolve(request) => {
+                        let resolution =
+                            pin!(memory.host_call(host, || loader.resolve(key, request))).await?;
+                        match resolution {
+                            ModuleResolution::Module(key) => key,
+                            ModuleResolution::Denied => {
+                                return Err(
+                                    Fault::MissingCapability(Capability::ModuleLoader).into()
+                                );
+                            }
+                            ModuleResolution::Rejected(kind) => return Err(LinkError::Guest(kind)),
+                        }
+                    }
+                };
+                self.record(table, at, target)?;
+                return Ok(Some((at, target)));
+            } else if matches!(
+                entry,
+                ModuleEntry::Import { .. }
+                    | ModuleEntry::ImportNamespace { .. }
+                    | ModuleEntry::ExportFrom { .. }
+                    | ModuleEntry::ExportNamespace { .. }
+                    | ModuleEntry::ExportStar
+            ) {
+                let target = table.node(key)?.request.ok_or(Fault::InvalidState)?;
+                table.row_mut(at)?.target = Some(target);
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// Attach the source index used by the instance's loaded-module table.
@@ -398,67 +449,6 @@ where
     program.text(text)
 }
 
-/// Discover dependencies in source order. Complete each DFS node once and
-/// record the postorder for synchronous evaluation, even across cycles.
-pub async fn load<H, B, L>(
-    table: &mut Table<'_, H, B>,
-    memory: &mut Reservation<'_>,
-    root: Root,
-    loader: &L,
-) -> Result<ModuleKey, LinkError<H::Error>>
-where
-    H: Host + ImportHost,
-    B: AsRef<[u8]>,
-    L: ModuleLoader<Error = H::Error>,
-{
-    let host = table.host;
-    let mut traversal = Traversal::new(root.key());
-    loop {
-        let step = pin!(traversal.advance(table, memory)).await?;
-        let Some((at, entry)) = step else {
-            break;
-        };
-        let key = at.key;
-        if let ModuleEntry::Request { specifier } = entry {
-            let input = Dependency::prepare(
-                table,
-                memory,
-                root,
-                at,
-                specifier,
-                L::STATIC_IMPORT_ATTRIBUTES,
-            )?;
-            let target = match input {
-                Dependency::Loaded(key) => key,
-                Dependency::Resolve(request) => {
-                    let resolution =
-                        pin!(memory.host_call(host, || loader.resolve(key, request))).await?;
-                    root.check(host)?;
-                    match resolution {
-                        ModuleResolution::Module(key) => key,
-                        ModuleResolution::Denied => {
-                            return Err(Fault::MissingCapability(Capability::ModuleLoader).into());
-                        }
-                        ModuleResolution::Rejected(kind) => return Err(LinkError::Guest(kind)),
-                    }
-                }
-            };
-            traversal.record(table, at, target)?;
-        } else if matches!(
-            entry,
-            ModuleEntry::Import { .. }
-                | ModuleEntry::ImportNamespace { .. }
-                | ModuleEntry::ExportFrom { .. }
-                | ModuleEntry::ExportNamespace { .. }
-                | ModuleEntry::ExportStar
-        ) {
-            let target = table.node(key)?.request.ok_or(Fault::InvalidState)?;
-            table.row_mut(at)?.target = Some(target);
-        }
-    }
-    traversal.head.ok_or(LinkError::Fault(Fault::InvalidState))
-}
-
 /// Recompute DFS using the granted edges. A module with a previous
 /// evaluation has its cursor at the end and acts as a leaf.
 pub async fn revisit<H, B>(
@@ -481,12 +471,12 @@ where
             traversal.record(table, at, target)?;
         }
     }
-    traversal.head.ok_or(Fault::InvalidState)
+    traversal.first()
 }
 
 /// Select the same dependency for equivalent requests from one referrer,
 /// regardless of escape spelling and source order of attributes.
-fn previous<H, B>(
+async fn previous<H, B>(
     table: &Table<'_, H, B>,
     budget: &mut Budget,
     at: Position,
@@ -498,7 +488,7 @@ where
 {
     let current = table.attributes(at)?;
     for index in 0..at.index {
-        budget.charge(table.host, Resource::Fuel, 1)?;
+        budget.charge_fuel(table.host, 1).await?;
         let earlier = Position { index, ..at };
         let ModuleEntry::Request { specifier } = table.entry(earlier)? else {
             continue;
@@ -506,7 +496,8 @@ where
         let old = table.attributes(earlier)?;
         if old.len() != current.len()
             || !table
-                .compare(budget, at.name(source), earlier.name(specifier))?
+                .compare(budget, at.name(source), earlier.name(specifier))
+                .await?
                 .is_eq()
         {
             continue;
@@ -515,8 +506,8 @@ where
         for (old, new) in old.iter().zip(current) {
             let (x, a) = attribute(old).ok_or(Fault::InvalidState)?;
             let (y, b) = attribute(new).ok_or(Fault::InvalidState)?;
-            if !table.compare(budget, at.name(x), at.name(y))?.is_eq()
-                || !table.compare(budget, at.name(a), at.name(b))?.is_eq()
+            if !table.compare(budget, at.name(x), at.name(y)).await?.is_eq()
+                || !table.compare(budget, at.name(a), at.name(b)).await?.is_eq()
             {
                 equal = false;
                 break;
@@ -531,7 +522,7 @@ where
 
 /// Sort the request's contiguous attributes in scratch. The program retains
 /// their source order. The verifier already rejected duplicate keys.
-fn attributes<H, B>(
+async fn attributes<H, B>(
     table: &mut Table<'_, H, B>,
     budget: &mut Budget,
     at: Position,
@@ -543,7 +534,7 @@ where
     let first = at.index.checked_add(1).ok_or(Fault::Overflow)?;
     let mut count = 0_usize;
     for index in first..table.node(at.key)?.entries {
-        budget.charge(table.host, Resource::Fuel, 1)?;
+        budget.charge_fuel(table.host, 1).await?;
         let mut pos = Position { index, ..at };
         let ModuleEntry::Attribute { key, value } = table.entry(pos)? else {
             break;
@@ -555,7 +546,8 @@ where
             };
             let item = table.row(prev)?.attribute.ok_or(Fault::InvalidState)?;
             if table
-                .compare(budget, at.name(key), at.name(item.0))?
+                .compare(budget, at.name(key), at.name(item.0))
+                .await?
                 .is_gt()
             {
                 break;

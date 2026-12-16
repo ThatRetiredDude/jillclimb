@@ -200,6 +200,16 @@ impl<'h, H: Host> Task<'h, H> {
         self.fuel = total;
         Ok(())
     }
+    /// Exclusive scratch users track their own live bytes. Check the full
+    /// peak, including replacement buffers, without retaining it on return.
+    pub async fn charge_scratch(&mut self, work: usize, peak: usize) -> Result<(), Error> {
+        self.charge(work).await?;
+        if peak != 0 {
+            self.admit(Resource::MemoryBytes, add(self.memory, peak)?)
+                .await?;
+        }
+        Ok(())
+    }
     pub async fn reserve(&mut self, bytes: usize) -> Result<(), Error> {
         let total = add(self.memory, bytes)?;
         if self.restoring.is_some_and(|max| total > max) {

@@ -452,18 +452,28 @@ fn passive_inspection_preserves_async_effects() {
     }
 }
 
-/// A pending import stays visible after revocation. Neither a passive
-/// check nor an ordinary job step can reveal or execute the request.
+/// A pending import stays visible on restore without a grant. Neither a
+/// passive check nor an ordinary job step can reveal or execute the request.
 #[test]
 fn ready_import_still_requires_authority() {
     let host = Probe::default();
-    let realm = Realm::new(&host, &Policy::default());
+    let policy = Policy::default();
     host.controls.imports.set(true);
-    execute(&realm, &program("import('dep')")).unwrap();
+    let original = Realm::new(&host, &policy);
+    execute(&original, &program("import('dep')")).unwrap();
+    let mut out = Output::new(Encoding::Varint);
+    let saved = original.snapshot(&mut out).unwrap();
     host.controls.imports.set(false);
+    let realm = run(pin!(Realm::restore(
+        &host,
+        &policy,
+        &saved,
+        &mut out.input()
+    )))
+    .unwrap();
     assert!(realm.has_ready_job().unwrap());
     assert!(matches!(
-        realm.pending_module(|_| panic!("revoked grant")),
+        realm.pending_module(|_| panic!("missing grant")),
         Err(ExecutionError::Fault(Fault::MissingCapability(
             Capability::ModuleLoader
         )))
@@ -475,9 +485,8 @@ fn ready_import_still_requires_authority() {
         )))
     ));
     assert!(realm.has_ready_job().unwrap());
-    host.controls.imports.set(true);
     assert_eq!(
-        realm
+        original
             .pending_module(|request| request.specifier().iter().copied().eq("dep".encode_utf16()))
             .unwrap(),
         Some(true)

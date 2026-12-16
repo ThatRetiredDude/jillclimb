@@ -8,6 +8,7 @@ use jillclimb_bytecode::{Constant, ConstantId, ModuleEntry, ModuleEntryId, Progr
 use jillclimb_call::ErrorKind;
 use jillclimb_modules::Instance;
 use jillclimb_policy::{Budget, Fault, Host, Resource};
+use jillclimb_programs::CodeId;
 use jillclimb_value::{ModuleIdentity, ObjectId};
 
 /// An index into the immutable program list supplied for one evaluation.
@@ -109,6 +110,39 @@ impl<'a, H: Host, B: AsRef<[u8]>> Table<'a, H, B> {
         Ok(node)
     }
 
+    /// Check both directions, even when two modules have identical
+    /// images. The reverse set fits in the existing per-key scratch.
+    pub async fn remember(
+        &mut self,
+        budget: &mut Budget,
+        key: ModuleKey,
+        code: CodeId,
+    ) -> Result<(), Fault<H::Error>> {
+        if let Some(known) = self.node(key)?.cached {
+            return if code == known {
+                Ok(())
+            } else {
+                Err(Fault::InvalidState)
+            };
+        }
+        let count = u32::try_from(self.sources.len()).map_err(|_| Fault::Overflow)?;
+        let start = code.0.checked_rem(count).ok_or(Fault::InvalidState)?;
+        for index in (start..count).chain(0..start) {
+            budget.charge_fuel(self.host, 1).await?;
+            let slot = &mut self.node_mut(ModuleKey(index))?.assigned;
+            match slot {
+                Some(other) if *other == code => return Err(Fault::InvalidState),
+                Some(_) => {}
+                None => {
+                    *slot = Some(code);
+                    self.node_mut(key)?.cached = Some(code);
+                    return Ok(());
+                }
+            }
+        }
+        Err(Fault::InvalidState)
+    }
+
     fn offset(&self, at: Position) -> Result<usize, Fault<H::Error>> {
         let node = self.node(at.key)?;
         if at.index >= node.entries {
@@ -168,13 +202,13 @@ impl<'a, H: Host, B: AsRef<[u8]>> Table<'a, H, B> {
 
     /// Compare actual UTF-16 units, including escaped names from other
     /// programs. Constant IDs alone only have meaning in one program.
-    pub fn compare(
+    pub async fn compare(
         &self,
         budget: &mut Budget,
         a: Name,
         b: Name,
     ) -> Result<Ordering, Fault<H::Error>> {
-        budget.charge(self.host, Resource::Fuel, 1)?;
+        budget.charge_fuel(self.host, 1).await?;
         if a == b {
             return Ok(Ordering::Equal);
         }
@@ -182,7 +216,7 @@ impl<'a, H: Host, B: AsRef<[u8]>> Table<'a, H, B> {
         let right = self.units(b)?;
         let length = left.len().cmp(&right.len());
         for (x, y) in left.zip(right) {
-            budget.charge(self.host, Resource::Fuel, 1)?;
+            budget.charge_fuel(self.host, 1).await?;
             if x != y {
                 return Ok(x.cmp(&y));
             }
@@ -220,6 +254,10 @@ pub struct Node {
     pub request: Option<ModuleKey>,
     pub seen: usize,
     pub identity: Option<ModuleIdentity>,
+    /// During a cached walk the same code must map to exactly one
+    /// registry key, and conversely. Neither map survives this load.
+    pub cached: Option<CodeId>,
+    assigned: Option<CodeId>,
     pub reused: bool,
     pub instance: Option<Instance>,
     pub namespace: Option<ObjectId>,

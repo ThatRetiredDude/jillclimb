@@ -9,7 +9,6 @@ interpreter_library(
         "//jillclimb/runtime/environment",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/heap_storage",
-        "//jillclimb/runtime/import_permission",
         "//jillclimb/runtime/module_graph/link",
         "//jillclimb/runtime/module_graph/requests",
         "//jillclimb/runtime/module_graph/resolver",

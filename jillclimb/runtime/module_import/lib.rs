@@ -239,7 +239,6 @@ where
                 {
                     return Err(Fault::MissingCapability(Capability::ModuleLoader));
                 }
-                jillclimb_import_permission::require(host.imports())?;
                 budget.check_charge(host, Resource::Jobs, 1)?;
                 pin!(caller.jobs.reserve(host, budget)).await?;
                 let ObjectKind::Promise(mut state) = heap.kind(promise)? else {
@@ -250,10 +249,8 @@ where
                     referrer,
                     name,
                 };
-                jillclimb_import_permission::require(host.imports())?;
                 caller.jobs.import(host, budget, &mut state, request)?;
                 heap.set_kind(promise, ObjectKind::Promise(state))?;
-                jillclimb_import_permission::require(host.imports())?;
                 return Ok(CallStep::Complete(BuiltinStep::Return(Value::Object(
                     promise,
                 ))));

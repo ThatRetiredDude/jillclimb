@@ -99,6 +99,65 @@ fn call(
     run(store.invoke(export, args)).map(<[Value]>::to_vec)
 }
 
+/// Rejecting an instance before registration preserves callable exports
+/// and leaves the same snapshot available to the host.
+#[test]
+fn instance_quota_admission() {
+    let host = Local::default();
+    let bytes = wat(r#"(module (func (export "read") (result i32) i32.const 42))"#);
+    let module = parse(&host, &bytes, Limits::default()).unwrap();
+    let mut policy = Policy::default();
+    policy.set(Resource::Modules, Limit::Finite(1));
+    let mut store = Store::new(&host, policy);
+    let first = run(store.instantiate(&module, |_, _, _| None)).unwrap();
+    let f = store.export(first, "read").unwrap();
+    let (before, stream) = snapshot(&store);
+    assert_eq!(
+        run(store.instantiate(&module, |_, _, _| None)),
+        Err(Error::Limit(Resource::Modules))
+    );
+    assert_eq!(store.snapshot(&mut Reader(&stream.0)).unwrap(), before);
+    assert_eq!(run(store.invoke(f, &[])).unwrap(), [Value::I32(42)]);
+}
+
+/// A valid memory64 minimum can exceed the host byte address space.
+/// Reject it without registering a partial instance or retiring the store.
+#[test]
+fn storage_extent_admission() {
+    let host = Local::default();
+    let first = parse(&host, &wat("(module)"), Limits::default()).unwrap();
+    let bytes = wat("(module (memory i64 281474976710656))");
+    let huge = parse(&host, &bytes, Limits::default()).unwrap();
+    let mut store = Store::new(&host, Policy::default());
+    run(store.instantiate(&first, |_, _, _| None)).unwrap();
+    let (before, stream) = snapshot(&store);
+    assert_eq!(
+        run(store.instantiate(&huge, |_, _, _| None)),
+        Err(Error::Overflow)
+    );
+    assert_eq!(store.snapshot(&mut Reader(&stream.0)).unwrap(), before);
+    run(store.instantiate(&first, |_, _, _| None)).unwrap();
+}
+
+/// Each minimum fits separately on a 64-bit host. Their sum does not.
+/// Large declared maxima alone must not consume initial storage.
+#[test]
+fn combined_extent_admission() {
+    let host = Local::default();
+    let small = wat("(module (memory i64 0 281474976710656))");
+    let first = parse(&host, &small, Limits::default()).unwrap();
+    let bytes = wat("(module (memory i64 140737488355328) (memory i64 140737488355328))");
+    let huge = parse(&host, &bytes, Limits::default()).unwrap();
+    let mut store = Store::new(&host, Policy::default());
+    run(store.instantiate(&first, |_, _, _| None)).unwrap();
+    let (before, stream) = snapshot(&store);
+    assert_eq!(
+        run(store.instantiate(&huge, |_, _, _| None)),
+        Err(Error::Overflow)
+    );
+    assert_eq!(store.snapshot(&mut Reader(&stream.0)).unwrap(), before);
+}
+
 /// Restore grown memory, table aliases, global identity and dropped segments.
 /// An imported host service stays unbound unless explicitly authorized. Start
 /// and active segment writes must never be replayed during restore.

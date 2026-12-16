@@ -5,6 +5,7 @@
 use std::collections::TryReserveError;
 use std::num::NonZeroUsize;
 use std::pin::pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
 
 use jillclimb_host::{Local, RealmSlot, poll, run};
@@ -17,12 +18,14 @@ use jillclimb_snapshot_examples::{Encoding, Output};
 #[derive(Default)]
 struct Metered {
     pump: FuelPump<RealmSlot<FuelState>>,
+    checks: AtomicUsize,
 }
 
 impl Host for Metered {
     type Error = TryReserveError;
 
     fn cancelled(&self) -> bool {
+        self.checks.fetch_add(1, Ordering::Relaxed);
         false
     }
 
@@ -339,4 +342,58 @@ fn backtracking_resumes_with_exact_fuel() {
             complete.budget().used(Resource::Fuel)
         );
     }
+}
+
+/// Both construction and intrinsic exec must park during named-capture
+/// validation. Resuming must neither repeat guest effects nor add fuel.
+#[test]
+fn nested_named_alternatives_resume() {
+    let captures = 128;
+    let pattern = format!(
+        "{}(?<x>a){}",
+        "(?<x>a)|(?:".repeat(captures - 1),
+        ")".repeat(captures - 1)
+    );
+    let host = Metered::default();
+    let mut policy = Policy::default();
+    let reference = Realm::new(&host, &policy);
+    policy.set(Resource::Fuel, Limit::Finite(0));
+    let limited = Realm::new(&host, &policy);
+    let mut runs = [(0, 0); 2];
+    for ((peak, pauses), source) in runs.iter_mut().zip([
+        format!("var runs = 0, rx = new RegExp((++runs, '{pattern}')); runs === 1"),
+        String::from("rx.test((++runs, 'a')) && runs === 2"),
+    ]) {
+        let code = run(compile(&host, &source, CompileOptions::default(), &policy)).unwrap();
+        assert_eq!(run(reference.execute(&code)).unwrap(), Value::Boolean(true));
+        let mut task = pin!(limited.execute(&code));
+        loop {
+            // Cancellation checks measure work already done in this poll,
+            // not the size of a prepayment requested for the next one.
+            host.checks.store(0, Ordering::Relaxed);
+            let result = poll(task.as_mut());
+            *peak = (*peak).max(host.checks.load(Ordering::Relaxed));
+            if let Poll::Ready(result) = result {
+                assert_eq!(result.unwrap(), Value::Boolean(true));
+                break;
+            }
+            let ticket = host.pump.request().unwrap();
+            let request = ticket.request();
+            assert_eq!(request.resource, Resource::Fuel);
+            *pauses += 1;
+            ticket.grant(request.minimum).unwrap();
+        }
+        assert_eq!(
+            limited.used(Resource::Fuel).unwrap(),
+            reference.used(Resource::Fuel).unwrap()
+        );
+    }
+    // Allow linear scans and realm setup, but not all pairs of captures
+    // and their enclosing branches in one poll. Require enough pauses to
+    // rule out just initializing the matcher's one frame per capture.
+    assert!(
+        runs.into_iter()
+            .all(|(peak, pauses)| peak < 32 * pattern.len() && pauses >= 2 * captures),
+        "{runs:?}"
+    );
 }

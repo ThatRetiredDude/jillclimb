@@ -79,7 +79,9 @@ See [one module in two stores](tests/suites/willclimb/example.rs) and the
 * Implement `Storage` for exclusive, stable, fallible in-memory buffers.
   Only `reserve` may allocate. The host accounts for allocator overhead.
   Supply per-parse work and storage bounds in `Limits`. Its default
-  permits every representable size. A `Module` owns
+  permits every representable size. The JS extension also asks the store
+  for fuel and scratch space during parsing, including validation-only
+  requests. Standalone parsing needs no store credit. A `Module` owns
   its original binary and validated section and branch indices. The engine
   interprets the binary through its typed view. Each store borrows the code.
 * Optionally return `EmbeddingLimits` from `Storage::limits` to bound
@@ -93,6 +95,9 @@ See [one module in two stores](tests/suites/willclimb/example.rs) and the
   each import to an explicitly granted host key or an export in the same
   store. Handles and external reference IDs must stay with their store.
   A store retains instances, objects and exceptions until dropped.
+  If a new instance exceeds the instance count or its initial memory or
+  table size cannot fit in a host byte count, the store rejects it before
+  registration. Existing instances remain callable and can be saved.
 * Instantiation and invocation take exclusive access to the store.
   Resume the same future after granting fuel or live storage. A trap ends
   the call and preserves completed writes. Dropping an unfinished operation
@@ -274,12 +279,15 @@ still save their bytes.
   graph, advance jobs and check the returned promise with `Realm::promise_result`.
   It can still be pending when the job queue is empty. To service
   [dynamic imports](tests/suites/module_jobs/test.rs), select
-  a live [permission provider](jillclimb/runtime/import_permission/lib.rs)
-  through `ImportHost::imports`. Use `NoImports` for denial. On each turn,
+  a [permission provider](jillclimb/runtime/import_permission/lib.rs)
+  through `ImportHost::imports`. Each realm samples it once at creation or
+  restore. Use `NoImports` for denial. On each turn,
   try `Realm::run_next_module_job`.
   If it returns `Ok(false)`, call `Realm::run_next_job`.
   `ModuleLoader::resolve_dynamic` must authorize each load, even for
-  repeated requests or after restore. Keep referrer IDs local to the running
+  repeated requests or after restore. The loader must also grant the same
+  dependencies before reuse. Inconsistent grants fail with `InvalidState`
+  without replacing live bindings. Keep referrer IDs local to the running
   instance and registry. To share live bindings and evaluation across graphs,
   return a stable [module identity](jillclimb/runtime/module_graph/requests/lib.rs)
   for each resolved module. It must still name the same source and

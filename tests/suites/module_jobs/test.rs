@@ -10,12 +10,13 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
-use jillclimb_host::{Local, run};
+use jillclimb_host::{Local, RealmSlot, run};
 use jillclimb_interpreter::{
     Atom, Capability, Checkpoint, CompileOptions, DynamicRequest, ErrorKind, ExecutionError,
-    ExtensionHost, Fault, Goal, Host, Limit, ModuleKey, ModuleLoader, ModuleRequest,
-    ModuleResolution, ModuleSlot, Policy, Program, Realm, ReferrerId, Resource, SnapshotError,
-    SnapshotReader, SnapshotWriter, Value, compile, export_cache, import_cache,
+    ExtensionHost, Fault, FuelPump, FuelState, Goal, Host, Limit, ModuleKey, ModuleLoader,
+    ModuleRequest, ModuleResolution, ModuleSlot, Policy, Program, PumpError, Realm, ReferrerId,
+    Request, Resource, SnapshotError, SnapshotReader, SnapshotWriter, Value, compile, export_cache,
+    import_cache,
 };
 use jillclimb_snapshot_examples::{Encoding, Output};
 
@@ -66,6 +67,7 @@ impl Error for Diagnostic {
 }
 
 struct Services {
+    pump: FuelPump<RealmSlot<FuelState>>,
     pause_job: AtomicBool,
     enabled: jillclimb_host::Imports,
     fallback: jillclimb_host::Imports,
@@ -77,6 +79,7 @@ struct Services {
 impl Services {
     fn new() -> Self {
         Self {
+            pump: FuelPump::new(),
             pause_job: AtomicBool::new(false),
             enabled: jillclimb_host::Imports::new(true),
             fallback: jillclimb_host::Imports::default(),
@@ -97,6 +100,13 @@ impl jillclimb_interpreter::StringCompilationHost for Services {
 
 impl Host for Services {
     type Error = Diagnostic;
+
+    fn refill(
+        &self,
+        request: Request,
+    ) -> impl Future<Output = Result<std::num::NonZeroUsize, PumpError>> + Send {
+        self.pump.refill(request)
+    }
 
     fn cancelled(&self) -> bool {
         self.cancel.load(Relaxed)
@@ -122,6 +132,7 @@ jillclimb_host::implement_storage!(Services => storage; imports, scripts);
 #[derive(Default)]
 struct Loader {
     shared: bool,
+    other: Option<ModuleResolution>,
     calls: AtomicUsize,
     referrer: Mutex<Option<ReferrerId>>,
     links: AtomicUsize,
@@ -156,6 +167,8 @@ impl ModuleLoader for Loader {
             || (self.shared && name.clone().eq("dep".encode_utf16()))
         {
             Ok(ModuleResolution::Module(ModuleKey(0)))
+        } else if name.clone().eq("other".encode_utf16()) {
+            Ok(self.other.unwrap_or(ModuleResolution::Denied))
         } else if name.eq("leaf".encode_utf16()) {
             Ok(ModuleResolution::Module(ModuleKey(1)))
         } else {
@@ -413,6 +426,13 @@ fn restore_requires_a_fresh_grant() {
             )))
         ));
         other.enabled.set(true);
+        let restored = run(pin!(Realm::restore(
+            &other,
+            &policy,
+            &checkpoint,
+            &mut output.input()
+        )))
+        .unwrap();
         assert_eq!(
             restored
                 .pending_module(|r| String::from_utf16(r.specifier()).unwrap())
@@ -421,6 +441,71 @@ fn restore_requires_a_fresh_grant() {
             Some("dep")
         );
     }
+}
+
+/// A fuel wait cannot change an existing realm's import permission. A new
+/// realm restored from the same pending job must use the restoring host.
+#[test]
+fn import_permission_is_fixed_across_fuel_waits() {
+    let registry = [
+        program(Goal::Module, "export const x=42"),
+        program(Goal::Module, "export const a=1,b=2; import('dep')"),
+    ];
+    let host = Services::new();
+    let loader = Loader::default();
+    let mut policy = Policy::default();
+    let original = Realm::new(&host, &policy);
+    run(pin!(original.execute_module(
+        ModuleKey(1),
+        &registry,
+        &loader
+    )))
+    .unwrap();
+    let mut image = Output::new(Encoding::Varint);
+    let checkpoint = original.snapshot(&mut image).unwrap();
+    policy.set(
+        Resource::Fuel,
+        Limit::Finite(original.used(Resource::Fuel).unwrap() + 1),
+    );
+    let live = run(pin!(Realm::restore(
+        &host,
+        &policy,
+        &checkpoint,
+        &mut image.input()
+    )))
+    .unwrap();
+    let mut job = pin!(live.run_next_module_job(&registry, &loader));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(job.as_mut().poll(&mut cx).is_pending());
+    let ticket = host.pump.request().unwrap();
+    assert_eq!(ticket.request().resource, Resource::Fuel);
+    assert_eq!(loader.calls.load(Relaxed), 0);
+    host.enabled.set(false);
+    ticket.grant(ticket.request().maximum).unwrap();
+    assert!(run(job).unwrap());
+    assert_eq!(loader.calls.load(Relaxed), 1);
+
+    let denied = run(pin!(Realm::restore(
+        &host,
+        &policy,
+        &checkpoint,
+        &mut image.input()
+    )))
+    .unwrap();
+    host.enabled.set(true);
+    assert!(matches!(
+        denied.pending_module(|_| panic!("disclosed a denied request")),
+        Err(ExecutionError::Fault(Fault::MissingCapability(
+            Capability::ModuleLoader
+        )))
+    ));
+    assert!(matches!(
+        run_load(&denied, &registry, &loader),
+        Err(ExecutionError::Fault(Fault::MissingCapability(
+            Capability::ModuleLoader
+        )))
+    ));
+    assert_eq!(loader.calls.load(Relaxed), 1);
 }
 
 /// Generated code keeps its defining script or module through restore,
@@ -638,7 +723,7 @@ fn repeated_loads_share_live_bindings() {
         assert_eq!(loader.calls.load(Relaxed), 0);
         drain(&realm, &programs, &loader);
         assert_eq!(loader.calls.load(Relaxed), 2);
-        assert_eq!(loader.links.load(Relaxed), 2);
+        assert_eq!(loader.links.load(Relaxed), 4);
         assert_eq!(
             script(
                 &realm,
@@ -662,13 +747,134 @@ fn repeated_loads_share_live_bindings() {
         ));
         drain(&realm, &programs, &loader);
         assert_eq!(loader.calls.load(Relaxed), 5);
-        assert_eq!(loader.links.load(Relaxed), 2);
+        assert_eq!(loader.links.load(Relaxed), 6);
         assert_eq!(
             script(
                 &realm,
                 "c===a && c.advance()===42 && b.count===42 && effects===1"
             ),
             Value::Boolean(true)
+        );
+    }
+}
+
+/// A fresh grant for identical wrapper code must not expose a dependency
+/// from another graph. Rejection preserves the job for a consistent retry.
+#[test]
+fn cached_import_requires_the_original_dependencies() {
+    for shared in [false, true] {
+        let registry = [
+            program(Goal::Module, "export {x} from 'leaf'"),
+            program(Goal::Module, "effects++; export const x=41"),
+        ];
+        let changed = [
+            program(Goal::Module, "export {x} from 'leaf'"),
+            program(Goal::Module, "effects++; export const x=92"),
+        ];
+        let policy = Policy::default();
+        let host = Services::new();
+        let live = Realm::new(&host, &policy);
+        let loader = Loader {
+            shared,
+            ..Loader::default()
+        };
+        script(
+            &live,
+            "let effects=0, a, b; const load=()=>import('dep'); load().then(m=>a=m)",
+        );
+        drain(&live, &registry, &loader);
+        script(&live, "load().then(m=>b=m)");
+        let mut image = Output::new(Encoding::Varint);
+        let saved = live.snapshot(&mut image).unwrap();
+        let restored = run(pin!(Realm::restore(
+            &host,
+            &policy,
+            &saved,
+            &mut image.input()
+        )))
+        .unwrap();
+        for realm in [&live, &restored] {
+            assert!(matches!(
+                run_load(realm, &changed, &loader),
+                Err(ExecutionError::Fault(Fault::InvalidState))
+            ));
+            assert_eq!(realm.pending_module(|_| ()).unwrap(), Some(()));
+            drain(realm, &registry, &loader);
+            assert_eq!(
+                script(realm, "effects===1 && a===b && b.x===41"),
+                Value::Boolean(true)
+            );
+        }
+    }
+}
+
+/// A transitive dependency must grant the same image. A guest error
+/// from its resolver rejects only the new request, not the prior namespace.
+#[test]
+fn cached_import_rechecks_transitive_grants() {
+    let host = Services::new();
+    let realm = Realm::new(&host, &Policy::default());
+    let mut registry = [
+        program(Goal::Module, "export {x} from 'leaf'"),
+        program(Goal::Module, "export {x} from 'other'"),
+        program(Goal::Module, "export const x=41"),
+    ];
+    let mut loader = Loader {
+        other: Some(ModuleResolution::Module(ModuleKey(2))),
+        ..Loader::default()
+    };
+    script(
+        &realm,
+        "let a, failed; const load=()=>import('dep'); load().then(m=>a=m)",
+    );
+    drain(&realm, &registry, &loader);
+    script(&realm, "load().catch(e=>failed=e instanceof SyntaxError)");
+    registry[2] = program(Goal::Module, "export const x=92");
+    assert!(matches!(
+        run_load(&realm, &registry, &loader),
+        Err(ExecutionError::Fault(Fault::InvalidState))
+    ));
+    loader.other = Some(ModuleResolution::Rejected(ErrorKind::Syntax));
+    drain(&realm, &registry, &loader);
+    assert_eq!(script(&realm, "failed && a.x===41"), Value::Boolean(true));
+}
+
+/// A grant cannot merge distinct instances or split one instance in
+/// two, even if both leaf images match. A denial cannot expose the cache.
+#[test]
+fn cached_grants_preserve_dependency_aliases() {
+    let registry = [
+        program(Goal::Module, "import 'leaf'; import 'other'"),
+        program(Goal::Module, "effects++"),
+        program(Goal::Module, "effects++"),
+    ];
+    let select = |index| Loader {
+        other: Some(ModuleResolution::Module(ModuleKey(index))),
+        ..Loader::default()
+    };
+    let host = Services::new();
+    for (initial, changed) in [(1, 2), (2, 1)] {
+        let realm = Realm::new(&host, &Policy::default());
+        script(
+            &realm,
+            "let effects=0, a, b; const load=()=>import('dep'); load().then(m=>a=m)",
+        );
+        drain(&realm, &registry, &select(initial));
+        script(&realm, "load().then(m=>b=m)");
+        assert!(matches!(
+            run_load(&realm, &registry, &select(changed)),
+            Err(ExecutionError::Fault(Fault::InvalidState))
+        ));
+        assert!(matches!(
+            run_load(&realm, &registry, &Loader::default()),
+            Err(ExecutionError::Fault(Fault::MissingCapability(
+                Capability::ModuleLoader
+            )))
+        ));
+        drain(&realm, &registry, &select(initial));
+        assert_eq!(
+            script(&realm, "a===b && effects"),
+            Value::Number(f64::from(initial))
         );
     }
 }
@@ -769,7 +975,7 @@ fn guest_rejection_and_failed_evaluation() {
     );
 }
 
-/// Before linking, a failed, abandoned or revoked resolution leaves the
+/// Before linking, a failed, abandoned or denied resolution leaves the
 /// original request intact. A suspended operation excludes host re-entry.
 #[test]
 fn suspended_resolver_reentry_and_retry() {
@@ -789,7 +995,7 @@ fn suspended_resolver_reentry_and_retry() {
         assert_eq!(error.report, [0x94; PAYLOAD]);
         assert!(error.source().unwrap().is::<TryReserveError>());
         loader.fail.store(false, Relaxed);
-        for revoke in [false, true] {
+        for deny in [false, true] {
             loader.suspend.store(true, Relaxed);
             let mut future = pin!(realm.run_next_module_job(&programs, &loader));
             assert!(future.as_mut().poll(&mut cx).is_pending());
@@ -797,15 +1003,15 @@ fn suspended_resolver_reentry_and_retry() {
                 realm.pending_module(|_| ()),
                 Err(ExecutionError::Busy)
             ));
-            if revoke {
-                host.enabled.set(false);
+            if deny {
+                loader.deny.store(true, Relaxed);
                 assert!(matches!(
                     future.as_mut().poll(&mut cx),
                     Poll::Ready(Err(ExecutionError::Fault(Fault::MissingCapability(
                         Capability::ModuleLoader
                     ))))
                 ));
-                host.enabled.set(true);
+                loader.deny.store(false, Relaxed);
             }
         }
         assert_eq!(realm.pending_module(|_| ()).unwrap(), Some(()));
@@ -823,8 +1029,7 @@ fn suspended_resolver_reentry_and_retry() {
     }
 }
 
-/// A suspended resolver cannot keep authority from an earlier provider.
-/// Denying its replacement leaves the job pending and the guest untouched.
+/// Switching providers affects the next realm, not a suspended job.
 #[test]
 fn replacing_the_import_provider() {
     let programs = [program(Goal::Module, "globalThis.loads++")];
@@ -838,30 +1043,15 @@ fn replacing_the_import_provider() {
         let mut cx = Context::from_waker(Waker::noop());
         assert!(job.as_mut().poll(&mut cx).is_pending());
         host.replaced.store(true, Relaxed);
-        assert!(matches!(
-            job.as_mut().poll(&mut cx),
-            Poll::Ready(Err(ExecutionError::Fault(Fault::MissingCapability(
-                Capability::ModuleLoader
-            ))))
-        ));
-        assert!(matches!(
-            realm.pending_module(|_| ()),
-            Err(ExecutionError::Fault(Fault::MissingCapability(
-                Capability::ModuleLoader
-            )))
-        ));
-        assert_eq!(script(&realm, "loads"), Value::Number(0.0));
-        host.fallback.set(true);
-        assert_eq!(realm.pending_module(|_| ()).unwrap(), Some(()));
+        assert!(run(job).unwrap());
         drain(&realm, &programs, &loader);
         assert_eq!(script(&realm, "loads"), Value::Number(1.0));
     }
 }
 
-/// Revoking a grant while resolving the first dependency prevents further
-/// resolver calls and preserves the pending load for authorized retry.
+/// Resolving dependencies uses the same permission across suspension.
 #[test]
-fn live_grant_through_linking() {
+fn import_permission_through_linking() {
     let programs = [
         program(Goal::Module, "import 'self'; export {x} from 'leaf'"),
         program(Goal::Module, "export const x=42"),
@@ -876,16 +1066,9 @@ fn live_grant_through_linking() {
         let mut cx = Context::from_waker(Waker::noop());
         assert!(job.as_mut().poll(&mut cx).is_pending());
         host.enabled.set(false);
-        assert!(matches!(
-            job.as_mut().poll(&mut cx),
-            Poll::Ready(Err(ExecutionError::Fault(Fault::MissingCapability(
-                Capability::ModuleLoader
-            ))))
-        ));
-        assert_eq!(loader.links.load(Relaxed), 1);
-        host.enabled.set(true);
+        assert!(run(job).unwrap());
         drain(&realm, &programs, &loader);
-        assert_eq!(loader.links.load(Relaxed), 3);
+        assert_eq!(loader.links.load(Relaxed), 2);
         assert_eq!(script(&realm, "got"), Value::Number(42.0));
     }
 }
@@ -969,7 +1152,6 @@ fn import_awaits_shared_notification() {
             let mut stream = Output::new(encoding);
             let checkpoint = live.snapshot(&mut stream).unwrap();
             let other = Services::new();
-            other.enabled.set(false);
             let restored = run(pin!(Realm::restore(
                 &other,
                 &policy,
@@ -977,8 +1159,8 @@ fn import_awaits_shared_notification() {
                 &mut stream.input()
             )))
             .unwrap();
-            for (instance, services) in [(&live, &host), (&restored, &other)] {
-                services.enabled.set(false);
+            for instance in [&live, &restored] {
+                loader.deny.store(true, Relaxed);
                 assert_eq!(
                     script(instance, "Atomics.notify(new Int32Array(view.buffer),0)"),
                     Value::Number(1.0)
@@ -991,7 +1173,7 @@ fn import_awaits_shared_notification() {
                         )))
                     ));
                 }
-                services.enabled.set(true);
+                loader.deny.store(false, Relaxed);
                 drain(instance, &programs, &loader);
                 assert_eq!(
                     script(
@@ -1001,7 +1183,7 @@ fn import_awaits_shared_notification() {
                     Value::Boolean(true)
                 );
             }
-            assert_eq!(loader.calls.load(Relaxed), 3);
+            assert_eq!(loader.calls.load(Relaxed), 5);
             compare(&live, &restored, encoding);
         }
     }
@@ -1306,6 +1488,30 @@ fn restored_cyclic_imports() {
 
             let other = Services::new();
             other.enabled.set(false);
+            let denied = run(pin!(Realm::restore(
+                &other,
+                &policy,
+                &checkpoint,
+                &mut image.input()
+            )))
+            .unwrap();
+            compare(&live, &denied, first);
+            let loader = Loader::default();
+            assert!(matches!(
+                denied.pending_module(|_| panic!("request disclosed without permission")),
+                Err(ExecutionError::Fault(Fault::MissingCapability(
+                    Capability::ModuleLoader
+                )))
+            ));
+            assert!(matches!(
+                run_load(&denied, &programs, &loader),
+                Err(ExecutionError::Fault(Fault::MissingCapability(
+                    Capability::ModuleLoader
+                )))
+            ));
+            assert_eq!(loader.calls.load(Relaxed), 0);
+            drop(denied);
+            other.enabled.set(true);
             let copy = run(pin!(Realm::restore(
                 &other,
                 &policy,
@@ -1313,25 +1519,8 @@ fn restored_cyclic_imports() {
                 &mut image.input()
             )))
             .unwrap();
-            host.enabled.set(false);
-            compare(&live, &copy, first);
-            for (instance, services) in [(&live, &host), (&copy, &other)] {
+            for instance in [&live, &copy] {
                 let loader = Loader::default();
-                assert!(matches!(
-                    instance.pending_module(|_| panic!("request disclosed without permission")),
-                    Err(ExecutionError::Fault(Fault::MissingCapability(
-                        Capability::ModuleLoader
-                    )))
-                ));
-                assert!(matches!(
-                    run_load(instance, &programs, &loader),
-                    Err(ExecutionError::Fault(Fault::MissingCapability(
-                        Capability::ModuleLoader
-                    )))
-                ));
-                assert_eq!(loader.calls.load(Relaxed), 0);
-                services.replaced.store(true, Relaxed);
-                services.fallback.set(true);
                 let changed = [program(Goal::Module, "effects += 'X'")];
                 assert!(matches!(
                     run_load(instance, &changed, &loader),
@@ -1339,8 +1528,8 @@ fn restored_cyclic_imports() {
                 ));
                 assert!(run_load(instance, &programs, &loader).unwrap());
                 assert_eq!(loader.calls.load(Relaxed), 2);
-                assert_eq!(loader.links.load(Relaxed), 0);
-                services.fallback.set(false);
+                assert_eq!(loader.links.load(Relaxed), 2);
+
                 assert!(!run_job(instance).unwrap());
                 assert_eq!(
                     script(
@@ -1569,10 +1758,9 @@ fn bounded_module_stack() {
         .unwrap();
 }
 
-/// A pending queue reservation must still have a live dynamic grant
-/// when the import is published, including with all quotas disabled.
+/// Publishing a queued request after a wait uses the realm's original grant.
 #[test]
-fn live_grant_at_admission() {
+fn import_permission_at_admission() {
     let code = program(
         Goal::Script,
         "try { import('dep'); true } catch(e) { false }",
@@ -1585,12 +1773,8 @@ fn live_grant_at_admission() {
         let mut cx = Context::from_waker(Waker::noop());
         assert!(job.as_mut().poll(&mut cx).is_pending());
         host.enabled.set(false);
-        assert!(matches!(
-            job.as_mut().poll(&mut cx),
-            Poll::Ready(Err(ExecutionError::Fault(Fault::MissingCapability(
-                Capability::ModuleLoader
-            ))))
-        ));
+        assert_eq!(run(job).unwrap(), Value::Boolean(true));
+        assert_eq!(realm.pending_module(|_| ()).unwrap(), Some(()));
     }
 }
 
@@ -1645,17 +1829,17 @@ fn restored_evaluations_reuse_namespaces_and_thrown_values() {
                     let fresh = Loader::default();
                     drain(&restored, &registry, &fresh);
                     script(&restored, "load()");
-                    target.enabled.set(false);
+                    fresh.deny.store(true, Relaxed);
                     assert!(matches!(
                         run(pin!(restored.run_next_module_job(&registry, &fresh))),
                         Err(ExecutionError::Fault(Fault::MissingCapability(
                             Capability::ModuleLoader
                         )))
                     ));
-                    assert_eq!(fresh.calls.load(Relaxed), 0);
-                    target.enabled.set(true);
-                    drain(&restored, &registry, &fresh);
                     assert_eq!(fresh.calls.load(Relaxed), 1);
+                    fresh.deny.store(false, Relaxed);
+                    drain(&restored, &registry, &fresh);
+                    assert_eq!(fresh.calls.load(Relaxed), 2);
                     let expect = format!(
                         "let first = results[0], second = results[1];
                          effects === 1 && status === '{status}' && Object.is(first,second)"
@@ -1797,8 +1981,15 @@ fn typed_import_snapshots() {
             )))
             .unwrap();
             host.enabled.set(false);
+            let denied = run(pin!(Realm::restore(
+                &host,
+                &policy,
+                &checkpoint,
+                &mut image.input()
+            )))
+            .unwrap();
             assert!(matches!(
-                realm.pending_module(|_| ()),
+                denied.pending_module(|_| ()),
                 Err(ExecutionError::Fault(Fault::MissingCapability(
                     Capability::ModuleLoader
                 )))

@@ -8,10 +8,10 @@ use jillclimb_bytecode::{Goal, Program};
 use jillclimb_environment::{EnvironmentAccess, Environments};
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_heap_storage::Storage;
-use jillclimb_import_permission::ImportHost;
 use jillclimb_modules::Instance;
 use jillclimb_policy::{Budget, Fault, Host, Reservation, Resource};
-use jillclimb_programs::{ProgramHost, Programs};
+use jillclimb_programs::{CodeId, ProgramHost, Programs};
+use jillclimb_requests::Traversal;
 use jillclimb_table::Table;
 use jillclimb_value::ObjectId;
 
@@ -43,7 +43,7 @@ where
         loader: &L,
     ) -> Result<(Self, Reservation<'m>), LinkError<H::Error>>
     where
-        H: Host + ImportHost,
+        H: Host,
         L: ModuleLoader<Error = H::Error, ModuleBuffer = S>,
     {
         let index = usize::try_from(root.key().0).map_err(|_| Fault::Overflow)?;
@@ -53,31 +53,22 @@ where
         }
         entry.admit(host, budget)?;
         drop(budget.reserve(host, Resource::Modules, 1)?);
-        let capacity = Table::capacity(host, budget, sources)?;
-        budget.charge_fuel(host, capacity).await?;
-        root.check(host)?;
-        let (buffer, mut memory) =
-            pin!(budget.storage(host, capacity, || loader.module_buffer(capacity))).await?;
-        root.check(host)?;
-        let mut slots = Storage::accepted(buffer, capacity);
+        let (mut slots, mut memory) = pin!(scratch(host, budget, sources, loader)).await?;
         let mut table = Table {
             host,
             sources,
             slots: slots.write()?,
         };
-        table.initialize(&mut memory)?;
-        let first = pin!(jillclimb_requests::load(
-            &mut table,
-            &mut memory,
-            root,
-            loader
-        ))
-        .await?;
-        let search = jillclimb_resolver::validate(&mut table, &mut memory, first)?;
+        let mut traversal = Traversal::new(root.key());
+        while pin!(traversal.resolve_next(&mut table, &mut memory, loader))
+            .await?
+            .is_some()
+        {}
+        let first = traversal.first()?;
+        let search = pin!(jillclimb_resolver::validate(&mut table, &mut memory, first)).await?;
         let mut next = Some(first);
         while let Some(key) = next {
             memory.charge_fuel(host, 1).await?;
-            root.check(host)?;
             let node = table.node_mut(key)?;
             node.identity = loader.identity(key);
             next = node.next;
@@ -113,7 +104,10 @@ where
             sources: self.sources,
             slots: self.slots.write()?,
         };
-        let mut persistent = false;
+        // Even an unshared dynamic import can return a cached namespace.
+        // Preserve the original edges for comparison on subsequent loads.
+        let mut persistent =
+            matches!(self.root, Root::Import(_)) && table.node(self.root.key())?.request.is_some();
         let mut revisit = false;
         let mut next = Some(self.first);
         while let Some(key) = next {
@@ -246,7 +240,7 @@ where
         self.namespace
     }
 
-    /// Synchronous graphs without shared identities need no durable edges.
+    /// Start of the graph whose edges and evaluation state must survive this load.
     pub const fn linked(&self) -> Option<ModuleKey> {
         self.linked
     }
@@ -262,7 +256,7 @@ where
         })
     }
 
-    pub fn cycle<E>(&self, key: ModuleKey) -> Result<jillclimb_programs::CodeId, Fault<E>> {
+    pub fn cycle<E>(&self, key: ModuleKey) -> Result<CodeId, Fault<E>> {
         let slots = self.slots.read()?;
         let node = jillclimb_table::retained(slots, key).ok_or(Fault::InvalidState)?;
         let cycle = node.cycle.ok_or(Fault::InvalidState)?;
@@ -270,11 +264,7 @@ where
         Ok(root.instance.ok_or(Fault::InvalidState)?.code())
     }
 
-    pub fn dependency<E>(
-        &self,
-        key: ModuleKey,
-        index: u32,
-    ) -> Result<jillclimb_programs::CodeId, Fault<E>> {
+    pub fn dependency<E>(&self, key: ModuleKey, index: u32) -> Result<CodeId, Fault<E>> {
         let slots = self.slots.read()?;
         let target = jillclimb_table::dependency(slots, key, index).ok_or(Fault::InvalidState)?;
         let module = jillclimb_table::retained(slots, target).ok_or(Fault::InvalidState)?;
@@ -315,6 +305,80 @@ where
 pub struct Node {
     pub parent: Option<ModuleKey>,
     pub linked_next: Option<ModuleKey>,
-    pub code: jillclimb_programs::CodeId,
+    pub code: CodeId,
     pub reused: bool,
+}
+
+async fn scratch<'m, H, B, L>(
+    host: &H,
+    budget: &'m mut Budget,
+    sources: &[Program<B>],
+    loader: &L,
+) -> Result<(Storage<L::ModuleBuffer>, Reservation<'m>), Fault<H::Error>>
+where
+    H: Host,
+    B: AsRef<[u8]> + Sync,
+    L: ModuleLoader<Error = H::Error>,
+{
+    let capacity = Table::capacity(host, budget, sources)?;
+    budget.charge_fuel(host, capacity).await?;
+    let (buffer, mut memory) =
+        pin!(budget.storage(host, capacity, || loader.module_buffer(capacity))).await?;
+    let mut slots = Storage::accepted(buffer, capacity);
+    let mut table = Table {
+        host,
+        sources,
+        slots: slots.write()?,
+    };
+    table.initialize(&mut memory)?;
+    Ok((slots, memory))
+}
+
+/// Walk fresh grants against the retained request rows without linking,
+/// acquiring more module slots, or running any guest code.
+pub async fn check_dependencies<H, B, L>(
+    host: &H,
+    budget: &mut Budget,
+    sources: &[Program<B>],
+    loader: &L,
+    root: (ModuleKey, CodeId),
+    programs: &Programs<H>,
+    mut edge: impl FnMut(&mut Budget, CodeId, u32) -> Result<CodeId, Fault<H::Error>> + Send,
+) -> Result<(), LinkError<H::Error>>
+where
+    H: ProgramHost,
+    B: AsRef<[u8]> + Sync,
+    L: ModuleLoader<Error = H::Error>,
+{
+    let (key, code) = root;
+    let (mut slots, mut memory) = pin!(scratch(host, budget, sources, loader)).await?;
+    let mut table = Table {
+        host,
+        sources,
+        slots: slots.write()?,
+    };
+    table.remember(&mut memory, key, code).await?;
+    let mut traversal = Traversal::new(key);
+    loop {
+        let next = pin!(traversal.resolve_next(&mut table, &mut memory, loader)).await?;
+        let Some((at, target)) = next else {
+            break;
+        };
+        let parent = table.node(at.key)?.cached.ok_or(Fault::InvalidState)?;
+        let child = edge(&mut memory, parent, at.index)?;
+        if table.node(target)?.cached.is_none() {
+            let source = table.program(target)?;
+            source.admit(host, &mut memory)?;
+            let current = source.borrowed().ok_or(Fault::Capacity)?;
+            if loader.identity(target) != programs.shared(child)?.map(|shared| shared.identity)
+                || !programs
+                    .borrowed(child)?
+                    .identical(host, &mut memory, &current)?
+            {
+                return Err(Fault::InvalidState.into());
+            }
+        }
+        table.remember(&mut memory, target, child).await?;
+    }
+    Ok(())
 }

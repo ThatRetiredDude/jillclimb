@@ -3,10 +3,11 @@
 #![no_std]
 
 use core::cmp::Ordering;
+use core::pin::pin;
 
 use jillclimb_bytecode::ModuleEntry;
 use jillclimb_call::ErrorKind;
-use jillclimb_policy::{Budget, Fault, Host, Resource};
+use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_table::{Binding, LinkError, ModuleKey, Name, Position, Table};
 
 #[derive(Default)]
@@ -23,7 +24,7 @@ impl Search {
     /// Collect one module's explicit and star-propagated names in decreasing
     /// UTF-16 order. Resolve each name separately to discard ambiguity.
     /// Only one list is live at a time, even for circular namespace exports.
-    pub fn names<H, B>(
+    pub async fn names<H, B>(
         &mut self,
         table: &mut Table<'_, H, B>,
         budget: &mut Budget,
@@ -40,14 +41,14 @@ impl Search {
         node.previous = None;
         let mut next = Some(root);
         while let Some(key) = next {
-            budget.charge(table.host, Resource::Fuel, 1)?;
+            budget.charge_fuel(table.host, 1).await?;
             next = table.node(key)?.previous;
             for index in 0..table.node(key)?.entries {
-                budget.charge(table.host, Resource::Fuel, 1)?;
+                budget.charge_fuel(table.host, 1).await?;
                 let at = Position { key, index };
                 if let Some(name) = table.exported(at)? {
                     if key == root || !table.units(name)?.eq("default".encode_utf16()) {
-                        insert_name(table, budget, &mut names, at, name)?;
+                        pin!(insert_name(table, budget, &mut names, at, name)).await?;
                     }
                 } else if let ModuleEntry::ExportStar = table.entry(at)? {
                     let target = table.target(at)?;
@@ -69,7 +70,7 @@ impl Search {
     /// until an explicit re-export redirects to a possibly different name.
     /// Each such redirection is fixed by its declaration and visited once
     /// per resolution, even in a cycle that renames on every edge.
-    pub fn resolve<H, B>(
+    pub async fn resolve<H, B>(
         &mut self,
         table: &mut Table<'_, H, B>,
         budget: &mut Budget,
@@ -86,16 +87,17 @@ impl Search {
         let mut result = None;
         while let Some((module, name)) = next.take() {
             let scan = self.advance()?;
-            budget.charge(table.host, Resource::Fuel, 1)?;
+            budget.charge_fuel(table.host, 1).await?;
             let default = table.units(name)?.eq("default".encode_utf16());
             let mut stars = Some(module);
             let node = table.node_mut(module)?;
             node.seen = scan;
             node.previous = None;
             while let Some(key) = stars {
-                budget.charge(table.host, Resource::Fuel, 1)?;
+                budget.charge_fuel(table.host, 1).await?;
                 stars = table.node(key)?.previous;
-                match explicit(table, budget, key, name)? {
+                let export = pin!(explicit(table, budget, key, name)).await?;
+                match export {
                     Some(Export::Direct(value)) => {
                         if let Some(other) = result
                             && value != other
@@ -115,7 +117,7 @@ impl Search {
                     None => {
                         if !default {
                             for index in 0..table.node(key)?.entries {
-                                budget.charge(table.host, Resource::Fuel, 1)?;
+                                budget.charge_fuel(table.host, 1).await?;
                                 let at = Position { key, index };
                                 if let ModuleEntry::ExportStar = table.entry(at)? {
                                     let target = table.target(at)?;
@@ -162,7 +164,9 @@ enum Export {
 
 /// Resolve every explicit reference before publishing any module state.
 /// Ambiguity from a star alone is allowed until the name is requested.
-pub fn validate<H, B>(
+/// Each import can search the entire graph, so even an individual lookup
+/// must park at its current row or UTF-16 unit when credit runs out.
+pub async fn validate<H, B>(
     table: &mut Table<'_, H, B>,
     budget: &mut Budget,
     first: ModuleKey,
@@ -174,10 +178,10 @@ where
     let mut search = Search::default();
     let mut next = Some(first);
     while let Some(key) = next {
-        budget.charge(table.host, Resource::Fuel, 1)?;
+        budget.charge_fuel(table.host, 1).await?;
         next = table.node(key)?.next;
         for index in 0..table.node(key)?.entries {
-            budget.charge(table.host, Resource::Fuel, 1)?;
+            budget.charge_fuel(table.host, 1).await?;
             let at = Position { key, index };
             let entry = table.entry(at)?;
             if let ModuleEntry::ImportNamespace { .. } = entry {
@@ -188,7 +192,8 @@ where
                 entry
             {
                 let target = table.target(at)?;
-                let resolved = search.resolve(table, budget, target, at.name(imported))?;
+                let resolved =
+                    pin!(search.resolve(table, budget, target, at.name(imported))).await?;
                 let Resolution::Binding(binding) = resolved else {
                     return Err(LinkError::Guest(ErrorKind::Syntax));
                 };
@@ -201,7 +206,7 @@ where
     Ok(search)
 }
 
-fn insert_name<H, B>(
+async fn insert_name<H, B>(
     table: &mut Table<'_, H, B>,
     budget: &mut Budget,
     first: &mut Option<Position>,
@@ -216,7 +221,7 @@ where
     let mut next = *first;
     while let Some(at) = next {
         let other = table.exported(at)?.ok_or(Fault::InvalidState)?;
-        match table.compare(budget, name, other)? {
+        match table.compare(budget, name, other).await? {
             Ordering::Equal => return Ok(()),
             Ordering::Greater => break,
             Ordering::Less => {
@@ -234,7 +239,7 @@ where
     Ok(())
 }
 
-fn explicit<H, B>(
+async fn explicit<H, B>(
     table: &Table<'_, H, B>,
     budget: &mut Budget,
     key: ModuleKey,
@@ -245,15 +250,17 @@ where
     B: AsRef<[u8]>,
 {
     for index in 0..table.node(key)?.entries {
-        budget.charge(table.host, Resource::Fuel, 1)?;
+        budget.charge_fuel(table.host, 1).await?;
         let at = Position { key, index };
         let entry = table.entry(at)?;
         let Some(exported) = table.exported(at)? else {
             continue;
         };
-        if table.compare(budget, name, exported)?.is_eq() {
+        if table.compare(budget, name, exported).await?.is_eq() {
             if let ModuleEntry::Export { local, .. } = entry {
-                return Ok(Some(local_export(table, budget, at.name(local))?));
+                return Ok(Some(
+                    pin!(local_export(table, budget, at.name(local))).await?,
+                ));
             }
             if matches!(entry, ModuleEntry::ExportNamespace { .. }) {
                 return Ok(Some(Export::Direct(Binding::Namespace(table.target(at)?))));
@@ -267,7 +274,7 @@ where
 /// Re-exporting an import resolves to its origin, including a namespace.
 /// Choose the first declaration for repeated var bindings so the same local
 /// reached through several aliases always has one canonical identity.
-fn local_export<H, B>(
+async fn local_export<H, B>(
     table: &Table<'_, H, B>,
     budget: &mut Budget,
     local: Name,
@@ -278,7 +285,7 @@ where
 {
     let key = local.key;
     for index in 0..table.node(key)?.entries {
-        budget.charge(table.host, Resource::Fuel, 1)?;
+        budget.charge_fuel(table.host, 1).await?;
         let at = Position { key, index };
         let entry = table.entry(at)?;
         let (ModuleEntry::Import { local: name, .. }
@@ -289,7 +296,7 @@ where
             continue;
         };
         let declared = at.name(name);
-        if table.compare(budget, declared, local)?.is_eq() {
+        if table.compare(budget, declared, local).await?.is_eq() {
             if matches!(entry, ModuleEntry::Import { .. }) {
                 return Ok(Export::Redirect(at));
             }

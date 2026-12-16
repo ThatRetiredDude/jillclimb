@@ -269,6 +269,19 @@ where
     let module = programs
         .module(CodeId(binding.program()))
         .map_err(SnapshotError::link)?;
+    // This path is for modules with no retained graph. An import that
+    // can return a cached namespace must not lose its dependency grants.
+    if module.result.is_some() {
+        for row in 0..module.program.sections().module_entries {
+            input.check()?;
+            if matches!(
+                module.program.module_entry(ModuleEntryId(row)),
+                Some(ModuleEntry::Request { .. })
+            ) {
+                return Err(SnapshotError::Invalid);
+            }
+        }
+    }
     let started = binding.evaluation().is_some();
     let valid = match module.result {
         Some(Err(_)) => !started,

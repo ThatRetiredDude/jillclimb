@@ -2,6 +2,7 @@
 
 #![no_std]
 
+use core::future::Future;
 use core::num::NonZeroUsize;
 
 use jillclimb_character::{is_identifier_part, is_identifier_start};
@@ -9,6 +10,29 @@ use jillclimb_regexp_properties::{MAX_EXPRESSION_LEN, MAX_SEQUENCE_UNITS, Proper
 use jillclimb_regexp_text::{Captures, Context, Cursor, Escape, Quantifier};
 
 pub use jillclimb_regexp_text::{Error, Flags, Syntax};
+
+/// Charge scans within a term synchronously. A running interpreter can
+/// also suspend between terms without losing the parse stack or cursor.
+pub trait Work {
+    type Error;
+
+    fn tick(&mut self) -> Result<(), Self::Error>;
+
+    fn step(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send
+    where
+        Self: Send,
+    {
+        async { self.tick() }
+    }
+}
+
+impl<E, F: FnMut() -> Result<(), E>> Work for F {
+    type Error = E;
+
+    fn tick(&mut self) -> Result<(), E> {
+        self()
+    }
+}
 
 /// Syntax available to a regular expression parser. Script strictness
 /// is independent of whether Annex B pattern extensions are enabled.
@@ -95,7 +119,7 @@ impl<'n> Pattern<'n> {
         if capture > self.captures {
             return None;
         }
-        let Entry::Named { name, .. } = self.slots.get(capture_index(capture)?)?.0 else {
+        let Entry::Named(name) = self.slots.get(capture_index(capture)?)?.0 else {
             return None;
         };
         Some(name)
@@ -189,10 +213,7 @@ impl Slot {
 enum Entry {
     #[default]
     Unnamed,
-    Named {
-        name: Id,
-        previous: u32,
-    },
+    Named(Id),
     Node(Node),
     Set(SetInfo),
     Letter(u32),
@@ -293,21 +314,21 @@ struct Parser<'p, 'n, F> {
     names: Option<Id>,
     captures: Captures,
     next: u32,
-    step: F,
+    work: F,
 }
 
-impl<'p, 'n, E, F: FnMut() -> Result<(), E>> Parser<'p, 'n, F> {
+impl<'p, 'n, E, F: Work<Error = E>> Parser<'p, 'n, F> {
     fn new(
         cursor: Cursor<'p>,
         flags: Flags,
         slots: &'n mut [Slot],
-        mut step: F,
+        mut work: F,
     ) -> Result<Self, Error<E>> {
-        let captures = cursor.clone().captures(flags, &mut step)?;
+        let captures = cursor.clone().captures(flags, &mut || work.tick())?;
         let used = usize::try_from(captures.count).map_err(|_| Error::Overflow)?;
         let stack = slots.len();
         for slot in slots.get_mut(..used).ok_or(Error::Capacity)? {
-            step().map_err(Error::Work)?;
+            work.tick().map_err(Error::Work)?;
             *slot = Slot::default();
         }
         Ok(Self {
@@ -319,12 +340,12 @@ impl<'p, 'n, E, F: FnMut() -> Result<(), E>> Parser<'p, 'n, F> {
             names: None,
             captures,
             next: 1,
-            step,
+            work,
         })
     }
 
     fn tick(&mut self) -> Result<(), Error<E>> {
-        (self.step)().map_err(Error::Work)
+        self.work.tick().map_err(Error::Work)
     }
 
     fn emit(&mut self, entry: Entry) -> Result<Id, Error<E>> {
@@ -364,39 +385,47 @@ impl<'p, 'n, E, F: FnMut() -> Result<(), E>> Parser<'p, 'n, F> {
         loop {
             self.tick()?;
             if self.cursor.done() {
-                if self.stack != self.slots.len() {
-                    return Err(Error::Syntax(Syntax::Pattern));
-                }
-                let root = self.finish_branch(branch)?;
-                self.check_references()?;
-                return Ok(Pattern {
-                    slots: self.slots.get(..self.used).ok_or(Error::InvalidState)?,
-                    root,
-                    flags,
-                    captures: self.captures.count,
-                });
+                return self.finish(branch, flags);
             }
-            if self.cursor.eat(b'|') {
-                branch.choice = Some(self.finish_branch(branch)?);
-                branch.sequence = None;
-                branch.cut = self.next;
-            } else if self.cursor.eat(b'(') {
-                self.push(Entry::Branch(branch))?;
-                branch = self.open_group(branch.flags)?;
-            } else if self.cursor.eat(b')') {
-                let Entry::Branch(mut parent) = self.pop()? else {
-                    return Err(Error::InvalidState);
-                };
-                self.close_group(&mut parent, branch)?;
-                branch = parent;
-            } else {
-                let node = self.atom(branch.flags)?;
-                let can_repeat =
-                    !matches!(node, Node::Start(_) | Node::End(_) | Node::Boundary { .. });
-                let id = self.node(node)?;
-                self.append(&mut branch, id, self.next, can_repeat)?;
-            }
+            branch = self.term(branch)?;
         }
+    }
+
+    fn finish(mut self, branch: Branch, flags: Flags) -> Result<Pattern<'n>, Error<E>> {
+        if self.stack != self.slots.len() {
+            return Err(Error::Syntax(Syntax::Pattern));
+        }
+        let root = self.finish_branch(branch)?;
+        self.check_references()?;
+        Ok(Pattern {
+            slots: self.slots.get(..self.used).ok_or(Error::InvalidState)?,
+            root,
+            flags,
+            captures: self.captures.count,
+        })
+    }
+
+    fn term(&mut self, mut branch: Branch) -> Result<Branch, Error<E>> {
+        if self.cursor.eat(b'|') {
+            branch.choice = Some(self.finish_branch(branch)?);
+            branch.sequence = None;
+            branch.cut = self.next;
+        } else if self.cursor.eat(b'(') {
+            self.push(Entry::Branch(branch))?;
+            branch = self.open_group(branch.flags)?;
+        } else if self.cursor.eat(b')') {
+            let Entry::Branch(mut parent) = self.pop()? else {
+                return Err(Error::InvalidState);
+            };
+            self.close_group(&mut parent, branch)?;
+            branch = parent;
+        } else {
+            let node = self.atom(branch.flags)?;
+            let can_repeat = !matches!(node, Node::Start(_) | Node::End(_) | Node::Boundary { .. });
+            let id = self.node(node)?;
+            self.append(&mut branch, id, self.next, can_repeat)?;
+        }
+        Ok(branch)
     }
 
     fn finish_branch(&mut self, branch: Branch) -> Result<Id, Error<E>> {
@@ -415,7 +444,7 @@ impl<'p, 'n, E, F: FnMut() -> Result<(), E>> Parser<'p, 'n, F> {
     // A complete quantifier requires a repeatable term, even if its
     // bounds are reversed. Keep the work needed to read both bounds.
     fn quantifier(&mut self, can_repeat: bool) -> Result<Option<Quantifier>, Error<E>> {
-        let parsed = self.cursor.quantifier(&mut self.step);
+        let parsed = self.cursor.quantifier(&mut || self.work.tick());
         if !can_repeat && matches!(parsed, Ok(Some(_)) | Err(Error::Syntax(Syntax::Quantifier))) {
             return Err(Error::Syntax(Syntax::Pattern));
         }
@@ -519,14 +548,14 @@ impl<'p, 'n, E, F: FnMut() -> Result<(), E>> Parser<'p, 'n, F> {
 
     fn name(&mut self) -> Result<Id, Error<E>> {
         let start = self.used;
-        let first = self.cursor.name_character(&mut self.step)?;
+        let first = self.cursor.name_character(&mut || self.work.tick())?;
         if !is_identifier_start(first) {
             return Err(Error::Syntax(Syntax::Pattern));
         }
         self.emit(Entry::Letter(u32::from(first)))?;
         while !self.cursor.eat(b'>') {
             self.tick()?;
-            let ch = self.cursor.name_character(&mut self.step)?;
+            let ch = self.cursor.name_character(&mut || self.work.tick())?;
             if !is_identifier_part(ch) {
                 return Err(Error::Syntax(Syntax::Pattern));
             }
@@ -569,7 +598,7 @@ impl<'p, 'n, E, F: FnMut() -> Result<(), E>> Parser<'p, 'n, F> {
             return Ok(false);
         }
         for (l, r) in left.iter().zip(right) {
-            (self.step)().map_err(Error::Work)?;
+            self.work.tick().map_err(Error::Work)?;
             if l.letter() != r.letter() {
                 return Ok(false);
             }
@@ -579,23 +608,17 @@ impl<'p, 'n, E, F: FnMut() -> Result<(), E>> Parser<'p, 'n, F> {
 
     fn define(&mut self, id: Id) -> Result<(), Error<E>> {
         let mut name = self.read_name(id)?;
-        let mut previous = name.last_capture;
-        while previous != 0 {
+        // Only the latest occurrence needs checking. For A, B, C in
+        // source order, the disjunctions separating A/B and B/C both
+        // enclose B. The outer one therefore also separates A and C.
+        if name.last_capture != 0 {
             self.tick()?;
-            if self.grammar.edition < 2025 || !self.disjoint(previous)? {
+            if self.grammar.edition < 2025 || !self.disjoint(name.last_capture)? {
                 return Err(Error::Syntax(Syntax::Pattern));
             }
-            let index = capture_index(previous).ok_or(Error::InvalidState)?;
-            let Some(Slot(Entry::Named { previous: next, .. })) = self.slots.get(index) else {
-                return Err(Error::InvalidState);
-            };
-            previous = *next;
         }
         let index = capture_index(self.next).ok_or(Error::InvalidState)?;
-        *self.slots.get_mut(index).ok_or(Error::InvalidState)? = Slot(Entry::Named {
-            name: id,
-            previous: name.last_capture,
-        });
+        *self.slots.get_mut(index).ok_or(Error::InvalidState)? = Slot(Entry::Named(id));
         name.last_capture = self.next;
         *self.slots.get_mut(id.index()).ok_or(Error::InvalidState)? = Slot(Entry::Name(name));
         Ok(())
@@ -605,7 +628,7 @@ impl<'p, 'n, E, F: FnMut() -> Result<(), E>> Parser<'p, 'n, F> {
     // parent of the opening capture, then every enclosing disjunction.
     fn disjoint(&mut self, previous: u32) -> Result<bool, Error<E>> {
         for slot in self.slots.get(self.stack..).ok_or(Error::InvalidState)? {
-            (self.step)().map_err(Error::Work)?;
+            self.work.tick().map_err(Error::Work)?;
             let Entry::Branch(branch) = slot.0 else {
                 return Err(Error::InvalidState);
             };
@@ -762,7 +785,7 @@ impl<'p, 'n, E, F: FnMut() -> Result<(), E>> Parser<'p, 'n, F> {
             context,
             self.captures,
             self.grammar.annex_b,
-            &mut self.step,
+            &mut || self.work.tick(),
         )
     }
 
@@ -969,12 +992,11 @@ impl<'p, 'n, E, F: FnMut() -> Result<(), E>> Parser<'p, 'n, F> {
             while !matches!(self.cursor.ascii(), Some(b'|' | b'}')) {
                 self.tick()?;
                 let point = if self.cursor.eat(b'\\') {
-                    let Escape::Point(cp) = self.cursor.escape(
-                        flags,
-                        Context::String,
-                        self.captures,
-                        &mut self.step,
-                    )?
+                    let Escape::Point(cp) =
+                        self.cursor
+                            .escape(flags, Context::String, self.captures, &mut || {
+                                self.work.tick()
+                            })?
                     else {
                         return Err(Error::Syntax(Syntax::Pattern));
                     };
@@ -1027,6 +1049,25 @@ pub fn parse<'n, E>(
     step: impl FnMut() -> Result<(), E>,
 ) -> Result<Pattern<'n>, Error<E>> {
     Parser::new(Cursor::pattern(pattern), flags, slots, step)?.parse(flags)
+}
+
+/// Runtime patterns can revisit earlier names and enclosing groups for
+/// each new capture. Settle those scans before starting another term.
+pub async fn parse_runtime<'n, E>(
+    pattern: &[u16],
+    flags: Flags,
+    slots: &'n mut [Slot],
+    work: impl Work<Error = E> + Send,
+) -> Result<Pattern<'n>, Error<E>> {
+    let mut parser = Parser::new(Cursor::pattern(pattern), flags, slots, work)?;
+    let mut branch = Branch::new(Group::Plain, flags, parser.next);
+    loop {
+        parser.work.step().await.map_err(Error::Work)?;
+        if parser.cursor.done() {
+            return parser.finish(branch, flags);
+        }
+        branch = parser.term(branch)?;
+    }
 }
 
 /// Parse packed little-endian UTF-16 literal operands. Truncated units

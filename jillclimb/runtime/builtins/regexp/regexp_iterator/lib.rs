@@ -253,7 +253,7 @@ where
     };
     let original = PatternSource::original(heap, source, flags)?;
     let (original, mut slots, mut guard) = pin!(original.reserve(host, budget)).await?;
-    let pattern = match original.parse_original(host, &mut guard, slots.as_mut()) {
+    let pattern = match pin!(original.parse_original(host, &mut guard, slots.as_mut())).await {
         Ok(pattern) => pattern,
         Err(error) => return Err(error.widen()),
     };

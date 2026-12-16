@@ -161,7 +161,7 @@ where
         return Ok(SYNTAX_ERROR);
     };
     let (pattern, mut slots, mut guard) = pin!(pattern.reserve(host, budget)).await?;
-    let parsed = match pattern.parse(host, &mut guard, slots.as_mut()) {
+    let parsed = match pin!(pattern.parse(host, &mut guard, slots.as_mut())).await {
         Ok(pattern) => pattern,
         Err(error) => return Err(error.widen()),
     };

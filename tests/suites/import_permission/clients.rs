@@ -8,9 +8,8 @@ use jillclimb_compile_fail::check;
 #[test]
 fn standalone_provider() {
     check(
-        "use core::convert::Infallible;
-        use jillclimb_import_permission::{ImportHost, ImportPermission, require};
-        use jillclimb_policy::{Fault, Host};
+        "use jillclimb_import_permission::{ImportHost, ImportPermission};
+        use jillclimb_policy::Host;
         pub struct Grant(bool);
         impl ImportPermission for Grant {
             fn granted(&self) -> bool { self.0 }
@@ -20,12 +19,12 @@ fn standalone_provider() {
             type Imports = Grant;
             fn imports(&self) -> &Grant { &self.0 }
         }
-        pub fn check(host: &Access) -> Result<(), Fault<Infallible>> {
-            require(host.imports())
+        pub fn check(host: &Access) -> bool {
+            host.imports().granted()
         }
         pub fn unrelated<T: Host>(_host: &T) {}",
-        "require(host.imports())",
-        "unrelated(host.imports()); require(host.imports())",
+        "host.imports().granted()",
+        "unrelated(host.imports()); host.imports().granted()",
         "E0277",
     );
 }
