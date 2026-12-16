@@ -74,8 +74,8 @@ pub use jillclimb_suspension::{Slot as SuspensionSlot, SuspensionAccess, Suspens
 pub use jillclimb_text_module::TextModule;
 pub use jillclimb_value::{BigIntId, ModuleIdentity, ObjectId, StringId, SymbolId, Value};
 pub use jillclimb_vm::{
-    ExecutionError, GlobalBinding, Lock, ModuleError, ObjectHandle, ObjectPreview, Realm, Runtime,
-    Timeout, UnhandledRejections,
+    ErrorLabel, ExecutionError, GlobalBinding, Lock, ModuleError, ObjectHandle, ObjectPreview,
+    Realm, Runtime, Timeout, UnhandledRejections,
 };
 pub use jillclimb_vm_call::Activation;
 

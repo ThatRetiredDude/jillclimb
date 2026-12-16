@@ -23,7 +23,7 @@ impl Session {
     }
 
     pub fn run(&self, source: &str) -> Result<String, String> {
-        self.0.run(source)
+        Ok(self.0.run(source)?.to_string())
     }
 
     pub fn variables(&self) -> Result<String, String> {

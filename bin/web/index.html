@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>jillclimb · Time-travel JavaScript console</title>
   <meta name="description" content="Run JavaScript in jillclimb, inspect variables at any checkpoint and rewind to change how a promise resolves.">
-  <link rel="stylesheet" href="./style.css">
-  <script type="module" src="./ui.js"></script>
+  <link rel="stylesheet" href="./style.css?v=BUILD">
+  <script type="module" src="./ui.js?v=BUILD"></script>
 </head>
 <body>
   <header>
@@ -56,6 +56,7 @@
           </button>
         </form>
         <div id="hint" aria-live="polite"></div>
+        <div id="rejections" role="status" hidden>Unhandled promise rejection at this checkpoint</div>
       </div>
     </section>
 
@@ -120,8 +121,8 @@
     <dl>
       <div><dt>Run JavaScript</dt><dd><kbd>Enter</kbd></dd></div>
       <div><dt>Insert a new line</dt><dd><kbd>Shift</kbd> <kbd>Enter</kbd></dd></div>
-      <div><dt>Recall a command</dt><dd><kbd>↑</kbd> <kbd>↓</kbd></dd></div>
-      <div><dt>Step through the timeline</dt><dd><kbd>←</kbd> <kbd>→</kbd></dd></div>
+      <div><dt>Recall a command from the first or last input line</dt><dd><kbd>↑</kbd> <kbd>↓</kbd></dd></div>
+      <div><dt>Step through the timeline with the slider focused</dt><dd><kbd>←</kbd> <kbd>→</kbd></dd></div>
     </dl>
     <form method="dialog"><button autofocus>Close</button></form>
   </dialog>

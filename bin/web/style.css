@@ -241,13 +241,13 @@ textarea::placeholder { color: var(--muted); }
 #run svg { width: 14px; fill: currentColor; }
 #run.stop svg { display: none; }
 #run.stop::before { content: "■"; font-size: 10px; }
-#hint {
-  color: var(--muted);
+#hint, #rejections {
   font-size: 12px;
-  margin: 9px 4px 0;
   min-height: 1.5em;
 }
+#hint { color: var(--muted); margin: 9px 4px 0; }
 #hint.warning { color: var(--accent); }
+#rejections { color: var(--error); margin: 2px 4px 0; }
 
 /* Inspect only the saved state. Values are allowed to wrap, not scroll offscreen. */
 #variables { font: 13.5px/1.6 var(--mono); }

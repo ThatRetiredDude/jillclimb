@@ -254,6 +254,40 @@ fn late_async_close() {
     );
 }
 
+/// Forks can settle the same pending return differently. Each must retain
+/// the mapper's rejection by identity without calling return again.
+#[test]
+fn fork_pending_close() {
+    let policy = Policy::default();
+    let realm = Realm::new(&Local, &policy);
+    execute(
+        &realm,
+        "const gate=Promise.withResolvers(), token={};
+         let trace='';
+         const source={
+           [Symbol.asyncIterator](){return this},
+           next(){trace+='N'; return {value:1}},
+           return(){trace+='R'; return gate.promise}
+         };
+         Array.fromAsync(source,()=>Promise.reject(token))
+           .then(()=>trace+='!', e=>trace+=e===token?'E':'?');",
+    );
+    drain(&realm, 2);
+    assert_eq!(execute(&realm, "trace==='NR'"), Value::Boolean(true));
+    let mut data = Output::new(Encoding::Fixed);
+    let saved = realm.snapshot(&mut data).unwrap();
+    for settle in ["gate.resolve({})", "gate.resolve(0)", "gate.reject({})"] {
+        let fork = run(Realm::restore(&Local, &policy, &saved, &mut data.input())).unwrap();
+        execute(&fork, settle);
+        drain(&fork, 2);
+        assert_eq!(
+            execute(&fork, "trace==='NRE'"),
+            Value::Boolean(true),
+            "{settle}"
+        );
+    }
+}
+
 /// Synchronous `PromiseResolve` failure before the first suspension
 /// rejects the original promise and does not close a failed next step.
 #[test]

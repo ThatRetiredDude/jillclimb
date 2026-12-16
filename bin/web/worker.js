@@ -1,4 +1,4 @@
-import init, {Session} from "./engine.js";
+import init, {Session} from "./engine.js?v=BUILD";
 
 // Each turn belongs to one branch. Other branches share its snapshot by
 // following parent indices, never by copying or replaying the prefix.
@@ -81,14 +81,14 @@ function inspect(repl, turn) {
   try {
     turn.variables = JSON.parse(repl.variables());
   } catch {
-    turn.variables = null;
+    turn.variables ??= null;
   }
 }
 
 function evaluate(repl, source) {
   // Bound the copy into Wasm before the host checks the UTF-8 byte length.
   if (source.length > 64 * 1024) throw new Error("Script exceeds 64 KiB");
-  const output = repl.run(source);
+  const output = JSON.parse(repl.run(source));
   const snapshot = new Blob([repl.save()]);
   const turn = {source, output, snapshot, memory: repl.memory(), fuel: repl.fuel()};
   inspect(repl, turn);
@@ -117,23 +117,26 @@ async function restore(id, selected) {
     throw new Error("Invalid checkpoint.");
   }
   const repl = Session.restore(new Uint8Array(await turn.snapshot.arrayBuffer()));
-  if (!turn.variables) {
-    inspect(repl, turn);
-    if (turn.variables) dirty.add(id);
-  }
+  // Updating a preview is not a timeline edit. Don't invalidate another
+  // tab's save just because this tab inspected an older checkpoint.
+  if (turn.variables?.version !== 2) inspect(repl, turn);
   return repl;
 }
 
-async function change({type, sources, source, index: selection, branch: selected}) {
-  if (type === "init" || type === "reset") {
-    await init();
+async function change({type, sources, source, index: selection, branch: selected, cursor}) {
+  if (type === "init" || type === "reset" || type === "stop") {
+    await init({module_or_path: new URL("./engine_bg.wasm?v=BUILD", import.meta.url)});
     db ??= await openStore().catch(() => null);
-    const saved = type === "init" && db && await load();
+    const saved = type !== "reset" && db && await load();
     if (saved) {
       ({turns, index, branch} = saved);
       tips = readTips();
+      // Another tab can move the shared cursor without editing history.
+      // Stop keeps this tab's cursor only if it still refers to that history.
+      const keepCursor = type === "stop" && cursor && cursor.revision === revision;
+      if (keepCursor) ({index, branch} = cursor);
       session = await restore(index, branch);
-      if (!dirty.size) return;
+      if (!dirty.size && !keepCursor) return;
     } else {
       const fresh = new Session();
       const history = sources.map((script, i) => ({
@@ -195,9 +198,9 @@ function preview({snapshot, ...entry}) {
 self.onmessage = async event => {
   try {
     const warning = await change(event.data);
-    const initial = event.data.type === "init" || event.data.type === "reset";
+    const initial = ["init", "reset", "stop"].includes(event.data.type);
     const data = initial ? {turns: turns.map(preview)} : {turn: preview(turns[index])};
-    self.postMessage({type: "state", index, branch, ...data, warning});
+    self.postMessage({type: "state", index, branch, revision, ...data, warning});
   } catch (error) {
     self.postMessage({type: "error", message: String(error)});
   }

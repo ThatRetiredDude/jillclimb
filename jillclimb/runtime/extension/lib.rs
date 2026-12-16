@@ -540,7 +540,7 @@ where
     budget.charge(host, Resource::Fuel, 1)?;
     let kind = heap.kind(object)?;
     let function = matches!(kind, ObjectKind::Function { .. });
-    if !function && !matches!(kind, ObjectKind::Ordinary) {
+    if !function && !matches!(kind, ObjectKind::Ordinary | ObjectKind::Error) {
         budget.check(host)?;
         return Ok(None);
     }

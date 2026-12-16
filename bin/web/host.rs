@@ -29,6 +29,7 @@ const MAX_OUTPUT: usize = 16 * 1024;
 const MAX_BINDINGS: usize = 48;
 const MAX_FIELDS: usize = 12;
 const MAX_PREVIEW: usize = 120;
+const MAX_BINDING_KEY: usize = 512;
 const LOG: ExtensionId = ExtensionId::new(1);
 const MAGIC: &[u8; 8] = b"JILLWEB1";
 const HEADER: usize = MAGIC.len() + 4 + 8 * (1 + Resource::ALL.len());
@@ -95,44 +96,69 @@ impl Repl {
 
     /// Guest errors are part of the transcript. On a host fault or exhausted
     /// credit the caller discards this realm and keeps the last checkpoint.
-    pub fn run(&self, source: &str) -> Result<String, String> {
+    pub fn run(&self, source: &str) -> Result<Json, String> {
         if source.len() > MAX_SOURCE {
             return Err("Script exceeds 64 KiB".into());
         }
         let options = CompileOptions::default();
-        let program = match drive(compile(&Browser, source, options, &Policy::bounded())) {
-            Ok(program) => program,
-            Err(diagnostic) => return Ok(diagnostic),
-        };
-        CONSOLE.with_borrow_mut(String::clear);
-        drive(async {
-            let result = self.realm.execute(&program).await;
-            if let Err(error @ (ExecutionError::Busy | ExecutionError::Fault(_))) = result {
-                return Err(error);
-            }
-            while self.realm.run_next_job().await? {}
-            let mut text = CONSOLE.take();
-            if self.realm.has_unhandled_rejection()? {
-                append(&mut text, "Unhandled promise rejection\n");
-            }
-            match result {
-                Ok(Value::Undefined) => {
-                    if text.ends_with('\n') {
-                        text.pop();
+        let mut log = String::new();
+        let mut completion = None;
+        let mut diagnostic = None;
+        match drive(compile(&Browser, source, options, &Policy::bounded())) {
+            Err(error) => diagnostic = Some(bounded_text(error)),
+            Ok(program) => {
+                CONSOLE.with_borrow_mut(String::clear);
+                drive(async {
+                    let result = self.realm.execute(&program).await;
+                    if let Err(error @ (ExecutionError::Busy | ExecutionError::Fault(_))) = result {
+                        return Err(error);
                     }
-                }
-                Err(ExecutionError::Exception(thrown)) => {
-                    append(&mut text, "Uncaught ");
-                    if let Some(kind) = self.realm.error_kind(thrown)? {
-                        append(&mut text, &kind.to_string());
-                    } else {
-                        append(&mut text, &self.display(thrown)?);
+                    while self.realm.run_next_job().await? {}
+                    log = CONSOLE.take();
+                    // A full console must never hide the script's outcome.
+                    match result {
+                        Ok(Value::Undefined) => {}
+                        Ok(value) => completion = Some(self.result_text(value)?),
+                        Err(ExecutionError::Exception(thrown)) => {
+                            diagnostic = Some(format!("Uncaught {}", self.result_text(thrown)?));
+                        }
+                        Err(error) => return Err(error),
                     }
-                }
-                value => append(&mut text, &self.display(value?)?),
+                    Ok(())
+                })?;
             }
-            Ok(text)
-        })
+        }
+        // Rejections belong to the selected realm, including after rewind.
+        let unhandled = self.realm.has_unhandled_rejection().map_err(message)?;
+        Ok(
+            json!({"log": log, "completion": completion, "diagnostic": diagnostic, "unhandled": unhandled}),
+        )
+    }
+
+    fn result_text(&self, value: Value) -> Result<String, ExecutionError<io::Error>> {
+        if let Value::Object(id) = value
+            && let Some(label) = self.realm.error_label(value)?
+        {
+            let mut text = label.to_string();
+            let property = self
+                .realm
+                .inspect_ordinary(id, &b"message".map(u16::from))?;
+            if let Some(OwnValue::Data(Value::String(message))) =
+                property.map(OrdinaryProperty::value)
+            {
+                let detail = self.realm.with_string(message, string)?;
+                if !detail.is_empty() {
+                    text.push_str(": ");
+                    append(&mut text, &detail);
+                }
+            }
+            return Ok(text);
+        }
+        let text = self.display(value)?;
+        if text.is_empty() {
+            return Ok("\"\"".into());
+        }
+        Ok(bounded_text(text))
     }
 
     /// Cumulative execution fuel and currently reserved guest bytes.
@@ -153,19 +179,29 @@ impl Repl {
                     truncated = true;
                     return ControlFlow::Break(());
                 }
-                bindings.push((preview_text(name), binding, value));
+                // Only clipped labels need a separate identity. Never guess a
+                // match across checkpoints if even the key exceeds our budget.
+                let key = match name.len() {
+                    ..=MAX_PREVIEW => None,
+                    ..=MAX_BINDING_KEY => Some(json!(name)),
+                    _ => Some(Json::Null),
+                };
+                bindings.push((preview_text(name), key, binding, value));
                 ControlFlow::Continue(())
             })
             .map_err(message)?;
         let mut items = Vec::new();
-        for (name, binding, value) in bindings {
+        for (name, key, binding, value) in bindings {
             let mut item = match value {
                 Some(Value::Object(id)) => self.object(id).map_err(message)?,
                 Some(value) => self.leaf(value).map_err(message)?,
                 None if binding == GlobalBinding::Property => json!({"kind": "accessor"}),
                 None => json!({"kind": "uninitialized"}),
             };
-            item["name"] = name.into();
+            item["name"] = name;
+            if let Some(key) = key {
+                item["key"] = key;
+            }
             item["binding"] = match binding {
                 GlobalBinding::Mutable => "let",
                 GlobalBinding::Immutable => "const",
@@ -174,7 +210,7 @@ impl Repl {
             .into();
             items.push(item);
         }
-        Ok(json!({"items": items, "truncated": truncated}))
+        Ok(json!({"version": 2, "items": items, "truncated": truncated}))
     }
 
     fn object(&self, id: ObjectId) -> Result<Json, ExecutionError<io::Error>> {
@@ -202,14 +238,18 @@ impl Repl {
                     Some(OwnValue::Data(Value::String(name))) => {
                         self.realm.with_string(name, preview_text)?
                     }
-                    _ => String::new(),
+                    _ => Json::from(""),
                 };
                 let prefix = if matches!(kind, ObjectPreview::AsyncFunction) {
                     "async "
                 } else {
                     ""
                 };
-                json!({"kind": "function", "value": format!("{prefix}{name}()")})
+                if let Some(name) = name.as_str() {
+                    json!({"kind": "function", "value": format!("{prefix}{name}()")})
+                } else {
+                    json!({"kind": "function", "value": name, "prefix": prefix})
+                }
             }
             ObjectPreview::Resolve => json!({"kind": "function", "value": "resolve()"}),
             ObjectPreview::Reject => json!({"kind": "function", "value": "reject()"}),
@@ -228,7 +268,7 @@ impl Repl {
                     OwnValue::Accessor => json!({"kind": "accessor"}),
                     OwnValue::Absent => continue,
                 };
-                field["name"] = name.into();
+                field["name"] = name;
                 fields.push(field);
             }
             item["fields"] = fields.into();
@@ -349,6 +389,14 @@ fn message(error: impl Display) -> String {
     error.to_string()
 }
 
+fn bounded_text(mut text: String) -> String {
+    if text.len() > MAX_OUTPUT {
+        text.truncate(text.floor_char_boundary(MAX_OUTPUT));
+        text.push_str("… [output truncated]");
+    }
+    text
+}
+
 fn append(text: &mut String, part: &str) {
     if text.len() > MAX_OUTPUT {
         return;
@@ -363,16 +411,40 @@ fn append(text: &mut String, part: &str) {
 }
 
 // Keep formatting bounded before allocating UTF-8 or hexadecimal expansions.
-fn preview_text(units: &[u16]) -> String {
-    let mut text = String::from_utf16_lossy(&units[..units.len().min(MAX_PREVIEW)]);
-    if units.len() > MAX_PREVIEW {
-        text.push('…');
+fn preview_text(units: &[u16]) -> Json {
+    let mut end = units.len().min(MAX_PREVIEW);
+    if units.len() > end
+        && (0xd800..=0xdbff).contains(&units[end - 1])
+        && (0xdc00..=0xdfff).contains(&units[end])
+    {
+        end -= 1;
     }
-    text
+    let mut preview = units[..end].to_vec();
+    if end < units.len() {
+        preview.push(0x2026);
+    }
+    // JSON strings in serde_json cannot represent lone JS surrogates.
+    match String::from_utf16(&preview) {
+        Ok(text) => text.into(),
+        Err(_) => json!(preview),
+    }
 }
 
 fn string(units: &[u16]) -> String {
-    String::from_utf16_lossy(&units[..units.len().min(MAX_OUTPUT + 1)])
+    // Keep valid text verbatim, including literal backslashes. These escapes
+    // distinguish lone surrogates from U+FFFD, but aren't a round-trip encoding.
+    let mut text = String::with_capacity(units.len().min(MAX_OUTPUT));
+    for scalar in char::decode_utf16(units.iter().copied()) {
+        match scalar {
+            Ok(ch) => text.push(ch),
+            Err(error) => text.push_str(&format!("\\u{:04X}", error.unpaired_surrogate())),
+        }
+        // Give the caller one extra scalar to detect truncation.
+        if text.len() > MAX_OUTPUT {
+            break;
+        }
+    }
+    text
 }
 
 fn integer(negative: bool, limbs: &[u32]) -> String {

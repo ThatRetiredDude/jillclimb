@@ -23,7 +23,11 @@ let branch;
 let turns = [];
 let index = 0;
 let warning;
-let draft = "";
+let revision;
+// An untouched editor can show a checkpoint's suggestion. An empty edit
+// must stay empty, even after seeking away from that checkpoint and back.
+let draft;
+let recallDraft = "";
 let recalled = 0;
 let seekControl;
 
@@ -93,9 +97,13 @@ function buildHistory() {
       if (event.target === button || window.getSelection().isCollapsed) seek(i);
     };
     turn.append(button, highlight(source));
-    if (output) {
-      const isError = output.startsWith("Uncaught ") || output.startsWith("JavaScript syntax error");
-      turn.append(element("pre", isError ? "error" : "", output));
+    if (typeof output === "string") {
+      // Earlier checkpoints saved one string and did not record its outcome.
+      if (output) turn.append(element("pre", "", output));
+    } else {
+      if (output.log) turn.append(element("pre", "", output.log.replace(/\n$/, "")));
+      if (output.completion !== null) turn.append(element("pre", "", output.completion));
+      if (output.diagnostic !== null) turn.append(element("pre", "error", output.diagnostic));
     }
     log.append(turn);
   });
@@ -203,10 +211,21 @@ function hint(text, alert = false) {
   get("hint").classList.toggle("warning", alert);
 }
 
+function previewString(text) {
+  return Array.isArray(text) ? String.fromCharCode(...text) : text;
+}
+
+function propertyName(text) {
+  const name = previewString(text);
+  return /^(?:[$_\p{ID_Start}][$\p{ID_Continue}\u200c\u200d]*|0|[1-9]\d*)$/u.test(name)
+    ? name : JSON.stringify(name);
+}
+
 function valueText(item) {
   switch (item.kind) {
-    case "string": return JSON.stringify(item.value);
-    case "function": return "ƒ " + item.value;
+    case "string": return JSON.stringify(previewString(item.value));
+    case "function": return "ƒ " + (Array.isArray(item.value)
+      ? item.prefix + propertyName(item.value) + "()" : item.value);
     case "promise": return "Promise";
     case "proxy": return "Proxy";
     case "opaque": return "Object";
@@ -219,7 +238,7 @@ function valueText(item) {
       return dense ? "[" + item.fields.map(valueText).join(", ") + "]" : `Array(${item.length})`;
     }
     case "object": {
-      const pairs = item.fields.map(field => field.name + ": " + valueText(field));
+      const pairs = item.fields.map(field => propertyName(field.name) + ": " + valueText(field));
       if (item.truncated) pairs.push("…");
       return "{" + pairs.join(", ") + "}";
     }
@@ -234,6 +253,13 @@ function valueNode(item) {
     if (item.result) value.append(valueNode(item.result));
   }
   return value;
+}
+
+// Legacy previews only stored lossy labels. A null key means the full
+// name exceeded the identity budget. Neither can identify a binding.
+function bindingName(variables, item) {
+  if (variables.version !== 2 || item.key === null) return null;
+  return previewString(item.key ?? item.name);
 }
 
 function showVariables(i) {
@@ -251,13 +277,16 @@ function showVariables(i) {
   for (const item of variables.items) {
     const expandable = item.fields?.length || item.truncated;
     const row = element(expandable ? "details" : "div", "variable");
-    row.dataset.key = item.binding + ":" + item.name;
+    const key = bindingName(variables, item);
+    if (key !== null) row.dataset.key = JSON.stringify([item.binding, key]);
     const headline = element(expandable ? "summary" : "div", "binding");
-    const shadowed = item.binding === "global"
-      && variables.items.some(v => v.name === item.name && v.binding !== "global");
-    const name = element("span", "name", shadowed ? "globalThis." + item.name : item.name || '""');
-    name.title = item.binding + " " + item.name;
-    const before = previous?.items.find(v => v.binding === item.binding && v.name === item.name);
+    const shadowed = key !== null && item.binding === "global"
+      && variables.items.some(v => v.binding !== "global" && bindingName(variables, v) === key);
+    const label = propertyName(item.name);
+    const name = element("span", "name", shadowed ? "globalThis." + label : label);
+    name.title = item.binding + " " + propertyName(key ?? item.name);
+    const before = key !== null && previous?.items.find(v =>
+      v.binding === item.binding && bindingName(previous, v) === key);
     if (before && JSON.stringify(item) !== JSON.stringify(before)) {
       row.classList.add("changed");
       name.title += " · Previously " + (before.state || valueText(before));
@@ -265,10 +294,10 @@ function showVariables(i) {
     headline.append(name, valueNode(item));
     row.append(headline);
     if (expandable) {
-      row.open = opened.has(row.dataset.key);
+      row.open = key !== null && opened.has(row.dataset.key);
       for (const field of item.fields) {
         const property = element("div", "property");
-        property.append(element("span", "name", field.name || '""'), valueNode(field));
+        property.append(element("span", "name", propertyName(field.name)), valueNode(field));
         row.append(property);
       }
       if (item.truncated) row.append(element("p", "empty", "More properties not shown"));
@@ -305,7 +334,7 @@ function showMetric(id, i) {
 
 // Scrubbing previews the transcript and saved values immediately. Restore
 // the real VM only when the reader releases the slider.
-function preview(i) {
+function preview(i, revealOutput = false) {
   scrub.value = i;
   scrub.setAttribute("aria-valuetext", `${branchName(branch)}, checkpoint ${i + 1} of ${turns.length}`);
   get("position").textContent = number(i);
@@ -328,7 +357,9 @@ function preview(i) {
   const waiting = demo && i === sources.length - 1;
   const future = i < turns.length - 1;
   const suggestion = turns[i + 1]?.source === "release(2)" ? "release(60)" : "release(2)";
-  input.value = draft || (waiting ? suggestion : "");
+  input.value = draft ?? (waiting ? suggestion : "");
+  recalled = index + 1;
+  get("rejections").hidden = turns[i].output?.unhandled !== true;
   if (warning) {
     hint(warning, true);
   } else if (future) {
@@ -342,15 +373,25 @@ function preview(i) {
   } else {
     hint("Enter to run · Shift+Enter for a new line");
   }
-  // Keep the cursor in context on reload without shifting cells under a click.
-  log.children[i].scrollIntoView({block: pending === "init" && future ? "center" : "nearest"});
+  const article = log.children[i];
+  if (revealOutput) {
+    // The log may fill several screens. Show the outcome instead of just
+    // bringing the first part of the new cell into view.
+    const output = article.lastElementChild;
+    const tallError = output.matches("pre.error") && output.clientHeight > log.clientHeight;
+    if (tallError) output.scrollIntoView({block: "start"});
+    else log.scrollTop = log.scrollHeight;
+  } else {
+    // Keep the cursor in context on reload without shifting cells under a click.
+    article.scrollIntoView({block: pending === "init" && future ? "center" : "nearest"});
+  }
   turns[i].point.scrollIntoView({block: "nearest"});
 }
 
 function controls() {
   const busy = !!pending;
   const running = pending === "run";
-  get("status").textContent = busy ? (running ? "Running…" : "Loading…")
+  get("status").textContent = busy ? (running ? "Running…" : pending === "stop" ? "Stopping…" : "Loading…")
     : !turns.length ? "Unavailable" : warning ? "Not saved" : "Saved locally";
   get("status").classList.toggle("saved", !busy && turns.length && !warning);
   get("status").title = warning || "";
@@ -375,9 +416,10 @@ function send(message) {
 function receive(message) {
   if (message.type === "state") {
     const switched = branch !== message.branch;
-    ({branch, warning} = message);
+    const historyChanged = revision !== message.revision;
+    ({branch, warning, revision} = message);
     if (pending !== "seek") {
-      draft = input.value = "";
+      if (pending !== "stop") draft = undefined;
       if (pending === "run") nodes.push(message.turn);
       buildTree(message.turns ?? nodes);
     } else {
@@ -386,16 +428,21 @@ function receive(message) {
     }
     if (pending !== "seek" || switched) buildHistory();
     index = nodes[message.index].depth;
-    recalled = index + 1;
-    preview(index);
-    if (pending === "run") input.focus({preventScroll: true});
+    const reopenedTip = (pending === "init" || pending === "stop") && index === turns.length - 1;
+    preview(index, pending === "run" || reopenedTip);
+    if (pending === "stop" && !warning) {
+      hint(historyChanged ? "Saved history changed. Check the last result before retrying."
+        : "Stopped. Restored the saved checkpoint.");
+    }
+    if (pending === "run" || pending === "stop") input.focus({preventScroll: true});
   } else {
-    if (pending === "init") turns = [];
+    if (pending === "init" || pending === "stop") turns = [];
     if (turns.length) {
       preview(index);
       hint(message.message, true);
     } else {
       log.textContent = message.message;
+      get("rejections").hidden = true;
       get("variables").replaceChildren();
       get("count").textContent = "";
       get("edges").replaceChildren();
@@ -418,15 +465,15 @@ function receive(message) {
   seekControl = null;
 }
 
-function start(type) {
+function start(type, cursor) {
   worker?.terminate();
-  worker = new Worker("./worker.js", {type: "module"});
+  worker = new Worker("./worker.js?v=BUILD", {type: "module"});
   worker.onmessage = event => receive(event.data);
   worker.onerror = event => {
     turns = [];
     receive({type: "error", message: event.message || "Could not load the interpreter."});
   };
-  send({type, sources});
+  send({type, sources, cursor});
 }
 
 function seek(i) {
@@ -465,11 +512,12 @@ input.form.onsubmit = event => {
   if (pending === "run") {
     if (warning) {
       confirmDiscard("Stop and lose unsaved checkpoints?", "Stop", () => {
-        if (pending === "run") start("init");
+        if (pending === "run") start("stop");
       });
-    } else start("init");
+    } else start("stop", {index: turns[index].id, branch, revision});
   } else if (!pending && input.value.trim()) {
-    send({type: "run", source: input.value});
+    draft = input.value;
+    send({type: "run", source: draft});
   }
 };
 input.oninput = () => {
@@ -477,15 +525,23 @@ input.oninput = () => {
   recalled = index + 1;
 };
 input.onkeydown = event => {
-  if (event.isComposing || event.shiftKey || pending) return;
+  if (event.isComposing || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey || pending) return;
   if (event.key === "Enter") {
     event.preventDefault();
     input.form.requestSubmit();
   } else if (event.key === "ArrowUp" || event.key === "ArrowDown") {
-    if (recalled > index && input.value.includes("\n")) return;
+    const older = event.key === "ArrowUp";
+    const {value, selectionStart, selectionEnd} = input;
+    if (selectionStart !== selectionEnd
+        || (older ? value.slice(0, selectionStart).includes("\n")
+          : value.slice(selectionEnd).includes("\n"))) return;
+    if (recalled > index) {
+      if (!older) return;
+      recallDraft = value;
+    }
     event.preventDefault();
-    recalled = Math.max(0, Math.min(index + 1, recalled + (event.key === "ArrowUp" ? -1 : 1)));
-    input.value = recalled > index ? draft : turns[recalled].source;
+    recalled = Math.max(0, Math.min(index + 1, recalled + (older ? -1 : 1)));
+    input.value = recalled > index ? recallDraft : turns[recalled].source;
   }
 };
 

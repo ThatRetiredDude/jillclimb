@@ -91,6 +91,9 @@ Each turn runs as a script, drains ready jobs and saves the idle realm.
 Use Shift+Enter for a new line. The graphs track cumulative execution fuel
 and live guest memory. The worker uses the bounded policy and grants only
 `console.log`. If a turn runs out of credit, the previous checkpoint survives.
+Console output has its own limit and cannot hide the turn's error or result.
+An unhandled promise rejection appears as a status for the selected checkpoint,
+not as output from each later script.
 
 The inspector shows global lexical bindings and enumerable global properties.
 Expand an array or plain object to see one level of its own enumerable

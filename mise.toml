@@ -15,7 +15,14 @@ wasm-bindgen --target web --no-typescript --remove-name-section \
 # Generate bindings for the original Rust ABI before narrowing memory and table indices.
 mkdir -p target/web
 wasm-opt target/wasm64/engine_bg.wasm --memory64-lowering -o target/web/engine_bg.wasm
-cp target/wasm64/engine.js bin/web/{index.html,style.css,ui.js,worker.js} target/web/
+# A reload can reuse cached subresources. Version the entire asset chain
+# together, without changing the worker pathname used for saved timelines.
+version=$(git hash-object --no-filters bin/web/{index.html,style.css,ui.js,worker.js} \
+  target/wasm64/engine.js target/web/engine_bg.wasm | git hash-object --stdin)
+cp target/wasm64/engine.js bin/web/style.css target/web/
+for file in worker.js ui.js index.html; do
+  sed "s/?v=BUILD/?v=$version/g" "bin/web/$file" > "target/web/$file"
+done
 '''
 
 [tasks.format]

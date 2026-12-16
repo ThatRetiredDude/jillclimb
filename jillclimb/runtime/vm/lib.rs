@@ -521,7 +521,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
         self.inspect_ordinary(self.local_object(object)?, key)
     }
 
-    /// Inspect a realm-local ordinary object or guest function under the
+    /// Inspect a realm-local ordinary object, error or guest function under the
     /// host's cancellation checks. Other object kinds return `None`. The
     /// lookup never calls guest code or follows prototypes.
     pub fn inspect_ordinary(
@@ -618,6 +618,18 @@ impl<'h, H: Runtime> Realm<'h, H> {
     /// Classify an intrinsic error object by its internal slot and direct
     /// prototype. Guest-controlled names and accessors are never read.
     pub fn error_kind(&self, value: Value) -> Result<Option<ErrorKind>, ExecutionError<H::Error>> {
+        match self.error_label(value)? {
+            Some(ErrorLabel::Intrinsic(kind)) => Ok(Some(kind)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Label a branded error for display without reading guest properties.
+    /// A subclass or replaced prototype may hide the original constructor.
+    pub fn error_label(
+        &self,
+        value: Value,
+    ) -> Result<Option<ErrorLabel>, ExecutionError<H::Error>> {
         let Some(lease) = ReadLease::new(&self.state) else {
             return Err(ExecutionError::Busy);
         };
@@ -630,7 +642,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
             return Ok(None);
         }
         let Some(proto) = heap.prototype(id)? else {
-            return Ok(None);
+            return Ok(Some(ErrorLabel::Other));
         };
         let realm = heap.realm_of(proto)?;
         for kind in [
@@ -643,10 +655,16 @@ impl<'h, H: Runtime> Realm<'h, H> {
             ErrorKind::Uri,
         ] {
             if proto == heap.intrinsic_in(realm, kind.prototype())? {
-                return Ok(Some(kind));
+                return Ok(Some(ErrorLabel::Intrinsic(kind)));
             }
         }
-        Ok(None)
+        if proto == heap.intrinsic_in(realm, Intrinsic::AggregateErrorPrototype)? {
+            return Ok(Some(ErrorLabel::Aggregate));
+        }
+        if proto == heap.intrinsic_in(realm, Intrinsic::SuppressedErrorPrototype)? {
+            return Ok(Some(ErrorLabel::Suppressed));
+        }
+        Ok(Some(ErrorLabel::Other))
     }
 
     /// Classify a realm-local object without running guest code or spending
@@ -2555,6 +2573,26 @@ pub enum Timeout {
     PendingAt(i64),
     /// One wait expired. Run its reactions with `Realm::run_next_job`.
     Fired,
+}
+
+/// A diagnostic label can also describe errors outside the VM's `ErrorKind` set.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ErrorLabel {
+    Intrinsic(ErrorKind),
+    Aggregate,
+    Suppressed,
+    Other,
+}
+
+impl fmt::Display for ErrorLabel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Intrinsic(kind) => fmt::Display::fmt(kind, f),
+            Self::Aggregate => f.write_str("AggregateError"),
+            Self::Suppressed => f.write_str("SuppressedError"),
+            Self::Other => f.write_str("Error"),
+        }
+    }
 }
 
 /// Linking failures are separate from exceptions thrown during evaluation.
