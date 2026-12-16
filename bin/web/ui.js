@@ -560,30 +560,39 @@ get("shortcuts").onclick = () => get("keys").showModal();
 
 function noticeEntries(source) {
   // notices.rs prints each distinct text once, below the titles that share
-  // it. Show one row per title, including all its license texts.
+  // it. Keep the index order and show all texts for each title.
   const [header, ...groups] = source.split(/\n\n={60}\n\n/);
-  const entries = new Map();
+  const [attribution, , choice, index] = header.split("\n\n");
+  if (!index) return [element("pre", "", source)];
+  const entries = new Map(index.split("\n").map(line => [line.trim(), []]));
   for (const group of groups) {
     const end = group.indexOf("\n\n");
     if (end < 1) return [element("pre", "", source)];
     const text = group.slice(end + 2);
-    for (const title of group.slice(0, end).replace(/\n-+$/, "").split("\n")) {
-      if (!entries.has(title)) entries.set(title, []);
+    for (const title of group.slice(0, end).split("\n")) {
+      if (!entries.has(title)) return [element("pre", "", source)];
       entries.get(title).push(text);
     }
   }
-  if (!entries.size) return [element("pre", "", source)];
 
-  // The rows replace the indented index in the download.
-  const intro = header.split("\n\n  ", 1)[0].replaceAll("\n\n", "\n");
-  const items = [element("p", "", intro)];
-  for (const title of [...entries.keys()].sort()) {
-    const [name, ...terms] = title.split(" — ");
-    const summary = element("summary", "", name);
-    if (terms.length) summary.append(element("span", "", terms.join(" — ")));
+  // Put the project's copyright on its own row above the dependencies.
+  const [project, copyright] = attribution.split("\n");
+  const items = [];
+  for (const [title, texts] of entries) {
+    const parts = title.split(" — ");
+    const spdx = parts.pop();
+    const name = parts.join(" — ");
+    if (!name || !spdx || !texts.length) return [element("pre", "", source)];
     const row = element("details");
-    row.append(summary, element("pre", "", entries.get(title).join("\n\n")));
     items.push(row);
+    const summary = element("summary", "", name);
+    if (name === project) {
+      row.className = "project";
+      summary.append(element("small", "", copyright));
+      items.push(element("p", "", choice));
+    }
+    summary.append(element("span", "", spdx));
+    row.append(summary, element("pre", "", texts.join("\n\n")));
   }
   return items;
 }

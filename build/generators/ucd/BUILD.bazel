@@ -8,7 +8,7 @@ exports_files([
 
 license(
     name = "unicode_license",
-    package_name = "Unicode character, collation and emoji data — © 2025 Unicode®, Inc.",
+    package_name = "Unicode character, collation and emoji data (© 2025 Unicode®, Inc.)",
     license_kind = "@rules_license//licenses/spdx:Unicode-3.0",
     license_text = "@unicodetools//:LICENSE",
 )

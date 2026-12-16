@@ -1,3 +1,4 @@
+load("@rules_license//rules:license.bzl", "license")
 load("//build:rust.bzl", "host_binary")
 load(":licenses.bzl", "missing_license_test", "native_link_fixture")
 
@@ -44,6 +45,7 @@ host_binary(
     name = "write_notices",
     src = "notices.rs",
     visibility = ["//bin/web:__pkg__"],
+    deps = ["@crates//spdx"],
 )
 
 filegroup(
@@ -65,6 +67,27 @@ missing_license_test(
     size = "small",
     missing = ":unlicensed_asset",
     subject = ":licensed_assets",
+)
+
+license(
+    name = "missing_kind",
+    package_name = "unclassified",
+    license_text = "notices.rs",
+)
+
+filegroup(
+    name = "unclassified_asset",
+    testonly = True,
+    srcs = ["notices.rs"],
+    package_metadata = [":missing_kind"],
+)
+
+# A license file alone doesn't tell us the applicable SPDX terms.
+missing_license_test(
+    name = "missing_kind_test",
+    size = "small",
+    missing = ":missing_kind",
+    subject = ":unclassified_asset",
 )
 
 filegroup(

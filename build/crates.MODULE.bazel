@@ -47,6 +47,10 @@ crate.annotation(
     ],
 )
 crate.annotation(
+    crate = "spdx",
+    visibility = ["//build/web:__pkg__"],
+)
+crate.annotation(
     crate = "wasm-bindgen",
     visibility = ["//bin/web:__pkg__"],
 )

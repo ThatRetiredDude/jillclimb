@@ -17,46 +17,60 @@ fn main() -> Result<(), Box<dyn Error>> {
     let (header, sources) = project
         .split_once("Vendored code and data\n")
         .ok_or("missing source inventory in NOTICE")?;
-    let ecma = sources
-        .find("ECMAScript specifications\n")
+    let (_, ecma) = sources
+        .split_once("ECMAScript specifications\n")
+        .and_then(|(_, section)| section.split_once("\n\n"))
         .ok_or("missing specification notices in NOTICE")?;
-    let mut notices = BTreeMap::<String, BTreeSet<String>>::new();
+    let (copyright, _) = header
+        .split_once("\n\n")
+        .ok_or("missing copyright in NOTICE")?;
+    let project = copyright.lines().next().ok_or("missing project name")?;
+    let project_prefix = format!("{project} — ");
+    let mut notices = BTreeMap::<String, BTreeSet<_>>::new();
+    // Sort the project first in both the index and the full texts.
+    let mut add = |text: String, title: String| {
+        let dependency = !title.starts_with(&project_prefix);
+        notices.entry(text).or_default().insert((dependency, title));
+    };
+
+    // The specifications include custom document terms as well as software licenses.
+    add(
+        ecma.to_owned(),
+        title(
+            "ECMAScript specifications",
+            "LicenseRef-ECMAScript-Specifications",
+        )?,
+    );
     while let Some(kind) = args.next() {
         let value = args.next().ok_or("missing title or Cargo metadata")?;
-        let files: Vec<_> = std::iter::from_fn(|| args.next_if(|s| !s.starts_with("--"))).collect();
-        let title = match kind.as_str() {
-            "--notice" => value,
-            "--crate" => crate_title(&fs::read_to_string(value)?, &files)?,
+        let (title, files) = match kind.as_str() {
+            "--notice" => {
+                let spdx = args.next().ok_or("missing SPDX expression")?;
+                let path = args.next().ok_or("missing license file")?;
+                (title(&value, &spdx)?, vec![path])
+            }
+            "--crate" => {
+                let files = std::iter::from_fn(|| args.next_if(|s| !s.starts_with("--")))
+                    .collect::<Vec<_>>();
+                (crate_title(&fs::read_to_string(value)?, &files)?, files)
+            }
             _ => return Err(format!("unknown input {kind}").into()),
         };
-        if files.is_empty() {
-            return Err(format!("no license for {title}").into());
-        }
         for path in files {
             let text = fs::read_to_string(&path)?;
             if text.trim().is_empty() {
                 return Err(format!("empty license: {path}").into());
             }
-            notices.entry(text).or_default().insert(title.clone());
+            add(text, title.clone());
         }
     }
 
-    let (copyright, _) = header
-        .split_once("\n\n")
-        .ok_or("missing copyright in NOTICE")?;
     writeln!(
         out,
         "{copyright}\n\nBrowser demo — open source licenses and notices"
     )?;
-    writeln!(
-        out,
-        "\nIncludes the Rust standard library and its build inputs."
-    )?;
-    writeln!(
-        out,
-        "For crates offering a choice of licenses, we use MIT.\n"
-    )?;
-    for title in notices.values().flatten().collect::<BTreeSet<_>>() {
+    writeln!(out, "\nWhen crates offer a choice, we use MIT.\n")?;
+    for (_, title) in notices.values().flatten().collect::<BTreeSet<_>>() {
         writeln!(out, "  {title}")?;
     }
 
@@ -66,13 +80,21 @@ fn main() -> Result<(), Box<dyn Error>> {
     let divider = "=".repeat(60);
     for (text, titles) in groups {
         writeln!(out, "\n{divider}\n")?;
-        for title in titles {
+        for (_, title) in titles {
             writeln!(out, "{title}")?;
         }
         writeln!(out, "\n{}", text.trim_end())?;
     }
-    writeln!(out, "\n{divider}\n\n{}", sources[ecma..].trim_end())?;
     Ok(())
+}
+
+fn title(name: &str, license: &str) -> Result<String, Box<dyn Error>> {
+    if name.trim().is_empty() || name.contains(['\r', '\n']) {
+        return Err("expected a nonempty, single-line package name".into());
+    }
+    spdx::Expression::parse(license)
+        .map_err(|error| format!("invalid SPDX expression for {name}: {error}"))?;
+    Ok(format!("{name} — {license}"))
 }
 
 fn crate_title(metadata: &str, files: &[String]) -> Result<String, Box<dyn Error>> {
@@ -104,9 +126,9 @@ fn crate_title(metadata: &str, files: &[String]) -> Result<String, Box<dyn Error
     }
     // The matching wasm-bindgen-cli-support release supplies the generated
     // JavaScript templates under the same license as the Rust crate.
-    let mut title = format!("{name} {version} — {license}");
+    let mut package = format!("{name} {version}");
     if name == "wasm-bindgen" {
-        title.push_str(" (including wasm-bindgen-cli-support templates)");
+        package.push_str(" (including wasm-bindgen-cli-support templates)");
     }
-    Ok(title)
+    title(&package, &license)
 }

@@ -9,11 +9,15 @@ _LicensesInfo = provider("Licenses of bundled code and generated data.", fields 
 # Follow embedded data and libraries, not the tools that build or validate them.
 _BUNDLE_EDGES = ["engine", "srcs", "deps", "lib", "compile_data"]
 
-def _licenses(ctx):
-    return [dep[LicenseInfo] for dep in ctx.rule.attr.package_metadata if LicenseInfo in dep]
-
 def _missing_license(label, reason = "declare a rules_license license in package_metadata; wrap raw assets in a licensed filegroup"):
     fail("missing license metadata for %s: %s" % (label, reason))
+
+def _licenses(deps):
+    licenses = [dep[LicenseInfo] for dep in deps if LicenseInfo in dep]
+    for license in licenses:
+        if not license.license_kinds:
+            _missing_license(license.label, "declare an SPDX license_kind")
+    return licenses
 
 def _check_source(src, licenses):
     # A license for one upstream cannot cover a second upstream added to
@@ -38,11 +42,11 @@ def _license_edges(ctx):
 def _licenses_impl(target, ctx):
     if ctx.rule.kind == "cargo_build_script":
         return []
-    direct = _licenses(ctx)
+    direct = _licenses(ctx.rule.attr.package_metadata)
     cargo = _cargo_crate(ctx.label, ctx.rule.kind)
     if cargo:
         # rules_rs owns package_metadata. Supplemental notices travel in data.
-        direct.extend([dep[LicenseInfo] for dep in ctx.rule.attr.data if LicenseInfo in dep])
+        direct.extend(_licenses(ctx.rule.attr.data))
     elif not direct:
         _missing_license(ctx.label)
 
@@ -91,7 +95,7 @@ def _rust_impl(target, ctx):
         )]
     if hasattr(ctx.rule.attr, "rust_std"):
         std = ctx.rule.attr.rust_std[_RustInfo]
-        licenses = std.licenses + _licenses(ctx)
+        licenses = std.licenses + _licenses(ctx.rule.attr.package_metadata)
         if platform_common.ToolchainInfo in target and not licenses:
             _missing_license(ctx.rule.attr.rust_std.label)
         return [_RustInfo(crates = std.crates, repo = std.repo, licenses = licenses)]
@@ -119,7 +123,12 @@ _rust_aspect = aspect(
     toolchains_aspects = [str(rust_common.toolchain_type)],
 )
 
-_CARGO_TEXTS = ["LICENSE-MIT", "LICENSE-MIT.md", "LICENSE-UNICODE", "NOTICE"]
+_CARGO_TEXTS = {
+    "LICENSE-MIT": "MIT",
+    "LICENSE-MIT.md": "MIT",
+    "LICENSE-UNICODE": "Unicode-3.0",
+    "NOTICE": None,
+}
 
 def _write_notices(ctx):
     out = ctx.actions.declare_file("NOTICES.txt")
@@ -132,8 +141,10 @@ def _write_notices(ctx):
 
     rust = bundle[_RustInfo]
     for license in bundle[_LicensesInfo].licenses.to_list() + rust.licenses:
+        # rules_license lists only the applicable kinds, not alternatives.
+        spdx = " AND ".join([kind.name for kind in license.license_kinds])
         inputs.append(license.license_text)
-        args.add_all(["--notice", license.package_name, license.license_text])
+        args.add_all(["--notice", license.package_name, spdx, license.license_text])
 
     std_texts = {}
     for crate in rust.crates.to_list():
@@ -161,8 +172,15 @@ def _write_notices(ctx):
         args.add_all(metadata + texts)
 
     for text, title in std_texts.items():
+        spdx = _CARGO_TEXTS.get(text.basename)
+
+        # libm's manifest declares MIT but its filename is unqualified.
+        if text.path.endswith("/src/library/compiler-builtins/libm/LICENSE.txt"):
+            spdx = "MIT"
+        if not spdx:
+            _missing_license(text.owner, "review the license for %s" % text.path)
         inputs.append(text)
-        args.add_all(["--notice", title, text])
+        args.add_all(["--notice", title, spdx, text])
 
     ctx.actions.run(
         executable = ctx.executable._writer,

@@ -11,6 +11,7 @@ _DEPS = {
     "clap": _pin("4.6.10", ["error-context", "help", "std", "string", "suggestions", "usage"]),
     "miniz_oxide": _pin("0.8.9", ["with-alloc"]),
     "serde_json": _pin("1.0.157", ["std"]),
+    "spdx": _pin("0.13.8", []),
     "tokio": _pin("1.54.1", ["fs", "io-std", "io-util", "rt"]),
     "wasm-bindgen": _pin("0.2.130", ["std"]),
     "wasmparser": _pin("0.264.0", ["features", "simd", "std", "validate"]),

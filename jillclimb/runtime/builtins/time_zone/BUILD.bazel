@@ -1,17 +1,24 @@
 load("@rules_license//rules:license.bzl", "license")
+load("@rules_license//rules:license_kind.bzl", "license_kind")
 load("//build:rust.bzl", "interpreter_library")
 
 exports_files(["LICENSE"])
 
+# The tzdb public-domain notice has no listed SPDX ID. The BSD exception
+# in LICENSE applies to three C files, none of which supply our data.
+license_kind(name = "LicenseRef-IANA-Public-Domain")
+
 license(
     name = "iana_license",
     package_name = "IANA time zone data",
+    license_kind = ":LicenseRef-IANA-Public-Domain",
     license_text = "@tzdb//:LICENSE",
 )
 
 license(
     name = "backward_license",
     package_name = "IANA time zone data",
+    license_kind = ":LicenseRef-IANA-Public-Domain",
     license_text = "@tzdb_backward//:LICENSE",
 )
 

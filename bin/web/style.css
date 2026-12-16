@@ -499,13 +499,12 @@ dialog {
 dialog::backdrop { background: #24292150; }
 dialog p { margin: 0; }
 dialog form { justify-content: end; margin-top: 24px; }
-#notices { width: 760px; max-width: 94vw; padding: var(--side); }
+#notices { width: 760px; max-width: 94vw; max-height: 90dvh; padding: var(--side); }
 #notices[open] { display: flex; flex-direction: column; }
 #notices form, #notices footer { justify-content: space-between; margin-top: 0; }
 #notices footer { display: flex; flex-wrap: wrap; gap: 8px 16px; }
 #notices-status:not(:empty) { margin: 16px 0; color: var(--muted); }
 #notices-text {
-  max-height: 60dvh;
   overflow: auto;
   overscroll-behavior: contain;
   margin: 16px 0;
@@ -513,13 +512,14 @@ dialog form { justify-content: end; margin-top: 24px; }
   border-radius: 8px;
 }
 #notices-text p {
-  padding: 12px 14px;
-  background: var(--panel);
+  padding: 10px 14px;
   color: var(--muted);
   font-size: 13px;
-  white-space: pre-line;
 }
-#notices-text details { border-top: 1px solid var(--edge); }
+#notices-text > * + * { border-top: 1px solid var(--edge); }
+#notices-text .project { background: var(--panel); }
+#notices-text .project summary { font: 700 20px Georgia, serif; letter-spacing: -.04em; }
+#notices-text small { margin-right: auto; color: var(--muted); font: 13px system-ui, sans-serif; }
 #notices-text summary {
   position: relative;
   display: flex;
@@ -534,6 +534,7 @@ dialog form { justify-content: end; margin-top: 24px; }
 }
 #notices-text summary::before { left: 14px; top: calc(50% - 4px); }
 #notices-text summary span { color: var(--muted); font: 12px/1.5 var(--mono); }
+#notices-text .project :is(small, span) { letter-spacing: normal; }
 #notices-text details[open] summary { color: var(--accent); }
 #notices-text pre { padding: 8px 14px; font: 13px/1.6 var(--mono); }
 dl > div { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 8px 0; }
