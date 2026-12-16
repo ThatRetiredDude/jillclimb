@@ -28,7 +28,7 @@ use jillclimb_weak_cell::{Cell, Target};
 
 pub use jillclimb_for_in::{ForIn, ForInId, ForInKey, ForInKeyId, ForInList};
 pub use jillclimb_heap_record::{ClassField, JointItem};
-pub use jillclimb_heap_storage::copy;
+pub use jillclimb_heap_storage::{copy, copy_funded};
 pub use jillclimb_namespace::{PropertyRead, Target as NamespaceTarget};
 pub use jillclimb_object_kind::{
     ActiveIterator, ArrayIteration, AsyncGenerator, GeneratorState, JointIterator, JointKind,
@@ -54,6 +54,21 @@ pub trait HeapHost: Host {
         &self,
         count: usize,
     ) -> impl Future<Output = Result<Self::StringUnits, Self::Error>> + Send;
+}
+
+/// Measure or render already collected data. The second pass must not
+/// repeat guest effects while the string borrows the heap's free space.
+pub trait Render<H>
+where
+    H: Host,
+{
+    fn render(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        strings: Strings<'_>,
+        output: Option<&mut [u16]>,
+    ) -> impl Future<Output = Result<usize, Fault<H::Error>>> + Send;
 }
 
 pub struct Heap<H: HeapHost> {
@@ -789,6 +804,47 @@ impl<H: HeapHost> Heap<H> {
         self.write_string(host, budget, None, capacity, write)
     }
 
+    /// Build an exact-size string without publishing a partial result when
+    /// clearing, rendering, or interning it needs more execution credit.
+    pub async fn create_string_async(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        len: usize,
+        source: impl Render<H>,
+    ) -> Result<StringId, Fault<H::Error>> {
+        let start = self.cursor.units;
+        let (strings, dest) = self
+            .string_space(host, budget, Suffix::Copy, len)
+            .map_err(Fault::widen)?;
+        for chunk in dest.chunks_mut(256) {
+            budget.charge_fuel(host, chunk.len()).await?;
+            chunk.fill(0);
+        }
+        if pin!(source.render(host, budget, strings, Some(dest))).await? != len {
+            return Err(Fault::InvalidState);
+        }
+        let placement = if let [unit] = dest {
+            Placement::Existing(jillclimb_string_unit::id(*unit))
+        } else {
+            pin!(Index::search_funded(
+                host,
+                budget,
+                dest,
+                strings.last,
+                |id| strings.indexed(id)
+            ))
+            .await?
+        };
+        budget.check(host)?;
+        match placement {
+            Placement::Existing(id) => Ok(id),
+            Placement::Vacant(index) => self
+                .publish_string(host, budget, start, len, index)
+                .map_err(Fault::widen),
+        }
+    }
+
     /// Generate a complete suffix without exposing discarded writes. Reserve
     /// `capacity` units for the suffix plus any prefix that cannot be shared.
     /// The producer meters its work and cannot read or skip a destination.
@@ -1355,6 +1411,7 @@ impl<H: HeapHost> Heap<H> {
             realm: self.realm(),
             kind,
             prototype,
+            prototype_state: PrototypeState::Checked,
             extensible: true,
             last: None,
             private: None,
@@ -3741,6 +3798,7 @@ impl<H: HeapHost> Heap<H> {
                         realm,
                         kind,
                         prototype,
+                        prototype_state: PrototypeState::Unchecked,
                         extensible,
                         last: None,
                         private: None,
@@ -3774,7 +3832,54 @@ impl<H: HeapHost> Heap<H> {
         if self.cursor.units != unit_count {
             return Err(SnapshotError::Invalid);
         }
-        self.check_slots(input, &external)
+        self.check_slots(input, &external)?;
+        self.check_prototypes(input)
+    }
+
+    /// Each object has at most one prototype. Walk each new path twice:
+    /// first to detect cycles, then to mark the entire path as checked.
+    /// The unpublished heap doubles as scratch and is discarded on error.
+    fn check_prototypes<R>(
+        &mut self,
+        input: &mut Decoder<'_, H, R>,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        let slots = self
+            .slots
+            .write()?
+            .get_mut(..self.cursor.slots)
+            .ok_or(Fault::Capacity)?;
+        for root in 0..slots.len() {
+            input.check()?;
+            let mut current = root;
+            while let Some(HeapSlot(Entry::Object(object))) = slots.get_mut(current) {
+                match object.prototype_state {
+                    PrototypeState::Checked => break,
+                    PrototypeState::Visiting => return Err(SnapshotError::Invalid),
+                    PrototypeState::Unchecked => object.prototype_state = PrototypeState::Visiting,
+                }
+                input.check()?;
+                let Some(parent) = object.prototype else {
+                    break;
+                };
+                current = offset(parent.index())?;
+            }
+            current = root;
+            while let Some(HeapSlot(Entry::Object(object))) = slots.get_mut(current) {
+                if !matches!(object.prototype_state, PrototypeState::Visiting) {
+                    break;
+                }
+                input.check()?;
+                object.prototype_state = PrototypeState::Checked;
+                let Some(parent) = object.prototype else {
+                    break;
+                };
+                current = offset(parent.index())?;
+            }
+        }
+        Ok(())
     }
 
     fn push_restored<C>(
@@ -4638,21 +4743,8 @@ impl<H: HeapHost> Heap<H> {
     where
         R: Reader,
     {
-        // Earlier objects have already passed this check. Every cycle has a
-        // lowest index, whose forward walk would return to it. The additional
-        // bound catches walks entering a separate cycle under unlimited quotas.
-        let mut remaining = self.cursor.slots;
-        let mut next = object.prototype;
-        while let Some(parent) = next {
-            input.check()?;
-            remaining = remaining.checked_sub(1).ok_or(SnapshotError::Invalid)?;
-            next = self.object(parent)?.prototype;
-            if parent.index() < index {
-                break;
-            }
-            if parent.index() == index {
-                return Err(SnapshotError::Invalid);
-            }
+        if let Some(parent) = object.prototype {
+            self.object(parent)?;
         }
         match object.kind {
             ObjectKind::Ordinary
@@ -6788,6 +6880,7 @@ struct Object {
     realm: RealmId,
     kind: ObjectKind,
     prototype: Option<ObjectId>,
+    prototype_state: PrototypeState,
     extensible: bool,
     last: Option<u32>,
     private: Option<NonZeroU32>,
@@ -6810,6 +6903,14 @@ impl Object {
         }
         self.require_ordinary_methods()
     }
+}
+
+// Only the decoder can create an unchecked forward edge.
+#[derive(Clone, Copy)]
+enum PrototypeState {
+    Unchecked,
+    Visiting,
+    Checked,
 }
 
 #[derive(Clone, Copy)]

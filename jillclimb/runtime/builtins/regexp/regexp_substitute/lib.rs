@@ -5,9 +5,9 @@
 use core::pin::pin;
 
 use jillclimb_coerce::Text;
-use jillclimb_heap::{Heap, HeapHost, Strings};
+use jillclimb_heap::{Heap, HeapHost, Render, Strings};
 use jillclimb_length::Length;
-use jillclimb_policy::{Budget, Fault, Host, Resource};
+use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_substitution::{Piece, Template};
 use jillclimb_value::{ObjectId, StringId, Value};
 
@@ -115,51 +115,57 @@ impl Subject {
         if records.is_empty() {
             return Ok(Some(self.input));
         }
-        let len = self.render(host, budget, heap.strings()?, records, None)?;
+        let substitutions = Substitutions {
+            subject: self,
+            records,
+        };
+        let len = pin!(substitutions.render(host, budget, heap.strings()?, None)).await?;
         if u32::try_from(len).is_err() {
             return Ok(None);
         }
         pin!(heap.reserve(host, budget, 1, len)).await?;
         let mut batch = heap.batch();
-        let id = batch.create_string(host, budget, len, |strings, output, budget| {
-            let used = self.render(host, budget, strings, records, Some(output))?;
-            if used != len {
-                return Err(Fault::InvalidState);
-            }
-            Ok(len)
-        })?;
+        let id = pin!(batch.create_string_async(host, budget, len, substitutions)).await?;
         budget.check(host)?;
         batch.commit();
         Ok(Some(id))
     }
+}
 
-    fn render<H>(
+#[derive(Clone, Copy)]
+struct Substitutions<'a> {
+    subject: Subject,
+    records: &'a [Value],
+}
+
+impl<H> Render<H> for Substitutions<'_>
+where
+    H: Host,
+{
+    async fn render(
         self,
         host: &H,
         budget: &mut Budget,
         strings: Strings<'_>,
-        mut records: &[Value],
         mut dest: Option<&mut [u16]>,
-    ) -> Result<usize, Fault<H::Error>>
-    where
-        H: Host,
-    {
-        let Some(subject) = strings.get(self.input) else {
+    ) -> Result<usize, Fault<H::Error>> {
+        let mut records = self.records;
+        let Some(subject) = strings.get(self.subject.input) else {
             return Err(Fault::InvalidState);
         };
         let mut written = 0usize;
-        let mut append = |text: &[u16], budget: &mut Budget| {
+        let mut append = async |text: &[u16], budget: &mut Budget| {
             let end = written.checked_add(text.len()).ok_or(Fault::Overflow)?;
             if let Some(dest) = dest.as_deref_mut() {
                 let tail = dest.get_mut(written..end).ok_or(Fault::Capacity)?;
-                jillclimb_heap::copy(host, budget, text, tail)?;
+                jillclimb_heap::copy_funded(host, budget, text, tail).await?;
             }
             written = end;
             Ok::<_, Fault<H::Error>>(())
         };
         let mut next = 0usize;
         while !records.is_empty() {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.charge_fuel(host, 1).await?;
             let Some((&[matched, position, material], tail)) = records.split_first_chunk::<3>()
             else {
                 return Err(Fault::InvalidState);
@@ -177,24 +183,28 @@ impl Subject {
             // occurred even if this replacement contributes nothing.
             let include = pos >= next;
             if include {
-                append(subject.get(next..pos).ok_or(Fault::InvalidState)?, budget)?;
+                append(subject.get(next..pos).ok_or(Fault::InvalidState)?, budget).await?;
                 next = end;
             }
-            match self.replacement {
+            match self.subject.replacement {
                 Replacement::Function(_) => {
                     let text = Text::converted(material)?;
                     if include {
-                        append(text.units(strings)?, budget)?;
+                        append(text.units(strings)?, budget).await?;
                     }
                 }
                 Replacement::Template(template) => {
+                    let mut saved = TemplateCaptures::new(records, material)?;
+                    // Without named pairs, we already know where the next
+                    // row starts. No need to scan a discarded substitution.
+                    if !include && !saved.named {
+                        records = saved.remaining;
+                        continue;
+                    }
                     let text = Text::converted(template)?;
                     let template = text.units(strings)?;
-                    let mut saved = TemplateCaptures::new(records, material)?;
-                    while let Some(piece) = saved
-                        .scanner
-                        .next(template, || budget.charge(host, Resource::Fuel, 1))?
-                    {
+                    let mut scan = Template::new(saved.count, saved.named);
+                    while let Some(piece) = scan.next_funded(host, budget, template).await? {
                         let capture;
                         let text = match piece {
                             Piece::Text(range) => template.get(range),
@@ -214,7 +224,7 @@ impl Subject {
                         }
                         .ok_or(Fault::InvalidState)?;
                         if include {
-                            append(text, budget)?;
+                            append(text, budget).await?;
                         }
                     }
                     records = saved.remaining;
@@ -226,7 +236,8 @@ impl Subject {
                 .get(next.min(subject.len())..)
                 .ok_or(Fault::InvalidState)?,
             budget,
-        )?;
+        )
+        .await?;
         Ok(written)
     }
 }
@@ -234,7 +245,8 @@ impl Subject {
 /// Numbered pairs can be read repeatedly. The template determines how
 /// many named pairs follow them before the next result begins.
 struct TemplateCaptures<'a> {
-    scanner: Template,
+    count: usize,
+    named: bool,
     numbered: &'a [Value],
     remaining: &'a [Value],
 }
@@ -249,7 +261,8 @@ impl<'a> TemplateCaptures<'a> {
             return Err(Fault::InvalidState);
         };
         Ok(Self {
-            scanner: Template::new(count, named),
+            count,
+            named,
             numbered,
             remaining,
         })

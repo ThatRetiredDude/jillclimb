@@ -12,8 +12,8 @@ use willclimb_interpreter::{
     SnapshotReader, SnapshotWriter, Store, Value, module,
 };
 
-// The retained byte count includes the module's cached allocation totals.
-pub const SNAPSHOT_VERSION: u32 = 4;
+// The paired JS realm must pass compile options to the native validator.
+pub const SNAPSHOT_VERSION: u32 = 5;
 
 /// Fallible, in-memory storage for immutable modules. References must
 /// remain stable until the store is dropped. No I/O.

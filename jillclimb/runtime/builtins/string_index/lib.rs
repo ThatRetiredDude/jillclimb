@@ -6,7 +6,7 @@
 use core::convert::Infallible;
 use core::num::NonZeroU32;
 
-use jillclimb_policy::Fault;
+use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_utf16::EncodedUnits;
 use jillclimb_value::StringId;
 
@@ -124,6 +124,56 @@ impl Index {
         })
     }
 
+    /// Hash and compare a newly rendered string in bounded pieces. The
+    /// candidate and partial index stay private across a credit wait.
+    pub async fn search_funded<'a, H>(
+        host: &H,
+        budget: &mut Budget,
+        text: &[u16],
+        mut next: Option<StringId>,
+        read: impl Fn(StringId) -> Option<(&'a Self, &'a [u16])>,
+    ) -> Result<Placement, Fault<H::Error>>
+    where
+        H: Host,
+    {
+        let mut hash = OFFSET_BASIS;
+        for chunk in text.chunks(256) {
+            budget.charge_fuel(host, chunk.len()).await?;
+            for &unit in chunk {
+                hash = extend_hash(hash, unit);
+            }
+        }
+        let mut root = Self {
+            hash,
+            links: [None; DEPTH + 1],
+        };
+        let mut shared = 0;
+        while let Some(id) = next {
+            budget.charge_fuel(host, 1).await?;
+            let (older, candidate) = read(id).ok_or(Fault::InvalidState)?;
+            if hash == older.hash && text.len() == candidate.len() {
+                let mut equal = true;
+                let mut rest = candidate;
+                for left in text.chunks(256) {
+                    budget.charge_fuel(host, left.len()).await?;
+                    let (right, tail) = rest
+                        .split_at_checked(left.len())
+                        .ok_or(Fault::InvalidState)?;
+                    if left != right {
+                        equal = false;
+                        break;
+                    }
+                    rest = tail;
+                }
+                if equal {
+                    return Ok(Placement::Existing(id));
+                }
+            }
+            next = root.inherit(id, older, &mut shared)?;
+        }
+        Ok(Placement::Vacant(root))
+    }
+
     fn walk<'a, E, F, W>(
         hash: u32,
         mut next: Option<StringId>,
@@ -146,44 +196,53 @@ impl Index {
             if hash == older.hash && matches(candidate, &mut work)? {
                 return Ok(Placement::Existing(id));
             }
-            // Keep the original ten-bit path, which folds in the high bits
-            // of UTF-16 units. Split a former bucket by the top four hash
-            // bits. These links only skip records a full comparison rejects.
-            let diff = hash ^ older.hash;
-            let folded = diff ^ (diff >> (2 * FOLDED_BITS));
-            let prefix = (folded ^ (folded >> FOLDED_BITS)) & ((1 << FOLDED_BITS) - 1);
-            let bits = prefix | ((diff >> (32 - HIGH_BITS)) << FOLDED_BITS);
-            let bit = usize::try_from(bits.trailing_zeros())
-                .map_err(|_| Fault::Overflow)?
-                .min(DEPTH);
-            let inherited = older.links.get(shared..bit).ok_or(Fault::InvalidState)?;
-            for (dst, src) in root
-                .links
-                .get_mut(shared..bit)
-                .ok_or(Fault::InvalidState)?
-                .iter_mut()
-                .zip(inherited)
-            {
-                *dst = *src;
-            }
-            let link = root.links.get_mut(bit).ok_or(Fault::InvalidState)?;
-            // On a bucket collision retain only the newest predecessor.
-            if link.is_none() {
-                *link = NonZeroU32::new(id.index().checked_add(1).ok_or(Fault::Overflow)?);
-            }
-            shared = bit.checked_add(1).ok_or(Fault::Overflow)?.min(DEPTH);
-            next = match *older.links.get(bit).ok_or(Fault::InvalidState)? {
-                Some(encoded) => {
-                    let index = encoded.get().checked_sub(1).ok_or(Fault::InvalidState)?;
-                    if index >= id.index() {
-                        return Err(Fault::InvalidState.into());
-                    }
-                    Some(StringId::new(index))
-                }
-                None => None,
-            };
+            next = root.inherit::<E>(id, older, &mut shared)?;
         }
         Ok(Placement::Vacant(root))
+    }
+
+    fn inherit<E>(
+        &mut self,
+        id: StringId,
+        older: &Self,
+        shared: &mut usize,
+    ) -> Result<Option<StringId>, Fault<E>> {
+        // Keep the original ten-bit path, which folds in the high bits
+        // of UTF-16 units. Split a former bucket by the top four hash
+        // bits. These links only skip records a full comparison rejects.
+        let diff = self.hash ^ older.hash;
+        let folded = diff ^ (diff >> (2 * FOLDED_BITS));
+        let prefix = (folded ^ (folded >> FOLDED_BITS)) & ((1 << FOLDED_BITS) - 1);
+        let bits = prefix | ((diff >> (32 - HIGH_BITS)) << FOLDED_BITS);
+        let bit = usize::try_from(bits.trailing_zeros())
+            .map_err(|_| Fault::Overflow)?
+            .min(DEPTH);
+        let inherited = older.links.get(*shared..bit).ok_or(Fault::InvalidState)?;
+        for (dst, src) in self
+            .links
+            .get_mut(*shared..bit)
+            .ok_or(Fault::InvalidState)?
+            .iter_mut()
+            .zip(inherited)
+        {
+            *dst = *src;
+        }
+        let link = self.links.get_mut(bit).ok_or(Fault::InvalidState)?;
+        // On a bucket collision retain only the newest predecessor.
+        if link.is_none() {
+            *link = NonZeroU32::new(id.index().checked_add(1).ok_or(Fault::Overflow)?);
+        }
+        *shared = bit.checked_add(1).ok_or(Fault::Overflow)?.min(DEPTH);
+        Ok(match *older.links.get(bit).ok_or(Fault::InvalidState)? {
+            Some(encoded) => {
+                let index = encoded.get().checked_sub(1).ok_or(Fault::InvalidState)?;
+                if index >= id.index() {
+                    return Err(Fault::InvalidState);
+                }
+                Some(StringId::new(index))
+            }
+            None => None,
+        })
     }
 }
 

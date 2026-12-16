@@ -8,3 +8,13 @@ host_test(
         "//tests/conformance/host",
     ],
 )
+
+host_test(
+    name = "guest_work",
+    src = "guest_work.rs",
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+    ],
+)

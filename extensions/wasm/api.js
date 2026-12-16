@@ -41,7 +41,7 @@
   const MEMORY_FLAGS = 29, MEMORY_PAGES = 30, MEMORY_GROW = 31;
   const MEMORY_IN = 32, MEMORY_OUT = 33, DETACH = 34;
   const LAST_EXN = 35, EXN_TAG = 36, EXN_READ = 37, EXN_NEW = 38;
-  const GLOBAL_NEW = 39, MEMORY_GENERATION = 40, BUILTIN_TYPE = 41, ALIAS_SHARED = 42;
+  const GLOBAL_NEW = 39, MEMORY_GENERATION = 40, ALIAS_SHARED = 42;
 
   const FUNC = 0, TABLE = 1, MEMORY = 2, GLOBAL = 3, TAG = 4;
   const MODULE = 5, INSTANCE = 6, EXCEPTION = 7;
@@ -98,6 +98,7 @@
     if (status === -4) throw new TypeError("Invalid WebAssembly argument");
     if (status === -5) throw new RangeError("WebAssembly bounds exceeded");
     if (status === -6) throw exception(bridge(LAST_EXN));
+    if (status === -8) throw new CompileError("Incompatible WebAssembly builtin");
     throw new RuntimeError("WebAssembly trap");
   }
 
@@ -160,32 +161,29 @@
         namespace = apply(toWellFormed, `${constants}`, []);
       }
     }
-    return {strings: sets["js-string"], namespace, duplicate};
+    return {strings: !!sets["js-string"], namespace, duplicate};
+  }
+  function parse(op, bytes, flags) {
+    // Check the BufferSource even if no module could satisfy the options.
+    if (flags.duplicate) {
+      const valid = check(bridge(VALIDATE, bytes));
+      if (op === VALIDATE) return 0;
+      return valid ? -8 : -1;
+    }
+    return bridge(op, bytes, flags.strings, flags.namespace);
   }
   function builtins(id, flags) {
-    if (flags.duplicate) return null;
+    // The bridge checked signatures before publishing the module.
     const hidden = create(null);
     if (!flags.strings && flags.namespace === null) return hidden;
     const n = bridge(IMPORT_COUNT, id);
     for (let i = 0; i < n; i++) {
       const module = name(id, 0, i);
       if (module === flags.namespace) {
-        if (bridge(IMPORT_KIND, id, i) !== GLOBAL ||
-            (bridge(IMPORT_TYPE, id, i) & ~NON_NULL) !== EXTERN) return null;
         hidden[i] = name(id, 1, i);
       } else if (flags.strings && module === "wasm:js-string") {
         const entry = strings[name(id, 1, i)];
-        if (!entry) continue;
-        if (bridge(IMPORT_KIND, id, i) !== FUNC || bridge(BUILTIN_TYPE, id, i) !== 1) return null;
-        const params = signature(IMPORT_SIGNATURE, id, i, 0);
-        const results = signature(IMPORT_SIGNATURE, id, i, 1);
-        if (results.length !== 1 || results[0] !== entry[1] || params.length !== entry.length - 2) {
-          return null;
-        }
-        for (let j = 0; j < params.length; j++) {
-          if (params[j] !== entry[j + 2]) return null;
-        }
-        hidden[i] = entry[0];
+        if (entry) hidden[i] = entry;
       }
     }
     return hidden;
@@ -240,38 +238,35 @@
     for (let i = 0; i < n; i++) ops.set(array, start + i, apply(charCodeAt, s, [i]));
     return n;
   }
-  const STRING = EXTERN | NON_NULL;
-  // [implementation, result type, parameter types...]
   const strings = {
     __proto__: null,
-    test: [s => typeof s === "string", I32, EXTERN],
-    cast: [string, STRING, EXTERN],
-    fromCharCodeArray: [fromArray, STRING, ARRAY, I32, I32],
-    intoCharCodeArray: [intoArray, I32, EXTERN, ARRAY, I32],
-    fromCharCode: [fromCharCode, STRING, I32],
-    fromCodePoint: [fromCodePoint, STRING, I32],
-    charCodeAt: [(s, i) => at(charCodeAt, s, i), I32, EXTERN, I32],
-    codePointAt: [(s, i) => at(codePointAt, s, i), I32, EXTERN, I32],
-    length: [s => string(s).length, I32, EXTERN],
-    concat: [(a, b) => string(a) + string(b), STRING, EXTERN, EXTERN],
-    substring: [(s, a, b) => {
+    test: s => typeof s === "string",
+    cast: string,
+    fromCharCodeArray: fromArray,
+    intoCharCodeArray: intoArray,
+    fromCharCode,
+    fromCodePoint,
+    charCodeAt: (s, i) => at(charCodeAt, s, i),
+    codePointAt: (s, i) => at(codePointAt, s, i),
+    length: s => string(s).length,
+    concat: (a, b) => string(a) + string(b),
+    substring: (s, a, b) => {
       string(s);
       return (a >>> 0) > (b >>> 0) ? "" : apply(substring, s, [a >>> 0, b >>> 0]);
-    }, STRING, EXTERN, I32, I32],
-    equals: [(a, b) => {
+    },
+    equals: (a, b) => {
       if (a !== null) string(a);
       if (b !== null) string(b);
       return a === b;
-    }, I32, EXTERN, EXTERN],
-    compare: [(a, b) => string(a) < string(b) ? -1 : a === b ? 0 : 1, I32, EXTERN, EXTERN]
+    },
+    compare: (a, b) => string(a) < string(b) ? -1 : a === b ? 0 : 1
   };
 
   class Module {
     constructor(bytes, compileOptions = undefined) {
       const flags = options(compileOptions);
-      const id = check(bridge(PARSE, bytes));
+      const id = check(parse(PARSE, bytes, flags));
       const hidden = builtins(id, flags);
-      if (!hidden) throw new CompileError("Incompatible WebAssembly builtin");
       record(this, MODULE, id).hidden = hidden;
     }
     static imports(module) { return entries(module, true); }
@@ -363,12 +358,7 @@
   const api = {
     get JSTag() { return jsTag; },
     validate(bytes, compileOptions = undefined) {
-      const flags = options(compileOptions);
-      if (flags.duplicate || (!flags.strings && flags.namespace === null)) {
-        return check(bridge(VALIDATE, bytes)) === 1 && !flags.duplicate;
-      }
-      const id = bridge(PARSE, bytes);
-      return id !== -1 && builtins(check(id), flags) !== null;
+      return check(parse(VALIDATE, bytes, options(compileOptions))) === 1;
     },
     async compile(bytes, compileOptions = undefined) { return new Module(bytes, compileOptions); },
     async instantiate(source, imports = undefined, compileOptions = undefined) {

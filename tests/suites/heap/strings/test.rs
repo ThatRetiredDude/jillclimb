@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use jillclimb_heap::{ClassField, Heap, ObjectKind};
+use std::collections::TryReserveError;
+
+use jillclimb_heap::{ClassField, Heap, ObjectKind, Render, Strings};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
 use jillclimb_property::Partial;
@@ -13,6 +15,24 @@ struct Signal(bool);
 impl jillclimb_policy::Cancellation for Signal {
     fn is_cancelled(&self) -> bool {
         self.0
+    }
+}
+
+struct Fill<'a>(&'a [u16]);
+
+impl Render<Local> for Fill<'_> {
+    async fn render(
+        self,
+        _: &Local,
+        _: &mut Budget,
+        _: Strings<'_>,
+        dest: Option<&mut [u16]>,
+    ) -> Result<usize, Fault<TryReserveError>> {
+        if let Some(dest) = dest {
+            assert!(dest.iter().all(|&unit| unit == 0));
+            dest[..self.0.len()].copy_from_slice(self.0);
+        }
+        Ok(self.0.len())
     }
 }
 
@@ -299,6 +319,38 @@ fn hash_collision() {
     ));
     assert_eq!(heap.find(&host, &mut budget, &first).unwrap(), Some(a));
     assert_eq!(heap.find(&host, &mut budget, &second).unwrap(), Some(b));
+}
+
+/// Interrupting the async writer or its collision checks must not publish
+/// partial text. A retry sees clean scratch space and finds the original key.
+#[test]
+fn interrupted_render() {
+    let (left, right) = colliding_strings();
+    let mut policy = Policy::permissive();
+    let mut budget = Budget::new(&policy);
+    let mut heap = Heap::new();
+    ready(heap.reserve(&Local, &mut budget, 3, 3 * left.len())).unwrap();
+    let id = heap.intern(&Local, &mut budget, &left).unwrap();
+    let other = heap.intern(&Local, &mut budget, &right).unwrap();
+    let slots = heap.slot_count().unwrap();
+    let len = left.len();
+    let short = ready(heap.create_string_async(&Local, &mut budget, len, Fill(&right[..len - 1])));
+    assert_eq!(short, Err(Fault::InvalidState));
+    // One admission, clear and hash the text, then compare both candidates.
+    let cost = 1 + 2 * len + 2 * (1 + len);
+    for limit in [0, 1, len + 1, 2 * len + 1, cost - 1, cost] {
+        policy.set(Resource::Fuel, Limit::Finite(limit));
+        let mut attempt = Budget::new(&policy);
+        let result = ready(heap.create_string_async(&Local, &mut attempt, len, Fill(&left)));
+        if limit == cost {
+            assert_eq!(result, Ok(id));
+            assert_eq!(attempt.used(Resource::Fuel), cost);
+        } else {
+            assert_eq!(result, Err(Fault::Exhausted(Resource::Fuel)));
+        }
+        assert_eq!(heap.slot_count().unwrap(), slots);
+        assert_eq!(heap.string(other).unwrap(), right);
+    }
 }
 
 /// Incremental hashing preserves canonical identity across growth and

@@ -7,4 +7,5 @@ interpreter_library(
         "//jillclimb:__subpackages__",
         "//tests/suites/substitution:__pkg__",
     ],
+    deps = ["//jillclimb/runtime/policy"],
 )

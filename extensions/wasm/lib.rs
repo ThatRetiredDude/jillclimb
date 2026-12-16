@@ -196,7 +196,13 @@ impl<'a, H: Modules> Bridge<'a, H> {
             .ok_or(Error::Argument)
     }
 
-    async fn parse(&mut self, bytes: &[u8], validate: bool) -> Result<f64, Error> {
+    async fn parse(
+        &mut self,
+        bytes: &[u8],
+        validate: bool,
+        strings: bool,
+        namespace: Option<&[u16]>,
+    ) -> Result<f64, Error> {
         let mut remaining = self.limits;
         let module = match pin!(self.store.parse(bytes, &mut remaining)).await? {
             Ok(m) => m,
@@ -208,6 +214,18 @@ impl<'a, H: Modules> Bridge<'a, H> {
             Err(ParseError::Capacity) => return Err(Error::Overflow),
             Err(ParseError::Allocation) => return Err(Error::Allocation),
         };
+        // Check options on the borrowed view while the parse result is
+        // still local. Only a successful constructor needs a stable handle.
+        if strings || namespace.is_some() {
+            let view = module.view();
+            for import in view.imports {
+                let units = import.module.len.checked_add(1).ok_or(Error::Overflow)?;
+                self.store.charge(work_units(units)?, 0).await?;
+                if !extension_metadata::compatible(&view, import, strings, namespace)? {
+                    return Ok(if validate { 0.0 } else { -8.0 });
+                }
+            }
+        }
         if validate {
             return Ok(1.0);
         }
@@ -234,11 +252,19 @@ impl<'a, H: Modules> Bridge<'a, H> {
                     .bytes(1)
                     .map_err(|_| Error::InvalidState)?
                     .ok_or(Error::Argument)?;
-                pin!(self.parse(bytes, op == 0)).await
+                let strings = matches!(args.get(2), Some(Js::Boolean(true)));
+                let namespace = match args.get(3) {
+                    Some(Js::String(id)) => {
+                        Some(call.string(*id).map_err(|_| Error::InvalidState)?)
+                    }
+                    None | Some(Js::Null) => None,
+                    _ => return Err(Error::Argument),
+                };
+                pin!(self.parse(bytes, op == 0, strings, namespace)).await
             }
-            2..=11 | 41 => {
+            2..=11 => {
                 let view = self.module(at(args, 1)?)?.view();
-                if matches!(op, 7..=9 | 41) || op == 6 && at(args, 2)? == 3 {
+                if matches!(op, 7..=9) || op == 6 && at(args, 2)? == 3 {
                     self.store.charge(work_units(view.bytes.len())?, 0).await?;
                 }
                 match extension_metadata::query(view, op, args)? {

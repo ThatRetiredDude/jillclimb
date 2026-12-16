@@ -98,7 +98,7 @@ impl List<'_> {
         }
     }
 
-    fn at<H>(
+    async fn at<H>(
         self,
         host: &H,
         budget: &mut Budget,
@@ -108,7 +108,7 @@ impl List<'_> {
     where
         H: HeapHost,
     {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         let object = match self {
             Self::Empty => return Err(Fault::InvalidState),
             Self::Single(tag) => return Ok(Ok(Text::new(Value::String(tag))?)),
@@ -138,7 +138,7 @@ impl List<'_> {
 
     /// Validate in property order before reading options or publishing
     /// output. Data descriptors have no side effects and can be revisited.
-    fn measure<H>(
+    async fn measure<H>(
         self,
         host: &H,
         budget: &mut Budget,
@@ -149,7 +149,7 @@ impl List<'_> {
     {
         let mut size = Size::default();
         for index in 0..self.len() {
-            let source = match self.at(host, budget, heap, index)? {
+            let source = match self.at(host, budget, heap, index).await? {
                 Ok(Some(tag)) => tag,
                 Ok(None) => continue,
                 Err(error) => return Ok(Err(error)),
@@ -170,7 +170,7 @@ impl List<'_> {
         Ok(Ok(size))
     }
 
-    fn collect<H>(
+    async fn collect<H>(
         self,
         host: &H,
         budget: &mut Budget,
@@ -184,12 +184,16 @@ impl List<'_> {
         let object = array_from_list(host, budget, &mut batch, &[])?;
         let mut count = 0u32;
         for index in 0..self.len() {
-            let Some(id) = self.canonical(host, budget, &mut batch, index, available)? else {
+            let Some(id) = pin!(self.canonical(host, budget, &mut batch, index, available)).await?
+            else {
                 continue;
             };
             let value = Value::String(id);
             let mut present = false;
             for prior in 0..count {
+                // Each lookup charges its own work. Settle it before the
+                // next pair, keeping the unpublished array across refills.
+                budget.enter(host).await?;
                 let key = batch
                     .find_index(host, budget, prior)?
                     .ok_or(Fault::InvalidState)?;
@@ -211,7 +215,7 @@ impl List<'_> {
         Ok(object)
     }
 
-    fn canonical<H>(
+    async fn canonical<H>(
         self,
         host: &H,
         budget: &mut Budget,
@@ -223,7 +227,8 @@ impl List<'_> {
         H: HeapHost,
     {
         let Some(source) = self
-            .at(host, budget, heap, index)?
+            .at(host, budget, heap, index)
+            .await?
             .map_err(|_| Fault::InvalidState)?
         else {
             return Ok(None);
@@ -274,7 +279,8 @@ where
     pin!(heap.reserve(host, budget, 1, len)).await?;
     let mut scratch = heap.batch();
     let tag = List::Single(id)
-        .canonical(host, budget, &mut scratch, 0, None)?
+        .canonical(host, budget, &mut scratch, 0, None)
+        .await?
         .ok_or(Fault::InvalidState)?;
     let result = inspect(budget, scratch.string(tag)?)?;
     budget.check(host)?;
@@ -349,10 +355,11 @@ where
 {
     let list = List::Prepared(tags);
     let size = list
-        .measure(host, budget, heap)?
+        .measure(host, budget, heap)
+        .await?
         .map_err(|_| Fault::InvalidState)?;
     pin!(heap.reserve(host, budget, size.slots, size.units)).await?;
-    let result = list.collect(host, budget, heap, None)?;
+    let result = pin!(list.collect(host, budget, heap, None)).await?;
     Ok(Value::Object(result))
 }
 
@@ -371,7 +378,7 @@ where
         Ok(list) => list,
         Err(error) => return Ok(BuiltinStep::Error(error)),
     };
-    let size = match list.measure(host, budget, heap)? {
+    let size = match list.measure(host, budget, heap).await? {
         Ok(size) => size,
         Err(error) => return Ok(BuiltinStep::Error(error)),
     };
@@ -400,7 +407,7 @@ where
         Locales::Canonical => None,
         Locales::Supported(service, _) => Some(service),
     };
-    let result = list.collect(host, budget, heap, available)?;
+    let result = pin!(list.collect(host, budget, heap, available)).await?;
     Ok(BuiltinStep::Return(Value::Object(result)))
 }
 

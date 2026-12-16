@@ -5,8 +5,8 @@
 use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, HeapHost, Strings};
-use jillclimb_json_output::{Children, Content, Frame, Member, Part, Scalar, Walk};
+use jillclimb_heap::{Heap, HeapHost, Render, Strings};
+use jillclimb_json_output::{Children, Content, Frame, Member, Output, Part, Scalar, Walk};
 use jillclimb_json_value::Item;
 use jillclimb_json_work::{Context, Entry, JsonHost, JsonQuoting, JsonRecord, Work};
 use jillclimb_policy::{Budget, Fault, Resource};
@@ -268,37 +268,57 @@ impl<H: JsonHost> Plan<'_, H> {
         budget: &mut Budget,
         heap: &mut Heap<H>,
     ) -> Result<BuiltinStep, Fault<H::Error>> {
-        let gap = self.walk.options.gap.units()?;
-        let quoting = host.json_quoting();
-        let len = render(
-            host,
-            budget,
-            self.parts()?,
-            gap,
-            heap.strings()?,
-            quoting,
-            None,
-        )?;
+        let document = Document {
+            parts: self.parts()?,
+            gap: self.walk.options.gap.units()?,
+            quoting: host.json_quoting(),
+        };
+        let len = pin!(document.render(host, budget, heap.strings()?, None)).await?;
         if u32::try_from(len).is_err() {
             return Ok(BuiltinStep::Error(ErrorKind::Range));
         }
         pin!(heap.reserve(host, budget, 1, len)).await?;
         let mut batch = heap.batch();
-        let result = batch.create_string(host, budget, len, |strings, output, budget| {
-            render(
-                host,
-                budget,
-                self.parts()?,
-                gap,
-                strings,
-                quoting,
-                Some(output),
-            )
-        })?;
+        let result = pin!(batch.create_string_async(host, budget, len, document)).await?;
         self.work.truncate(budget, self.walk.options.base)?;
         budget.check(host)?;
         batch.commit();
         Ok(BuiltinStep::Return(Value::String(result)))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Document<'a> {
+    parts: &'a [JsonRecord],
+    gap: &'a [u16],
+    quoting: JsonQuoting,
+}
+
+impl<H> Render<H> for Document<'_>
+where
+    H: HeapHost,
+{
+    async fn render(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        strings: Strings<'_>,
+        output: Option<&mut [u16]>,
+    ) -> Result<usize, Fault<H::Error>> {
+        let mut out = Output::new(host, budget, output);
+        for record in self.parts {
+            out.step().await?;
+            match record.entry() {
+                Entry::Key(_) => {}
+                Entry::Part(part) => {
+                    pin!(part.write(self.gap, strings, self.quoting, &mut out)).await?
+                }
+                Entry::Empty | Entry::Parsed(_) | Entry::Visit(_) | Entry::Walk(_) => {
+                    return Err(Fault::InvalidState);
+                }
+            }
+        }
+        Ok(out.written())
     }
 }
 
@@ -357,38 +377,4 @@ where
     };
     let mut plan = Plan { work, walk };
     pin!(plan.advance(context, budget, heap, input)).await
-}
-
-fn render<H>(
-    host: &H,
-    budget: &mut Budget,
-    parts: &[JsonRecord],
-    gap: &[u16],
-    strings: Strings<'_>,
-    quoting: JsonQuoting,
-    mut output: Option<&mut [u16]>,
-) -> Result<usize, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let mut written = 0usize;
-    for record in parts {
-        budget.charge(host, Resource::Fuel, 1)?;
-        let entry = record.entry();
-        if matches!(entry, Entry::Key(_)) {
-            continue;
-        }
-        let Entry::Part(part) = entry else {
-            return Err(Fault::InvalidState);
-        };
-        part.write(gap, strings, quoting, |unit| {
-            budget.charge(host, Resource::Fuel, 1)?;
-            if let Some(ref mut output) = output {
-                *output.get_mut(written).ok_or(Fault::Capacity)? = unit;
-            }
-            written = written.checked_add(1).ok_or(Fault::Overflow)?;
-            Ok(())
-        })?;
-    }
-    Ok(written)
 }

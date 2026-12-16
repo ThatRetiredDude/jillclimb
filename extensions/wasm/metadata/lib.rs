@@ -6,7 +6,7 @@ use extension_operands::{at, index, number, signature, ty};
 use jillclimb_interpreter::Value as Js;
 use willclimb_interpreter::Error;
 use willclimb_interpreter::module::{
-    Composite, HeapType, Item, Packed, Reader, Type, ValType, View,
+    Composite, HeapType, Import, Item, Packed, Reader, RefType, Type, ValType, View,
 };
 
 pub enum Reply<'a> {
@@ -50,15 +50,6 @@ pub fn query<'a>(view: View<'a>, op: usize, args: &[Js]) -> Result<Reply<'a>, Er
                 to: 3,
                 bytes: custom(view.bytes, idx()?)?.payload,
             });
-        }
-        41 => {
-            let Item::Func(i) = import(idx()?)?.item else {
-                return Err(Error::Argument);
-            };
-            f64::from(u8::from(builtin(
-                &view,
-                view.funcs.get(index(i)?).ok_or(Error::Argument)?.ty,
-            )?))
         }
         10 => {
             let Item::Global(i) = import(idx()?)?.item else {
@@ -125,28 +116,82 @@ fn custom(bytes: &[u8], target: usize) -> Result<Custom<'_>, Error> {
     })
 }
 
-/// A string builtin is a simple function type. Its character buffers
-/// use the canonical recursive type (array (mut i16)).
-fn builtin(view: &View<'_>, id: u32) -> Result<bool, Error> {
+/// Both validation and compilation recognize the same hidden imports.
+/// The constants namespace takes precedence, even over wasm:js-string.
+pub fn compatible(
+    view: &View<'_>,
+    import: &Import,
+    strings: bool,
+    namespace: Option<&[u16]>,
+) -> Result<bool, Error> {
+    const EXTERN: ValType = ValType::reference(true, HeapType::Extern);
+    const STRING: ValType = ValType::reference(false, HeapType::Extern);
+    const I32: ValType = ValType::I32;
+    const ARRAY: ValType = ValType::reference(true, HeapType::Array);
+
+    if let Some(namespace) = namespace
+        && view
+            .name(import.module)?
+            .encode_utf16()
+            .eq(namespace.iter().copied())
+    {
+        let Item::Global(i) = import.item else {
+            return Ok(false);
+        };
+        let global = view.globals.get(index(i)?).ok_or(Error::InvalidState)?;
+        return Ok(!global.mutable
+            && matches!(
+                global.ty,
+                ValType::Ref(RefType {
+                    heap: HeapType::Extern,
+                    ..
+                })
+            ));
+    }
+    if !strings || import.module.slice(view.bytes)? != b"wasm:js-string" {
+        return Ok(true);
+    }
+    let (params, result): (&[ValType], ValType) = match import.name.slice(view.bytes)? {
+        b"test" | b"length" => (&[EXTERN], I32),
+        b"cast" => (&[EXTERN], STRING),
+        b"fromCharCodeArray" => (&[ARRAY, I32, I32], STRING),
+        b"intoCharCodeArray" => (&[EXTERN, ARRAY, I32], I32),
+        b"fromCharCode" | b"fromCodePoint" => (&[I32], STRING),
+        b"charCodeAt" | b"codePointAt" => (&[EXTERN, I32], I32),
+        b"concat" => (&[EXTERN, EXTERN], STRING),
+        b"substring" => (&[EXTERN, I32, I32], STRING),
+        b"equals" | b"compare" => (&[EXTERN, EXTERN], I32),
+        _ => return Ok(true),
+    };
+    let Item::Func(i) = import.item else {
+        return Ok(false);
+    };
+    let id = view.funcs.get(index(i)?).ok_or(Error::InvalidState)?.ty;
     let simple = |t: &Type| t.final_ && t.group.len == 1 && t.supertype.is_none();
     let get = |id| view.types.get(index(id)?).ok_or(Error::InvalidState);
-    if !simple(get(id)?) {
+    let (actual, results) = view.signature(id)?;
+    if !simple(get(id)?) || results != [result] || actual.len() != params.len() {
         return Ok(false);
     }
-    let (params, results) = view.signature(id)?;
-    for t in params.iter().chain(results) {
-        if let ValType::Ref(r) = t {
-            if r.heap == HeapType::Array {
+    for (&expected, &arg) in params.iter().zip(actual) {
+        if expected == ARRAY {
+            // Character buffers require a nullable reference to the
+            // canonical (array (mut i16)), not an abstract arrayref.
+            let ValType::Ref(RefType {
+                nullable: true,
+                heap: HeapType::Type(i),
+            }) = arg
+            else {
+                return Ok(false);
+            };
+            let t = get(i)?;
+            if !simple(t)
+                || !matches!(t.kind, Composite::Array(f) if f.mutable && f.ty == Packed::I16)
+            {
                 return Ok(false);
             }
-            if let HeapType::Type(i) = r.heap {
-                let t = get(i)?;
-                if !simple(t)
-                    || !matches!(t.kind,Composite::Array(f) if f.mutable && f.ty==Packed::I16)
-                {
-                    return Ok(false);
-                }
-            }
+        } else if expected != arg {
+            return Ok(false);
         }
     }
     Ok(true)

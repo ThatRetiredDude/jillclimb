@@ -147,6 +147,64 @@ fn parse_admission() {
     }
 }
 
+/// Validation and rejected construction inspect imports but never publish
+/// a module, even when the binary parses and a builtin has the wrong type.
+#[test]
+fn validate_with_options_does_not_retain_modules() {
+    let policy = conformance_policy();
+    let wasm = Wasm::with_limits(extension_wasm::WEB_LIMITS);
+    let mut credit = policy.clone();
+    credit.set(Resource::Fuel, Limit::Finite(0));
+    credit.set(Resource::MemoryBytes, Limit::Finite(0));
+    let host = Javascript::new(&wasm, credit, Limits::default());
+    let realm = fund(&wasm, extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+    let snapshot = || {
+        host.bridge
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .snapshot(&mut Stream::default())
+            .unwrap()
+    };
+    let valid = wat(r#"(module
+        (import "wasm:js-string" "length" (func (param externref) (result i32)))
+        (import "strings" "a" (global externref)))"#);
+    let invalid = wat(r#"(module
+        (import "wasm:js-string" "length" (func (result i32)))
+        (import "strings" "a" (global (mut externref))))"#);
+    let check = program(&format!(
+        r#"
+        const good = new Uint8Array({valid:?}), bad = new Uint8Array({invalid:?});
+        for (const options of [{{builtins: ["js-string"]}}, {{importedStringConstants: "strings"}}]) {{
+            for (let i = 0; i < 3; ++i) {{
+                if (!WebAssembly.validate(good, options) || WebAssembly.validate(bad, options)) throw i;
+            }}
+        }}
+        for (const options of [{{builtins: ["js-string"]}},
+                               {{importedStringConstants: "strings"}},
+                               {{builtins: ["js-string", "js-string"]}}]) {{
+            try {{ new WebAssembly.Module(bad, options); throw 1; }}
+            catch (error) {{
+                if (!(error instanceof WebAssembly.CompileError) ||
+                    error.message !== "Incompatible WebAssembly builtin") throw error;
+            }}
+        }}
+        WebAssembly.validate(bad)
+        "#
+    ));
+    let before = snapshot();
+    assert_eq!(
+        fund(&wasm, realm.execute(&check)).unwrap(),
+        Value::Boolean(true)
+    );
+    let after = snapshot();
+    assert!(after.store.fuel > before.store.fuel);
+    assert_eq!(after.modules, before.modules);
+    assert_eq!(after.store.memory, before.store.memory);
+    assert_eq!(after.bytes, before.bytes);
+}
+
 /// A hard instance limit is a catchable bounds error. Neither the realm
 /// nor earlier instances should be lost when another constructor fails.
 #[test]

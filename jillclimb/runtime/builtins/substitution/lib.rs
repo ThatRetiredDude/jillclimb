@@ -4,6 +4,8 @@
 
 use core::ops::Range;
 
+use jillclimb_policy::{Budget, Fault, Host};
+
 /// Tracks positions without borrowing heap storage while the caller looks up
 /// named captures. Each match starts a fresh scan of the replacement template.
 #[derive(Clone, Copy, Debug)]
@@ -29,25 +31,55 @@ impl Template {
         template: &[u16],
         mut step: impl FnMut() -> Result<(), E>,
     ) -> Result<Option<Piece>, E> {
-        let start = self.at;
-        let Some((&unit, tail)) = template.get(start..).and_then(<[u16]>::split_first) else {
+        let Some(&first) = template.get(self.at) else {
             return Ok(None);
         };
-        step()?;
-        let one = start.saturating_add(1);
-        if unit != u16::from(b'$') {
-            let mut end = one;
-            for &unit in tail {
-                if unit == u16::from(b'$') {
-                    break;
-                }
-                step()?;
-                end = end.saturating_add(1);
+        let mut cursor = self.at;
+        loop {
+            step()?;
+            if let Some(piece) = self.advance(template, first, &mut cursor) {
+                return Ok(Some(piece));
             }
-            self.at = end;
-            return Ok(Some(Piece::Text(start..end)));
         }
-        let tag = tail.first().and_then(|&u| u8::try_from(u).ok());
+    }
+
+    /// Keep lookahead local to the future. A wait inside a run of text or
+    /// an unterminated name must not scan its prefix again on resumption.
+    pub async fn next_funded<H>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        template: &[u16],
+    ) -> Result<Option<Piece>, Fault<H::Error>>
+    where
+        H: Host,
+    {
+        let Some(&first) = template.get(self.at) else {
+            return Ok(None);
+        };
+        let mut cursor = self.at;
+        loop {
+            budget.charge_fuel(host, 1).await?;
+            if let Some(piece) = self.advance(template, first, &mut cursor) {
+                return Ok(Some(piece));
+            }
+        }
+    }
+
+    // Each call consumes one metered unit. Commit the template position
+    // only after the full piece is known, so a failed step is atomic.
+    fn advance(&mut self, template: &[u16], first: u16, cursor: &mut usize) -> Option<Piece> {
+        let start = self.at;
+        if first != u16::from(b'$') {
+            *cursor = cursor.saturating_add(1);
+            if template.get(*cursor).is_some_and(|&u| u != u16::from(b'$')) {
+                return None;
+            }
+            self.at = *cursor;
+            return Some(Piece::Text(start..*cursor));
+        }
+        let one = start.saturating_add(1);
+        let tag = template.get(one).and_then(|&u| u8::try_from(u).ok());
         let mut end = one.saturating_add(1);
         let piece = match tag {
             Some(b'$') => Piece::Text(start..one),
@@ -75,14 +107,16 @@ impl Template {
             }
             Some(b'<') => {
                 if self.named {
-                    let mut close = end;
-                    while let Some(&unit) = template.get(close) {
-                        step()?;
-                        if unit == u16::from(b'>') {
-                            self.at = close.saturating_add(1);
-                            return Ok(Some(Piece::Named(end..close)));
-                        }
-                        close = close.saturating_add(1);
+                    if *cursor == start {
+                        *cursor = end;
+                    } else if template.get(*cursor) == Some(&u16::from(b'>')) {
+                        self.at = cursor.saturating_add(1);
+                        return Some(Piece::Named(end..*cursor));
+                    } else {
+                        *cursor = cursor.saturating_add(1);
+                    }
+                    if *cursor < template.len() {
+                        return None;
                     }
                     // No later "$<" can close either. Still interpret other
                     // dollar references in the suffix.
@@ -96,7 +130,7 @@ impl Template {
             }
         };
         self.at = end;
-        Ok(Some(piece))
+        Some(piece)
     }
 }
 

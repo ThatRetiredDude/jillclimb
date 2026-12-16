@@ -460,26 +460,24 @@ pub fn raw<E>(source: &[u16], charge: impl FnMut() -> Result<(), E>) -> Result<(
 
 /// ECMA-262 `QuoteJSONString`. Charge each output unit in the supplied sink.
 /// All input units produce output, including both halves of a surrogate pair.
-pub fn quote<E>(input: &[u16], write: impl FnMut(u16) -> Result<(), E>) -> Result<(), E> {
-    quote_with(input, JsonQuoting::Standard, write)
+pub fn quote<E>(input: &[u16], mut write: impl FnMut(u16) -> Result<(), E>) -> Result<(), E> {
+    for unit in quoted(input, JsonQuoting::Standard) {
+        write(unit)?;
+    }
+    Ok(())
 }
 
-pub fn quote_with<E>(
-    input: &[u16],
-    quoting: JsonQuoting,
-    mut write: impl FnMut(u16) -> Result<(), E>,
-) -> Result<(), E> {
-    write(u16::from(b'"'))?;
-    let mut remaining = input;
-    while let Some((&unit, rest)) = remaining.split_first() {
-        remaining = rest;
+/// The caller can pause between any two output units, even in an escape.
+pub fn quoted(mut input: &[u16], quoting: JsonQuoting) -> impl Iterator<Item = u16> {
+    let quote = core::iter::once(u16::from(b'"'));
+    let body = core::iter::from_fn(move || {
+        let (&unit, rest) = input.split_first()?;
+        input = rest;
         if (0xd800..=0xdbff).contains(&unit)
-            && let Some((&low @ 0xdc00..=0xdfff, rest)) = remaining.split_first()
+            && let Some((&low @ 0xdc00..=0xdfff, rest)) = input.split_first()
         {
-            write(unit)?;
-            write(low)?;
-            remaining = rest;
-            continue;
+            input = rest;
+            return Some([unit, low, 0, 0, 0, 0].into_iter().take(2));
         }
         let escape = match unit {
             8 => b'b',
@@ -492,18 +490,16 @@ pub fn quote_with<E>(
             0..=0x1f => b'u',
             0xd800..=0xdfff if quoting == JsonQuoting::Standard => b'u',
             0x2028 | 0x2029 if quoting == JsonQuoting::Legacy => b'u',
-            _ => {
-                write(unit)?;
-                continue;
-            }
+            _ => return Some([unit, 0, 0, 0, 0, 0].into_iter().take(1)),
         };
-        write(u16::from(b'\\'))?;
-        write(u16::from(escape))?;
+        let slash = u16::from(b'\\');
+        let tag = u16::from(escape);
         if escape == b'u' {
-            for digit in Hex::Lower.unit(unit) {
-                write(digit)?;
-            }
+            let [a, b, c, d] = Hex::Lower.unit(unit);
+            Some([slash, tag, a, b, c, d].into_iter().take(6))
+        } else {
+            Some([slash, tag, 0, 0, 0, 0].into_iter().take(2))
         }
-    }
-    write(u16::from(b'"'))
+    });
+    quote.clone().chain(body.flatten()).chain(quote)
 }

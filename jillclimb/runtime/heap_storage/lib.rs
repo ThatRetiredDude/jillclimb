@@ -3,7 +3,7 @@
 
 use core::convert::Infallible;
 
-use jillclimb_policy::{Budget, Cancellation, Fault, Resource};
+use jillclimb_policy::{Budget, Cancellation, Fault, Host, Resource};
 
 /// Keep the extent that passed `Reservation::extend_storage`. Neither
 /// allocation accounting nor guest indices can grow with a later view.
@@ -93,6 +93,32 @@ where
         }
         // Chunk lengths agree because the two complete slices have equal lengths.
         dst.copy_from_slice(src);
+    }
+    Ok(())
+}
+
+/// Copy a rendered span in bounded pieces without replaying the prefix
+/// when a large capture or subject needs additional fuel.
+pub async fn copy_funded<H>(
+    host: &H,
+    budget: &mut Budget,
+    source: &[u16],
+    target: &mut [u16],
+) -> Result<(), Fault<H::Error>>
+where
+    H: Host,
+{
+    if source.len() != target.len() {
+        return Err(Fault::Capacity);
+    }
+    let mut rest = target;
+    for from in source.chunks(256) {
+        budget.charge_fuel(host, from.len()).await?;
+        let (to, tail) = rest
+            .split_at_mut_checked(from.len())
+            .ok_or(Fault::Capacity)?;
+        to.copy_from_slice(from);
+        rest = tail;
     }
     Ok(())
 }

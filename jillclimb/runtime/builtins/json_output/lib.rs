@@ -7,7 +7,7 @@ use jillclimb_call::{BuiltinStep, CallStep};
 use jillclimb_coerce::Text;
 use jillclimb_heap::{Heap, HeapHost, Strings};
 use jillclimb_json::JsonQuoting;
-use jillclimb_policy::{Budget, Fault};
+use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
 /// The captured replacer list, if present, occupies base..list.
@@ -163,14 +163,20 @@ impl Key {
         Ok(left.units(strings)? == right.units(strings)?)
     }
 
-    fn quote<E>(
+    async fn quote<H>(
         self,
         strings: Strings<'_>,
         quoting: JsonQuoting,
-        put: impl FnMut(u16) -> Result<(), Fault<E>>,
-    ) -> Result<(), Fault<E>> {
+        out: &mut Output<'_, H>,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: Host,
+    {
         let text = Text::new(self.primitive())?.ok_or(Fault::InvalidState)?;
-        jillclimb_json::quote_with(text.units(strings)?, quoting, put)
+        for unit in jillclimb_json::quoted(text.units(strings)?, quoting) {
+            out.put(unit).await?;
+        }
+        Ok(())
     }
 }
 
@@ -184,12 +190,15 @@ pub enum Scalar {
 }
 
 impl Scalar {
-    fn write<E>(
+    async fn write<H>(
         self,
         strings: Strings<'_>,
         quoting: JsonQuoting,
-        mut put: impl FnMut(u16) -> Result<(), Fault<E>>,
-    ) -> Result<(), Fault<E>> {
+        out: &mut Output<'_, H>,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: Host,
+    {
         let decimal;
         let bytes: &[u8] = match self {
             Self::Null => b"null",
@@ -199,16 +208,16 @@ impl Scalar {
                 decimal = jillclimb_number::decimal(number).map_err(|_| Fault::InvalidState)?;
                 decimal.as_bytes()
             }
-            Self::String(key) => return key.quote(strings, quoting, put),
+            Self::String(key) => return key.quote(strings, quoting, out).await,
             Self::Raw(id) => {
                 for &unit in strings.get(id).ok_or(Fault::InvalidState)? {
-                    put(unit)?;
+                    out.put(unit).await?;
                 }
                 return Ok(());
             }
         };
         for &byte in bytes {
-            put(u16::from(byte))?;
+            out.put(u16::from(byte)).await?;
         }
         Ok(())
     }
@@ -222,16 +231,58 @@ pub struct Part {
     pub content: Content,
 }
 
+/// The two passes differ only in whether they have a destination.
+pub struct Output<'a, H> {
+    host: &'a H,
+    budget: &'a mut Budget,
+    units: Option<&'a mut [u16]>,
+    written: usize,
+}
+
+impl<'a, H> Output<'a, H>
+where
+    H: Host,
+{
+    pub const fn new(host: &'a H, budget: &'a mut Budget, units: Option<&'a mut [u16]>) -> Self {
+        Self {
+            host,
+            budget,
+            units,
+            written: 0,
+        }
+    }
+
+    pub const fn written(&self) -> usize {
+        self.written
+    }
+
+    pub async fn step(&mut self) -> Result<(), Fault<H::Error>> {
+        self.budget.charge_fuel(self.host, 1).await
+    }
+
+    async fn put(&mut self, unit: u16) -> Result<(), Fault<H::Error>> {
+        self.step().await?;
+        if let Some(output) = &mut self.units {
+            *output.get_mut(self.written).ok_or(Fault::Capacity)? = unit;
+        }
+        self.written = self.written.checked_add(1).ok_or(Fault::Overflow)?;
+        Ok(())
+    }
+}
+
 impl Part {
-    pub fn write<E>(
+    pub async fn write<H>(
         self,
         gap: &[u16],
         strings: Strings<'_>,
         quoting: JsonQuoting,
-        mut put: impl FnMut(u16) -> Result<(), Fault<E>>,
-    ) -> Result<(), Fault<E>> {
+        out: &mut Output<'_, H>,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: Host,
+    {
         if self.comma {
-            put(u16::from(b','))?;
+            out.put(u16::from(b',')).await?;
         }
         let separate = if let Content::Close { populated, .. } = self.content {
             populated
@@ -239,24 +290,29 @@ impl Part {
             self.depth != 0
         };
         if separate && !gap.is_empty() {
-            put(u16::from(b'\n'))?;
+            out.put(u16::from(b'\n')).await?;
             for _ in 0..self.depth {
                 for &unit in gap {
-                    put(unit)?;
+                    out.put(unit).await?;
                 }
             }
         }
         if let Some(key) = self.key {
-            key.quote(strings, quoting, &mut put)?;
-            put(u16::from(b':'))?;
+            key.quote(strings, quoting, out).await?;
+            out.put(u16::from(b':')).await?;
             if !gap.is_empty() {
-                put(u16::from(b' '))?;
+                out.put(u16::from(b' ')).await?;
             }
         }
         match self.content {
-            Content::Scalar(value) => value.write(strings, quoting, put),
-            Content::Open(frame) => put(u16::from(if frame.array() { b'[' } else { b'{' })),
-            Content::Close { array, .. } => put(u16::from(if array { b']' } else { b'}' })),
+            Content::Scalar(value) => value.write(strings, quoting, out).await,
+            Content::Open(frame) => {
+                out.put(u16::from(if frame.array() { b'[' } else { b'{' }))
+                    .await
+            }
+            Content::Close { array, .. } => {
+                out.put(u16::from(if array { b']' } else { b'}' })).await
+            }
         }
     }
 }

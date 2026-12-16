@@ -5,7 +5,7 @@ use core::pin::pin;
 
 use jillclimb_call::CallStep;
 use jillclimb_heap::{Heap, HeapHost};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_regexp_substitute::Capture;
 use jillclimb_substitution::{Piece, Template};
 use jillclimb_value::{PropertyKey, StringId, Value};
@@ -43,7 +43,7 @@ impl Names {
         let mut scan = self.scan;
         let template = heap.string(source)?;
         let name = loop {
-            match scan.next(template, || budget.charge(host, Resource::Fuel, 1))? {
+            match scan.next_funded(host, budget, template).await? {
                 Some(Piece::Named(range)) => break range,
                 Some(_) => {}
                 None => return Ok(Next::End(self.end)),
