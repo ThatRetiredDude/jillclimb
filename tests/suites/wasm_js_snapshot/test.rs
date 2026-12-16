@@ -312,3 +312,29 @@ fn receiving_host_can_allow_growth() {
     assert_eq!(run(resumed.memory_grow(mem, 1)), Ok(WasmValue::I32(0)));
     assert_eq!(run(resumed.memory_grow(mem, 1)), Ok(WasmValue::I32(-1)));
 }
+
+/// A catalog lookup costs constant work, even for the last of many
+/// separately compiled modules with identical bytes.
+#[test]
+fn indexed_module_capture() {
+    let policy = conformance_policy();
+    let mut credit = policy.clone();
+    credit.set(Resource::VerifyWork, Limit::Finite(512));
+    let wasm = Wasm::default();
+    let js = Javascript::new(&wasm, credit, Limits::default());
+    let realm = run(jillclimb_extension_wasm::realm(&js, &policy, SERVICE)).unwrap();
+    let (before, _) = capture(&js);
+    let setup = r#"
+        let bytes = new Uint8Array([0,97,115,109,1,0,0,0]), last;
+        for (let i = 0; i < 64; i++) last = new WebAssembly.Module(bytes);
+        for (let i = 0; i < 64; i++) new WebAssembly.Instance(last);
+    "#;
+    let code = run(compile(&Local, setup, CompileOptions::default(), &policy)).unwrap();
+    run(realm.execute(&code)).unwrap();
+    let (saved, stream) = capture(&js);
+    assert_eq!(saved.modules, before.modules + 64);
+    assert_eq!(saved.instances, before.instances + 64);
+    for id in &stream.0[saved.modules + before.instances..saved.modules + saved.instances] {
+        assert!(matches!(id, Saved::Count(i) if *i == saved.modules - 1));
+    }
+}

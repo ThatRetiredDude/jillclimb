@@ -624,3 +624,200 @@ fn memory_and_segment_lengths() {
         Some(Error::SnapshotIdentity)
     );
 }
+
+/// The checkpoint pays for a shared binary once, not once per instance.
+/// A reference to that image must not authorize a different binary.
+#[test]
+fn shared_module_payload() {
+    let host = Local::default();
+    let mut bytes = wat("(module)");
+    // An inert custom section with an empty name and 4095 bytes of data.
+    bytes.extend([0, 0x80, 0x20]);
+    bytes.extend([0; 4096]);
+    let module = parse(&host, &bytes, Limits::default()).unwrap();
+    let other = parse(&host, &wat("(module)"), Limits::default()).unwrap();
+    let mut store = Store::new(&host, Policy::permissive());
+    let mut modules = vec![&module; 64];
+    modules[1] = &other;
+    for m in &modules {
+        run(store.instantiate(m, |_, _, _| None)).unwrap();
+    }
+    let (saved, stream) = snapshot(&store);
+    let copies = stream
+        .0
+        .iter()
+        .filter(|r| matches!(r, Saved::Bytes(b) if *b == bytes))
+        .count();
+    assert_eq!(copies, 1);
+    assert!(saved.bytes < bytes.len() + 64 * modules.len());
+    let restore = |modules: &[&willclimb::Module<Local>], records: &[Saved]| {
+        let mut policy = Policy::permissive();
+        policy.set(
+            Resource::VerifyWork,
+            Limit::Finite(bytes.len() + 32 * modules.len()),
+        );
+        run(Store::restore(
+            &host,
+            policy,
+            &saved,
+            modules,
+            &mut Reader(records),
+            |_, _, _, _| None,
+        ))
+        .map(|copy| {
+            assert_eq!(copy.spent(), store.spent());
+            assert_eq!(
+                copy.snapshot(&mut Reader(&stream.0)).unwrap().bytes,
+                saved.bytes
+            );
+        })
+    };
+    restore(&modules, &stream.0).unwrap();
+    let mut corrupted = stream.0.clone();
+    let first = corrupted
+        .iter()
+        .position(|r| matches!(r, Saved::Bytes(_)))
+        .unwrap();
+    // Neither a forward reference, a different image, nor a chain of
+    // references is a direct reference to the first matching instance.
+    for id in [63, 1, 2, usize::MAX] {
+        corrupted[first + 3] = Saved::Count(id);
+        assert_eq!(restore(&modules, &corrupted), Err(Error::SnapshotIdentity));
+    }
+    modules[63] = &other;
+    assert_eq!(restore(&modules, &stream.0), Err(Error::SnapshotIdentity));
+}
+
+/// Unrelated earlier instances must not be searched for each incoming
+/// type. Equal signatures in distinct images still link after restore.
+#[test]
+fn indexed_type_restore() {
+    const N: usize = 128;
+    let host = Local::default();
+    let empty = parse(&host, &wat("(module)"), Limits::default()).unwrap();
+    let source = wat(r#"(module (func (export "f") (result i32) i32.const 42))"#);
+    let typed: Vec<_> = (0..N)
+        .map(|_| parse(&host, &source, Limits::default()).unwrap())
+        .collect();
+    let modules: Vec<_> = std::iter::repeat_n(&empty, N).chain(&typed).collect();
+    let import = wat(r#"(module (import "" "f" (func (result i32))) (export "read" (func 0)))"#);
+    let consumer = parse(&host, &import, Limits::default()).unwrap();
+    let mut store = Store::new(&host, Policy::permissive());
+    let mut last = None;
+    for m in &modules {
+        last = Some(run(store.instantiate(m, |_, _, _| None)).unwrap());
+    }
+    let (saved, stream) = snapshot(&store);
+    let mut policy = Policy::permissive();
+    policy.set(Resource::VerifyWork, Limit::Finite(N * (source.len() + 64)));
+    let mut copy = run(Store::restore(
+        &host,
+        policy,
+        &saved,
+        &modules,
+        &mut Reader(&stream.0),
+        |_, _, _, _| None,
+    ))
+    .unwrap();
+    assert_eq!(copy.spent(), store.spent());
+    let instance =
+        run(copy.instantiate(&consumer, |s, _, name| s.export(last.unwrap(), name))).unwrap();
+    assert_eq!(
+        call(&mut copy, instance, "read", &[]).unwrap(),
+        [Value::I32(42)]
+    );
+}
+
+/// Distinct groups arriving in sorted order must not degenerate to
+/// searching every earlier group. Failed imports must not publish types.
+#[test]
+fn distinct_type_restore() {
+    const N: usize = 256;
+    let host = Local::default();
+    let modules: Vec<_> = (0..N)
+        .map(|i| {
+            let mut source = String::from("(module (type (func (param");
+            for bit in (0..8).rev() {
+                source.push_str(if i & (1 << bit) == 0 { " i32" } else { " i64" });
+            }
+            source.push_str("))))");
+            parse(&host, &wat(&source), Limits::default()).unwrap()
+        })
+        .collect();
+    let imports = parse(
+        &host,
+        &wat(r#"(module (import "" "missing" (func (param f32))))"#),
+        Limits::default(),
+    )
+    .unwrap();
+    let mut store = Store::new(&host, Policy::permissive());
+    let order: Vec<_> = modules.iter().collect();
+    for module in &order {
+        assert_eq!(
+            run(store.instantiate(&imports, |_, _, _| None)),
+            Err(Error::Unlinkable)
+        );
+        run(store.instantiate(module, |_, _, _| None)).unwrap();
+    }
+    let (saved, stream) = snapshot(&store);
+    let mut policy = Policy::permissive();
+    policy.set(Resource::VerifyWork, Limit::Finite(N * 320));
+    let copy = run(Store::restore(
+        &host,
+        policy,
+        &saved,
+        &order,
+        &mut Reader(&stream.0),
+        |_, _, _, _| None,
+    ))
+    .unwrap();
+    assert_eq!(copy.spent(), store.spent());
+    assert_eq!(copy.live(), saved.memory);
+}
+
+/// An earlier canonical type may move between images, but an internal
+/// recursive reference is relative to its own group. Neither aliasing nor
+/// rebinding may collapse a different field mutability.
+#[test]
+fn recursive_group_identity() {
+    let host = Local::default();
+    let image = |prefix: &str, field: &str, body: &str| {
+        let source = format!(
+            r#"(module {prefix}
+            (type $item (array i32))
+            (rec (type $node (struct (field (ref null $node)) (field {field}))))
+            {body})"#
+        );
+        parse(&host, &wat(&source), Limits::default()).unwrap()
+    };
+    let producer = image(
+        "",
+        "(ref null $item)",
+        r#"(func (export "f") (param (ref null $node)))"#,
+    );
+    let import = r#"(import "m" "f" (func (param (ref null $node))))"#;
+    let consumer = image("(type (func))", "(ref null $item)", import);
+    let wrong = image("", "(mut (ref null $item))", import);
+    let mut store = Store::new(&host, Policy::default());
+    let first = run(store.instantiate(&producer, |_, _, _| None)).unwrap();
+    let link = |s: &Store<'_, Local>, _: &str, name: &str| s.export(first, name);
+    assert_eq!(run(store.instantiate(&wrong, link)), Err(Error::Unlinkable));
+    run(store.instantiate(&consumer, link)).unwrap();
+    run(store.instantiate(&producer, link)).unwrap();
+    let (saved, stream) = snapshot(&store);
+    let mut copy = run(Store::restore(
+        &host,
+        Policy::default(),
+        &saved,
+        &[&producer, &consumer, &producer],
+        &mut Reader(&stream.0),
+        |_, _, _, _| None,
+    ))
+    .unwrap();
+    assert_eq!(copy.spent(), store.spent());
+    assert_eq!(run(copy.instantiate(&wrong, link)), Err(Error::Unlinkable));
+    run(copy.instantiate(&consumer, link)).unwrap();
+    assert_eq!(run(store.instantiate(&wrong, link)), Err(Error::Unlinkable));
+    run(store.instantiate(&consumer, link)).unwrap();
+    assert_eq!(copy.spent(), store.spent());
+}

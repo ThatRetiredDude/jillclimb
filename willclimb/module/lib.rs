@@ -21,12 +21,24 @@ pub use willclimb_view::View;
 pub struct Module<H: Storage> {
     image: Image<H>,
     sizes: willclimb_validation::Extents,
+    catalog_id: Option<usize>,
 }
 
 impl<H> Module<H>
 where
     H: Storage,
 {
+    /// Attach an embedder's stable catalog slot before sharing this module.
+    /// The slot is only a lookup hint, not proof of identity or authority.
+    pub const fn with_catalog_id(mut self, id: usize) -> Self {
+        self.catalog_id = Some(id);
+        self
+    }
+
+    pub const fn catalog_id(&self) -> Option<usize> {
+        self.catalog_id
+    }
+
     // Embeddings may impose syntactic limits that do not apply to Core.
     pub const fn recursion_groups(&self) -> usize {
         self.image.recursion_groups
@@ -153,7 +165,11 @@ where
     let result = async {
         let mut image = Image::read(&mut meter, bytes, layout).await?;
         let sizes = willclimb_validation::validate(&mut meter, &mut image).await?;
-        let module = Module { image, sizes };
+        let module = Module {
+            image,
+            sizes,
+            catalog_id: None,
+        };
         if !module.admitted(host) {
             return Err(Error::Disallowed);
         }

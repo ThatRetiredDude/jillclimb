@@ -12,8 +12,8 @@ use willclimb::{
     SnapshotReader, SnapshotWriter, Store, Value, module,
 };
 
-// The paired JS realm must pass compile options to the native validator.
-pub const SNAPSHOT_VERSION: u32 = 5;
+// The nested store uses references to shared module images.
+pub const SNAPSHOT_VERSION: u32 = 6;
 
 /// Fallible, in-memory storage for immutable modules. References must
 /// remain stable until the store is dropped. No I/O.
@@ -88,19 +88,16 @@ where
     let sources = store.sources();
     let instances = sources.len();
     let mut work = allowance(store.policy(), Resource::VerifyWork);
-    for bytes in sources {
-        // Identity lookup avoids comparing arbitrarily large binaries.
-        let mut id = None;
-        for (i, m) in modules.iter().enumerate() {
-            work = work
-                .checked_sub(1)
-                .ok_or(Error::Limit(Resource::VerifyWork))?;
-            if core::ptr::eq(bytes, m.view().bytes) {
-                id = Some(i);
-                break;
-            }
+    for (bytes, id) in sources.zip(store.catalog_ids()) {
+        work = work
+            .checked_sub(1)
+            .ok_or(Error::Limit(Resource::VerifyWork))?;
+        let id = id.ok_or(Error::InvalidState)?;
+        let image = modules.get(id).ok_or(Error::InvalidState)?;
+        if !core::ptr::eq(bytes, image.view().bytes) {
+            return Err(Error::InvalidState);
         }
-        out.write(Record::Count(id.ok_or(Error::InvalidState)?))?;
+        out.write(Record::Count(id))?;
     }
     Ok(Checkpoint {
         version: SNAPSHOT_VERSION,
@@ -162,7 +159,7 @@ where
     let mut modules = host.buffer();
     modules.reserve(saved.modules)?;
     let mut work = allowance(&policy, Resource::VerifyWork);
-    for _ in 0..saved.modules {
+    for id in 0..saved.modules {
         let Record::Bytes(bytes) = next(host, reader, &mut prefix)? else {
             return Err(Error::SnapshotIdentity);
         };
@@ -187,7 +184,7 @@ where
         if retained > saved.store.memory {
             return Err(Error::SnapshotIdentity);
         }
-        modules.push(host.retain(m)?)?;
+        modules.push(host.retain(m.with_catalog_id(id))?)?;
     }
     let mut ordered = host.buffer();
     ordered.reserve(saved.instances)?;

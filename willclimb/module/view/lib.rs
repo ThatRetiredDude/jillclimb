@@ -2,6 +2,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::cmp::Ordering;
+
 use willclimb_types::{
     Bounds, Composite, Control, Data, Element, Error, Export, Field, Func, Global, HeapType,
     Import, Init, Local, Packed, Span, Table, Type, ValType, get, index,
@@ -147,9 +149,8 @@ impl<'a> View<'a> {
         }
     }
 
-    /// Compare tied recursive types without unfolding. Within the group,
-    /// references use relative indices. Earlier groups already have stable
-    /// identities supplied by the module validator or by the linking store.
+    /// Compare tied recursive types without unfolding. The module
+    /// validator only needs equality; linking also needs a total order.
     pub fn group_matches(
         self,
         group: Span,
@@ -157,42 +158,71 @@ impl<'a> View<'a> {
         other_group: Span,
         mut prior_eq: impl FnMut(u32, u32) -> bool,
     ) -> Result<bool, Error> {
-        if group.len != other_group.len {
-            return Ok(false);
+        self.group_order(group, other, other_group, |i, j| {
+            Ok(if prior_eq(i, j) {
+                Ordering::Equal
+            } else {
+                Ordering::Less
+            })
+        })
+        .map(Ordering::is_eq)
+    }
+
+    /// Within a recursive group, references use relative indices. Earlier
+    /// groups already have canonical identities supplied by the caller.
+    pub fn group_order<E>(
+        self,
+        group: Span,
+        other: View<'_>,
+        other_group: Span,
+        mut prior: impl FnMut(u32, u32) -> Result<Ordering, E>,
+    ) -> Result<Ordering, E>
+    where
+        E: From<Error>,
+    {
+        let length = group.len.cmp(&other_group.len);
+        if length != Ordering::Equal {
+            return Ok(length);
         }
         let first = index(group.start)?;
         let other_first = index(other_group.start)?;
-        let mut eq = |x: u32, y: u32| match (x.checked_sub(first), y.checked_sub(other_first)) {
-            (Some(i), Some(j)) => i == j,
-            (None, None) => prior_eq(x, y),
-            _ => false,
+        let mut compare = |x: u32, y: u32| match (x.checked_sub(first), y.checked_sub(other_first))
+        {
+            (Some(i), Some(j)) => Ok(i.cmp(&j)),
+            (None, None) => prior(x, y),
+            (None, Some(_)) => Ok(Ordering::Less),
+            (Some(_), None) => Ok(Ordering::Greater),
         };
         for (a, b) in group
             .slice(self.types)?
             .iter()
             .zip(other_group.slice(other.types)?)
         {
-            if a.final_ != b.final_ {
-                return Ok(false);
+            let flags = a.final_.cmp(&b.final_);
+            if flags != Ordering::Equal {
+                return Ok(flags);
             }
             let supers = match (a.supertype, b.supertype) {
-                (None, None) => true,
-                (Some(x), Some(y)) => eq(x, y),
-                _ => false,
+                (Some(x), Some(y)) => compare(x, y)?,
+                (x, y) => x.cmp(&y),
             };
-            if !supers {
-                return Ok(false);
+            if supers != Ordering::Equal {
+                return Ok(supers);
             }
-            let same = match (a.kind, b.kind) {
+            let order = match (a.kind, b.kind) {
                 (Composite::Struct(x), Composite::Struct(y)) => {
-                    x.len == y.len
-                        && self
-                            .fields(x)?
-                            .iter()
-                            .zip(other.fields(y)?)
-                            .all(|(&a, &b)| same_field(a, b, &mut eq))
+                    if x.len != y.len {
+                        return Ok(x.len.cmp(&y.len));
+                    }
+                    for (&a, &b) in self.fields(x)?.iter().zip(other.fields(y)?) {
+                        let order = field_order(a, b, &mut compare)?;
+                        if order != Ordering::Equal {
+                            return Ok(order);
+                        }
+                    }
+                    Ordering::Equal
                 }
-                (Composite::Array(x), Composite::Array(y)) => same_field(x, y, &mut eq),
+                (Composite::Array(x), Composite::Array(y)) => field_order(x, y, &mut compare)?,
                 (
                     Composite::Func {
                         params: p,
@@ -203,38 +233,62 @@ impl<'a> View<'a> {
                         results: s,
                     },
                 ) => {
-                    p.len == q.len
-                        && r.len == s.len
-                        && self
-                            .values(p)?
-                            .iter()
-                            .chain(self.values(r)?)
-                            .zip(other.values(q)?.iter().chain(other.values(s)?))
-                            .all(|(&a, &b)| same_value(a, b, &mut eq))
+                    let lengths = (p.len, r.len).cmp(&(q.len, s.len));
+                    if lengths != Ordering::Equal {
+                        return Ok(lengths);
+                    }
+                    for (&a, &b) in self
+                        .values(p)?
+                        .iter()
+                        .chain(self.values(r)?)
+                        .zip(other.values(q)?.iter().chain(other.values(s)?))
+                    {
+                        let order = value_order(a, b, &mut compare)?;
+                        if order != Ordering::Equal {
+                            return Ok(order);
+                        }
+                    }
+                    Ordering::Equal
                 }
-                _ => false,
+                (Composite::Func { .. }, _) | (Composite::Array(_), Composite::Struct(_)) => {
+                    Ordering::Less
+                }
+                (_, Composite::Func { .. }) | (Composite::Struct(_), Composite::Array(_)) => {
+                    Ordering::Greater
+                }
             };
-            if !same {
-                return Ok(false);
+            if order != Ordering::Equal {
+                return Ok(order);
             }
         }
-        Ok(true)
+        Ok(Ordering::Equal)
     }
 }
 
-fn same_field(a: Field, b: Field, eq: &mut impl FnMut(u32, u32) -> bool) -> bool {
-    a.mutable == b.mutable
-        && match (a.ty, b.ty) {
-            (Packed::Value(x), Packed::Value(y)) => same_value(x, y, eq),
-            _ => a.ty == b.ty,
-        }
+fn field_order<E>(
+    a: Field,
+    b: Field,
+    compare: &mut impl FnMut(u32, u32) -> Result<Ordering, E>,
+) -> Result<Ordering, E> {
+    if a.mutable != b.mutable {
+        return Ok(a.mutable.cmp(&b.mutable));
+    }
+    match (a.ty, b.ty) {
+        (Packed::Value(x), Packed::Value(y)) => value_order(x, y, compare),
+        _ => Ok(a.ty.cmp(&b.ty)),
+    }
 }
 
-fn same_value(a: ValType, b: ValType, eq: &mut impl FnMut(u32, u32) -> bool) -> bool {
+fn value_order<E>(
+    a: ValType,
+    b: ValType,
+    compare: &mut impl FnMut(u32, u32) -> Result<Ordering, E>,
+) -> Result<Ordering, E> {
     if let (ValType::Ref(x), ValType::Ref(y)) = (a, b)
+        && x.nullable == y.nullable
         && let (HeapType::Type(i), HeapType::Type(j)) = (x.heap, y.heap)
     {
-        return x.nullable == y.nullable && eq(i, j);
+        return compare(i, j);
     }
-    a == b
+    Ok(a.cmp(&b))
 }

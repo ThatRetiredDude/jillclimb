@@ -6,7 +6,7 @@ use climb_credit::Policy;
 use willclimb_task::{Error, Host, List, Task, add};
 use willclimb_value::{Extern, Value};
 
-pub const SNAPSHOT_VERSION: u32 = 4;
+pub const SNAPSHOT_VERSION: u32 = 5;
 
 /// Synchronous codecs operate on memory only. The embedder bounds encoded
 /// size and work, performs I/O separately and discards incomplete streams.
@@ -96,7 +96,7 @@ impl<'a, H: Host, R: SnapshotReader> Input<'a, H, R> {
             left: bytes,
         }
     }
-    fn take(&mut self) -> Result<Record<'_>, Error> {
+    pub fn take(&mut self) -> Result<Record<'_>, Error> {
         if self.host.cancelled() {
             return Err(Error::Cancelled);
         }

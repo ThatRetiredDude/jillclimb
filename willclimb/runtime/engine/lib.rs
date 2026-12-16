@@ -3,6 +3,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::cmp::Ordering;
 use core::pin::pin;
 
 use climb_credit::{Policy, Resource};
@@ -37,6 +38,11 @@ macro_rules! capacities {
         }
     };
 }
+
+// An AA tree of structural group representatives. Use indices into the
+// already metered type list, never a host hash or a recursive tree walk.
+// No valid list can contain an element at usize::MAX.
+const NONE: usize = usize::MAX;
 
 /// Handles, including reference values, are local to their issuing store.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -83,7 +89,8 @@ pub struct Store<'a, H: Host> {
     data: List<H, Span>,
     elements: List<H, Span>,
     items: List<H, Value>,
-    identities: List<H, usize>,
+    identities: List<H, Identity>,
+    groups: Groups,
     heap: Heap<H>,
     wrapped: List<H, Reference>,
     exceptions: List<H, Exception>,
@@ -111,6 +118,7 @@ impl<'a, H: Host> Store<'a, H> {
             elements: List::new(host),
             items: List::new(host),
             identities: List::new(host),
+            groups: Groups { root: NONE },
             wrapped: List::new(host),
             exceptions: List::new(host),
             payloads: List::new(host),
@@ -136,6 +144,12 @@ impl<'a, H: Host> Store<'a, H> {
     /// Original code of each allocated instance in restore order.
     pub fn sources(&self) -> impl ExactSizeIterator<Item = &'a [u8]> {
         self.modules.read().iter().map(|linked| linked.view.bytes)
+    }
+
+    /// Catalog hints in the same allocation order as `sources`. Check the
+    /// selected image before persisting a binding.
+    pub fn catalog_ids(&self) -> impl ExactSizeIterator<Item = Option<usize>> + '_ {
+        self.modules.read().iter().map(|linked| linked.catalog_id)
     }
 
     /// Portion of live storage supplied by an adapter through `charge`.
@@ -224,7 +238,11 @@ impl<'a, H: Host> Store<'a, H> {
     ) -> Result<(), Error> {
         let linked = self.modules.at(owner)?;
         let v = linked.view;
-        out.put(Record::Bytes(v.bytes))?;
+        if linked.source == owner {
+            out.put(Record::Bytes(v.bytes))?;
+        } else {
+            out.count(linked.source)?;
+        }
         let mut memories = 0;
         let mut tables = 0;
         for imp in v.imports {
@@ -284,8 +302,9 @@ impl<'a, H: Host> Store<'a, H> {
         Ok(())
     }
 
-    /// Supply the validated modules in allocation order. Authorize each
-    /// host binding explicitly. Start functions and initializers never run.
+    /// Supply the validated modules in allocation order, preserving sharing
+    /// (one module per distinct saved image). Authorize each host binding
+    /// explicitly. Start functions and initializers never run.
     pub async fn restore(
         host: &'a H,
         mut policy: Policy,
@@ -360,10 +379,9 @@ impl<'a, H: Host> Store<'a, H> {
         authorize: &mut (impl FnMut(Instance, &str, &str, u32) -> Option<u32> + Send),
     ) -> Result<(), Error> {
         let v = module.view();
-        if input.bytes()? != v.bytes {
-            return Err(Error::SnapshotIdentity);
-        }
-        let owner = self.register(module).await?;
+        let registration = self.register(module, Some(input.take()?)).await?;
+        let owner = registration.owner;
+        self.publish_source(registration)?;
         for imp in v.imports {
             let mut binding = input.binding()?;
             if let Extern::Host(key) = binding {
@@ -684,13 +702,15 @@ impl<'a, H: Host> Store<'a, H> {
         module: &'a Module<H>,
         value: Value,
     ) -> Result<Extern, Error> {
-        let owner = self.register(module).await?;
+        let registration = self.register(module, None).await?;
+        let owner = registration.owner;
         let ty = get(module.view().globals, 0)?;
         if !self.accept(owner, value, ty.ty).await? {
             self.addresses.pop()?;
             self.modules.pop()?;
             return Err(Error::Argument);
         }
+        self.publish_source(registration)?;
         let addr = self.globals.count();
         self.globals
             .push(&mut self.task, Variable { owner, ty, value })
@@ -836,8 +856,10 @@ impl<'a, H: Host> Store<'a, H> {
         self.task.check()
     }
     fn canonical(&self, owner: usize, ty: u32) -> Result<usize, Error> {
-        self.identities
-            .get(add(self.modules.at(owner)?.types, ix(ty)?)?)
+        Ok(self
+            .identities
+            .at(add(self.modules.at(owner)?.types, ix(ty)?)?)?
+            .canonical)
     }
     fn same(&self, a: usize, i: u32, b: usize, j: u32) -> bool {
         matches!((self.canonical(a,i),self.canonical(b,j)),(Ok(first),Ok(second)) if first==second)
@@ -859,7 +881,7 @@ impl<'a, H: Host> Store<'a, H> {
         }
         Ok(v.subtype(a, self.view(right)?, b, |i, j| self.same(left, i, right, j))?)
     }
-    async fn identify(&mut self, owner: usize) -> Result<(), Error> {
+    async fn identify(&mut self, owner: usize, publish: bool) -> Result<(), Error> {
         let view = self.view(owner)?;
         self.identities
             .room(&mut self.task, view.types.len())
@@ -868,33 +890,61 @@ impl<'a, H: Host> Store<'a, H> {
             if t.group.start != i {
                 continue;
             }
-            let equiv = ix(t.canonical)?;
-            let mut first = self.identities.count();
-            if equiv < i {
-                first = self.canonical(owner, t.canonical)?;
+            let pos = if ix(t.canonical)? < i {
+                Position::Existing(self.canonical(owner, t.canonical)?)
             } else {
-                'search: for other in 0..owner {
-                    let prev = self.view(other)?;
-                    self.task.charge(add(prev.types.len(), 1)?).await?;
-                    for (j, p) in prev.types.iter().enumerate() {
-                        if j != p.group.start || p.group.len != t.group.len {
-                            continue;
-                        }
-                        self.task.charge(t.cost).await?;
-                        if view.group_matches(t.group, prev, p.group, |x, y| {
-                            self.same(owner, x, other, y)
-                        })? {
-                            first = self.canonical(other, index(j)?)?;
-                            break 'search;
-                        }
-                    }
-                }
-            }
+                self.find_group(owner, t.group, t.cost).await?
+            };
+            let here = self.identities.count();
+            let first = match pos {
+                Position::Existing(id) => id,
+                Position::Vacant { .. } => here,
+            };
             for k in 0..t.group.len {
-                self.identities.put(add(first, k)?)?;
+                self.identities.put(Identity::new(owner, add(first, k)?))?;
+            }
+            if publish && let Position::Vacant { parent, right } = pos {
+                self.groups
+                    .insert(&mut self.identities, parent, right, here)?;
             }
         }
         Ok(())
+    }
+
+    async fn find_group(
+        &mut self,
+        owner: usize,
+        group: Span,
+        cost: usize,
+    ) -> Result<Position, Error> {
+        let view = self.view(owner)?;
+        let mut current = self.groups.root;
+        let mut parent = NONE;
+        let mut right = false;
+        while current != NONE {
+            // One structural comparison and at most one rebalance step on
+            // the way back up. Only canonical group heads enter the tree.
+            self.task.charge(add(cost, 1)?).await?;
+            let other = self.identities.at(current)?.owner;
+            let image = self.modules.at(other)?;
+            let index = sub(current, image.types)?;
+            let other_group = image
+                .view
+                .types
+                .get(index)
+                .ok_or(Error::InvalidState)?
+                .group;
+            let order = view.group_order(group, image.view, other_group, |x, y| {
+                Ok::<_, Error>(self.canonical(owner, x)?.cmp(&self.canonical(other, y)?))
+            })?;
+            if order == Ordering::Equal {
+                return Ok(Position::Existing(current));
+            }
+            right = order == Ordering::Greater;
+            parent = current;
+            current = self.identities.at(current)?.child(right);
+        }
+        Ok(Position::Vacant { parent, right })
     }
 
     /// The callback resolves only explicitly granted names. Active segments
@@ -1005,7 +1055,8 @@ impl<'a, H: Host> Store<'a, H> {
         let base = self.addresses.count();
         let types = self.identities.count();
         let funcs = self.functions.count();
-        let owner = self.register(module).await?;
+        let registration = self.register(module, None).await?;
+        let owner = registration.owner;
         let v = self.view(owner)?;
         for import in v.imports {
             self.task.check()?;
@@ -1025,6 +1076,14 @@ impl<'a, H: Host> Store<'a, H> {
             };
             self.bind(owner, import.item, addr)?;
         }
+        if !v.imports.is_empty() && self.modules.at(owner)?.source == owner {
+            // Linking must see prior identities but a rejected import
+            // must not put any new groups into the shared index. Commit
+            // in the same order using the already reserved rows.
+            self.identities.truncate(types);
+            self.identify(owner, true).await?;
+        }
+        self.publish_source(registration)?;
         pin!(self.allocate(owner)).await?;
         pin!(self.initialize(owner)).await?;
         if let Some(start) = v.start {
@@ -1034,19 +1093,102 @@ impl<'a, H: Host> Store<'a, H> {
         self.task.check()?;
         Ok(Step::Instance(Instance(owner)))
     }
-    async fn register(&mut self, module: &'a Module<H>) -> Result<usize, Error> {
+    // A module owns a nonempty, immutable binary. Use its address only
+    // to navigate this store-local digital tree. Neither the address nor
+    // the search path affects the record order, identities or fuel.
+    fn source(&self, bytes: &[u8]) -> Result<(usize, Option<Edge>), Error> {
+        let owner = self.modules.count();
+        if owner == 0 {
+            return Ok((owner, None));
+        }
+        let mut current = 0;
+        let mut bits = bytes.as_ptr().addr();
+        for _ in 0..=usize::BITS {
+            let node = self.modules.at(current)?;
+            if core::ptr::eq(bytes, node.view.bytes) {
+                return Ok((current, None));
+            }
+            let branch = bits & 1;
+            bits >>= 1;
+            let next = *node.children.get(branch).ok_or(Error::InvalidState)?;
+            if next == 0 {
+                return Ok((
+                    owner,
+                    Some(Edge {
+                        parent: current,
+                        branch,
+                    }),
+                ));
+            }
+            current = next;
+        }
+        Err(Error::InvalidState)
+    }
+
+    // Do not leave links into a suffix rolled back by a rejected import
+    // or an incompatible global initializer.
+    fn publish_source(&mut self, registration: Registration) -> Result<(), Error> {
+        if let Some(Edge { parent, branch }) = registration.edge {
+            *self
+                .modules
+                .edit(parent)?
+                .children
+                .get_mut(branch)
+                .ok_or(Error::InvalidState)? = registration.owner;
+        }
+        Ok(())
+    }
+
+    async fn register(
+        &mut self,
+        module: &'a Module<H>,
+        saved: Option<Record<'_>>,
+    ) -> Result<Registration, Error> {
         let v = module.view();
         let owner = self.modules.count();
-        self.task.charge(v.bytes.len()).await?;
+        let (source, edge) = self.source(v.bytes)?;
         let base = self.addresses.count();
-        let types = self.identities.count();
-        let linked = Linked::new(&v, base, types, self.data.count(), self.elements.count())?;
+        let types = if source == owner {
+            self.identities.count()
+        } else {
+            self.modules.at(source)?.types
+        };
+        let mut linked = Linked::new(
+            &v,
+            source,
+            base,
+            types,
+            self.data.count(),
+            self.elements.count(),
+        )?;
+        linked.catalog_id = module.catalog_id();
+        match saved {
+            None => self.task.charge(v.bytes.len()).await?,
+            Some(Record::Bytes(bytes)) if source == owner => {
+                self.task.charge(v.bytes.len()).await?;
+                if bytes != v.bytes {
+                    return Err(Error::SnapshotIdentity);
+                }
+            }
+            Some(Record::Count(first)) if first == source && first < owner => {
+                // Only per-instance state remains. No binary comparison,
+                // type canonicalization, or traversal of inert sections.
+                let segments = add(v.data.len(), v.elements.len())?;
+                self.task
+                    .charge(add(add(1, sub(linked.end, base)?)?, segments)?)
+                    .await?;
+            }
+            Some(_) => return Err(Error::SnapshotIdentity),
+        }
         self.addresses
             .fill(&mut self.task, sub(linked.end, base)?, usize::MAX)
             .await?;
         self.modules.push(&mut self.task, linked).await?;
-        self.identify(owner).await?;
-        Ok(owner)
+        if source == owner {
+            self.identify(owner, saved.is_some() || v.imports.is_empty())
+                .await?;
+        }
+        Ok(Registration { owner, edge })
     }
     async fn resolve(
         &mut self,
@@ -2215,9 +2357,135 @@ impl<'a, H: Host> Store<'a, H> {
     }
 }
 
+enum Position {
+    Existing(usize),
+    Vacant { parent: usize, right: bool },
+}
+
+#[derive(Clone, Copy)]
+struct Identity {
+    owner: usize,
+    canonical: usize,
+    parent: usize,
+    left: usize,
+    right: usize,
+    level: usize,
+}
+
+impl Identity {
+    const fn new(owner: usize, canonical: usize) -> Self {
+        Self {
+            owner,
+            canonical,
+            parent: NONE,
+            left: NONE,
+            right: NONE,
+            level: 1,
+        }
+    }
+
+    const fn child(&self, right: bool) -> usize {
+        if right { self.right } else { self.left }
+    }
+
+    const fn set_child(&mut self, right: bool, child: usize) {
+        if right {
+            self.right = child;
+        } else {
+            self.left = child;
+        }
+    }
+}
+
+struct Groups {
+    root: usize,
+}
+
+impl Groups {
+    fn insert<H>(
+        &mut self,
+        rows: &mut List<H, Identity>,
+        mut parent: usize,
+        right: bool,
+        node: usize,
+    ) -> Result<(), Error>
+    where
+        H: Host,
+    {
+        if parent == NONE {
+            self.root = node;
+            return Ok(());
+        }
+        rows.edit(parent)?.set_child(right, node);
+        rows.edit(node)?.parent = parent;
+        while parent != NONE {
+            let row = rows.get(parent)?;
+            // Skew: a horizontal link must lean right.
+            if row.left != NONE && rows.at(row.left)?.level == row.level {
+                parent = self.rotate(rows, parent, false)?;
+            }
+            let row = rows.get(parent)?;
+            // Split two consecutive horizontal links. Each level now
+            // contains at most two nodes on any search path.
+            if row.right != NONE {
+                let far = rows.at(row.right)?.right;
+                if far != NONE && rows.at(far)?.level == row.level {
+                    parent = self.rotate(rows, parent, true)?;
+                    rows.edit(parent)?.level = add(row.level, 1)?;
+                }
+            }
+            parent = rows.at(parent)?.parent;
+        }
+        Ok(())
+    }
+
+    fn rotate<H>(
+        &mut self,
+        rows: &mut List<H, Identity>,
+        root: usize,
+        right: bool,
+    ) -> Result<usize, Error>
+    where
+        H: Host,
+    {
+        let parent = rows.at(root)?.parent;
+        let promoted = rows.at(root)?.child(right);
+        let middle = rows.at(promoted)?.child(!right);
+        if parent == NONE {
+            self.root = promoted;
+        } else {
+            let p = rows.edit(parent)?;
+            p.set_child(p.right == root, promoted);
+        }
+        rows.edit(promoted)?.parent = parent;
+        rows.edit(promoted)?.set_child(!right, root);
+        rows.edit(root)?.parent = promoted;
+        rows.edit(root)?.set_child(right, middle);
+        if middle != NONE {
+            rows.edit(middle)?.parent = root;
+        }
+        Ok(promoted)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Registration {
+    owner: usize,
+    edge: Option<Edge>,
+}
+
+#[derive(Clone, Copy)]
+struct Edge {
+    parent: usize,
+    branch: usize,
+}
+
 #[derive(Clone, Copy)]
 struct Linked<'a> {
     view: View<'a>,
+    source: usize,
+    catalog_id: Option<usize>,
+    children: [usize; 2],
     types: usize,
     funcs: usize,
     globals: usize,
@@ -2231,6 +2499,7 @@ struct Linked<'a> {
 impl<'a> Linked<'a> {
     fn new(
         view: &View<'a>,
+        source: usize,
         funcs: usize,
         types: usize,
         data: usize,
@@ -2243,6 +2512,9 @@ impl<'a> Linked<'a> {
         let end = add(tags, view.tags.len())?;
         Ok(Self {
             view: *view,
+            source,
+            children: [0; 2],
+            catalog_id: None,
             types,
             funcs,
             globals,

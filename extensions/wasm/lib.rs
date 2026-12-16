@@ -236,7 +236,8 @@ impl<'a, H: Modules> Bridge<'a, H> {
         self.store.charge(work_units(len)?, retained).await?;
         self.modules
             .reserve(len.checked_add(1).ok_or(Error::Overflow)?)?;
-        self.modules.push(self.host.retain(module)?)?;
+        self.modules
+            .push(self.host.retain(module.with_catalog_id(len))?)?;
         number(len)
     }
 

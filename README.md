@@ -140,8 +140,9 @@ See [one module in two stores](tests/suites/willclimb/example.rs) and the
   executable metadata anew. The host chooses the encoding.
 * [Snapshot an idle store](tests/suites/wasm_snapshot/test.rs) with an
   in-memory codec. Authenticate the stream and checkpoint together and
-  guard against rollback. Supply validated modules in allocation order
-  and reauthorize host functions on restore. The current format preserves
+  guard against rollback. Each distinct module contributes its binary once.
+  Supply validated modules in allocation order, reusing the same module
+  for all its instances, and reauthorize host functions on restore. The format preserves
   aliases, spent fuel and storage capacity. Restore checks the tighter
   policy and does not repeat initializers or start functions.
 
