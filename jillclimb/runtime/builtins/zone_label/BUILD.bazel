@@ -13,6 +13,7 @@ filegroup(
         "@cldr//:common/main/ko.xml",
         "@cldr//:common/main/zh.xml",
     ],
+    package_metadata = ["//build/generators/ucd:locale_license"],
 )
 
 genrule(
@@ -25,6 +26,7 @@ genrule(
     outs = ["tables.in"],
     cmd = "$(location //build/generators/zone_label:generate) $(location @cldr//:common/main/root.xml) " +
           "$(location @cldr//:common/supplemental/metaZones.xml) $(locations :locales) > $@",
+    package_metadata = ["//build/generators/ucd:locale_license"],
     tools = ["//build/generators/zone_label:generate"],
 )
 

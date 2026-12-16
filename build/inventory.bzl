@@ -47,6 +47,7 @@ def host_tree(tests_only = False):
     _tree_root(testonly = True)
     _host_tree(
         name = "rust_tree",
+        package_metadata = ["//:license"],
         prefix = native.module_name() + "_",
         tests_only = tests_only,
         testonly = tests_only,

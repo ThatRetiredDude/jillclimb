@@ -8,6 +8,7 @@ genrule(
         "tables.in",
     ],
     cmd = "$(location //build/generators/zone_rules:generate) $(@D)/changes.bin $(locations //jillclimb/runtime/builtins/time_zone:zones) > $(@D)/tables.in",
+    package_metadata = ["//jillclimb/runtime/builtins/time_zone:iana_license"],
     tools = ["//build/generators/zone_rules:generate"],
 )
 

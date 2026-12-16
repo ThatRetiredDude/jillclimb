@@ -1,8 +1,30 @@
+load("@rules_license//rules:license.bzl", "license")
 load("//build:inventory.bzl", "rust_inventory")
 
 exports_files([
     "CLDR_LICENSE",
     "LICENSE",
 ])
+
+license(
+    name = "unicode_license",
+    package_name = "Unicode character, collation and emoji data — © 2025 Unicode®, Inc.",
+    license_kind = "@rules_license//licenses/spdx:Unicode-3.0",
+    license_text = "@unicodetools//:LICENSE",
+)
+
+license(
+    name = "locale_license",
+    package_name = "Unicode CLDR locale data",
+    license_kind = "@rules_license//licenses/spdx:Unicode-3.0",
+    license_text = "@cldr//:LICENSE",
+)
+
+license(
+    name = "collation_license",
+    package_name = "Unicode CLDR collation data",
+    license_kind = "@rules_license//licenses/spdx:Unicode-3.0",
+    license_text = "@cldr_collation//:LICENSE",
+)
 
 rust_inventory()

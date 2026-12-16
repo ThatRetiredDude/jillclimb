@@ -1,122 +1,34 @@
 # Normative property inputs for interpreter table generators. See LICENSE.
-http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
+upstream_files = use_repo_rule("//build:upstream_files.bzl", "upstream_files")
 
-BASE = "https://raw.githubusercontent.com/unicode-org/unicodetools/dab2709cbea876ec702b6cb150921e8e611e4891/unicodetools/data/"
+UCD = "unicodetools/data/ucd/17.0.0/"
 
-UCD = BASE + "ucd/17.0.0/"
+EMOJI = "unicodetools/data/emoji/17.0/"
 
-EMOJI = BASE + "emoji/17.0/"
-
-http_file(
-    name = "uca_allkeys",
-    downloaded_file_path = "allkeys.txt",
-    sha256 = "2503d09367c2639a4fb8fd55e81aaacb0d9fb4ea26600333329bd12456b99ecd",
-    url = BASE + "uca/17.0.0/allkeys.txt",
-)
-
-http_file(
-    name = "ucd_case_folding",
-    downloaded_file_path = "CaseFolding.txt",
-    sha256 = "ff8d8fefbf123574205085d6714c36149eb946d717a0c585c27f0f4ef58c4183",
-    url = UCD + "CaseFolding.txt",
-)
-
-http_file(
-    name = "ucd_derived_core_properties",
-    downloaded_file_path = "DerivedCoreProperties.txt",
-    sha256 = "24c7fed1195c482faaefd5c1e7eb821c5ee1fb6de07ecdbaa64b56a99da22c08",
-    url = UCD + "DerivedCoreProperties.txt",
-)
-
-http_file(
-    name = "ucd_derived_normalization_props",
-    downloaded_file_path = "DerivedNormalizationProps.txt",
-    sha256 = "71fd6a206a2c0cdd41feb6b7f656aa31091db45e9cedc926985d718397f9e488",
-    url = UCD + "DerivedNormalizationProps.txt",
-)
-
-http_file(
-    name = "ucd_emoji_data",
-    downloaded_file_path = "emoji-data.txt",
-    sha256 = "2cb2bb9455cda83e8481541ecf5b6dfda66a3bb89efa3fa7c5297eccf607b72b",
-    url = UCD + "emoji/emoji-data.txt",
-)
-
-http_file(
-    name = "ucd_emoji_sequences",
-    downloaded_file_path = "emoji-sequences.txt",
-    sha256 = "12cc8267dc33cbd11ed32bcf6fc5dc2ad9c7a77bae1bdfba2f41b1b9b3ead8dd",
-    url = EMOJI + "emoji-sequences.txt",
-)
-
-http_file(
-    name = "ucd_emoji_zwj_sequences",
-    downloaded_file_path = "emoji-zwj-sequences.txt",
-    sha256 = "5b25441daed2322b068c5e70cda522946a4f0274df864445a1965a92e5fc5cad",
-    url = EMOJI + "emoji-zwj-sequences.txt",
-)
-
-http_file(
-    name = "ucd_grapheme_break_property",
-    downloaded_file_path = "GraphemeBreakProperty.txt",
-    sha256 = "d6b51d1d2ae5c33b451b7ed994b48f1f4dc62b2272a5831e7fd418514a6bae89",
-    url = UCD + "auxiliary/GraphemeBreakProperty.txt",
-)
-
-http_file(
-    name = "ucd_prop_list",
-    downloaded_file_path = "PropList.txt",
-    sha256 = "130dcddcaadaf071008bdfce1e7743e04fdfbc910886f017d9f9ac931d8c64dd",
-    url = UCD + "PropList.txt",
-)
-
-http_file(
-    name = "ucd_property_value_aliases",
-    downloaded_file_path = "PropertyValueAliases.txt",
-    sha256 = "64e9a5f76f7a1e8b5a47d6a1f9a26522a251208f5276bdfa1559dac7cf2e827a",
-    url = UCD + "PropertyValueAliases.txt",
-)
-
-http_file(
-    name = "ucd_script_extensions",
-    downloaded_file_path = "ScriptExtensions.txt",
-    sha256 = "ec2107e58825a1586acee8e0911ce18260394ac8b87e535ca325f1ccbeb06bc6",
-    url = UCD + "ScriptExtensions.txt",
-)
-
-http_file(
-    name = "ucd_scripts",
-    downloaded_file_path = "Scripts.txt",
-    sha256 = "9f5e50d3abaee7d6ce09480f325c706f485ae3240912527e651954d2d6b035bf",
-    url = UCD + "Scripts.txt",
-)
-
-http_file(
-    name = "ucd_sentence_break_property",
-    downloaded_file_path = "SentenceBreakProperty.txt",
-    sha256 = "871c0c985ad95125e25b302414065a10839d068970bceb383ecec138f22a0a18",
-    url = UCD + "auxiliary/SentenceBreakProperty.txt",
-)
-
-http_file(
-    name = "ucd_special_casing",
-    downloaded_file_path = "SpecialCasing.txt",
-    sha256 = "efc25faf19de21b92c1194c111c932e03d2a5eaf18194e33f1156e96de4c9588",
-    url = UCD + "SpecialCasing.txt",
-)
-
-http_file(
-    name = "ucd_unicode_data",
-    downloaded_file_path = "UnicodeData.txt",
-    sha256 = "2e1efc1dcb59c575eedf5ccae60f95229f706ee6d031835247d843c11d96470c",
-    url = UCD + "UnicodeData.txt",
-)
-
-http_file(
-    name = "ucd_word_break_property",
-    downloaded_file_path = "WordBreakProperty.txt",
-    sha256 = "72274cac1e6b919507db35655c3e175aa27274668a1ece95c28d2069f2ad9852",
-    url = UCD + "auxiliary/WordBreakProperty.txt",
+upstream_files(
+    name = "unicodetools",
+    files = {
+        "LICENSE": "fe5c62b543e287981db198f2acfa0ca732d12591a1024536dc8fd85dacd77104",
+        "unicodetools/data/uca/17.0.0/allkeys.txt": "2503d09367c2639a4fb8fd55e81aaacb0d9fb4ea26600333329bd12456b99ecd",
+        EMOJI + "emoji-sequences.txt": "12cc8267dc33cbd11ed32bcf6fc5dc2ad9c7a77bae1bdfba2f41b1b9b3ead8dd",
+        EMOJI + "emoji-zwj-sequences.txt": "5b25441daed2322b068c5e70cda522946a4f0274df864445a1965a92e5fc5cad",
+        UCD + "CaseFolding.txt": "ff8d8fefbf123574205085d6714c36149eb946d717a0c585c27f0f4ef58c4183",
+        UCD + "DerivedCoreProperties.txt": "24c7fed1195c482faaefd5c1e7eb821c5ee1fb6de07ecdbaa64b56a99da22c08",
+        UCD + "DerivedNormalizationProps.txt": "71fd6a206a2c0cdd41feb6b7f656aa31091db45e9cedc926985d718397f9e488",
+        UCD + "PropList.txt": "130dcddcaadaf071008bdfce1e7743e04fdfbc910886f017d9f9ac931d8c64dd",
+        UCD + "PropertyValueAliases.txt": "64e9a5f76f7a1e8b5a47d6a1f9a26522a251208f5276bdfa1559dac7cf2e827a",
+        UCD + "ScriptExtensions.txt": "ec2107e58825a1586acee8e0911ce18260394ac8b87e535ca325f1ccbeb06bc6",
+        UCD + "Scripts.txt": "9f5e50d3abaee7d6ce09480f325c706f485ae3240912527e651954d2d6b035bf",
+        UCD + "SpecialCasing.txt": "efc25faf19de21b92c1194c111c932e03d2a5eaf18194e33f1156e96de4c9588",
+        UCD + "UnicodeData.txt": "2e1efc1dcb59c575eedf5ccae60f95229f706ee6d031835247d843c11d96470c",
+        UCD + "auxiliary/GraphemeBreakProperty.txt": "d6b51d1d2ae5c33b451b7ed994b48f1f4dc62b2272a5831e7fd418514a6bae89",
+        UCD + "auxiliary/SentenceBreakProperty.txt": "871c0c985ad95125e25b302414065a10839d068970bceb383ecec138f22a0a18",
+        UCD + "auxiliary/WordBreakProperty.txt": "72274cac1e6b919507db35655c3e175aa27274668a1ece95c28d2069f2ad9852",
+        UCD + "emoji/emoji-data.txt": "2cb2bb9455cda83e8481541ecf5b6dfda66a3bb89efa3fa7c5297eccf607b72b",
+    },
+    flatten = True,
+    project = "unicode-org/unicodetools",
+    revision = "dab2709cbea876ec702b6cb150921e8e611e4891",
 )
 
 # Locale data from the official CLDR release. See CLDR_LICENSE.
@@ -164,6 +76,7 @@ exports_files([
 filegroup(
     name = "bcp47",
     srcs = glob(["common/bcp47/*.xml"]),
+    package_metadata = ["@@//build/generators/ucd:locale_license"],
     visibility = ["//visibility:public"],
 )
 """,
@@ -172,8 +85,6 @@ filegroup(
 )
 
 # CLDR 48.2 tailors the Unicode 17 root collation order.
-upstream_files = use_repo_rule("//build:upstream_files.bzl", "upstream_files")
-
 upstream_files(
     name = "cldr_collation",
     files = {

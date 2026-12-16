@@ -26,12 +26,13 @@
       <svg viewBox="0 0 24 24"><path d="M3 5v6h6M3 11a9 9 0 1 1 2 7"/></svg>
       Reset
     </button>
+    <div id="views" role="group" aria-label="Workspace view">
+      <button aria-controls="console" aria-pressed="true">Console</button>
+      <button aria-controls="inspector" aria-pressed="false">Variables</button>
+    </div>
+    <a id="licenses" href="./NOTICES.txt?v=BUILD" aria-haspopup="dialog">Licenses</a>
   </header>
 
-  <div id="views" role="group" aria-label="Workspace view">
-    <button aria-controls="console" aria-pressed="true">Console</button>
-    <button aria-controls="inspector" aria-pressed="false">Variables</button>
-  </div>
   <main>
     <section id="console" aria-label="Console">
       <div class="bar">
@@ -125,6 +126,19 @@
       <div><dt>Step through the timeline with the slider focused</dt><dd><kbd>←</kbd> <kbd>→</kbd></dd></div>
     </dl>
     <form method="dialog"><button autofocus>Close</button></form>
+  </dialog>
+
+  <dialog id="notices" aria-labelledby="notices-title">
+    <form method="dialog">
+      <h2 id="notices-title">Open source licenses</h2>
+      <button autofocus>Close</button>
+    </form>
+    <p id="notices-status" role="status"></p>
+    <div id="notices-text" role="region" aria-label="License text" tabindex="0" hidden></div>
+    <footer>
+      <a href="./NOTICES.txt?v=BUILD" download>Download all notices (.txt)</a>
+      <a href="./NOTICES.txt?v=BUILD" target="_blank" rel="noopener">Open plain text in a new tab</a>
+    </footer>
   </dialog>
 
   <template id="example">

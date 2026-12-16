@@ -1,20 +1,37 @@
+load("@rules_license//rules:license.bzl", "license")
 load("//build:rust.bzl", "interpreter_library")
 
 exports_files(["LICENSE"])
 
+license(
+    name = "iana_license",
+    package_name = "IANA time zone data",
+    license_text = "@tzdb//:LICENSE",
+)
+
+license(
+    name = "backward_license",
+    package_name = "IANA time zone data",
+    license_text = "@tzdb_backward//:LICENSE",
+)
+
 filegroup(
     name = "zones",
     srcs = [
-        "@iana_africa//file",
-        "@iana_antarctica//file",
-        "@iana_asia//file",
-        "@iana_australasia//file",
-        "@iana_backward//file",
-        "@iana_etcetera//file",
-        "@iana_europe//file",
-        "@iana_factory//file",
-        "@iana_northamerica//file",
-        "@iana_southamerica//file",
+        "@tzdb//:africa",
+        "@tzdb//:antarctica",
+        "@tzdb//:asia",
+        "@tzdb//:australasia",
+        "@tzdb//:etcetera",
+        "@tzdb//:europe",
+        "@tzdb//:factory",
+        "@tzdb//:northamerica",
+        "@tzdb//:southamerica",
+        "@tzdb_backward//:backward",
+    ],
+    package_metadata = [
+        ":backward_license",
+        ":iana_license",
     ],
     visibility = ["//jillclimb:__subpackages__"],
 )
@@ -24,12 +41,16 @@ genrule(
     srcs = [
         ":zones",
         "@cldr//:common/bcp47/timezone.xml",
-        "@iana_backzone//file",
-        "@iana_zone_tab//file",
+        "@tzdb//:backzone",
+        "@tzdb//:zone.tab",
     ],
     outs = ["tables.in"],
     cmd = "$(location //build/generators/time_zone:generate) $(location @cldr//:common/bcp47/timezone.xml) " +
-          "$(location @iana_zone_tab//file) $(location @iana_backzone//file) $(locations :zones) > $@",
+          "$(location @tzdb//:zone.tab) $(location @tzdb//:backzone) $(locations :zones) > $@",
+    package_metadata = [
+        ":iana_license",
+        "//build/generators/ucd:locale_license",
+    ],
     tools = ["//build/generators/time_zone:generate"],
 )
 

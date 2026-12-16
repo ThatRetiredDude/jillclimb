@@ -11,6 +11,7 @@ genrule(
     ],
     outs = ["tables.in"],
     cmd = "$(location //build/generators/display_names:generate) $(SRCS) > $@",
+    package_metadata = ["//build/generators/ucd:locale_license"],
     tools = ["//build/generators/display_names:generate"],
 )
 

@@ -9,6 +9,7 @@ genrule(
     outs = ["tables.in"],
     cmd = "$(location //build/generators/locale_data:generate) $(location @cldr//:common/supplemental/supplementalData.xml) " +
           "$(location @cldr//:common/properties/scriptMetadata.txt) > $@",
+    package_metadata = ["//build/generators/ucd:locale_license"],
     tools = ["//build/generators/locale_data:generate"],
 )
 

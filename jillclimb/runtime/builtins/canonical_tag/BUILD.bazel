@@ -17,6 +17,7 @@ genrule(
     ],
     cmd = "$(location //build/generators/canonical_tag:generate) $(@D) $(location @cldr//:common/supplemental/supplementalMetadata.xml) " +
           "$(location @cldr//:common/supplemental/likelySubtags.xml) $(locations @cldr//:bcp47)",
+    package_metadata = ["//build/generators/ucd:locale_license"],
     tools = ["//build/generators/canonical_tag:generate"],
 )
 

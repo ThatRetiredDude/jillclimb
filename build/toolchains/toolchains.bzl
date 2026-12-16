@@ -1,6 +1,7 @@
 """Use the same Rust ABI for the host and the restricted interpreter sysroot."""
 
 load("@rules_rs//rs/toolchains:declare_rustc_toolchains.bzl", "declare_rustc_toolchains")
+load("@rules_rust//rust:defs.bzl", "rust_common")
 load("@rules_rust//rust:rust_stdlib_filegroup.bzl", "rust_stdlib_filegroup")
 
 _HOSTS = [
@@ -10,6 +11,17 @@ _HOSTS = [
     "x86_64-unknown-linux-gnu",
 ]
 _TARGETS = _HOSTS + ["wasm64-unknown-unknown"]
+
+# Aliases do not expose their own package_metadata to aspects. Forward the
+# source sysroot without regenerating its rlibs or linker inputs.
+def _licensed_std_impl(ctx):
+    std = ctx.attr.rust_std
+    return [std[DefaultInfo], std[rust_common.stdlib_info]]
+
+licensed_std = rule(
+    implementation = _licensed_std_impl,
+    attrs = {"rust_std": attr.label(mandatory = True, providers = [rust_common.stdlib_info])},
+)
 
 def _filter_impl(ctx):
     files = []
@@ -48,10 +60,17 @@ def toolchains(version, branch_version):
     )
     coverage_triples = ["x86_64-unknown-linux-gnu"]
     native.alias(
+        name = "release_std",
+        actual = select({
+            "@rules_rs//rs/platforms/config:wasm64-unknown-unknown": ":wasm_std",
+            "//conditions:default": ":full_rust_std",
+        }),
+    )
+    native.alias(
         name = "selected_std",
         actual = select(
             {
-                "@rules_rust//rust/toolchain/channel:stable": ":full_rust_std",
+                "@rules_rust//rust/toolchain/channel:stable": ":release_std",
                 "//build:branch_toolchain": "@coverage_std//:rust_std-x86_64-unknown-linux-gnu",
             },
             no_match_error = "nightly rustc is reserved for --config=branch_coverage",

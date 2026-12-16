@@ -1,12 +1,21 @@
+load("@rules_license//rules:license.bzl", "license")
 load("//build:rust.bzl", "interpreter_library")
 
 exports_files(["vendor/icu4x/LICENSE"])
+
+license(
+    name = "icu4x_license",
+    package_name = "ICU4X calendar data",
+    license_kind = "@rules_license//licenses/spdx:Unicode-3.0",
+    license_text = "vendor/icu4x/LICENSE",
+)
 
 genrule(
     name = "tables",
     srcs = ["vendor/icu4x/years.txt"],
     outs = ["tables.in"],
     cmd = "$(location //build/generators/lunar:generate) $(location vendor/icu4x/years.txt) > $@",
+    package_metadata = [":icu4x_license"],
     tools = ["//build/generators/lunar:generate"],
 )
 

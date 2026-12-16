@@ -116,6 +116,7 @@ def lint_flags(profile):
     """A response file may contain lint levels, never overrides or further inputs."""
     native.genrule(
         name = profile + "_flags",
+        package_metadata = ["//:license"],
         srcs = [profile + "/clippy.args"],
         outs = [profile + "/checked.args"],
         cmd = """
@@ -141,6 +142,7 @@ def _crate(rule_fn, name, src, profile, compile_data = [], rustc_flags = [], **k
     # @files there when compile_data includes generated inputs.
     native.genrule(
         name = layout,
+        package_metadata = ["//:license"],
         testonly = kwargs.get("testonly", False),
         srcs = [src, flags],
         tools = ["//build:check_layout.sh"],
@@ -163,6 +165,10 @@ def _crate(rule_fn, name, src, profile, compile_data = [], rustc_flags = [], **k
             "//build:source_coverage_linux": ["-Clink-arg=-Wl,--build-id=sha1"],
             "//conditions:default": [],
         })
+
+    # The project licenses each single-source crate. Embedded data needs
+    # its own attribution on the rule that supplies it.
+    kwargs.setdefault("package_metadata", ["//:license"])
     rule_fn(
         name = name,
         srcs = [src],
@@ -236,6 +242,7 @@ def interpreter_library(
     )
     _boundary(
         name = name,
+        package_metadata = ["//:license"],
         lib = ":" + inner,
         tree = "//%s:rust_tree" % tree,
         deps = deps,

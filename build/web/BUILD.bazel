@@ -1,0 +1,155 @@
+load("//build:rust.bzl", "host_binary")
+load(":licenses.bzl", "missing_license_test", "native_link_fixture")
+
+filegroup(
+    name = "wasm_bindgen",
+    srcs = select({
+        "@rules_rs//rs/platforms/config:aarch64-apple-darwin": ["@wasm_bindgen_macos_aarch64//:wasm-bindgen"],
+        "@rules_rs//rs/platforms/config:aarch64-unknown-linux-gnu": ["@wasm_bindgen_linux_aarch64//:wasm-bindgen"],
+        "@rules_rs//rs/platforms/config:x86_64-apple-darwin": ["@wasm_bindgen_macos_x86_64//:wasm-bindgen"],
+        "@rules_rs//rs/platforms/config:x86_64-unknown-linux-gnu": ["@wasm_bindgen_linux_x86_64//:wasm-bindgen"],
+    }),
+    tags = ["manual"],
+)
+
+filegroup(
+    name = "wasm_opt",
+    srcs = select({
+        "@rules_rs//rs/platforms/config:aarch64-apple-darwin": ["@binaryen_macos_aarch64//:bin/wasm-opt"],
+        "@rules_rs//rs/platforms/config:aarch64-unknown-linux-gnu": ["@binaryen_linux_aarch64//:bin/wasm-opt"],
+        "@rules_rs//rs/platforms/config:x86_64-apple-darwin": ["@binaryen_macos_x86_64//:bin/wasm-opt"],
+        "@rules_rs//rs/platforms/config:x86_64-unknown-linux-gnu": ["@binaryen_linux_x86_64//:bin/wasm-opt"],
+    }),
+    tags = ["manual"],
+)
+
+# Only the macOS releases load libbinaryen relative to the executable.
+filegroup(
+    name = "binaryen_runtime",
+    srcs = select({
+        "@rules_rs//rs/platforms/config:aarch64-apple-darwin": ["@binaryen_macos_aarch64//:lib/libbinaryen.dylib"],
+        "@rules_rs//rs/platforms/config:aarch64-unknown-linux-gnu": [],
+        "@rules_rs//rs/platforms/config:x86_64-apple-darwin": ["@binaryen_macos_x86_64//:lib/libbinaryen.dylib"],
+        "@rules_rs//rs/platforms/config:x86_64-unknown-linux-gnu": [],
+    }),
+    tags = ["manual"],
+)
+
+host_binary(
+    name = "assemble_site",
+    src = "site.rs",
+)
+
+host_binary(
+    name = "write_notices",
+    src = "notices.rs",
+    visibility = ["//bin/web:__pkg__"],
+)
+
+filegroup(
+    name = "unlicensed_asset",
+    testonly = True,
+    srcs = ["notices.rs"],
+)
+
+filegroup(
+    name = "licensed_assets",
+    testonly = True,
+    srcs = [":unlicensed_asset"],
+    package_metadata = ["//:license"],
+)
+
+# A parent's license must not hide an unannotated dependency.
+missing_license_test(
+    name = "unlicensed_asset_test",
+    size = "small",
+    missing = ":unlicensed_asset",
+    subject = ":licensed_assets",
+)
+
+filegroup(
+    name = "licensed_source",
+    testonly = True,
+    srcs = ["notices.rs"],
+    package_metadata = ["//:license"],
+)
+
+genrule(
+    name = "unlicensed_table",
+    testonly = True,
+    srcs = [":licensed_source"],
+    outs = ["table.txt"],
+    cmd = "cp $< $@",
+    tags = ["manual"],
+)
+
+# A generator must not inherit a license from its inputs.
+missing_license_test(
+    name = "unlicensed_table_test",
+    size = "small",
+    missing = ":unlicensed_table",
+    subject = ":table.txt",
+)
+
+filegroup(
+    name = "mixed_sources",
+    testonly = True,
+    srcs = ["@rules_license//:LICENSE"],
+    package_metadata = ["//:license"],
+)
+
+# A first-party filegroup cannot silently claim an imported source.
+missing_license_test(
+    name = "unlicensed_import_test",
+    size = "small",
+    missing = "@rules_license//:LICENSE",
+    subject = ":mixed_sources",
+)
+
+filegroup(
+    name = "mixed_upstreams",
+    testonly = True,
+    srcs = [
+        "@platforms//:LICENSE",
+        "@rules_license//:LICENSE",
+    ],
+    package_metadata = ["@platforms//:license"],
+)
+
+# Even a third-party license only covers files from its own repository.
+missing_license_test(
+    name = "wrong_upstream_test",
+    size = "small",
+    missing = "@rules_license//:LICENSE",
+    subject = ":mixed_upstreams",
+)
+
+filegroup(
+    name = "misattributed_vendor",
+    testonly = True,
+    srcs = ["//jillclimb/runtime/builtins/lunar:vendor/icu4x/LICENSE"],
+    package_metadata = ["//:license"],
+)
+
+# A vendored file isn't first-party just because it's in this checkout.
+missing_license_test(
+    name = "unlicensed_vendor_test",
+    size = "small",
+    missing = "//jillclimb/runtime/builtins/lunar:vendor/icu4x/LICENSE",
+    subject = ":misattributed_vendor",
+)
+
+native_link_fixture(
+    name = "native_link",
+    testonly = True,
+    owner = ":licensed_source",
+    package_metadata = ["//:license"],
+)
+
+# The crate graph alone can't account for a native library on the link line.
+missing_license_test(
+    name = "native_link_test",
+    size = "small",
+    missing = ":licensed_source",
+    subject = ":native_link",
+)

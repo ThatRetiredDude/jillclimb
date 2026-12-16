@@ -1,11 +1,44 @@
+load("@rules_license//rules:license.bzl", "license")
 load("//build:inventory.bzl", "rust_inventory")
 load(":check_sysroot.bzl", "check_sysroot")
 load(":coverage.bzl", "coverage_tools", "profiler_metadata")
-load(":toolchains.bzl", "toolchains")
+load(":toolchains.bzl", "licensed_std", "toolchains")
 
 toolchains(
     branch_version = "nightly/2026-07-01",
     version = "1.98.1",
+)
+
+# The source-built sysroot omits the license files above its crate roots.
+licensed_std(
+    name = "wasm_std",
+    package_metadata = [
+        ":builtins_license",
+        ":rust_license",
+        ":unicode_license",
+    ],
+    rust_std = ":full_rust_std",
+    tags = ["manual"],
+)
+
+license(
+    name = "builtins_license",
+    package_name = "Rust compiler-builtins",
+    license_text = "@rust_notices//:library/compiler-builtins/LICENSE.txt",
+)
+
+license(
+    name = "rust_license",
+    package_name = "Rust standard library",
+    license_kind = "@rules_license//licenses/spdx:MIT",
+    license_text = "@rust_notices//:LICENSE-MIT",
+)
+
+license(
+    name = "unicode_license",
+    package_name = "Rust Unicode data",
+    license_kind = "@rules_license//licenses/spdx:Unicode-3.0",
+    license_text = "@rust_notices//:LICENSES/Unicode-3.0.txt",
 )
 
 check_sysroot(

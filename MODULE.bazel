@@ -1,6 +1,7 @@
 module(name = "jillclimb")
 
 bazel_dep(name = "rules_rs", version = "0.2.6")
+bazel_dep(name = "rules_license", version = "1.0.0")
 bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "rules_cc", version = "0.2.22")
 bazel_dep(name = "llvm", version = "0.8.18")
@@ -30,6 +31,21 @@ register_toolchains(
     "@coverage_rust_toolchains//rustfmt:all",
 )
 
+upstream_files = use_repo_rule("//build:upstream_files.bzl", "upstream_files")
+
+# These licenses are outside the crate packages exposed by rust-src.
+# Use the same commit as the compiler and standard library in MODULE.bazel.
+upstream_files(
+    name = "rust_notices",
+    files = {
+        "LICENSE-MIT": "b71bd43a069ca0641a9ecfe585ca7b3c53b5cc1608f8b68321168698e28b5ea1",
+        "LICENSES/Unicode-3.0.txt": "f5062c9a188d81dfe66b56db4182dcf9e4b17c0d9b0d311a8e20b3a1b075c443",
+        "library/compiler-builtins/LICENSE.txt": "ab6eec6caf0fa5775e411c7a8bc6a45c4ef2956b0980b157ab74fc5cd62a928b",
+    },
+    project = "rust-lang/rust",
+    revision = "48a229ceaefd4985c50990b14116b6d856af0985",
+)
+
 # Select this sysroot only in the coverage configuration. An unconditional
 # selector in the main repository would fetch it even for a normal //... build.
 coverage_std = use_repo_rule("@rules_rs//rs/private:stdlib_repository.bzl", "stdlib_repository")
@@ -55,6 +71,7 @@ rust_llvm_tools(
 register_toolchains("@llvm//toolchain:all")
 
 include("//build:crates.MODULE.bazel")
+include("//build/web:tools.MODULE.bazel")
 include("//tests/benchmarks:pins.MODULE.bazel")
 include("//tests/conformance:upstreams.MODULE.bazel")
 include("//tests/conformance/wasm:upstreams.MODULE.bazel")

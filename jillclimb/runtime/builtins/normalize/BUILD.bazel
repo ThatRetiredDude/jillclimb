@@ -3,8 +3,8 @@ load("//build:rust.bzl", "interpreter_library")
 genrule(
     name = "tables",
     srcs = [
-        "@ucd_derived_normalization_props//file",
-        "@ucd_unicode_data//file",
+        "@unicodetools//:DerivedNormalizationProps.txt",
+        "@unicodetools//:UnicodeData.txt",
     ],
     outs = [
         "classes.bin",
@@ -12,7 +12,8 @@ genrule(
         "decompositions.bin",
         "sequences.txt",
     ],
-    cmd = "$(location //build/generators/normalize:generate) $(location @ucd_unicode_data//file) $(location @ucd_derived_normalization_props//file) $(@D)",
+    cmd = "$(location //build/generators/normalize:generate) $(location @unicodetools//:UnicodeData.txt) $(location @unicodetools//:DerivedNormalizationProps.txt) $(@D)",
+    package_metadata = ["//build/generators/ucd:unicode_license"],
     tools = ["//build/generators/normalize:generate"],
 )
 

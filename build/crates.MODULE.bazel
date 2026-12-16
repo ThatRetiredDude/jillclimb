@@ -4,6 +4,22 @@ crate_inputs(name = "crate_inputs")
 
 crate = use_extension("@rules_rs//rs:extensions.bzl", "crate")
 
+# The Rust port credits the original implementation in src/lib.rs, not LICENSE-MIT.
+upstream_files = use_repo_rule("//build:upstream_files.bzl", "upstream_files")
+
+upstream_files(
+    name = "zmij_original",
+    files = {"LICENSE": "a69b36adb8d116376bcd580772fa45f08fffecc17833cb9822532f4e4f5ec372"},
+    project = "vitaut/zmij",
+    revision = "26b4aae7771c52314465d747a635ad8c9dab1272",
+)
+
+# rules_rs owns package_metadata. The license provider carries no runtime files.
+crate.annotation(
+    crate = "zmij",
+    data = ["//build:zmij_license"],
+)
+
 # Core hex escapes permit only a single underscore between digits.
 crate.annotation(
     crate = "wast",

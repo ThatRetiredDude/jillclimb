@@ -3,19 +3,20 @@ load("//build:rust.bzl", "interpreter_library")
 genrule(
     name = "tables",
     srcs = [
-        "@ucd_case_folding//file",
-        "@ucd_derived_core_properties//file",
-        "@ucd_prop_list//file",
-        "@ucd_special_casing//file",
-        "@ucd_unicode_data//file",
+        "@unicodetools//:CaseFolding.txt",
+        "@unicodetools//:DerivedCoreProperties.txt",
+        "@unicodetools//:PropList.txt",
+        "@unicodetools//:SpecialCasing.txt",
+        "@unicodetools//:UnicodeData.txt",
     ],
     outs = ["tables.rs"],
     cmd = """$(location //build/generators/case_mapping:generate) \\
-        $(location @ucd_unicode_data//file) \\
-        $(location @ucd_special_casing//file) \\
-        $(location @ucd_case_folding//file) \\
-        $(location @ucd_derived_core_properties//file) \\
-        $(location @ucd_prop_list//file) > $@""",
+        $(location @unicodetools//:UnicodeData.txt) \\
+        $(location @unicodetools//:SpecialCasing.txt) \\
+        $(location @unicodetools//:CaseFolding.txt) \\
+        $(location @unicodetools//:DerivedCoreProperties.txt) \\
+        $(location @unicodetools//:PropList.txt) > $@""",
+    package_metadata = ["//build/generators/ucd:unicode_license"],
     tools = ["//build/generators/case_mapping:generate"],
 )
 

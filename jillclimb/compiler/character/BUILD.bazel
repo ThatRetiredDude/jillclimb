@@ -12,11 +12,12 @@ interpreter_library(
 
 genrule(
     name = "tables",
-    srcs = ["@ucd_derived_core_properties//file"],
+    srcs = ["@unicodetools//:DerivedCoreProperties.txt"],
     outs = [
         "start.bin",
         "continue.bin",
     ],
     cmd = "$(location //build/generators/character:generate) $< $(location start.bin) $(location continue.bin)",
+    package_metadata = ["//build/generators/ucd:unicode_license"],
     tools = ["//build/generators/character:generate"],
 )

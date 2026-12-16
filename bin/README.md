@@ -63,8 +63,8 @@ accounting excludes host overhead such as input and output buffers.
 From the checkout root, build the static site and serve it over HTTP:
 
 ```sh
-mise run web
-python3 -m http.server 8754 --bind 127.0.0.1 --directory target/web
+mise run web  # bazel build //bin/web:site
+python3 -m http.server 8754 --bind 127.0.0.1 --directory bazel-bin/bin/web/site
 ```
 
 Open [the demo](http://127.0.0.1:8754/). The browser loads a wasm32 module
@@ -75,6 +75,11 @@ source. After `wasm-bindgen` generates the worker bindings, Binaryen lowers
 memory and table addresses to 32 bits. Rust's `usize` and the checkpoint
 format stay 64-bit. The linker caps linear memory at 256 MiB, including
 host allocations, independently of the guest budget.
+
+Bazel fetches the pinned tools for Linux or macOS on x86-64 and arm64.
+No local Cargo, Binaryen or Node installation is needed. The build versions
+all asset URLs together, including the notices, without changing the worker
+pathname used for saved timelines.
 
 1. At checkpoint 03, open **Variables**. Both `gate` and `result` are pending.
    Run `release(2)`. The console prints `42`: `gate` fulfilled with `2` and
@@ -110,8 +115,34 @@ last only until reload. **Reset** replaces all branches with the example.
 Treat the serving origin as trusted: its scripts can read or replace the
 saved data. The guest cannot access browser storage.
 
-To publish the standalone page, copy the contents of `target/web/` to a static
-directory such as `/jillclimb/`. Serve `.wasm` as `application/wasm` with compression.
+### Licenses and distribution
+
+**Licenses** lets you expand individual entries or download the site's
+`NOTICES.txt`. Both views use the same file. To build just that file, run
+`bazel build //bin/web:notices`. Bazel walks the inputs to `//bin/web:bundle`,
+including the Wasm engine's resolved Rust toolchain. It reads Cargo's SPDX
+expressions and license texts for the configured crates. Review new license
+expressions before extending the generator.
+
+The build rejects bundle inputs without license metadata. For assets, add
+a `filegroup` with a `rules_license` license in `package_metadata`. Use
+`//:license` only for first-party files. For generated data, annotate the
+[generator rule](../jillclimb/runtime/builtins/lunar/BUILD.bazel), not its
+host tool. Each rule needs its own metadata, even if its inputs have licenses.
+
+For external data, pin the data and license text in the same Bazel repository,
+as in the [Unicode inputs](../build/generators/ucd/ucd.MODULE.bazel). For
+local files under `vendor/` or `external/`, point the license at the text
+beside the files. The build rejects native link inputs because Cargo metadata
+does not account for them.
+
+Keep the CLI in `build/web/tools.MODULE.bazel` in sync with the `wasm-bindgen`
+crate and the Rust license pins in `MODULE.bazel` in sync with the toolchain.
+Run `bazel test //build/web:all //bin/web:site_test` to check the site.
+
+To publish the standalone page, copy all of `bazel-bin/bin/web/site/`,
+including `NOTICES.txt`, to a static directory such as `/jillclimb/`.
+Serve `.wasm` as `application/wasm` with compression and `.txt` as UTF-8 text.
 
 ```html
 <a href="/jillclimb/">Try the time-travel JavaScript console</a>

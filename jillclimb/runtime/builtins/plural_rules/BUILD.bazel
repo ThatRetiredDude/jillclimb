@@ -11,6 +11,7 @@ genrule(
     cmd = "$(location //build/generators/plural_rules:generate) $(location @cldr//:common/supplemental/plurals.xml) " +
           "$(location @cldr//:common/supplemental/ordinals.xml) " +
           "$(location @cldr//:common/supplemental/pluralRanges.xml) > $@",
+    package_metadata = ["//build/generators/ucd:locale_license"],
     tools = ["//build/generators/plural_rules:generate"],
 )
 

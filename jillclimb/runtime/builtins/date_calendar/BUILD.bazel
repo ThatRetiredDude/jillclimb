@@ -15,6 +15,7 @@ filegroup(
         "@cldr//:common/main/root.xml",
         "@cldr//:common/main/zh.xml",
     ],
+    package_metadata = ["//build/generators/ucd:locale_license"],
 )
 
 genrule(
@@ -25,6 +26,7 @@ genrule(
     ],
     outs = ["tables.in"],
     cmd = "$(location //build/generators/date_calendar:generate) $(location @cldr//:common/supplemental/dayPeriods.xml) $(locations :locales) > $@",
+    package_metadata = ["//build/generators/ucd:locale_license"],
     tools = ["//build/generators/date_calendar:generate"],
 )
 

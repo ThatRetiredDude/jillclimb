@@ -5,12 +5,12 @@ host_test(
     size = "small",
     src = "character_test.rs",
     data = [
-        "@ucd_derived_core_properties//file",
-        "@ucd_unicode_data//file",
+        "@unicodetools//:DerivedCoreProperties.txt",
+        "@unicodetools//:UnicodeData.txt",
     ],
     env = {
-        "PROPERTIES": "$(rootpath @ucd_derived_core_properties//file)",
-        "UNICODE_DATA": "$(rootpath @ucd_unicode_data//file)",
+        "PROPERTIES": "$(rootpath @unicodetools//:DerivedCoreProperties.txt)",
+        "UNICODE_DATA": "$(rootpath @unicodetools//:UnicodeData.txt)",
     },
     deps = ["//jillclimb/compiler/character"],
 )

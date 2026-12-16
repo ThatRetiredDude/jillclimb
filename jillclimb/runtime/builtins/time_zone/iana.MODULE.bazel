@@ -1,90 +1,34 @@
 # IANA tzdb release 2026f with the 2026b backward links. Only plain-text data files. See LICENSE.
-http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
+upstream_files = use_repo_rule("//build:upstream_files.bzl", "upstream_files")
 
-IANADATA = "https://raw.githubusercontent.com/eggert/tz/a6cb1a1cebcc96269a02b25323c1a9424e3349a8/"
-
-http_file(
-    name = "iana_africa",
-    downloaded_file_path = "africa",
-    sha256 = "f2851d4be4a4925cbdc9d56e10d780bccadb89d6ffb9aed78c3e35f97c200aed",
-    url = IANADATA + "africa",
+upstream_files(
+    name = "tzdb",
+    files = {
+        "LICENSE": "0613408568889f5739e5ae252b722a2659c02002839ad970a63dc5e9174b27cf",
+        "africa": "f2851d4be4a4925cbdc9d56e10d780bccadb89d6ffb9aed78c3e35f97c200aed",
+        "antarctica": "e410ad71c9450828c592d21419301d41ac79ce50159fd0ac2d6c5031cb6bdfe6",
+        "asia": "02b69728085f6b0c999da70de2f1f9a2d8952b533a450d53bb41e03eb7d0e92e",
+        "australasia": "846ba455578e3e0f9eb850f05be3cc06d02ff51bbe4b726f755be9dc765f16c9",
+        "backzone": "8cce95d550862a443806fcf7ec1baf799d69a21a74af714291cba7ee4b7d2346",
+        "etcetera": "7281f095b42c13c4ae36b8bcba884e81dbb38127221fc1d9805c4dbf852487db",
+        "europe": "fec11bf6c6bd0619a8777bbdaa2ecd184fde291cb4b97efa87d334c7145ba3c2",
+        "factory": "ae2ec1d36dabf79a69cb7dd4fb6fd9168d05fc8cfd31aee2dd19e4f18beb9885",
+        "northamerica": "da7366f6e0862ed15cb787dd056dca3a255df2ec50d19ff0a9f54eeb1562083a",
+        "southamerica": "df4f2ae71a6980a76038f51bfc4cdaaca9af5ba8799df0b5bc73283db68c8cd6",
+        "zone.tab": "e2e8e31c4e10f44576c79345e76060591dbb3eef6ce14e006afc8a373caa9593",
+    },
+    project = "eggert/tz",
+    revision = "a6cb1a1cebcc96269a02b25323c1a9424e3349a8",
 )
 
-http_file(
-    name = "iana_antarctica",
-    downloaded_file_path = "antarctica",
-    sha256 = "e410ad71c9450828c592d21419301d41ac79ce50159fd0ac2d6c5031cb6bdfe6",
-    url = IANADATA + "antarctica",
-)
+# The 2026b backward links preserve older time zone aliases.
 
-http_file(
-    name = "iana_asia",
-    downloaded_file_path = "asia",
-    sha256 = "02b69728085f6b0c999da70de2f1f9a2d8952b533a450d53bb41e03eb7d0e92e",
-    url = IANADATA + "asia",
-)
-
-http_file(
-    name = "iana_australasia",
-    downloaded_file_path = "australasia",
-    sha256 = "846ba455578e3e0f9eb850f05be3cc06d02ff51bbe4b726f755be9dc765f16c9",
-    url = IANADATA + "australasia",
-)
-
-# The changes since 2026b turn four US city links into separate POSIX
-# histories. Temporal retains the links in intl402/Temporal/ZonedDateTime/links.js.
-http_file(
-    name = "iana_backward",
-    downloaded_file_path = "backward",
-    sha256 = "d2f4c8953f204982ddf4dc0c2debf41b2464de376dad7d546d0fc70f889fa706",
-    url = "https://raw.githubusercontent.com/eggert/tz/48c25a1ba86cb602990c0573aba7795417931bb4/backward",
-)
-
-http_file(
-    name = "iana_backzone",
-    downloaded_file_path = "backzone",
-    sha256 = "8cce95d550862a443806fcf7ec1baf799d69a21a74af714291cba7ee4b7d2346",
-    url = IANADATA + "backzone",
-)
-
-http_file(
-    name = "iana_etcetera",
-    downloaded_file_path = "etcetera",
-    sha256 = "7281f095b42c13c4ae36b8bcba884e81dbb38127221fc1d9805c4dbf852487db",
-    url = IANADATA + "etcetera",
-)
-
-http_file(
-    name = "iana_europe",
-    downloaded_file_path = "europe",
-    sha256 = "fec11bf6c6bd0619a8777bbdaa2ecd184fde291cb4b97efa87d334c7145ba3c2",
-    url = IANADATA + "europe",
-)
-
-http_file(
-    name = "iana_factory",
-    downloaded_file_path = "factory",
-    sha256 = "ae2ec1d36dabf79a69cb7dd4fb6fd9168d05fc8cfd31aee2dd19e4f18beb9885",
-    url = IANADATA + "factory",
-)
-
-http_file(
-    name = "iana_northamerica",
-    downloaded_file_path = "northamerica",
-    sha256 = "da7366f6e0862ed15cb787dd056dca3a255df2ec50d19ff0a9f54eeb1562083a",
-    url = IANADATA + "northamerica",
-)
-
-http_file(
-    name = "iana_southamerica",
-    downloaded_file_path = "southamerica",
-    sha256 = "df4f2ae71a6980a76038f51bfc4cdaaca9af5ba8799df0b5bc73283db68c8cd6",
-    url = IANADATA + "southamerica",
-)
-
-http_file(
-    name = "iana_zone_tab",
-    downloaded_file_path = "zone.tab",
-    sha256 = "e2e8e31c4e10f44576c79345e76060591dbb3eef6ce14e006afc8a373caa9593",
-    url = IANADATA + "zone.tab",
+upstream_files(
+    name = "tzdb_backward",
+    files = {
+        "LICENSE": "0613408568889f5739e5ae252b722a2659c02002839ad970a63dc5e9174b27cf",
+        "backward": "d2f4c8953f204982ddf4dc0c2debf41b2464de376dad7d546d0fc70f889fa706",
+    },
+    project = "eggert/tz",
+    revision = "48c25a1ba86cb602990c0573aba7795417931bb4",
 )

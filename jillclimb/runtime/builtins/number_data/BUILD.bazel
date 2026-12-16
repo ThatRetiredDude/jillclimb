@@ -24,6 +24,7 @@ filegroup(
         "@cldr//:common/main/zh.xml",
         "@cldr//:common/main/zh_Hant.xml",
     ],
+    package_metadata = ["//build/generators/ucd:locale_license"],
     visibility = [
         "//jillclimb/runtime/builtins/duration_format:__pkg__",
         "//jillclimb/runtime/builtins/list_format:__pkg__",
@@ -40,6 +41,7 @@ genrule(
     ],
     outs = ["tables.in"],
     cmd = "$(location //build/generators/number_data:generate) $(location @cldr//:common/supplemental/supplementalData.xml) $(locations :locales) > $@",
+    package_metadata = ["//build/generators/ucd:locale_license"],
     tools = ["//build/generators/number_data:generate"],
 )
 

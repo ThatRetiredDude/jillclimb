@@ -1,4 +1,4 @@
-"""Individual, inert, SHA-256-pinned GitHub fixtures for supplemental suites."""
+"""Individual, inert, SHA-256-pinned GitHub files from one revision."""
 
 _HEX = "0123456789abcdef"
 _PATH_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-+/"
@@ -34,7 +34,10 @@ def _fixture_path(path):
             return False
     return True
 
-def _check(project, revision, files):
+def _output(path, flatten):
+    return path.rpartition("/")[2] if flatten else path
+
+def _check(project, revision, files, flatten = False):
     if not _path(project) or len(project.split("/")) != 2:
         return "expected a GitHub owner/repository"
     if not _is_hex(revision, 40):
@@ -46,7 +49,8 @@ def _check(project, revision, files):
     # see a package boundary or a build program from an upstream checkout.
     seen = {}
     for path in sorted(files, key = lambda name: name.lower()):
-        lower = path.lower()
+        output = _output(path, flatten)
+        lower = output.lower()
         parts = lower.split("/")
 
         # JetStream distributes binaries in lowercase build/ directories.
@@ -54,7 +58,7 @@ def _check(project, revision, files):
         directories = path.split("/")[:-1]
         if any([p.lower() in _RESERVED and p != "build" for p in directories]):
             return "invalid fixture directory: %s" % path
-        if not _fixture_path(path) or parts[-1] in _RESERVED or lower.endswith(".bzl"):
+        if not _fixture_path(path) or output.startswith("@") or parts[-1] in _RESERVED or lower.endswith(".bzl"):
             return "invalid fixture path: %s" % path
         if any(["/".join(parts[:n + 1]) in seen for n in range(len(parts))]):
             return "case-insensitive fixture collision: %s" % path
@@ -65,27 +69,31 @@ def _check(project, revision, files):
 
 def _upstream_files_impl(ctx):
     files = ctx.attr.files
-    error = _check(ctx.attr.project, ctx.attr.revision, files)
+    error = _check(ctx.attr.project, ctx.attr.revision, files, ctx.attr.flatten)
     if error:
         fail(error)
 
     base = "https://raw.githubusercontent.com/%s/%s/" % (ctx.attr.project, ctx.attr.revision)
-    paths = sorted(files)
+
+    # Keep consumer labels independent of versioned upstream directories.
+    sources = {_output(path, ctx.attr.flatten): path for path in files}
+    paths = sorted(sources)
     for offset in range(0, len(paths), 8):
         pending = []
         for path in paths[offset:offset + 8]:
-            url = base + path.replace("%", "%25")
+            source = sources[path]
+            url = base + source.replace("%", "%25")
             pending.append(ctx.download(
                 url = url,
                 output = path,
-                sha256 = files[path],
+                sha256 = files[source],
                 canonical_id = url,
                 block = False,
             ))
         for request in pending:
             request.wait()
 
-    ctx.file("manifest.tsv", "".join(["%s\t%s\n" % (p, files[p]) for p in paths]), executable = False)
+    ctx.file("manifest.tsv", "".join(["%s\t%s\n" % (p, files[sources[p]]) for p in paths]), executable = False)
     ctx.file("BUILD.bazel", """
 exports_files(["manifest.tsv"] + {paths})
 filegroup(name = "files", srcs = {paths}, visibility = ["//visibility:public"])
@@ -98,6 +106,7 @@ upstream_files = repository_rule(
         "project": attr.string(mandatory = True),
         "revision": attr.string(mandatory = True),
         "files": attr.string_dict(mandatory = True),
+        "flatten": attr.bool(),
     },
 )
 
@@ -113,6 +122,11 @@ def _controls_impl(_ctx):
     }
     if _check(project, revision, valid):
         return [AnalysisTestResultInfo(success = False, message = "valid inventory rejected")]
+
+    # Flattening must not overwrite a file or expose a repository label.
+    for path in ["other/A", "other/@repo"]:
+        if not _check(project, revision, {"dir/a": digest, path: digest}, flatten = True):
+            return [AnalysisTestResultInfo(success = False, message = "invalid flat output accepted: " + path)]
     invalid = [
         ("example/../repository", revision, valid),
         (project, "main", valid),

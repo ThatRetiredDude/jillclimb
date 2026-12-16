@@ -558,6 +558,64 @@ for (const button of get("views").children) {
 
 get("shortcuts").onclick = () => get("keys").showModal();
 
+function noticeEntries(source) {
+  // notices.rs prints each distinct text once, below the titles that share
+  // it. Show one row per title, including all its license texts.
+  const [header, ...groups] = source.split(/\n\n={60}\n\n/);
+  const entries = new Map();
+  for (const group of groups) {
+    const end = group.indexOf("\n\n");
+    if (end < 1) return [element("pre", "", source)];
+    const text = group.slice(end + 2);
+    for (const title of group.slice(0, end).replace(/\n-+$/, "").split("\n")) {
+      if (!entries.has(title)) entries.set(title, []);
+      entries.get(title).push(text);
+    }
+  }
+  if (!entries.size) return [element("pre", "", source)];
+
+  // The rows replace the indented index in the download.
+  const intro = header.split("\n\n  ", 1)[0].replaceAll("\n\n", "\n");
+  const items = [element("p", "", intro)];
+  for (const title of [...entries.keys()].sort()) {
+    const [name, ...terms] = title.split(" — ");
+    const summary = element("summary", "", name);
+    if (terms.length) summary.append(element("span", "", terms.join(" — ")));
+    const row = element("details");
+    row.append(summary, element("pre", "", entries.get(title).join("\n\n")));
+    items.push(row);
+  }
+  return items;
+}
+
+let loadingNotices = false;
+get("licenses").onclick = async event => {
+  const notices = get("notices");
+  // Keep the direct file link for new tabs and browsers without modal dialogs.
+  if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || !notices.showModal) return;
+  event.preventDefault();
+  notices.showModal();
+  const text = get("notices-text");
+  if (!text.hidden || loadingNotices) return;
+  loadingNotices = true;
+  const status = get("notices-status");
+  status.textContent = "Loading licenses…";
+  try {
+    const response = await fetch(event.currentTarget.href);
+    // A static site may return its HTML entry point for a missing file.
+    if (!response.ok || response.headers.get("Content-Type")?.startsWith("text/html")) throw new Error();
+    const body = await response.text();
+    if (!body.trim()) throw new Error();
+    text.replaceChildren(...noticeEntries(body));
+    text.hidden = false;
+    status.textContent = "";
+  } catch {
+    status.textContent = "Couldn’t load the licenses. Reopen this dialog to try again.";
+  } finally {
+    loadingNotices = false;
+  }
+};
+
 function showTip(node, path) {
   const name = tips.length > 1 ? branchName(path) + " · " : "";
   tip.textContent = name + number(node.depth) + "  " + node.source.split("\n", 1)[0];

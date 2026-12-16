@@ -25,6 +25,7 @@ filegroup(
         "@cldr_collation//:common/collation/zh.xml",
         "@cldr_collation//:common/collation/zh_Hant.xml",
     ],
+    package_metadata = ["//build/generators/ucd:collation_license"],
 )
 
 genrule(
@@ -33,8 +34,8 @@ genrule(
         ":rules",
         "@cldr_collation//:common/uca/FractionalUCA.txt",
         "@cldr_collation//:common/uca/allkeys_CLDR.txt",
-        "@uca_allkeys//file",
-        "@ucd_unicode_data//file",
+        "@unicodetools//:allkeys.txt",
+        "@unicodetools//:UnicodeData.txt",
     ],
     outs = [
         "anchors.in",
@@ -48,8 +49,12 @@ genrule(
         "zhuyin.bin",
     ],
     cmd = "$(location //build/generators/collation:generate) $(location @cldr_collation//:common/uca/allkeys_CLDR.txt) " +
-          "$(location @uca_allkeys//file) $(location @cldr_collation//:common/uca/FractionalUCA.txt) " +
-          "$(location @ucd_unicode_data//file) $(@D) $(locations :rules)",
+          "$(location @unicodetools//:allkeys.txt) $(location @cldr_collation//:common/uca/FractionalUCA.txt) " +
+          "$(location @unicodetools//:UnicodeData.txt) $(@D) $(locations :rules)",
+    package_metadata = [
+        "//build/generators/ucd:collation_license",
+        "//build/generators/ucd:unicode_license",
+    ],
     tools = ["//build/generators/collation:generate"],
 )
 

@@ -1,9 +1,17 @@
+load("@rules_license//rules:license.bzl", "license")
 load("//build:inventory.bzl", "host_tree")
 load(":rust.bzl", "host_test", "lint_flags", "tool_checks")
 
 package(default_visibility = ["//visibility:public"])
 
 host_tree()
+
+license(
+    name = "zmij_license",
+    package_name = "zmij original implementation",
+    license_kind = "@rules_license//licenses/spdx:MIT",
+    license_text = "@zmij_original//:LICENSE",
+)
 
 constraint_setting(name = "runtime")
 

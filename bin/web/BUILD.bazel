@@ -1,4 +1,7 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//build:rust.bzl", "host_library", "host_shared_library", "host_test")
+load("//build/web:licenses.bzl", "browser_site")
+load("//build/web:web.bzl", "browser_bundle")
 
 host_library(
     name = "web",
@@ -31,4 +34,47 @@ host_shared_library(
         ":web",
         "@crates//wasm-bindgen",
     ],
+)
+
+# The license applies to these source files, not to every future bundle input.
+filegroup(
+    name = "ui",
+    srcs = [
+        "index.html",
+        "style.css",
+        "ui.js",
+        "worker.js",
+    ],
+    package_metadata = ["//:license"],
+)
+
+browser_bundle(
+    name = "bundle",
+    srcs = [":ui"],
+    engine = ":engine",
+    package_metadata = ["//:license"],
+    tags = ["manual"],
+)
+
+browser_site(
+    name = "site",
+    bundle = ":bundle",
+    tags = ["manual"],
+)
+
+filegroup(
+    name = "notices",
+    srcs = [":site"],
+    output_group = "notices",
+    tags = ["manual"],
+)
+
+# Keep the cross-build opt-in like the engine itself.
+sh_test(
+    name = "site_test",
+    size = "small",
+    srcs = ["site_test.sh"],
+    args = ["$(rootpath :site)"],
+    data = [":site"],
+    tags = ["manual"],
 )
