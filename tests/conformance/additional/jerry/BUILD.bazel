@@ -11,7 +11,7 @@ additional_suite(
         "tests/jerry/regexp-prototype-match.js": exception(
             kind = "CONFLICT",
             observation = '"Assertion assertions=9/12. Verified original exec result, numeric 3.14 and no length."',
-            reason = "Test262 built-ins/RegExp/prototype/Symbol.match/get-flags-err.js and ECMA-262 require reading flags. The final receiver supplies only global, so match returns its custom exec result.",
+            reason = "This test expects a global match because the object sets global to true. ECMA-262 and Test262 built-ins/RegExp/prototype/Symbol.match/get-flags-err.js require reading flags instead. Without a g flag, jillclimb returns the custom exec result unchanged.",
         ),
     },
     fixtures = "@additional_jerry",

@@ -14,7 +14,7 @@ additional_suite(
         "es6/iterator-prototype": exception(
             kind = "CONFLICT",
             observation = '"Fixture threw. Verified 16 iterator names vs 14, 28 assertions."',
-            reason = "Test262 built-ins/Iterator/prototype and LibJS cover the current methods, including chunks and windows. The V8 fixture pins an earlier count.",
+            reason = "This V8 test expects 14 own properties on Iterator.prototype. jillclimb has 16 because it also implements chunks and windows, which Test262 built-ins/Iterator/prototype and LibJS cover.",
         ),
     },
     fixtures = "@additional_mjsunit",

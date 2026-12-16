@@ -547,14 +547,22 @@ dialog form { justify-content: end; margin-top: 24px; }
 #scores th a:hover, #scores .missed { color: var(--accent); }
 #scores .passed { color: var(--green); }
 #scores .cases td { padding-top: 0; text-align: left; color: var(--muted); }
-.cases summary { position: relative; padding: 3px 0 3px 18px; }
+.cases summary {
+  position: relative;
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 3px 0 3px 18px;
+}
 .cases summary::before { left: 3px; top: 9px; }
-.cases details[open] summary { color: var(--accent); }
+.cases .why, .cases details[open] summary { color: var(--accent); }
+.cases .explanation, .cases li p { color: var(--ink); font-size: 14px; }
+.cases .explanation { margin: 6px 0 0 18px; }
 .cases ul { list-style: none; padding: 0 0 0 18px; margin: 0; overflow-wrap: anywhere; }
 .cases li { padding: 8px 0; }
 .cases li + li { border-top: 1px solid var(--edge); }
-.cases code { color: var(--ink); font: 12px/1.5 var(--mono); }
-.cases li p { margin-top: 3px; }
+.cases code { display: block; font: 12px/1.5 var(--mono); }
+.cases li p { margin-bottom: 4px; }
 #notices-text p {
   padding: 10px 14px;
   color: var(--muted);

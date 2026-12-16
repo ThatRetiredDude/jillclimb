@@ -597,21 +597,37 @@ function noticeEntries(source) {
   return items;
 }
 
-function caseList(profile, label, cases) {
+function caseList(profile, label, cases, explanation) {
   if (!cases.length) return element("p", "", label);
   const details = element("details");
   const summary = element("summary", "", label);
-  summary.ariaLabel = profile + ": " + label;
+  if (explanation || ["CONFLICT", "EXCEPTION"].includes(cases[0].verdict)) {
+    summary.append(" ", element("span", "why", "Why?"));
+  }
+  summary.ariaLabel = profile + ": " + summary.textContent;
   details.append(summary);
   // A proposal inventory can contain thousands of cases.
   details.ontoggle = () => {
     if (!details.open || summary.nextSibling) return;
+    if (explanation) details.append(element("p", "explanation", explanation));
     const list = element("ul");
-    for (const {id, reason} of cases) {
-      const entry = element("li");
+    // Strict and sloppy variants often share the same review note.
+    const groups = new Map();
+    for (const {id, verdict, reason} of cases) {
+      let heading = reason;
+      if (verdict === "IMPLEMENTATION_DETAIL") {
+        heading = reason === "pass" ? "Matched" : "Did not match";
+      }
+      let entry = groups.get(heading);
+      if (!entry) {
+        entry = element("li");
+        if (heading) {
+          entry.append(element("p", "", heading));
+          groups.set(heading, entry);
+        }
+        list.append(entry);
+      }
       entry.append(element("code", "", id));
-      if (reason) entry.append(element("p", "", reason));
-      list.append(entry);
     }
     details.append(list);
   };
@@ -684,7 +700,10 @@ function showScores(content, source) {
     if (excluded.total) {
       const ungraded = excluded.cases.filter(c => c.verdict === "IMPLEMENTATION_DETAIL");
       const failed = excluded.cases.filter(c => c.verdict !== "IMPLEMENTATION_DETAIL");
-      if (ungraded.length) notes.append(caseList(title, `Engine-specific error text · ${ungraded.length} ungraded`, ungraded));
+      if (ungraded.length) {
+        notes.append(caseList(title, `Engine-specific error text · ${ungraded.length} ungraded`, ungraded,
+          "These tests compare the wording of error messages. jillclimb writes its own messages, so neither a match nor a mismatch counts toward the score."));
+      }
       if (failed.length) notes.append(caseList(title, `Incomplete checks · ${failed.length} failed`, failed));
     }
     if (proposals.total) {

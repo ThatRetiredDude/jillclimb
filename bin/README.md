@@ -126,7 +126,9 @@ Ordinary `mise run web` builds skip the suites and include no scores.
 Append `#conformance` to the demo URL to open **Conformance** directly.
 It shows native test results, not tests run in the browser.
 Each profile links to its pinned source and uses its own units. Expand a
-category to see case IDs and review notes. Conflicting requirements
+category marked **Why?** to see the review notes and the case IDs they
+cover. Tests that depend on an engine's error wording show whether they
+matched, but they do not affect the score. Conflicting requirements
 (`CONFLICT`) and accepted gaps (`EXCEPTION`, won’t fix) lower the raw
 rate but can pass strict grading. Known bugs (`XFAIL`, will fix) fail
 strict grading. Unexpected failures, runner errors and unexpected passes
