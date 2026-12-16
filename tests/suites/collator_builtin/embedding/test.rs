@@ -4,11 +4,11 @@
 
 use std::thread;
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     CompileOptions, ErrorKind, ExecutionError, Limit, Policy, Realm, Resource, Value, compile,
     export_cache, import_cache,
 };
+use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 /// Discard the source and compare in two isolated realms. Replacing the

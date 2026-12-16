@@ -6,8 +6,8 @@ use std::convert::Infallible;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
+use jillclimb::{Budget, Fault, Host, Lock, Policy, Stop};
 use jillclimb_host::RealmSlot;
-use jillclimb_interpreter::{Budget, Fault, Host, Lock, Policy, Stop};
 use jillclimb_realm_lease::{ReadLease, Retirement, Slot, WriteLease};
 
 #[derive(Default)]

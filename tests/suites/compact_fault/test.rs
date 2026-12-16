@@ -8,8 +8,8 @@ use std::error::Error;
 use std::str::ParseBoolError;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use jillclimb_interpreter::bytecode::BytecodeError;
-use jillclimb_interpreter::{
+use jillclimb::bytecode::BytecodeError;
+use jillclimb::{
     BindingError, Budget, Capability, Fault, Host, Limit, Policy, Resource, SnapshotError, Stop,
 };
 

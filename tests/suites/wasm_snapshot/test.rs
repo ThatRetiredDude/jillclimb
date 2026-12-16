@@ -7,7 +7,7 @@
 use std::sync::atomic::Ordering::SeqCst;
 
 use jillclimb_wasm_host::{Bounded, Local, Reader, Saved, Stream, run, wat};
-use willclimb_interpreter::{
+use willclimb::{
     Checkpoint, Error, Extern, HostError, Instance, Limit, Limits, Policy, Record, Reference,
     Resource, SnapshotWriter, Store, Trap, Value, parse,
 };

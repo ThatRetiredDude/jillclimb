@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::task::{Context, Waker};
 
 use jillclimb_wasm_host::{Local, Slot, Slots, run};
-use willclimb_interpreter::{
+use willclimb::{
     Allocation, Buffer, Error, FuelLock, FuelPump, FuelState, GrantError, Host, HostError, Limit,
     ParseError, Policy, PumpError, Request, Resource, Storage, Trap,
 };

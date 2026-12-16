@@ -1,10 +1,8 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use jillclimb::{CompileOptions, ExecutionError, Limit, Policy, Realm, Resource, Value, compile};
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
-    CompileOptions, ExecutionError, Limit, Policy, Realm, Resource, Value, compile,
-};
 
 /// A program owns its inputs. Running it in a second realm neither consumes
 /// the program nor shares the first realm's fuel budget.
@@ -32,7 +30,7 @@ fn string_read_excludes_execution() {
     let policy = Policy::default();
     let source = r"'\ud800\u{1f600}'";
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
-    let template = run(jillclimb_interpreter::Pristine::new(&Local, &policy)).unwrap();
+    let template = run(jillclimb::Pristine::new(&Local, &policy)).unwrap();
     let realm = Realm::from_template(&Local, &policy, &template);
     let Value::String(id) = run(realm.execute(&program)).unwrap() else {
         panic!("expected string");
@@ -61,7 +59,7 @@ fn decode_json_data() {
         };
         assert_eq!(
             realm.error_kind(value).unwrap(),
-            Some(jillclimb_interpreter::ErrorKind::Syntax)
+            Some(jillclimb::ErrorKind::Syntax)
         );
     }
     assert_eq!(run(realm.parse_json(b"1.25")).unwrap(), Value::Number(1.25));
@@ -95,6 +93,6 @@ fn lexical_loop_and_globals() {
     };
     assert_eq!(
         fresh.error_kind(error).unwrap(),
-        Some(jillclimb_interpreter::ErrorKind::Reference)
+        Some(jillclimb::ErrorKind::Reference)
     );
 }

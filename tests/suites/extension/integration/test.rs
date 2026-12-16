@@ -9,13 +9,13 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     BigIntId, Capability, CompileOptions, ErrorKind, ExecutionError, ExtensionHost, ExtensionId,
     Fault, Host, HostBinding, HostCall, HostResult, Limit, ObjectId, ObjectPreview, OwnValue,
     Policy, Pristine, Realm, Resource, StringId, SymbolId, Value, compile, export_cache,
     import_cache,
 };
+use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 const METHOD: HostBinding = HostBinding::Function {
@@ -38,7 +38,7 @@ struct Services {
     cancelled: AtomicBool,
 }
 
-impl jillclimb_interpreter::StringCompilationHost for Services {
+impl jillclimb::StringCompilationHost for Services {
     type Compilation = jillclimb_host::ScriptGrant;
 
     fn string_compilation(&self) -> &Self::Compilation {

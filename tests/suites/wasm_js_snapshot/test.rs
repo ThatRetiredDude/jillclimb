@@ -2,13 +2,13 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use extension_wasm::{Bridge, Checkpoint};
+use jillclimb::{CompileOptions, Realm, Value, compile};
+use jillclimb_extension_wasm::{Bridge, Checkpoint};
 use jillclimb_host::{Local, conformance_policy, run};
-use jillclimb_interpreter::{CompileOptions, Realm, Value, compile};
 use jillclimb_snapshot_examples::{Encoding, Output};
 use jillclimb_wasm_host::{Reader, Saved, Stream, wat};
 use jillclimb_wasm_js_host::{Javascript, SERVICE, Wasm};
-use willclimb_interpreter::{Error, Limit, Limits, Resource};
+use willclimb::{Error, Limit, Limits, Resource};
 
 const MODULE: &str = r#"(module
     (import "js" "effect" (func $effect (param i32) (result i32)))
@@ -40,7 +40,7 @@ fn paired_restore() {
     let limits = Limits::default();
     let wasm = Wasm::default();
     let js = Javascript::new(&wasm, policy.clone(), limits);
-    let realm = run(extension_wasm::realm(&js, &policy, SERVICE)).unwrap();
+    let realm = run(jillclimb_extension_wasm::realm(&js, &policy, SERVICE)).unwrap();
     let bytes = wat(MODULE);
     let setup = format!(
         r#"
@@ -119,7 +119,7 @@ fn invalid_pair() {
     let limits = Limits::default();
     let wasm = Wasm::default();
     let js = Javascript::new(&wasm, policy.clone(), limits);
-    let _realm = run(extension_wasm::realm(&js, &policy, SERVICE)).unwrap();
+    let _realm = run(jillclimb_extension_wasm::realm(&js, &policy, SERVICE)).unwrap();
     let (saved, stream) = capture(&js);
     let check = |header: &Checkpoint, records: &[Saved]| {
         run(Bridge::restore(
@@ -210,23 +210,20 @@ fn invalid_capture() {
             .err()
     };
     assert_eq!(check(), Some(Error::InvalidState));
-    let _realm = run(extension_wasm::realm(&js, &policy, SERVICE)).unwrap();
-    assert_eq!(
-        check(),
-        Some(Error::Host(willclimb_interpreter::HostError::Denied))
-    );
+    let _realm = run(jillclimb_extension_wasm::realm(&js, &policy, SERVICE)).unwrap();
+    assert_eq!(check(), Some(Error::Host(willclimb::HostError::Denied)));
 }
 
 /// Restore reapplies the receiving host's module and live size bounds,
 /// including grown sizes and compiled modules with no instances.
 #[test]
 fn receiving_host_controls_admission() {
-    use extension_wasm::EmbeddingLimits;
+    use jillclimb_extension_wasm::EmbeddingLimits;
     let policy = conformance_policy();
     let limits = Limits::default();
     let wasm = Wasm::default();
     let js = Javascript::new(&wasm, policy.clone(), limits);
-    let realm = run(extension_wasm::realm(&js, &policy, SERVICE)).unwrap();
+    let realm = run(jillclimb_extension_wasm::realm(&js, &policy, SERVICE)).unwrap();
     let bytes = wat("(module (memory 0)(memory 0))");
     let setup = format!(
         r#"
@@ -289,7 +286,7 @@ fn receiving_host_controls_admission() {
 /// live size limits. Declared Wasm maxima still apply.
 #[test]
 fn receiving_host_can_allow_growth() {
-    use willclimb_interpreter::{EmbeddingLimits, Policy, Store, Value as WasmValue, parse};
+    use willclimb::{EmbeddingLimits, Policy, Store, Value as WasmValue, parse};
     let wasm = Wasm::with_limits(EmbeddingLimits {
         memory_pages: 0,
         ..Default::default()

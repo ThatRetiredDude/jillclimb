@@ -6,8 +6,8 @@
 use core::mem::size_of;
 use core::pin::pin;
 
-use jillclimb_interpreter::{ExecutionError, ExtensionId, ObjectId, Realm, Runtime};
-use willclimb_interpreter::{
+use jillclimb::{ExecutionError, ExtensionId, ObjectId, Realm, Runtime};
+use willclimb::{
     self as wasm, Buffer, Error, Host, Limit, Limits, Module, ParseError, Policy, Record, Resource,
     SnapshotReader, SnapshotWriter, Store, Value, module,
 };

@@ -8,12 +8,12 @@ use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use jillclimb_environment::{Assignment, BindingKind, EnvironmentId, Environments};
-use jillclimb_host::{Local, implement_storage, storage};
-use jillclimb_interpreter::{
+use jillclimb::{
     Budget, Cancellation, CompileOptions, EnvironmentAccess, ExecutionError, ExtensionHost, Fault,
     Host, Limit, Policy, Realm, Resource, SnapshotError, StringId, Value, compile,
 };
+use jillclimb_environment::{Assignment, BindingKind, EnvironmentId, Environments};
+use jillclimb_host::{Local, implement_storage, storage};
 use jillclimb_scope_provider::Scopes;
 use jillclimb_snapshot_examples::{Encoding, Output};
 

@@ -5,11 +5,11 @@
 use std::collections::TryReserveError;
 use std::sync::{Arc, Mutex};
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     CompileOptions, ExecutionError, ExtensionHost, Fault, Host, Limit, Policy, Pristine, Realm,
     Resource, Value, compile,
 };
+use jillclimb_host::{Local, run};
 
 macro_rules! storage {
     (ProgramBuffer, $request:ident, $ty:ty) => {

@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use jillclimb::{CompileOptions, Policy, Realm, Value, compile};
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{CompileOptions, Policy, Realm, Value, compile};
 
 /// A closure keeps its exact function source after both input and program
 /// are dropped. Multibyte scalars straddling a chunk boundary stay intact.

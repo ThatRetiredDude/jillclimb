@@ -2,15 +2,15 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use jillclimb::{
+    Budget, CompileError, CompileOptions, Fault, Goal, Limit, Policy, Program, Realm, Resource,
+    Value, compile, parse,
+};
 use jillclimb_bytecode::{
     Condition, Constant, ConstantId, Declaration, FunctionId, FunctionKind, Instruction, Register,
     Target,
 };
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
-    Budget, CompileError, CompileOptions, Fault, Goal, Limit, Policy, Program, Realm, Resource,
-    Value, compile, parse,
-};
 
 fn program(source: &str) -> Program<Vec<u8>> {
     run(compile(
@@ -701,7 +701,7 @@ fn mismatched_syntax_roles() {
     use std::pin::pin;
 
     use Goal::{Module, Script};
-    use jillclimb_interpreter::{CacheReader, Kind, Node, export_cache};
+    use jillclimb::{CacheReader, Kind, Node, export_cache};
     use jillclimb_lower::lower;
 
     for policy in &[Policy::default(), Policy::permissive()] {

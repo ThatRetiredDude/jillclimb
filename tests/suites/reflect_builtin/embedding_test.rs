@@ -4,11 +4,11 @@
 
 use std::thread;
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     CompileOptions, ErrorKind, ExecutionError, Fault, Limit, Policy, Pristine, Realm, Resource,
     Value, compile,
 };
+use jillclimb_host::{Local, run};
 
 /// In both script modes, Reflect honors the explicit receiver. Key conversion
 /// precedes descriptor reads, followed by both array length conversions.

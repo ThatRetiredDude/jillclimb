@@ -5,16 +5,16 @@
 use std::collections::TryReserveError;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use jillclimb_host::{Local, run, storage};
-use jillclimb_interpreter::bytecode::{
+use jillclimb::bytecode::{
     Builder, BytecodeError, Constant, ConstantId, Forward, FunctionId, Instruction, Layout,
     ModuleEntryId, Register, Target, Text,
 };
-use jillclimb_interpreter::{
+use jillclimb::{
     Budget, CacheReader, CompileOptions, Fault, Goal, Host, ImageHost, PatternHost, PatternSlot,
     Policy, Program, Realm, Resource, Value, VerificationHost, VerificationSlot, compile,
     export_cache,
 };
+use jillclimb_host::{Local, run, storage};
 
 struct Changing<'a>(&'a AtomicUsize);
 

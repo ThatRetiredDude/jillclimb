@@ -4,11 +4,11 @@
 
 use std::thread;
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     Capability, CompileOptions, ErrorKind, ExecutionError, Fault, Limit, Policy, Realm, Resource,
     Value, compile,
 };
+use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 /// Compiled code survives its source and uses independent formatter

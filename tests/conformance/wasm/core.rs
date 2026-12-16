@@ -15,7 +15,7 @@ use wast::core::{
 };
 use wast::token::{F32, F64, Id};
 use wast::{QuoteWat, Wast, WastArg, WastDirective, WastExecute, WastInvoke, WastRet, parser};
-use willclimb_interpreter::{
+use willclimb::{
     Error, Extern, Instance, Limit, Limits, Module, ParseError, Policy, Reference, Resource, Store,
     Trap, Value, export_cache, import_cache, parse,
 };

@@ -6,15 +6,15 @@ use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::{Mutex, OnceLock};
 
-use extension_wasm::{Bridge, Modules};
-use jillclimb_host::{implement_storage, storage};
-use jillclimb_interpreter::{
+use jillclimb::{
     Clock, ClockHost, Entropy, EntropyHost, ExtensionHost, ExtensionId, Host, HostCall, HostResult,
     Value,
 };
+use jillclimb_extension_wasm::{Bridge, Modules};
+use jillclimb_host::{implement_storage, storage};
 use jillclimb_services::Services;
 use jillclimb_wasm_host::{Local, Slots};
-use willclimb_interpreter::{self as wasm, Limits, Module, Policy, PumpError, Request, Storage};
+use willclimb::{self as wasm, Limits, Module, Policy, PumpError, Request, Storage};
 
 macro_rules! js_storage {
     ($buffer:ident, $request:ident, $element:ty) => {
@@ -139,7 +139,7 @@ impl Host for Javascript<'_> {
     }
 }
 
-impl jillclimb_interpreter::StringCompilationHost for Javascript<'_> {
+impl jillclimb::StringCompilationHost for Javascript<'_> {
     type Compilation = jillclimb_host::ScriptGrant;
 
     fn string_compilation(&self) -> &Self::Compilation {

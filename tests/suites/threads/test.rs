@@ -11,13 +11,13 @@ use std::sync::{Arc, Barrier};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 
-use jillclimb_host::{Local, RealmSlot, Wakes, poll, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     CompileOptions, DynamicRequest, ExecutionError, ExtensionHost, ExtensionId, Fault, FuelPump,
     FuelState, Goal, Host, HostBinding, HostCall, HostResult, Limit, ModuleKey, ModuleLoader,
     ModuleRequest, ModuleResolution, ModuleSlot, Policy, Program, PumpError, Realm, Request,
     Resource, SnapshotError, Value, compile,
 };
+use jillclimb_host::{Local, RealmSlot, Wakes, poll, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 const SCRIPT: &str =
@@ -50,7 +50,7 @@ impl Host for Agent {
     }
 }
 
-impl jillclimb_interpreter::ImportHost for Agent {
+impl jillclimb::ImportHost for Agent {
     type Imports = jillclimb_host::Imports;
 
     fn imports(&self) -> &Self::Imports {

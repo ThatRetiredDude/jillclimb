@@ -5,14 +5,14 @@ use std::collections::TryReserveError;
 use std::io;
 use std::pin::pin;
 
-use jillclimb_host::{Deadline, JsonScratch, run};
-use jillclimb_interpreter::bytecode::{Constant, ModuleEntry, ModuleEntryId};
-use jillclimb_interpreter::{
+use jillclimb::bytecode::{Constant, ModuleEntry, ModuleEntryId};
+use jillclimb::{
     Budget, CompileError, CompileOptions, DynamicRequest, ErrorKind, ExecutionError, Fault, Goal,
     JsonModule, JsonModuleError, ModuleError, ModuleIdentity, ModuleKey, ModuleLoader,
     ModuleRequest, ModuleResolution, ModuleSlot, Policy, Program, Realm, Resource, Runtime,
     TextModule, Value, compile, module_specifier,
 };
+use jillclimb_host::{Deadline, JsonScratch, run};
 
 /// Only explicitly supplied names can resolve. The root itself is a
 /// valid dependency when compiled with the module goal.

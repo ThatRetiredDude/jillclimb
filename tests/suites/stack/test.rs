@@ -5,8 +5,8 @@
 use std::pin::pin;
 use std::thread;
 
+use jillclimb::{CompileError, CompileOptions, Policy, Realm, Value, compile};
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{CompileError, CompileOptions, Policy, Realm, Value, compile};
 
 const DEPTH: usize = 8192;
 

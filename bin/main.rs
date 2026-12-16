@@ -7,7 +7,7 @@ use std::pin::pin;
 
 use anyhow::{Context, Result, bail};
 use clap::{Arg, ArgAction, Command, value_parser};
-use jillclimb_interpreter::{
+use jillclimb::{
     BigInt, BigIntId, CompileError, CompileOptions, ExecutionError, ExtensionHost, ExtensionId,
     Fault, Goal, Host, HostBinding, HostCall, HostResult, Limit, Policy, Realm, Resource, StringId,
     Value, compile,
@@ -317,15 +317,14 @@ impl Host for Shell {
     // denied resource to the caller instead of waiting for a scheduler.
     fn refill(
         &self,
-        request: jillclimb_interpreter::Request,
-    ) -> impl Future<Output = Result<std::num::NonZeroUsize, jillclimb_interpreter::PumpError>> + Send
-    {
+        request: jillclimb::Request,
+    ) -> impl Future<Output = Result<std::num::NonZeroUsize, jillclimb::PumpError>> + Send {
         self.exhausted.get_or_init(|| request.resource);
         std::future::pending()
     }
 }
 
-impl jillclimb_interpreter::StringCompilationHost for Shell {
+impl jillclimb::StringCompilationHost for Shell {
     type Compilation = Self;
 
     fn string_compilation(&self) -> &Self {
@@ -333,7 +332,7 @@ impl jillclimb_interpreter::StringCompilationHost for Shell {
     }
 }
 
-impl jillclimb_interpreter::StringCompilationPermission for Shell {
+impl jillclimb::StringCompilationPermission for Shell {
     fn granted(&self) -> bool {
         self.allow_eval
     }

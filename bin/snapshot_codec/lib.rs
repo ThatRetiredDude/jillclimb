@@ -5,7 +5,7 @@
 use std::collections::TryReserveError;
 use std::io::{Error, ErrorKind};
 
-use jillclimb_interpreter::{Atom, SnapshotReader, SnapshotWriter};
+use jillclimb::{Atom, SnapshotReader, SnapshotWriter};
 
 #[derive(Clone, Copy)]
 pub enum Encoding {

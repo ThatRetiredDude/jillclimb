@@ -4,10 +4,10 @@
 
 use std::time::Duration;
 
-use jillclimb_host::{Deadline, Local, conformance_policy, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     CompileError, CompileOptions, ExecutionError, Fault, Policy, Pristine, Realm, Value, compile,
 };
+use jillclimb_host::{Deadline, Local, conformance_policy, run};
 use jillclimb_services::{AgentError, AgentGrant, Services, Signal, with_agents};
 
 const AGENTS: AgentGrant = AgentGrant::Concurrent { can_block: true };

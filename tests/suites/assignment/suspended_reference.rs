@@ -2,10 +2,10 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     CompileOptions, Policy, Program, Realm, Value, compile, export_cache, import_cache,
 };
+use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 const START: &str = "

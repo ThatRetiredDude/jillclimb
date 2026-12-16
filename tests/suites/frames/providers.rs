@@ -7,13 +7,13 @@ use std::error::Error;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
-use jillclimb_frames::{Arguments, FrameStack, Stack};
-use jillclimb_host::{Local, implement_storage, storage};
-use jillclimb_interpreter::{
+use jillclimb::{
     Activation, Budget, Cancellation, CompileOptions, ExecutionError, ExtensionHost, Fault, Frame,
     FrameHost, Host, Limit, ObjectId, Policy, Realm, RegisterAccess, Resource, SnapshotError,
     StackHost, SuspensionAccess, SuspensionHost, SuspensionSlot, Value, compile,
 };
+use jillclimb_frames::{Arguments, FrameStack, Stack};
+use jillclimb_host::{Local, implement_storage, storage};
 use jillclimb_register_provider::{Failure, Registers};
 use jillclimb_snapshot_examples::{Encoding, Output};
 use jillclimb_suspension::{ParkedFrames, Saved};
@@ -183,12 +183,11 @@ impl<C: Copy + Send> StackHost<C> for Services {
         StackHost::<C>::frame_provider(&self.stack)
     }
 
-    fn call_limit(&self) -> Option<jillclimb_interpreter::CallLimit> {
-        self.max_depth
-            .map(|depth| jillclimb_interpreter::CallLimit {
-                depth,
-                prototype: None,
-            })
+    fn call_limit(&self) -> Option<jillclimb::CallLimit> {
+        self.max_depth.map(|depth| jillclimb::CallLimit {
+            depth,
+            prototype: None,
+        })
     }
 }
 

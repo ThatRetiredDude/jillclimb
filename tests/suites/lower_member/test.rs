@@ -6,12 +6,12 @@
 use std::collections::TryReserveError;
 use std::pin::pin;
 
-use jillclimb_bytecode::{CallKind, Constant, ConstantId, Cursor, Instruction, Register, Target};
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     Budget, CompileOptions, ExecutionError, Fault, Kind, Limit, Node, Policy, Program, Realm,
     Resource, Value, compile, parse,
 };
+use jillclimb_bytecode::{CallKind, Constant, ConstantId, Cursor, Instruction, Register, Target};
+use jillclimb_host::{Local, run};
 use jillclimb_lower::lower;
 
 /// Keep the execution future out of the caller's frame when a test needs

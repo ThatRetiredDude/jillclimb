@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use jillclimb::{CompileOptions, Policy, Realm, Value, compile};
 use jillclimb_bytecode::{Condition, Constant, Instruction, Target};
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{CompileOptions, Policy, Realm, Value, compile};
 
 const ITERATOR: &str = "
     let it = new Intl.Segmenter().segment('abcde')[Symbol.iterator]();

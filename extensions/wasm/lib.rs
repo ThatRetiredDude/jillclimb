@@ -5,20 +5,22 @@
 use core::mem::size_of;
 use core::pin::pin;
 
-use extension_metadata::Reply;
-use extension_operands::{address, at, bind, grown, integer, number, pack, signature, ty, unpack};
-use jillclimb_interpreter::{
+use jillclimb::{
     self as js, ExtensionHost, ExtensionId, HostBinding, HostCall, HostResult, Realm, Runtime,
     Value as Js,
 };
-use willclimb_interpreter::module::ValType;
-use willclimb_interpreter::{
+use jillclimb_extension_metadata::Reply;
+use jillclimb_extension_operands::{
+    address, at, bind, grown, integer, number, pack, signature, ty, unpack,
+};
+use willclimb::module::ValType;
+use willclimb::{
     Buffer, Error, Extern, Limits, Module, ParseError, Policy, Reference, Resource, SnapshotReader,
     SnapshotWriter, Step, Store, Value,
 };
 
-pub use extension_snapshot::{Checkpoint, Modules, SNAPSHOT_VERSION};
-pub use willclimb_interpreter::EmbeddingLimits;
+pub use jillclimb_extension_snapshot::{Checkpoint, Modules, SNAPSHOT_VERSION};
+pub use willclimb::EmbeddingLimits;
 
 /// Opt-in [WebAssembly JavaScript interface limits](https://webassembly.github.io/spec/js-api/index.html#limits).
 pub const WEB_LIMITS: EmbeddingLimits = EmbeddingLimits {
@@ -95,7 +97,7 @@ impl<'a, H: Modules> Bridge<'a, H> {
 
     /// Take this snapshot and the JS realm snapshot between executions.
     pub fn snapshot(&self, writer: &mut impl SnapshotWriter) -> Result<Checkpoint, Error> {
-        extension_snapshot::save(
+        jillclimb_extension_snapshot::save(
             &self.store,
             self.modules.as_ref(),
             self.bound.ok_or(Error::InvalidState)?,
@@ -114,7 +116,7 @@ impl<'a, H: Modules> Bridge<'a, H> {
         saved: &Checkpoint,
         reader: &mut impl SnapshotReader,
     ) -> Result<Self, Error> {
-        let state = pin!(extension_snapshot::restore(
+        let state = pin!(jillclimb_extension_snapshot::restore(
             host, policy, limits, saved, reader
         ))
         .await?;
@@ -221,7 +223,7 @@ impl<'a, H: Modules> Bridge<'a, H> {
             for import in view.imports {
                 let units = import.module.len.checked_add(1).ok_or(Error::Overflow)?;
                 self.store.charge(work_units(units)?, 0).await?;
-                if !extension_metadata::compatible(&view, import, strings, namespace)? {
+                if !jillclimb_extension_metadata::compatible(&view, import, strings, namespace)? {
                     return Ok(if validate { 0.0 } else { -8.0 });
                 }
             }
@@ -229,7 +231,7 @@ impl<'a, H: Modules> Bridge<'a, H> {
         if validate {
             return Ok(1.0);
         }
-        let retained = extension_snapshot::module_size::<H>(self.limits, remaining)?;
+        let retained = jillclimb_extension_snapshot::module_size::<H>(self.limits, remaining)?;
         let len = self.modules.as_ref().len();
         self.store.charge(work_units(len)?, retained).await?;
         self.modules
@@ -267,7 +269,7 @@ impl<'a, H: Modules> Bridge<'a, H> {
                 if matches!(op, 7..=9) || op == 6 && at(args, 2)? == 3 {
                     self.store.charge(work_units(view.bytes.len())?, 0).await?;
                 }
-                match extension_metadata::query(view, op, args)? {
+                match jillclimb_extension_metadata::query(view, op, args)? {
                     Reply::Number(n) => Ok(n),
                     Reply::Copy { to, bytes } => {
                         self.store.charge(work_units(bytes.len())?, 0).await?;
@@ -383,10 +385,8 @@ impl<'a, H: Modules> Bridge<'a, H> {
             }
             19 => {
                 let thrown = integer(args.get(1).ok_or(Error::Argument)?)?;
-                let e = usize::try_from(thrown).map_or(
-                    Error::Trap(willclimb_interpreter::Trap::Unreachable),
-                    Error::Exception,
-                );
+                let e = usize::try_from(thrown)
+                    .map_or(Error::Trap(willclimb::Trap::Unreachable), Error::Exception);
                 pin!(self.store.resume(Err(e))).await?
             }
             _ => return Err(Error::Argument),

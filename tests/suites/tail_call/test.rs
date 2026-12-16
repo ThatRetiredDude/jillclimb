@@ -2,14 +2,14 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::bytecode::{
+use jillclimb::bytecode::{
     Builder, Function, FunctionId, FunctionKind, Instruction, Layout, Register, Sections, Target,
 };
-use jillclimb_interpreter::{
+use jillclimb::{
     Budget, CompileOptions, ExecutionError, Fault, Limit, Policy, Program, Realm, Resource, Value,
     compile, export_cache, import_cache,
 };
+use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 /// Ordinary returns reuse private scopes, including nested lexical

@@ -2,8 +2,8 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use jillclimb::{CompileError, CompileOptions, Policy, Realm, Value, compile};
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{CompileError, CompileOptions, Policy, Realm, Value, compile};
 
 const LOOP: &str = r"
     (function () {

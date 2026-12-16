@@ -7,12 +7,12 @@ use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::task::{Context, Poll, Waker};
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     BindError, BindingError, Capability, CompileOptions, ExecutionError, Fault, Limit,
     ObjectHandle, Policy, Program, Realm, Resource, SharedError, SharedId, SharedMemory,
     SnapshotError, Value, WaitQueue, WaitSlot, compile,
 };
+use jillclimb_host::{Local, run};
 use jillclimb_shared_probe::{Action, Probe, Purpose};
 use jillclimb_snapshot_examples::{Encoding, Input, Output};
 

@@ -4,11 +4,11 @@
 
 use std::error::Error as _;
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     CompileError, CompileOptions, Goal, Policy, Realm, RegExpSyntax, SyntaxCause, Value, compile,
     export_cache, import_cache, parse,
 };
+use jillclimb_host::{Local, run};
 
 /// Parsing and compilation preserve the first rejected literal's byte
 /// offset and grammar cause without retaining or displaying guest text.

@@ -2,12 +2,12 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use jillclimb::{CompileOptions, compile};
 use jillclimb_activation_site::{Site, SyncResume, YieldSource, site};
 use jillclimb_bytecode::{FunctionId, Instruction, Register, Target};
 use jillclimb_cursor::{Cursor, Receiver};
 use jillclimb_heap::{GeneratorState, Heap, ObjectKind};
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{CompileOptions, compile};
 use jillclimb_policy::{Budget, Fault, Policy};
 use jillclimb_programs::{CodeId, Programs};
 

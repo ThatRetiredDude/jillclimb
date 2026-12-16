@@ -4,8 +4,8 @@
 
 use std::thread;
 
+use jillclimb::{CompileOptions, ExecutionError, Fault, Policy, Realm, compile};
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{CompileOptions, ExecutionError, Fault, Policy, Realm, compile};
 use jillclimb_temporal_test::check;
 
 /// Temporal values use their own private slot and original prototype.

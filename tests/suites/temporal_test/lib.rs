@@ -1,8 +1,8 @@
 //! Assertions through the public compiler and realm used by Temporal tests.
 #![forbid(unsafe_code)]
 
+use jillclimb::{CompileOptions, Policy, Realm, Value, compile};
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{CompileOptions, Policy, Realm, Value, compile};
 
 /// The compiled script must return true on the supplied realm.
 ///

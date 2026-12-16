@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
-use jillclimb_interpreter::{Host, Policy};
+use jillclimb::{Host, Policy};
 
 pub use jillclimb_local_storage::{RealmSlot, implement_storage, storage};
 
@@ -25,7 +25,7 @@ macro_rules! grant {
             }
         }
 
-        impl jillclimb_interpreter::$permission for $name {
+        impl jillclimb::$permission for $name {
             fn granted(&self) -> bool {
                 self.0
             }
@@ -47,7 +47,7 @@ impl Imports {
     }
 }
 
-impl jillclimb_interpreter::ImportPermission for Imports {
+impl jillclimb::ImportPermission for Imports {
     fn granted(&self) -> bool {
         self.0.load(Ordering::SeqCst)
     }
@@ -56,7 +56,7 @@ impl jillclimb_interpreter::ImportPermission for Imports {
 /// Fixed permission for hosts that unconditionally accept import requests.
 pub struct AllowImports;
 
-impl jillclimb_interpreter::ImportPermission for AllowImports {
+impl jillclimb::ImportPermission for AllowImports {
     fn granted(&self) -> bool {
         true
     }
@@ -116,7 +116,7 @@ implement_storage!(@parse Deadline => implement_storage);
 /// immediately and each allocation is owned exclusively by the interpreter.
 pub struct Local;
 
-impl jillclimb_interpreter::StringCompilationHost for Local {
+impl jillclimb::StringCompilationHost for Local {
     type Compilation = ScriptGrant;
 
     fn string_compilation(&self) -> &Self::Compilation {
@@ -132,7 +132,7 @@ impl Host for Local {
     }
 }
 
-impl jillclimb_interpreter::ExtensionHost for Local {}
+impl jillclimb::ExtensionHost for Local {}
 
 implement_storage!(Local; scripts);
 
@@ -150,7 +150,7 @@ impl ManualClock {
     }
 }
 
-impl jillclimb_interpreter::Clock for ManualClock {
+impl jillclimb::Clock for ManualClock {
     type Error = TryReserveError;
 
     async fn utc_millis(&self) -> Result<Option<i64>, Self::Error> {
@@ -161,14 +161,10 @@ impl jillclimb_interpreter::Clock for ManualClock {
 /// Own only the temporary UTF-16 units and parse records of JSON modules.
 pub struct JsonScratch;
 
-impl jillclimb_interpreter::JsonModuleStorage for JsonScratch {
+impl jillclimb::JsonModuleStorage for JsonScratch {
     type Error = TryReserveError;
     implement_storage!(Units, json_module_units, u16);
-    implement_storage!(
-        Records,
-        json_module_records,
-        jillclimb_interpreter::JsonModuleSlot
-    );
+    implement_storage!(Records, json_module_records, jillclimb::JsonModuleSlot);
 }
 
 /// Observe notifications issued to an executor by a suspended operation.

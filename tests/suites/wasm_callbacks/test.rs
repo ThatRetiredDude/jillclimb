@@ -5,7 +5,7 @@
 use std::sync::atomic::Ordering::SeqCst;
 
 use jillclimb_wasm_host::{Local, Reader, Stream, run, wat};
-use willclimb_interpreter::{
+use willclimb::{
     Error, Extern, Limits, Policy, Reference, Step, Store, Trap, Value, module::ValType, parse,
 };
 

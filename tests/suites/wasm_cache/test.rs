@@ -5,7 +5,7 @@
 use std::sync::atomic::Ordering;
 
 use jillclimb_wasm_host::{Local, run, wat};
-use willclimb_interpreter::{
+use willclimb::{
     CacheError, CacheImage, CacheLayout, Extern, Limits, MODULE_VERSION, ParseError, Policy, Store,
     Value, export_cache, import_cache, parse,
 };

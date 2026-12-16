@@ -4,11 +4,11 @@
 
 use std::pin::pin;
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     Budget, Checkpoint, CompileOptions, Fault, Limit, Policy, Realm, Resource, SnapshotError,
     Value, compile,
 };
+use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 const OBSERVE: &str = "let observed, rejected=false; \

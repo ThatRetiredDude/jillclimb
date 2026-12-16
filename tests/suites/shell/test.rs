@@ -6,7 +6,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
-use jillclimb_interpreter::Resource;
+use jillclimb::Resource;
 
 fn run(args: &[&str], input: &str) -> Output {
     let mut child = Command::new(std::env::var_os("JILLCLIMB").expect("shell runfile"))

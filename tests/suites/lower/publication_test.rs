@@ -10,13 +10,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
-use jillclimb_host::{Local, run, storage};
-use jillclimb_interpreter::{
+use jillclimb::{
     CacheReader, Cancellation, CompileError, CompileOptions, ExecutionError, Fault, Goal,
     ImageHost, LowerFrame, LowerHost, Node, NodeHost, ParseFrame, ParseFrameHost, PatternHost,
     PatternSlot, Policy, Realm, Value, VerificationHost, VerificationSlot, compile, export_cache,
     import_cache,
 };
+use jillclimb_host::{Local, run, storage};
 
 macro_rules! slots {
     ($buffer:ident, $element:ty, $method:ident) => {

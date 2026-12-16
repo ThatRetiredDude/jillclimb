@@ -10,11 +10,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::task::{Context, Poll, Waker};
 use std::thread::{self, ThreadId};
 
-use jillclimb_host::run;
-use jillclimb_interpreter::{
+use jillclimb::{
     Checkpoint, CompileOptions, ExecutionError, Fault, Host, Policy, Program, Realm, Resource,
     SnapshotError, Value, compile,
 };
+use jillclimb_host::run;
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 macro_rules! storage {
@@ -71,7 +71,7 @@ impl Host for Service {
     }
 }
 
-impl jillclimb_interpreter::ExtensionHost for Service {}
+impl jillclimb::ExtensionHost for Service {}
 
 jillclimb_host::implement_storage!(Service => storage);
 

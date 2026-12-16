@@ -5,11 +5,11 @@
 use std::collections::TryReserveError;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     CompileOptions, DynamicRequest, ExecutionError, ExtensionHost, Fault, Goal, Host, ModuleKey,
     ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot, Policy, Realm, compile,
 };
+use jillclimb_host::{Local, run};
 
 #[derive(Default)]
 struct Services {
@@ -25,7 +25,7 @@ impl Host for Services {
 }
 
 impl ExtensionHost for Services {}
-impl jillclimb_interpreter::ImportHost for Services {
+impl jillclimb::ImportHost for Services {
     type Imports = jillclimb_host::AllowImports;
 
     fn imports(&self) -> &Self::Imports {

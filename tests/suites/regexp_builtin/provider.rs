@@ -8,15 +8,15 @@ use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use jillclimb_bytecode::{Builder, Constant, Instruction, Layout, Register};
-use jillclimb_host::{implement_storage, run, storage};
-use jillclimb_interpreter::{
+use jillclimb::{
     Budget, CacheError, Cancellation, CompileError, CompileOptions, ExecutionError, ExtensionHost,
     Fault, GrammarAccess, Host, ImageAccess, ImageHost, Limit, LowerAccess, LowerFrame, LowerHost,
     MatchAccess, MatchFrame, MatchHost, Node, NodeHost, ParseFrame, ParseFrameHost, PatternAccess,
     PatternHost, PatternSlot, Policy, Realm, Resource, SnapshotError, Value, VerificationAccess,
     VerificationHost, VerificationSlot, compile, export_cache, import_cache,
 };
+use jillclimb_bytecode::{Builder, Constant, Instruction, Layout, Register};
+use jillclimb_host::{implement_storage, run, storage};
 use jillclimb_regexp_host::PatternExtent;
 use jillclimb_snapshot_examples::{Encoding, Output};
 

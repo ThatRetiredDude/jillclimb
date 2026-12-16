@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use jillclimb::{CompileOptions, Limit, Policy, Realm, Resource, Value, compile};
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{CompileOptions, Limit, Policy, Realm, Resource, Value, compile};
 
 fn check(source: &str) {
     let program = run(compile(

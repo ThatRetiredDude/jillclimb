@@ -2,8 +2,8 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use jillclimb::{CompileOptions, Policy, Realm, Value, compile};
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{CompileOptions, Policy, Realm, Value, compile};
 
 const METHODS: [(&str, &str, &str); 13] = [
     ("anchor", "a", "name"),

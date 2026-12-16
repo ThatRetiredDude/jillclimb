@@ -9,9 +9,7 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
-use jillclimb_interpreter::{
-    Budget, Capability, CompileError, Fault, Host, Limit, Policy, Resource,
-};
+use jillclimb::{Budget, Capability, CompileError, Fault, Host, Limit, Policy, Resource};
 
 struct Services;
 
@@ -118,7 +116,7 @@ fn nested_cleanup_detects_inconsistent_accounting() {
 /// nested cause, and resource exhaustion stays terminal even during cleanup.
 #[test]
 fn embedding_error_sources() {
-    use jillclimb_interpreter::{NoStringCompilation, StringCompilationPermission};
+    use jillclimb::{NoStringCompilation, StringCompilationPermission};
 
     assert!(!NoStringCompilation.granted());
     let mut policy = Policy::permissive();

@@ -2,11 +2,11 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     Atom, CompileOptions, Policy, Realm, Resource, SnapshotError, SnapshotReader,
     SnapshotRecordError, SnapshotWriter, Value, compile,
 };
+use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 /// Restored calls reuse the original template arrays and preserve aliases,

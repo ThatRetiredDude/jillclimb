@@ -8,7 +8,7 @@ use jillclimb_compile_fail::check;
 #[test]
 fn compiler_has_no_clock() {
     check(
-        "use jillclimb_interpreter::{Clock, ParseHost};
+        "use jillclimb::{Clock, ParseHost};
          pub fn request<H: Clock>(host: &H) { let _ = host.utc_millis(); }",
         "H: Clock>(host: &H) { let _ = host.utc_millis()",
         "H: ParseHost>(host: &H) { let _ = host.utc_millis()",
@@ -20,7 +20,7 @@ fn compiler_has_no_clock() {
 #[test]
 fn clock_has_no_entropy() {
     check(
-        "use jillclimb_interpreter::Clock;
+        "use jillclimb::Clock;
          pub fn request<H: Clock>(host: &H) { let _ = host.utc_millis(); }",
         "host.utc_millis()",
         "host.random_bits()",

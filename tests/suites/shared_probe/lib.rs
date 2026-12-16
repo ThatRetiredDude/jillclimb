@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 
-use jillclimb_interpreter::{ExtensionHost, Host, SharedId, SharedMemory, SharedToken};
+use jillclimb::{ExtensionHost, Host, SharedId, SharedMemory, SharedToken};
 
 macro_rules! storage {
     (BufferBytes, buffer_bytes, $element:ty) => {
@@ -184,7 +184,7 @@ impl Host for Probe<'_> {
 
 impl ExtensionHost for Probe<'_> {}
 
-impl jillclimb_interpreter::ImportHost for Probe<'_> {
+impl jillclimb::ImportHost for Probe<'_> {
     type Imports = jillclimb_host::Imports;
 
     fn imports(&self) -> &Self::Imports {

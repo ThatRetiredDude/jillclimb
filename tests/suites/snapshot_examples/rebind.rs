@@ -5,11 +5,11 @@
 use std::collections::TryReserveError;
 use std::sync::Mutex;
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     Capability, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault, Host,
     HostBinding, HostCall, HostResult, Policy, Realm, Resource, Value, compile,
 };
+use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 /// Local service and effect log. Both belong to the embedder.

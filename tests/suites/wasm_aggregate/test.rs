@@ -3,9 +3,9 @@
 #![cfg(test)]
 
 use jillclimb_wasm_host::{Local, run, wat};
+use willclimb::module::{HeapType, Immediate, Instruction, MemArg, Packed, ValType};
+use willclimb::{Error, Limits, Policy, Reference, Store, Trap, Value, parse};
 use willclimb_aggregate::{Context, Heap};
-use willclimb_interpreter::module::{HeapType, Immediate, Instruction, MemArg, Packed, ValType};
-use willclimb_interpreter::{Error, Limits, Policy, Reference, Store, Trap, Value, parse};
 use willclimb_memory::{Modified, access, unpack, width};
 use willclimb_stack::Stack;
 use willclimb_task::{List, Task};

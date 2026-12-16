@@ -5,10 +5,8 @@
 
 use std::thread;
 
+use jillclimb::{CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, compile};
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
-    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, compile,
-};
 use jillclimb_temporal_test::check;
 
 /// A proxy can supply absent keys from an inherited trap. Get preserves

@@ -2,11 +2,11 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     BigIntId, CompileOptions, ErrorKind, ExecutionError, Fault, Policy, Pristine, Realm, Value,
     compile,
 };
+use jillclimb_host::{Local, run};
 
 /// Decoded literals survive discarding the source, and their handles refer
 /// only to the executing realm's canonical integer store.
@@ -80,8 +80,8 @@ fn canonical_literals_drive_branches() {
 /// the embedder must authenticate independently.
 #[test]
 fn cache_integer_ranges_and_provenance() {
-    use jillclimb_interpreter::bytecode::{BytecodeError, Constant};
-    use jillclimb_interpreter::{
+    use jillclimb::bytecode::{BytecodeError, Constant};
+    use jillclimb::{
         CacheError, CacheReader, CacheRecord, Limit, Resource, export_cache, import_cache,
     };
 
@@ -324,23 +324,17 @@ fn nested_operand_frames() {
             let options = CompileOptions::default();
             let program = run(compile(&Local, source, options, &Policy::default())).unwrap();
             let mut limited = Policy::permissive();
-            limited.set(
-                jillclimb_interpreter::Resource::Frames,
-                jillclimb_interpreter::Limit::Finite(1040),
-            );
+            limited.set(jillclimb::Resource::Frames, jillclimb::Limit::Finite(1040));
             for policy in [&Policy::default(), &limited] {
                 let realm = Realm::new(&Local, policy);
                 assert!(matches!(
                     run(realm.execute(&program)),
                     Err(ExecutionError::Fault(Fault::Exhausted(
-                        jillclimb_interpreter::Resource::Frames
+                        jillclimb::Resource::Frames
                     )))
                 ));
             }
-            limited.set(
-                jillclimb_interpreter::Resource::Frames,
-                jillclimb_interpreter::Limit::Finite(1041),
-            );
+            limited.set(jillclimb::Resource::Frames, jillclimb::Limit::Finite(1041));
             for policy in [&limited, &Policy::permissive()] {
                 let realm = Realm::new(&Local, policy);
                 assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));

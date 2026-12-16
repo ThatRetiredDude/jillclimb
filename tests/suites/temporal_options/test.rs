@@ -3,8 +3,8 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use jillclimb::{Policy, Realm};
 use jillclimb_host::Local;
-use jillclimb_interpreter::{Policy, Realm};
 use jillclimb_temporal_options::State;
 use jillclimb_temporal_test::check;
 

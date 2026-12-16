@@ -2,11 +2,11 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     Capability, CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value,
     compile,
 };
+use jillclimb_host::{Local, run};
 
 /// The same program invokes guest numeric hooks in order in each realm.
 /// A restricted frame quota can interrupt but cannot change the program.

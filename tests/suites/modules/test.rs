@@ -2,12 +2,12 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     Atom, Capability, CompileOptions, ErrorKind, ExecutionError, Fault, Goal, Limit, Policy,
     Program, Realm, Resource, SnapshotError, SnapshotReader, SnapshotRecordError, SnapshotWriter,
     Value, compile,
 };
+use jillclimb_host::{Local, run};
 
 use jillclimb_snapshot_examples::{Encoding, Output};
 

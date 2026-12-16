@@ -2,11 +2,11 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     CompileOptions, ErrorKind, ExecutionError, Limit, Policy, Pristine, Realm, Resource, Value,
     compile,
 };
+use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 fn cases(programs: &[&str]) {

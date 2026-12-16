@@ -2,10 +2,10 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
 };
+use jillclimb_host::{Local, run};
 
 use jillclimb_snapshot_examples::{Encoding, Output};
 
@@ -825,9 +825,9 @@ fn restore_partial_aggregates_and_cleanup() {
                     &checkpoint,
                     &mut out.input()
                 )),
-                Err(jillclimb_interpreter::SnapshotError::Fault(
-                    Fault::Exhausted(Resource::Jobs)
-                ))
+                Err(jillclimb::SnapshotError::Fault(Fault::Exhausted(
+                    Resource::Jobs
+                )))
             ));
             let restored = run(Realm::restore(
                 &Local,

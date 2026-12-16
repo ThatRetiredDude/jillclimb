@@ -2,7 +2,10 @@ load("//build:inventory.bzl", "interpreter_tree")
 load("//build:rust.bzl", "interpreter_library")
 load("//build/panic_check:defs.bzl", "panic_link")
 
-interpreter_tree(deps = ["//lib:rust_tree"])
+interpreter_tree(
+    export_namespace = True,
+    deps = ["//lib:rust_tree"],
+)
 
 panic_link(
     name = "panic_check",
@@ -15,6 +18,7 @@ panic_link(
 interpreter_library(
     name = "jillclimb",
     src = "lib.rs",
+    crate_name = "jillclimb",
     uses_services = [
         "//jillclimb/runtime/clock",
         "//jillclimb/runtime/entropy",

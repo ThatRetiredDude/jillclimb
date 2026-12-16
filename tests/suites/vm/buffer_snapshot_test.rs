@@ -2,10 +2,8 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use jillclimb::{CompileOptions, ExecutionError, Policy, Realm, Resource, Value, compile};
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
-    CompileOptions, ExecutionError, Policy, Realm, Resource, Value, compile,
-};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 /// Shrunk and detached views retain their aliases across both encodings.
@@ -60,7 +58,7 @@ fn captured_buffer_aliases() {
             };
             assert_eq!(
                 realm.error_kind(error).unwrap(),
-                Some(jillclimb_interpreter::ErrorKind::Type)
+                Some(jillclimb::ErrorKind::Type)
             );
         }
         let mut left = Output::new(encoding);
@@ -82,7 +80,7 @@ fn captured_buffer_aliases() {
 /// without granting extra jobs or fuel.
 #[test]
 fn queued_integer_view_updates() {
-    use jillclimb_interpreter::{Fault, Limit, SnapshotError};
+    use jillclimb::{Fault, Limit, SnapshotError};
     let limits = Policy::default();
     let compile_script =
         |text: &str| run(compile(&Local, text, CompileOptions::default(), &limits)).unwrap();

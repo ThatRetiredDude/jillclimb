@@ -2,10 +2,10 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     CompileOptions, ErrorKind, ExecutionError, Policy, Pristine, Realm, Value, compile,
 };
+use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 fn eval(realm: &Realm<'_, Local>, source: &str) -> Value {

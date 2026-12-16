@@ -10,7 +10,7 @@ use std::task::{Context, Poll, Waker};
 
 use wast::Wat;
 use wast::parser::{ParseBuffer, parse};
-use willclimb_interpreter::{
+use willclimb::{
     Allocation, Buffer, Error, Extern, FuelLock, FuelPump, FuelState, Host, HostError, PumpError,
     Record, Request, SnapshotReader, SnapshotWriter, Storage, Value,
 };

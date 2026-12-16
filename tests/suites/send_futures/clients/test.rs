@@ -14,7 +14,7 @@ fn extension_future_must_be_send() {
         use std::pin::Pin;
         use std::task::{Context, Poll};
 
-        use jillclimb_interpreter::{ExtensionHost, ExtensionId, Host, HostCall, HostResult};
+        use jillclimb::{ExtensionHost, ExtensionId, Host, HostCall, HostResult};
 
         struct Services;
         impl Host for Services {
@@ -51,7 +51,7 @@ fn snapshot_reader_needs_send_only() {
         use std::cell::Cell;
         use std::convert::Infallible;
 
-        use jillclimb_interpreter::{Atom, SnapshotReader};
+        use jillclimb::{Atom, SnapshotReader};
 
         struct Input<T>(T);
         impl SnapshotReader for Input<Cell<u8>> {
@@ -75,7 +75,7 @@ fn admission_closure_must_be_send() {
         r#"
         use std::future::ready;
 
-        use jillclimb_interpreter::{Budget, Host};
+        use jillclimb::{Budget, Host};
 
         fn schedule<H: Host>(budget: &mut Budget, host: &H) {
             let token = std::rc::Rc::new(());
@@ -98,7 +98,7 @@ fn admitted_request_must_be_send() {
         use std::future::ready;
         use std::sync::Arc;
 
-        use jillclimb_interpreter::{Budget, Host};
+        use jillclimb::{Budget, Host};
 
         fn schedule<H: Host>(budget: &mut Budget, host: &H) {
             let _ = budget.host_call(host, || ready(Ok::<_, H::Error>(Arc::new(()))));
@@ -115,7 +115,7 @@ fn admitted_request_must_be_send() {
 #[test]
 fn grammar_services_are_independent() {
     let source = r#"
-        use jillclimb_interpreter::{NodeHost, ParseFrameHost};
+        use jillclimb::{NodeHost, ParseFrameHost};
         fn movable(_: impl Future + Send) {}
         fn nodes<H: NodeHost>(host: &H) { movable(host.parse_nodes(1)) }
         fn frames<H: ParseFrameHost>(host: &H) { movable(host.parse_frames(1)) }
@@ -141,7 +141,7 @@ fn grammar_services_are_independent() {
 fn compilation_needs_no_execution_services() {
     let client = r#"
         use core::convert::Infallible;
-        use jillclimb_interpreter::{CompileOptions, GrammarAccess, LowerAccess, ParseHost, Policy, compile};
+        use jillclimb::{CompileOptions, GrammarAccess, LowerAccess, ParseHost, Policy, compile};
         fn movable(_: impl Future + Send) {}
         fn build<H>(host: &H, policy: &Policy)
         where
@@ -161,7 +161,7 @@ fn compilation_needs_no_execution_services() {
         ("RegisterAccess", "host.register_provider()"),
     ] {
         let source = format!(
-            "{client}fn granted<H: jillclimb_interpreter::{service}>(host: &H) {{ let _ = {request}; }}"
+            "{client}fn granted<H: jillclimb::{service}>(host: &H) {{ let _ = {request}; }}"
         );
         check(&source, "host.is_cancelled()", request, "E0599");
     }
@@ -172,7 +172,7 @@ fn compilation_needs_no_execution_services() {
 #[test]
 fn pattern_and_match_services_are_independent() {
     let source = r#"
-        use jillclimb_interpreter::{MatchHost, PatternHost};
+        use jillclimb::{MatchHost, PatternHost};
         fn movable(_: impl Future + Send) {}
         fn pattern<H: PatternHost>(host: &H) { movable(host.regexp_pattern(1)) }
         fn frames<H: MatchHost>(host: &H) { movable(host.regexp_match(1)) }

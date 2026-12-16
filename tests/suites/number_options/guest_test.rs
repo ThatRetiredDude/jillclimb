@@ -2,10 +2,8 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
+use jillclimb::{CompileOptions, ErrorKind, ExecutionError, Policy, Realm, Value, compile};
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
-    CompileOptions, ErrorKind, ExecutionError, Policy, Realm, Value, compile,
-};
 
 fn expect_true(source: &str) {
     let program = run(compile(
@@ -669,23 +667,15 @@ fn nested_integer_arguments() {
             ))
             .unwrap();
             let mut policy = Policy::permissive();
-            policy.set(
-                jillclimb_interpreter::Resource::Frames,
-                jillclimb_interpreter::Limit::Finite(240),
-            );
+            policy.set(jillclimb::Resource::Frames, jillclimb::Limit::Finite(240));
             let realm = Realm::new(&Local, &policy);
             assert!(matches!(
                 run(realm.execute(&program)),
-                Err(ExecutionError::Fault(
-                    jillclimb_interpreter::Fault::Exhausted(
-                        jillclimb_interpreter::Resource::Frames
-                    )
-                ))
+                Err(ExecutionError::Fault(jillclimb::Fault::Exhausted(
+                    jillclimb::Resource::Frames
+                )))
             ));
-            policy.set(
-                jillclimb_interpreter::Resource::Frames,
-                jillclimb_interpreter::Limit::Finite(241),
-            );
+            policy.set(jillclimb::Resource::Frames, jillclimb::Limit::Finite(241));
             let realm = Realm::new(&Local, &policy);
             assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
         })

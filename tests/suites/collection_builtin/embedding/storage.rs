@@ -6,11 +6,11 @@ use std::collections::TryReserveError;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
-use jillclimb_host::run;
-use jillclimb_interpreter::{
+use jillclimb::{
     CollectionAccess, CollectionHost, CollectionSlot, CompileOptions, ExecutionError,
     ExtensionHost, Fault, Host, Policy, Pristine, Realm, SnapshotError, Value, compile,
 };
+use jillclimb_host::run;
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 macro_rules! storage {

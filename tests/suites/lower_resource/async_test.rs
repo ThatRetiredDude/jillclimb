@@ -4,9 +4,9 @@
 
 use std::pin::pin;
 
+use jillclimb::{CompileOptions, Goal, Policy, Program, Realm, Value, compile};
 use jillclimb_bytecode::{Instruction, Target};
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{CompileOptions, Goal, Policy, Program, Realm, Value, compile};
 
 fn program(source: &str, goal: Goal) -> Program<Vec<u8>> {
     let options = CompileOptions {

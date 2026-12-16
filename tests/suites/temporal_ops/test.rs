@@ -3,8 +3,8 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
+use jillclimb::{Policy, Realm};
 use jillclimb_host::Local;
-use jillclimb_interpreter::{Policy, Realm};
 use jillclimb_temporal_test::check;
 
 /// Calendar addition regulates the target month before adding days.

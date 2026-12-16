@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::mpsc::SendError;
 use std::thread;
 
-use jillclimb_interpreter::{Budget, Ducet, Fault, Host, Limit, Policy, Resource};
+use jillclimb::{Budget, Ducet, Fault, Host, Limit, Policy, Resource};
 
 #[derive(Default)]
 struct TestHost {

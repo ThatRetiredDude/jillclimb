@@ -8,11 +8,11 @@ use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
-use jillclimb_host::{Local, implement_storage, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     Capability, CompileOptions, ExecutionError, ExtensionHost, Fault, Host, Limit, Policy, Program,
     Realm, Resource, SnapshotError, Timeout, Value, compile,
 };
+use jillclimb_host::{Local, implement_storage, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 const EDGE: i64 = 8_640_000_000_000_000;
@@ -31,7 +31,7 @@ impl Host for Clock {
     }
 }
 
-impl jillclimb_interpreter::ClockHost<TryReserveError> for Clock {
+impl jillclimb::ClockHost<TryReserveError> for Clock {
     type Clock = Timer;
 
     fn clock(&self) -> &Self::Clock {
@@ -46,7 +46,7 @@ struct Timer {
     blocked: AtomicBool,
 }
 
-impl jillclimb_interpreter::Clock for Timer {
+impl jillclimb::Clock for Timer {
     type Error = TryReserveError;
 
     async fn utc_millis(&self) -> Result<Option<i64>, Self::Error> {

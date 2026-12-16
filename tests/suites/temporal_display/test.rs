@@ -5,10 +5,8 @@
 
 use std::thread;
 
+use jillclimb::{CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, compile};
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
-    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, compile,
-};
 use jillclimb_temporal_test::check;
 
 /// Every brand uses its original slots for JSON. Supplying an argument or

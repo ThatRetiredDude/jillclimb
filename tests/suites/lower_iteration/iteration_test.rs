@@ -1,12 +1,12 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use jillclimb_bytecode::{Condition, Declaration, Instruction, Target};
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     Capability, CompileError, CompileOptions, ExecutionError, Fault, Goal, Policy, Realm, Value,
     compile,
 };
+use jillclimb_bytecode::{Condition, Declaration, Instruction, Target};
+use jillclimb_host::{Local, run};
 
 fn instructions(source: &str) -> Vec<Instruction> {
     let program = run(compile(

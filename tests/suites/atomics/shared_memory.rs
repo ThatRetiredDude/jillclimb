@@ -7,10 +7,10 @@ use std::sync::Barrier;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::thread;
 
-use jillclimb_host::{Local, implement_storage, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     CompileOptions, ExtensionHost, Host, Policy, Program, Realm, Resource, Timeout, Value, compile,
 };
+use jillclimb_host::{Local, implement_storage, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 #[derive(Default)]
@@ -26,7 +26,7 @@ impl Host for Clock {
     }
 }
 
-impl jillclimb_interpreter::ClockHost<TryReserveError> for Clock {
+impl jillclimb::ClockHost<TryReserveError> for Clock {
     type Clock = Timer;
 
     fn clock(&self) -> &Self::Clock {
@@ -37,7 +37,7 @@ impl jillclimb_interpreter::ClockHost<TryReserveError> for Clock {
 #[derive(Default)]
 struct Timer(AtomicI64);
 
-impl jillclimb_interpreter::Clock for Timer {
+impl jillclimb::Clock for Timer {
     type Error = TryReserveError;
 
     async fn utc_millis(&self) -> Result<Option<i64>, Self::Error> {

@@ -5,13 +5,13 @@
 use std::error::Error;
 use std::thread;
 
-use jillclimb_call::{BuiltinStep, Call, CallStep, WorkStep};
-use jillclimb_heap::ObjectKind;
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     Budget, CompileOptions, ErrorKind, ExecutionError, Fault, Host, Limit, ObjectId, Policy, Realm,
     Resource, StringId, Value, compile,
 };
+use jillclimb_call::{BuiltinStep, Call, CallStep, WorkStep};
+use jillclimb_heap::ObjectKind;
+use jillclimb_host::{Local, run};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_temporal_compare::{Context, begin, resume};
 use jillclimb_temporal_test::check;

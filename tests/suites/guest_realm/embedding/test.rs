@@ -8,12 +8,12 @@ use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     Capability, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault, Host,
     HostBinding, HostCall, HostResult, Limit, Policy, Program, Realm, RealmSetup, Resource,
     Timeout, Value, compile,
 };
+use jillclimb_host::{Local, run};
 
 macro_rules! storage {
     (HeapSlots, heap_slots, $element:ty) => {
@@ -58,7 +58,7 @@ impl Services {
     }
 }
 
-impl jillclimb_interpreter::SecondaryRealmHost for Services {
+impl jillclimb::SecondaryRealmHost for Services {
     type Realms = jillclimb_host::ChildGrant;
 
     fn secondary_realms(&self) -> &Self::Realms {
@@ -66,7 +66,7 @@ impl jillclimb_interpreter::SecondaryRealmHost for Services {
     }
 }
 
-impl jillclimb_interpreter::StringCompilationHost for Services {
+impl jillclimb::StringCompilationHost for Services {
     type Compilation = jillclimb_host::ScriptGrant;
 
     fn string_compilation(&self) -> &Self::Compilation {
@@ -95,7 +95,7 @@ impl ExtensionHost for Services {
     }
 }
 
-impl jillclimb_interpreter::ClockHost<TryReserveError> for Services {
+impl jillclimb::ClockHost<TryReserveError> for Services {
     type Clock = jillclimb_host::ManualClock;
 
     fn clock(&self) -> &Self::Clock {
@@ -630,7 +630,7 @@ fn parse_work_boundary() {
 /// during provisional storage must prevent publication in either preset.
 #[test]
 fn interrupted_creation() {
-    use jillclimb_interpreter::{SecondaryRealmHost, SecondaryRealmPermission};
+    use jillclimb::{SecondaryRealmHost, SecondaryRealmPermission};
 
     let program = program("try { create(true) } catch(e) { 1 }");
     for policy in [Policy::default(), Policy::permissive()] {

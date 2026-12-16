@@ -2,8 +2,8 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use jillclimb::{CompileOptions, Policy, Pristine, Realm, Value, compile};
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{CompileOptions, Policy, Pristine, Realm, Value, compile};
 
 /// Simple sloppy formals share writes with their own surviving indices.
 /// Strict, default, and rest parameters never acquire that alias.

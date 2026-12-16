@@ -6,10 +6,10 @@ use std::collections::TryReserveError;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     CompileError, CompileOptions, ExecutionError, Fault, Host, Policy, Realm, compile, parse,
 };
+use jillclimb_host::{Local, run};
 
 macro_rules! storage {
     ($name:ident, $method:ident, $entry:ty) => {
@@ -45,7 +45,7 @@ impl Host for Trigger {
     }
 }
 
-impl jillclimb_interpreter::ExtensionHost for Trigger {}
+impl jillclimb::ExtensionHost for Trigger {}
 
 jillclimb_host::implement_storage!(Trigger => storage);
 

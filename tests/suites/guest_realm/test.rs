@@ -6,11 +6,11 @@ use std::collections::TryReserveError;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     Capability, CompileOptions, ErrorKind, ExecutionError, ExtensionHost, ExtensionId, Fault, Host,
     HostBinding, HostCall, HostResult, Policy, Realm, RealmSetup, Value, compile,
 };
+use jillclimb_host::{Local, run};
 
 macro_rules! storage {
     (EnvironmentBuffer, environment_buffer, $element:ty) => {
@@ -75,7 +75,7 @@ impl Services {
     }
 }
 
-impl jillclimb_interpreter::StringCompilationHost for Services {
+impl jillclimb::StringCompilationHost for Services {
     type Compilation = jillclimb_host::ScriptGrant;
 
     fn string_compilation(&self) -> &Self::Compilation {
@@ -91,7 +91,7 @@ impl Host for Services {
     }
 }
 
-impl jillclimb_interpreter::SecondaryRealmHost for Services {
+impl jillclimb::SecondaryRealmHost for Services {
     type Realms = Children;
 
     fn secondary_realms(&self) -> &Children {
@@ -105,7 +105,7 @@ struct Children {
     revoke: Option<Arc<Mutex<Grant>>>,
 }
 
-impl jillclimb_interpreter::SecondaryRealmPermission for Children {
+impl jillclimb::SecondaryRealmPermission for Children {
     fn granted(&self) -> bool {
         if let Some(grant) = &self.revoke {
             let mut grant = grant.lock().unwrap();
@@ -127,18 +127,18 @@ enum Grant {
 }
 
 struct ScopeSlots {
-    rows: Vec<jillclimb_interpreter::EnvironmentSlot>,
+    rows: Vec<jillclimb::EnvironmentSlot>,
     revoke: Option<Arc<Mutex<Grant>>>,
 }
 
-impl AsRef<[jillclimb_interpreter::EnvironmentSlot]> for ScopeSlots {
-    fn as_ref(&self) -> &[jillclimb_interpreter::EnvironmentSlot] {
+impl AsRef<[jillclimb::EnvironmentSlot]> for ScopeSlots {
+    fn as_ref(&self) -> &[jillclimb::EnvironmentSlot] {
         &self.rows
     }
 }
 
-impl AsMut<[jillclimb_interpreter::EnvironmentSlot]> for ScopeSlots {
-    fn as_mut(&mut self) -> &mut [jillclimb_interpreter::EnvironmentSlot] {
+impl AsMut<[jillclimb::EnvironmentSlot]> for ScopeSlots {
+    fn as_mut(&mut self) -> &mut [jillclimb::EnvironmentSlot] {
         if let Some(grant) = &self.revoke {
             let mut grant = grant.lock().unwrap();
             if matches!(*grant, Grant::Observed) {
@@ -149,7 +149,7 @@ impl AsMut<[jillclimb_interpreter::EnvironmentSlot]> for ScopeSlots {
     }
 }
 
-impl jillclimb_interpreter::ImportHost for Services {
+impl jillclimb::ImportHost for Services {
     type Imports = jillclimb_host::Imports;
 
     fn imports(&self) -> &Self::Imports {

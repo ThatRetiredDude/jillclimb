@@ -4,18 +4,18 @@
 
 use std::collections::TryReserveError;
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     CompileOptions, ExtensionHost, ExtensionId, Host, HostBinding, HostCall, HostResult, Policy,
     Realm, RealmSetup, Value, compile,
 };
+use jillclimb_host::{Local, run};
 
 const EMPTY: RealmSetup = RealmSetup::new(None, &[]);
 const OTHER: ExtensionId = ExtensionId::new(0);
 
 struct Services;
 
-impl jillclimb_interpreter::SecondaryRealmHost for Services {
+impl jillclimb::SecondaryRealmHost for Services {
     type Realms = jillclimb_host::ChildGrant;
 
     fn secondary_realms(&self) -> &Self::Realms {

@@ -7,13 +7,13 @@ use std::fmt;
 use std::io::{self, BufRead, Read, Write};
 use std::ops::Deref;
 
-use jillclimb_fixtures::Fixtures;
-use jillclimb_host::{Deadline, Local, conformance_policy, run};
-use jillclimb_interpreter::bytecode::{Constant, FunctionId, Instruction, Target};
-use jillclimb_interpreter::{
+use jillclimb::bytecode::{Constant, FunctionId, Instruction, Target};
+use jillclimb::{
     CompileError, CompileOptions, ErrorKind, ExecutionError, Fault, Goal, ModuleError, ObjectId,
     Policy, Pristine, Program, Realm, UnhandledRejections, Value, compile, parse,
 };
+use jillclimb_fixtures::Fixtures;
+use jillclimb_host::{Deadline, Local, conformance_policy, run};
 use jillclimb_services::{
     AgentError, AgentGrant, HarnessError, Services, ShellGrant, Signal, with_agents,
 };

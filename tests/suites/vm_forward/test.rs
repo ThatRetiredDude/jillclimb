@@ -1,10 +1,8 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use jillclimb::{CompileOptions, Fault, Limit, Policy, Realm, Resource, Value, compile};
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
-    CompileOptions, Fault, Limit, Policy, Realm, Resource, Value, compile,
-};
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_policy::Budget;
 use jillclimb_programs::Programs;

@@ -9,7 +9,7 @@ use jillclimb_compile_fail::check;
 fn key_does_not_identify_an_argument() {
     check(
         r#"
-        use jillclimb_interpreter::{HostResult, IsolatedShared, SharedId};
+        use jillclimb::{HostResult, IsolatedShared, SharedId};
 
         fn attach(buffer: IsolatedShared<'_>, key: SharedId) -> HostResult {
             HostResult::BindShared(buffer.bind(key))
@@ -26,7 +26,7 @@ fn key_does_not_identify_an_argument() {
 fn argument_bytes_are_read_only() {
     check(
         r#"
-        use jillclimb_interpreter::IsolatedShared;
+        use jillclimb::IsolatedShared;
 
         fn data(buffer: &IsolatedShared<'_>) {
             let _: &[u8] = buffer.bytes();
@@ -44,7 +44,7 @@ fn argument_bytes_are_read_only() {
 fn private_view_cannot_outlive_the_call() {
     check(
         r#"
-        use jillclimb_interpreter::{IsolatedShared, SharedId};
+        use jillclimb::{IsolatedShared, SharedId};
 
         fn examine(buffer: IsolatedShared<'_>) {
             let data = buffer.bytes();

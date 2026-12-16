@@ -2,8 +2,8 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use jillclimb::{CompileOptions, Policy, Realm, Value, compile};
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{CompileOptions, Policy, Realm, Value, compile};
 
 fn check(source: String) {
     let program = run(compile(
@@ -101,7 +101,7 @@ fn nested_raw_captures() {
 /// small native stack. A stricter frame limit cannot be caught by JS.
 #[test]
 fn nested_split() {
-    use jillclimb_interpreter::{ExecutionError, Fault, Limit, Resource};
+    use jillclimb::{ExecutionError, Fault, Limit, Resource};
     std::thread::Builder::new()
         .stack_size(128 * 1024)
         .spawn(|| {
@@ -325,7 +325,7 @@ fn replace_with_guest_exec() {
 /// huge capture list. The turn waits for memory outside the guest catch.
 #[test]
 fn replacement_storage_limit() {
-    use jillclimb_interpreter::{Limit, Resource};
+    use jillclimb::{Limit, Resource};
     let mut policy = Policy::permissive();
     policy.set(Resource::MemoryBytes, Limit::Finite(8 * 1024 * 1024));
     let source = r#"

@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::io;
 
+use jillclimb::{CompileOptions, Limit, Policy, Realm, Resource, Value, compile};
 use jillclimb_host::{Local, conformance_policy, run};
-use jillclimb_interpreter::{CompileOptions, Limit, Policy, Realm, Resource, Value, compile};
 use jillclimb_support::{Support, frontmatter_lines, skipped_checks, skipped_checks_with};
 
 /// Optional shell setup must actually make the probed predicate true.

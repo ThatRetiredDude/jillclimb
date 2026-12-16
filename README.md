@@ -1,7 +1,7 @@
 # jillclimb
 
 jillclimb is an in-process ECMAScript interpreter for 64-bit hosts. The
-[`jillclimb_interpreter`](jillclimb/lib.rs) crate uses only `core` and first-party
+[`jillclimb`](jillclimb/lib.rs) crate uses only `core` and first-party
 dependencies. Language and internationalization support are incomplete.
 [Willclimb](#willclimb) provides a separate WebAssembly interpreter.
 
@@ -48,6 +48,33 @@ bazel test --nocache_test_results \
   //tests/suites/snapshot_examples:round_trip //tests/suites/snapshot_examples:rebind
 ```
 
+### Inspect the interpreter crates with Cargo
+
+Bazel can export two disposable workspaces from the same interpreter
+inventory. `//:cargo_workspace` includes the Rust sources, generated tables
+and local dependencies. Its packages inherit `publish = false`. The separate
+`//:cargo_placeholders` target exports only dependency-free reservation stubs.
+Neither target publishes anything.
+
+```sh
+bazel build //:cargo_workspace //:cargo_placeholders
+workspace=$(mktemp -d)
+cp -R bazel-bin/cargo_workspace/. "$workspace/"
+bazel run @rules_rust//tools/upstream_wrapper:cargo -- \
+  tree --offline --manifest-path "$workspace/Cargo.toml" -p jillclimb --depth 1
+```
+
+Use a fresh copy so Cargo can write its lockfile and build outputs without
+changing Bazel's output tree. Bazel enforces the restricted interpreter
+sysroot; the Cargo exports do not.
+
+* `bazel test //:cargo_workspace_test` checks the source workspace offline
+  and compares the placeholder names and contents with the source inventory.
+* `bazel test //:cargo_publish_test` runs `cargo publish --workspace --dry-run`
+  on both exports and checks that Cargo verified every crate. This slower,
+  manual test uses Git to create a local registry. It enables that registry
+  only in a temporary copy of the source workspace. It never contacts crates.io.
+
 ## Willclimb
 
 [`//willclimb`](willclimb/lib.rs) is a standalone WebAssembly Core 3.0
@@ -74,7 +101,7 @@ target.
 
 See [one module in two stores](tests/suites/willclimb/example.rs) and the
 [test host](tests/suites/wasm_host/lib.rs). The public crate is
-`willclimb_interpreter`.
+`willclimb`.
 
 * Implement `Storage` for exclusive, stable, fallible in-memory buffers.
   Only `reserve` may allocate. The host accounts for allocator overhead.

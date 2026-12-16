@@ -2,10 +2,10 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
 };
+use jillclimb_host::{Local, run};
 
 /// Nested native conversions retain the original arguments. Both realms
 /// look up the same registry key and evaluate the search offset last.

@@ -11,12 +11,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
-use jillclimb_host::{Local, ScriptGrant, implement_storage, run, storage};
-use jillclimb_interpreter::{
+use jillclimb::{
     Capability, CompileOptions, DynamicHost, ExecutionError, ExtensionHost, ExtensionId, Fault,
     Host, HostBinding, HostCall, HostResult, Policy, Realm, RealmSetup, SourceAccess,
     StringCompilationHost, Value, compile,
 };
+use jillclimb_host::{Local, ScriptGrant, implement_storage, run, storage};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 macro_rules! buffers {

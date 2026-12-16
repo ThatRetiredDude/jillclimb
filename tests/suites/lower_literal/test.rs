@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use jillclimb::{CompileOptions, Policy, Program, Realm, Value, compile};
 use jillclimb_bytecode::{
     Constant, FunctionId, FunctionKind, Instruction, MethodKind, Register, Target,
 };
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{CompileOptions, Policy, Program, Realm, Value, compile};
 
 fn script(source: &str) -> Program<Vec<u8>> {
     run(compile(

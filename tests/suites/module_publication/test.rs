@@ -7,12 +7,12 @@ use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::thread;
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     CompileOptions, DynamicRequest, ErrorKind, ExecutionError, ExtensionHost, Fault, Goal, Host,
     Limit, ModuleKey, ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot, ObjectId, Policy,
     Pristine, Program, Realm, Resource, SnapshotError, Value, compile,
 };
+use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 #[derive(Default)]
@@ -33,7 +33,7 @@ impl Host for Services {
 }
 
 impl ExtensionHost for Services {}
-impl jillclimb_interpreter::ImportHost for Services {
+impl jillclimb::ImportHost for Services {
     type Imports = jillclimb_host::AllowImports;
 
     fn imports(&self) -> &Self::Imports {
@@ -47,9 +47,9 @@ impl ModuleLoader for Services {
     type Error = TryReserveError;
     type ModuleBuffer = Vec<ModuleSlot>;
 
-    fn identity(&self, key: ModuleKey) -> Option<jillclimb_interpreter::ModuleIdentity> {
+    fn identity(&self, key: ModuleKey) -> Option<jillclimb::ModuleIdentity> {
         self.shared
-            .then_some(jillclimb_interpreter::ModuleIdentity(u64::from(key.0)))
+            .then_some(jillclimb::ModuleIdentity(u64::from(key.0)))
     }
 
     async fn module_buffer(&self, count: usize) -> Result<Self::ModuleBuffer, Self::Error> {

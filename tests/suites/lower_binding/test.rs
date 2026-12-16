@@ -3,11 +3,11 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use jillclimb_bytecode::{Declaration, Instruction, Register, Target};
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     CompileOptions, ErrorKind, ExecutionError, Policy, Program, Realm, Value, compile,
 };
+use jillclimb_bytecode::{Declaration, Instruction, Register, Target};
+use jillclimb_host::{Local, run};
 
 fn program(source: &str) -> Program<Vec<u8>> {
     run(compile(

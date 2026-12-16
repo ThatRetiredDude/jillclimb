@@ -4,8 +4,8 @@
 
 use std::thread;
 
+use jillclimb::{CompileOptions, Policy, Realm, Value, compile};
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{CompileOptions, Policy, Realm, Value, compile};
 
 fn check(source: &str) {
     let code = run(compile(

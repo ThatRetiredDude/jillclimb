@@ -5,11 +5,11 @@
 use std::collections::TryReserveError;
 use std::convert::Infallible;
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     Atom, CompileOptions, ExecutionError, Fault, Goal, Limit, Policy, Realm, Resource,
     SnapshotError, SnapshotReader, SnapshotRecordError, SnapshotWriter, Value, compile,
 };
+use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 #[derive(Clone, Default)]
@@ -35,7 +35,7 @@ impl Stream {
     fn reject(
         &self,
         policy: &Policy,
-        checkpoint: &jillclimb_interpreter::Checkpoint,
+        checkpoint: &jillclimb::Checkpoint,
         edits: &[(usize, Atom)],
         expected: &SnapshotError<TryReserveError, Infallible>,
     ) {
@@ -176,7 +176,7 @@ fn module_handlers_keep_result_identity() {
             let mut saved = live.snapshot(&mut stream).unwrap();
             // Keep the restore and two job futures out of the frame that owns
             // the codecs and checkpoints. Local completes each on the first poll.
-            let restore = |saved: &jillclimb_interpreter::Checkpoint, stream: &Output| {
+            let restore = |saved: &jillclimb::Checkpoint, stream: &Output| {
                 let mut reader = stream.input();
                 run(pin!(Realm::restore(&Local, &policy, saved, &mut reader))).unwrap()
             };

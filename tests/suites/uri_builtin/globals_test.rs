@@ -2,10 +2,10 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
 };
+use jillclimb_host::{Local, run};
 
 /// The original integer formatter must survive changes to the public
 /// prototype. An exotic conversion sees the string hint exactly once.

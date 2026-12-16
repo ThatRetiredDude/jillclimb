@@ -9,10 +9,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     CompileOptions, ExecutionError, Fault, Host, Policy, Pristine, Program, Realm, Value, compile,
 };
+use jillclimb_host::{Local, run};
 
 macro_rules! storage {
     ($name:ident,$method:ident,$entry:ty) => {
@@ -89,7 +89,7 @@ impl Host for Probe {
         self.cancel.load(Relaxed)
     }
 }
-impl jillclimb_interpreter::ExtensionHost for Probe {}
+impl jillclimb::ExtensionHost for Probe {}
 jillclimb_host::implement_storage!(Probe => storage);
 
 #[derive(Clone, Copy, Debug)]

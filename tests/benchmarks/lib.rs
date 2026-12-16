@@ -7,12 +7,12 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use jillclimb_callgrind::Profiler;
-use jillclimb_host::run;
-use jillclimb_interpreter::{
+use jillclimb::{
     CompileError, CompileOptions, ExecutionError, Fault, HostBinding, Limit, Policy, Program,
     Realm, Resource, Runtime, Value, compile,
 };
+use jillclimb_callgrind::Profiler;
+use jillclimb_host::run;
 use jillclimb_services::Services;
 use jillclimb_wasm_js_host::{ASSET, Javascript, SERVICE, Wasm};
 
@@ -314,7 +314,7 @@ fn measure(
         let guard = js.bridge.lock().unwrap();
         let (wasm_fuel, wasm_live) = guard
             .as_ref()
-            .and_then(extension_wasm::Bridge::usage)
+            .and_then(jillclimb_extension_wasm::Bridge::usage)
             .ok_or("no Wasm execution")?;
         return Ok((fuel + wasm_fuel, live + wasm_live));
     }
@@ -382,7 +382,7 @@ fn profile_execute_wasm<'h, 'w>(
     policy: &Policy,
     program: &Program<Vec<u8>>,
 ) -> Result<(Realm<'h, Javascript<'w>>, Value), String> {
-    let realm = run(extension_wasm::realm(host, policy, SERVICE))
+    let realm = run(jillclimb_extension_wasm::realm(host, policy, SERVICE))
         .map_err(|e| format!("Wasm setup: {e:?}"))?;
     run(realm.install(
         None,

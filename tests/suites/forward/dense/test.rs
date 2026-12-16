@@ -4,9 +4,9 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
+use jillclimb::{CompileOptions, Realm, compile};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{CompileOptions, Realm, compile};
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_property::Descriptor;
 use jillclimb_value::{PropertyKey, Value};

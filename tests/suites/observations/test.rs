@@ -9,9 +9,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use jillclimb_interpreter::BindingError;
-use jillclimb_interpreter::CompileError;
-use jillclimb_interpreter::bytecode::BytecodeError;
+use jillclimb::BindingError;
+use jillclimb::CompileError;
+use jillclimb::bytecode::BytecodeError;
 use jillclimb_observations::{Outcome, call_batch, text};
 use jillclimb_subject::{Error, Fault, Observed, Subject};
 
@@ -444,10 +444,7 @@ fn bound_is_distinct_from_host_failure() {
     let result = s.script("BigInt.asUintN(9007199254740991, -1n)");
     assert!(matches!(
         result,
-        Err(Error::Throw(
-            Some(jillclimb_interpreter::ErrorKind::Range),
-            _
-        ))
+        Err(Error::Throw(Some(jillclimb::ErrorKind::Range), _))
     ));
     assert!(matches!(
         Outcome::compare(result, &Observed::Undefined),

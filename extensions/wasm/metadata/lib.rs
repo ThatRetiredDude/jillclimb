@@ -2,10 +2,10 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use extension_operands::{at, index, number, signature, ty};
-use jillclimb_interpreter::Value as Js;
-use willclimb_interpreter::Error;
-use willclimb_interpreter::module::{
+use jillclimb::Value as Js;
+use jillclimb_extension_operands::{at, index, number, signature, ty};
+use willclimb::Error;
+use willclimb::module::{
     Composite, HeapType, Import, Item, Packed, Reader, RefType, Type, ValType, View,
 };
 

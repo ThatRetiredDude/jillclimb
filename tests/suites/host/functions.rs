@@ -4,11 +4,11 @@
 
 use std::time::Duration;
 
-use jillclimb_host::{Deadline, JsonScratch, Local, conformance_policy, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     CompileError, CompileOptions, ExecutionError, Fault, JsonModule, JsonModuleError, Limit,
     Policy, Realm, Resource, TextModule, Value, compile,
 };
+use jillclimb_host::{Deadline, JsonScratch, Local, conformance_policy, run};
 
 fn eval(realm: &Realm<'_, Local>, source: &str) -> Value {
     let program = run(compile(

@@ -10,14 +10,14 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
-use jillclimb_host::{Local, RealmSlot, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     Atom, Capability, Checkpoint, CompileOptions, DynamicRequest, ErrorKind, ExecutionError,
     ExtensionHost, Fault, FuelPump, FuelState, Goal, Host, Limit, ModuleKey, ModuleLoader,
     ModuleRequest, ModuleResolution, ModuleSlot, Policy, Program, PumpError, Realm, ReferrerId,
     Request, Resource, SnapshotError, SnapshotReader, SnapshotWriter, Value, compile, export_cache,
     import_cache,
 };
+use jillclimb_host::{Local, RealmSlot, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 macro_rules! storage {
@@ -90,7 +90,7 @@ impl Services {
     }
 }
 
-impl jillclimb_interpreter::StringCompilationHost for Services {
+impl jillclimb::StringCompilationHost for Services {
     type Compilation = jillclimb_host::ScriptGrant;
 
     fn string_compilation(&self) -> &Self::Compilation {
@@ -114,7 +114,7 @@ impl Host for Services {
 }
 
 impl ExtensionHost for Services {}
-impl jillclimb_interpreter::ImportHost for Services {
+impl jillclimb::ImportHost for Services {
     const IMPORT_TYPE: bool = true;
     type Imports = jillclimb_host::Imports;
 
@@ -143,9 +143,9 @@ struct Loader {
 }
 
 impl ModuleLoader for Loader {
-    fn identity(&self, key: ModuleKey) -> Option<jillclimb_interpreter::ModuleIdentity> {
+    fn identity(&self, key: ModuleKey) -> Option<jillclimb::ModuleIdentity> {
         self.shared
-            .then_some(jillclimb_interpreter::ModuleIdentity(u64::from(key.0)))
+            .then_some(jillclimb::ModuleIdentity(u64::from(key.0)))
     }
     const STATIC_IMPORT_ATTRIBUTES: &'static [&'static str] = &["type", "mode"];
     type Error = Diagnostic;
@@ -240,7 +240,7 @@ impl Host for Untyped {
 }
 
 impl ExtensionHost for Untyped {}
-impl jillclimb_interpreter::ImportHost for Untyped {
+impl jillclimb::ImportHost for Untyped {
     type Imports = jillclimb_host::AllowImports;
 
     fn imports(&self) -> &Self::Imports {
@@ -1639,7 +1639,7 @@ fn cyclic_module_image_binding() {
 /// namespace of the same module, both before and after becoming ready.
 #[test]
 fn asynchronous_import_link_validation() {
-    use jillclimb_interpreter::SnapshotRecordError;
+    use jillclimb::SnapshotRecordError;
     let host = Services::new();
     let loader = Loader::default();
     for policy in [Policy::default(), Policy::permissive()] {
@@ -1857,7 +1857,7 @@ fn restored_evaluations_reuse_namespaces_and_thrown_values() {
 /// drain. Synchronous or bypassed roots must not acquire one on restore.
 #[test]
 fn settled_imports_require_their_evaluation_shape() {
-    use jillclimb_interpreter::SnapshotRecordError;
+    use jillclimb::SnapshotRecordError;
     let host = Services::new();
     let loader = Loader::default();
     for (source, started, bypassed) in [
@@ -2153,7 +2153,7 @@ fn failed_shared_modules_keep_the_reason() {
     let token = script(&realm, "globalThis.effects=0; globalThis.token={}");
     assert!(
         matches!(run(pin!(realm.execute_module(ModuleKey(1), &registry, &loader))),
-        Err(jillclimb_interpreter::ModuleError::Execution(ExecutionError::Exception(v))) if v == token)
+        Err(jillclimb::ModuleError::Execution(ExecutionError::Exception(v))) if v == token)
     );
     let mut image = Output::new(Encoding::Fixed);
     let checkpoint = realm.snapshot(&mut image).unwrap();
@@ -2172,7 +2172,7 @@ fn failed_shared_modules_keep_the_reason() {
         drain(r, &registry, &loader);
         assert!(
             matches!(run(pin!(r.execute_module(ModuleKey(1), &registry, &loader))),
-            Err(jillclimb_interpreter::ModuleError::Execution(ExecutionError::Exception(v))) if v == token)
+            Err(jillclimb::ModuleError::Execution(ExecutionError::Exception(v))) if v == token)
         );
         assert_eq!(
             script(r, "caught===token && effects===1"),
@@ -2212,7 +2212,7 @@ fn rejected_async_dependency_precedes_later_siblings() {
     for r in [&realm, &copy] {
         assert!(matches!(
             run(pin!(r.execute_module(ModuleKey(2), &registry, &loader))),
-            Err(jillclimb_interpreter::ModuleError::Execution(ExecutionError::Exception(v))) if v == token
+            Err(jillclimb::ModuleError::Execution(ExecutionError::Exception(v))) if v == token
         ));
         assert_eq!(
             script(r, "caught===token && effects===1"),

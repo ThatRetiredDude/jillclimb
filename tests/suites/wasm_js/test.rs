@@ -7,11 +7,11 @@ use std::pin::pin;
 use std::sync::atomic::Ordering::Relaxed;
 use std::task::{Context, Poll, Waker};
 
+use jillclimb::{CompileOptions, Program, Realm, Value, compile};
 use jillclimb_host::{Local, conformance_policy, run};
-use jillclimb_interpreter::{CompileOptions, Program, Realm, Value, compile};
 use jillclimb_wasm_host::{Stream, wat};
 use jillclimb_wasm_js_host::{Javascript, SERVICE, Wasm};
-use willclimb_interpreter::{Limit, Limits, Resource};
+use willclimb::{Limit, Limits, Resource};
 
 const ROUNDTRIP: &str = r#"(module
  (import "app" "callback" (func $js (result i32)))
@@ -56,11 +56,11 @@ fn explicit_grant() {
     let wasm = Wasm::default();
     let host = Javascript::new(&wasm, policy.clone(), Limits::default());
     let plain = Realm::new(&host, &policy);
-    let enabled = run(extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+    let enabled = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
     let check = program(r#"!("__willclimb" in globalThis) && "WebAssembly" in globalThis"#);
     assert_eq!(run(plain.execute(&check)).unwrap(), Value::Boolean(false));
     assert_eq!(run(enabled.execute(&check)).unwrap(), Value::Boolean(true));
-    assert!(run(extension_wasm::realm(&host, &policy, SERVICE)).is_err());
+    assert!(run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).is_err());
 }
 
 /// Every refill can suspend while a guest callback or nested invocation is
@@ -73,7 +73,11 @@ fn roundtrip() {
     credit.set(Resource::Fuel, Limit::Finite(0));
     credit.set(Resource::MemoryBytes, Limit::Finite(0));
     let host = Javascript::new(&wasm, credit, Limits::default());
-    let realm = fund(&wasm, extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+    let realm = fund(
+        &wasm,
+        jillclimb_extension_wasm::realm(&host, &policy, SERVICE),
+    )
+    .unwrap();
     let test = program(&format!(
         "const bytes = new Uint8Array({:?});\n{}",
         wat(ROUNDTRIP),
@@ -89,7 +93,7 @@ fn roundtrip() {
 /// needs scratch credit even though it will not retain the result.
 #[test]
 fn parse_admission() {
-    use willclimb_interpreter::module::{Layout, parse_metered};
+    use willclimb::module::{Layout, parse_metered};
 
     let exports: String = (0..128)
         .map(|i| format!(r#"(export "e{i:03}" (func 0))"#))
@@ -98,11 +102,15 @@ fn parse_admission() {
     let test = program(&format!("WebAssembly.validate(new Uint8Array({bytes:?}))"));
     for resource in [Resource::Fuel, Resource::MemoryBytes] {
         let policy = conformance_policy();
-        let wasm = Wasm::with_limits(extension_wasm::WEB_LIMITS);
+        let wasm = Wasm::with_limits(jillclimb_extension_wasm::WEB_LIMITS);
         let mut credit = policy.clone();
         credit.set(resource, Limit::Finite(0));
         let host = Javascript::new(&wasm, credit, Limits::default());
-        let realm = fund(&wasm, extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+        let realm = fund(
+            &wasm,
+            jillclimb_extension_wasm::realm(&host, &policy, SERVICE),
+        )
+        .unwrap();
         let snapshot = || {
             host.bridge
                 .lock()
@@ -152,12 +160,16 @@ fn parse_admission() {
 #[test]
 fn validate_with_options_does_not_retain_modules() {
     let policy = conformance_policy();
-    let wasm = Wasm::with_limits(extension_wasm::WEB_LIMITS);
+    let wasm = Wasm::with_limits(jillclimb_extension_wasm::WEB_LIMITS);
     let mut credit = policy.clone();
     credit.set(Resource::Fuel, Limit::Finite(0));
     credit.set(Resource::MemoryBytes, Limit::Finite(0));
     let host = Javascript::new(&wasm, credit, Limits::default());
-    let realm = fund(&wasm, extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+    let realm = fund(
+        &wasm,
+        jillclimb_extension_wasm::realm(&host, &policy, SERVICE),
+    )
+    .unwrap();
     let snapshot = || {
         host.bridge
             .lock()
@@ -210,12 +222,12 @@ fn validate_with_options_does_not_retain_modules() {
 #[test]
 fn instance_admission() {
     let policy = conformance_policy();
-    let wasm = Wasm::with_limits(extension_wasm::WEB_LIMITS);
+    let wasm = Wasm::with_limits(jillclimb_extension_wasm::WEB_LIMITS);
     let mut credit = policy.clone();
     // One instance for JSTag, one for the guest.
     credit.set(Resource::Modules, Limit::Finite(2));
     let host = Javascript::new(&wasm, credit, Limits::default());
-    let realm = run(extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+    let realm = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
     let bytes = wat(r#"(module (func (export "read") (result i32) i32.const 42))"#);
     let test = program(&format!(
         r#"
@@ -236,9 +248,9 @@ fn instance_admission() {
 #[test]
 fn embedding_limits() {
     let policy = conformance_policy();
-    let wasm = Wasm::with_limits(extension_wasm::WEB_LIMITS);
+    let wasm = Wasm::with_limits(jillclimb_extension_wasm::WEB_LIMITS);
     let host = Javascript::new(&wasm, policy.clone(), Limits::default());
-    let realm = run(extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+    let realm = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
     for (input, accepted) in [
         (
             format!(
@@ -286,7 +298,7 @@ fn poisoned_intrinsics() {
     let policy = conformance_policy();
     let wasm = Wasm::default();
     let host = Javascript::new(&wasm, policy.clone(), Limits::default());
-    let realm = run(extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+    let realm = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
     let test = program(&format!(
         "const bytes = new Uint8Array({:?});\n{}",
         wat(ROUNDTRIP),
@@ -302,7 +314,7 @@ fn shared_memory() {
     let policy = conformance_policy();
     let wasm = Wasm::default();
     let host = Javascript::new(&wasm, policy.clone(), Limits::default());
-    let realm = run(extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+    let realm = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
     let shared = wat(r#"(module
         (import "m" "mem" (memory 1 2 shared))
         (func (export "add") (param i32) (result i32)
@@ -330,7 +342,7 @@ fn exposed_memory_ranges() {
     let policy = conformance_policy();
     let wasm = Wasm::default();
     let host = Javascript::new(&wasm, policy.clone(), Limits::default());
-    let realm = run(extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+    let realm = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
     let input = wat(r#"(module
         (memory $a (export "a") 1)
         (memory $b (export "b") 1)
@@ -406,7 +418,7 @@ fn integer_atomics() {
     let policy = conformance_policy();
     let wasm = Wasm::default();
     let host = Javascript::new(&wasm, policy.clone(), Limits::default());
-    let realm = run(extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+    let realm = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
     let check = program(&format!(
         "new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array({bytes:?}))).exports.check()"
     ));
@@ -420,7 +432,7 @@ fn unrestricted_embedding() {
     let policy = conformance_policy();
     let wasm = Wasm::default();
     let host = Javascript::new(&wasm, policy.clone(), Limits::default());
-    let realm = run(extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+    let realm = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
     let bytes = wat(&format!("(module {})", "(memory 0)".repeat(101)));
     let test = program(&format!(
         r#"const mem = new WebAssembly.Memory({{address:"i64",initial:0n,maximum:137438953472n}});
@@ -433,13 +445,13 @@ fn unrestricted_embedding() {
 #[test]
 fn live_limits() {
     let policy = conformance_policy();
-    let wasm = Wasm::with_limits(extension_wasm::EmbeddingLimits {
+    let wasm = Wasm::with_limits(jillclimb_extension_wasm::EmbeddingLimits {
         memory_pages: 1,
         table_elements: 1,
         ..Default::default()
     });
     let host = Javascript::new(&wasm, policy.clone(), Limits::default());
-    let realm = run(extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+    let realm = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
     let test = program(
         r#"
         function reject(run) {
@@ -466,7 +478,7 @@ fn live_limits() {
 /// bypasses module size or syntax bounds chosen by the receiving host.
 #[test]
 fn module_admission() {
-    use willclimb_interpreter::{
+    use willclimb::{
         CacheError, EmbeddingLimits, Error, ParseError, Store, export_cache, import_cache, parse,
     };
     let limits = Limits::default();
@@ -514,7 +526,7 @@ fn module_admission() {
 /// individual construct by setting its bound to zero.
 #[test]
 fn syntax_limits() {
-    use willclimb_interpreter::{EmbeddingLimits, parse};
+    use willclimb::{EmbeddingLimits, parse};
     let wasm = Wasm::default();
     let bytes = wat(r#"(module
         (type $base (sub (struct (field i32))))
@@ -561,9 +573,9 @@ fn syntax_limits() {
 /// The callback service can refuse a nested Wasm-to-JS call before dispatch.
 #[test]
 fn callback_admission() {
-    use jillclimb_interpreter::{ExecutionError, Fault};
+    use jillclimb::{ExecutionError, Fault};
     use jillclimb_wasm_js_host::Error;
-    use willclimb_interpreter::{Error as WasmError, HostError};
+    use willclimb::{Error as WasmError, HostError};
 
     let bytes = wat(r#"(module
       (import "app" "call" (func $callback (result i32)))
@@ -583,7 +595,7 @@ fn callback_admission() {
         let mut wasm = Wasm::default();
         wasm.max_callbacks = Some(n);
         let js = Javascript::new(&wasm, policy.clone(), Limits::default());
-        let realm = run(extension_wasm::realm(&js, &policy, SERVICE)).unwrap();
+        let realm = run(jillclimb_extension_wasm::realm(&js, &policy, SERVICE)).unwrap();
         let result = run(realm.execute(&code));
         if n < 2 {
             assert!(matches!(

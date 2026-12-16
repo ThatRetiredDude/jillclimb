@@ -10,12 +10,12 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 
-use jillclimb_host::{Local, Wakes, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     Capability, CompileOptions, ExecutionError, ExtensionHost, Fault, Host, Limit, Policy, Program,
     Realm, Resource, SharedId, SharedMemory, SnapshotError, Timeout, Value, WaitQueue, WaitSignal,
     WaitSlot, compile,
 };
+use jillclimb_host::{Local, Wakes, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 macro_rules! storage {
@@ -133,7 +133,7 @@ impl Host for Scheduler<'_> {
     }
 }
 
-impl jillclimb_interpreter::ClockHost<io::Error> for Scheduler<'_> {
+impl jillclimb::ClockHost<io::Error> for Scheduler<'_> {
     type Clock = Timer;
 
     fn clock(&self) -> &Self::Clock {
@@ -147,7 +147,7 @@ struct Timer {
     pause_clock: AtomicBool,
 }
 
-impl jillclimb_interpreter::Clock for Timer {
+impl jillclimb::Clock for Timer {
     type Error = io::Error;
 
     async fn utc_millis(&self) -> io::Result<Option<i64>> {

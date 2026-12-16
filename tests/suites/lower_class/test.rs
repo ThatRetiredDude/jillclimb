@@ -1,14 +1,14 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use jillclimb::{
+    CompileError, CompileOptions, Fault, Goal, Limit, Policy, Program, Realm, Resource, Value,
+    compile,
+};
 use jillclimb_bytecode::{
     Constant, FunctionId, FunctionKind, Instruction, MethodKind, Register, Target,
 };
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
-    CompileError, CompileOptions, Fault, Goal, Limit, Policy, Program, Realm, Resource, Value,
-    compile,
-};
 
 fn program(source: &str) -> Program<Vec<u8>> {
     run(compile(

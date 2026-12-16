@@ -7,11 +7,11 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     Capability, CompileOptions, ExecutionError, ExtensionHost, Fault, Host, Limit, Policy, Program,
     Realm, Resource, Runtime, UnhandledRejections, Value, compile,
 };
+use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 macro_rules! storage {
@@ -58,7 +58,7 @@ impl Host for Probe {
 }
 
 impl ExtensionHost for Probe {}
-impl jillclimb_interpreter::ImportHost for Probe {
+impl jillclimb::ImportHost for Probe {
     type Imports = jillclimb_host::Imports;
 
     fn imports(&self) -> &Self::Imports {

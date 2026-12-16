@@ -2,8 +2,8 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use jillclimb::{CompileOptions, Policy, Realm, Value, compile};
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{CompileOptions, Policy, Realm, Value, compile};
 
 fn check(source: &str) {
     let policy = Policy::default();
@@ -123,7 +123,7 @@ fn observable_absence() {
 /// exhaustion becomes observable to a guest catch handler.
 #[test]
 fn bounded_search() {
-    use jillclimb_interpreter::{Limit, Resource};
+    use jillclimb::{Limit, Resource};
     let source = "try{Array.prototype.indexOf.call({ length: 1000000},7)}catch(e){true}";
     let mut policy = Policy::permissive();
     let script = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
@@ -146,7 +146,7 @@ fn bounded_search() {
 /// inherited getters live. A reverse search sees newly created earlier keys.
 #[test]
 fn sparse_array_searches() {
-    use jillclimb_interpreter::{Limit, Resource};
+    use jillclimb::{Limit, Resource};
 
     let source = r#"
         const a = new Array(400000), p = Object.create(Array.prototype);
@@ -184,7 +184,7 @@ fn sparse_array_searches() {
 /// exhaustion cannot be handled by a getter or the surrounding script.
 #[test]
 fn reverse_search_charges_for_every_hole() {
-    use jillclimb_interpreter::{Limit, Resource};
+    use jillclimb::{Limit, Resource};
 
     let source = r#"
         const a = new Array(2000000);

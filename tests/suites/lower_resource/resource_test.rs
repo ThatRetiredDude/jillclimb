@@ -5,11 +5,11 @@ use std::collections::TryReserveError;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::thread;
 
-use jillclimb_host::{Local, implement_storage, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     CompileError, CompileOptions, ExecutionError, ExtensionHost, Fault, Host, Limit, Policy, Realm,
     Resource, Value, compile,
 };
+use jillclimb_host::{Local, implement_storage, run};
 
 struct Counter {
     checks: AtomicUsize,

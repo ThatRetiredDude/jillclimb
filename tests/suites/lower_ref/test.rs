@@ -2,9 +2,9 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use jillclimb::bytecode::{Instruction, Target, UnaryOp};
+use jillclimb::{CompileError, CompileOptions, Goal, Policy, Realm, Value, compile};
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::bytecode::{Instruction, Target, UnaryOp};
-use jillclimb_interpreter::{CompileError, CompileOptions, Goal, Policy, Realm, Value, compile};
 
 fn check(source: &str, expected: f64) {
     let policy = Policy::default();

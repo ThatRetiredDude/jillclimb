@@ -10,7 +10,7 @@ use std::task::{Context, Poll, Waker};
 use std::thread;
 
 use jillclimb_wasm_host::{Local, run, wat};
-use willclimb_interpreter::{
+use willclimb::{
     Error, Extern, HostError, Limit, Limits, Policy, Reference, Resource, Store, Trap, Value, parse,
 };
 
@@ -429,7 +429,7 @@ fn cancel_during_growth() {
 /// re-enters the imported service or asks the adapter to repeat its work.
 #[test]
 fn stepped_credit() {
-    use willclimb_interpreter::Step;
+    use willclimb::Step;
 
     let host = Local::default();
     let module = parse(&host, &wat(CALL), Limits::default()).unwrap();

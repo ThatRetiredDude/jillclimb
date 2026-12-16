@@ -12,12 +12,12 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::task::{Context, Poll, Waker};
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     Capability, CompileError, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault,
     Host, HostBinding, HostCall, HostResult, Limit, ObjectHandle, Policy, Realm, Resource, Runtime,
     StringId, Value, compile, export_cache, import_cache,
 };
+use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 const ENGINES: [&str; 3] = ["NODE", "BUN", "QJS"];

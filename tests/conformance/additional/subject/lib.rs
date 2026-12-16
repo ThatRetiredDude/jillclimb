@@ -7,14 +7,14 @@ use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use jillclimb_fixtures::Fixtures;
-use jillclimb_host::{Deadline, conformance_policy, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     ExecutionError, ExtensionHost, ExtensionId, Host, HostBinding, HostCall, HostResult, Limit,
     ModuleError, Policy, Pristine, Program, Realm, UnhandledRejections, Value, compile, parse,
 };
+use jillclimb_fixtures::Fixtures;
+use jillclimb_host::{Deadline, conformance_policy, run};
 
-pub use jillclimb_interpreter::{
+pub use jillclimb::{
     Capability, CompileError, CompileOptions, ErrorKind, Fault, Goal, Kind, Node, PatternGrammar,
     RegExpSyntax, Resource, SyntaxCause, SyntaxFeatures, Tree,
 };
@@ -25,7 +25,7 @@ const DRAIN: ExtensionId = ExtensionId::new(2);
 const DETACH: ExtensionId = ExtensionId::new(3);
 const CREATE_REALM: ExtensionId = ExtensionId::new(4);
 const EVALUATE: ExtensionId = ExtensionId::new(5);
-const CHILD: jillclimb_interpreter::RealmSetup = jillclimb_interpreter::RealmSetup::new(
+const CHILD: jillclimb::RealmSetup = jillclimb::RealmSetup::new(
     None,
     &[(
         "$evalScript",
@@ -143,7 +143,7 @@ impl Subject {
         features: SyntaxFeatures,
     ) -> Result<Tree<Vec<Node>>, Error> {
         supervise(Deadline::new(self.timeout), |host| {
-            Ok(run(jillclimb_interpreter::parse_with_features(
+            Ok(run(jillclimb::parse_with_features(
                 host,
                 source,
                 options,
@@ -402,7 +402,7 @@ impl Session<'_> {
         let prototype = prototype.map(|id| self.local(id)).transpose()?;
         self.services
             .call_limit
-            .set(jillclimb_interpreter::CallLimit { depth, prototype })
+            .set(jillclimb::CallLimit { depth, prototype })
             .map_err(|_| Error::Setup("duplicate call limit".into()))
     }
 
@@ -493,14 +493,14 @@ impl Session<'_> {
         })
     }
 
-    fn object(&self, id: jillclimb_interpreter::ObjectId) -> ObjectId {
+    fn object(&self, id: jillclimb::ObjectId) -> ObjectId {
         ObjectId {
             id,
             scope: Arc::clone(&self.scope),
         }
     }
 
-    fn local(&self, object: &ObjectId) -> Result<jillclimb_interpreter::ObjectId, Error> {
+    fn local(&self, object: &ObjectId) -> Result<jillclimb::ObjectId, Error> {
         if Arc::ptr_eq(&object.scope, &self.scope) {
             Ok(object.id)
         } else {
@@ -561,7 +561,7 @@ pub enum Observed {
 /// Retain only the session identity, never its heap or authority.
 #[derive(Clone, Debug)]
 pub struct ObjectId {
-    id: jillclimb_interpreter::ObjectId,
+    id: jillclimb::ObjectId,
     scope: Arc<()>,
 }
 
@@ -672,7 +672,7 @@ impl std::error::Error for Error {
 #[derive(Default)]
 struct Services {
     compilation_depth: Option<usize>,
-    call_limit: OnceLock<jillclimb_interpreter::CallLimit>,
+    call_limit: OnceLock<jillclimb::CallLimit>,
     realm_factory: OnceLock<()>,
     legacy_json: bool,
     deadline: Deadline,
@@ -681,7 +681,7 @@ struct Services {
     cancelled: std::sync::atomic::AtomicBool,
 }
 
-impl jillclimb_interpreter::StringCompilationHost for Services {
+impl jillclimb::StringCompilationHost for Services {
     type Compilation = jillclimb_host::ScriptGrant;
 
     fn string_compilation(&self) -> &Self::Compilation {
@@ -693,7 +693,7 @@ impl jillclimb_interpreter::StringCompilationHost for Services {
     }
 }
 
-impl jillclimb_interpreter::SecondaryRealmHost for Services {
+impl jillclimb::SecondaryRealmHost for Services {
     type Realms = jillclimb_host::ChildGrant;
 
     fn secondary_realms(&self) -> &Self::Realms {
@@ -712,9 +712,8 @@ impl Host for Services {
     /// another grant. Only explicit first-party tests limit CPU credit.
     fn refill(
         &self,
-        request: jillclimb_interpreter::Request,
-    ) -> impl Future<Output = Result<std::num::NonZeroUsize, jillclimb_interpreter::PumpError>> + Send
-    {
+        request: jillclimb::Request,
+    ) -> impl Future<Output = Result<std::num::NonZeroUsize, jillclimb::PumpError>> + Send {
         self.capture
             .lock()
             .unwrap()
@@ -802,35 +801,35 @@ impl ExtensionHost for Services {
 
 // The shell can address a 32-bit bit index inside an arithmetic result.
 // Scratch and retained storage still use the ordinary host allocator.
-impl jillclimb_interpreter::BigIntHost for Services {
+impl jillclimb::BigIntHost for Services {
     const MAX_RESULT_LIMBS: usize = 1 << 27;
     jillclimb_host::implement_storage!(BigIntBuffer, bigint_buffer, u32);
 }
 
-impl jillclimb_interpreter::JsonHost for Services {
+impl jillclimb::JsonHost for Services {
     fn max_json_depth(&self) -> usize {
         if self.legacy_json { 1024 } else { usize::MAX }
     }
 
-    fn json_quoting(&self) -> jillclimb_interpreter::JsonQuoting {
+    fn json_quoting(&self) -> jillclimb::JsonQuoting {
         if self.legacy_json {
-            jillclimb_interpreter::JsonQuoting::Legacy
+            jillclimb::JsonQuoting::Legacy
         } else {
-            jillclimb_interpreter::JsonQuoting::Standard
+            jillclimb::JsonQuoting::Standard
         }
     }
 
-    jillclimb_host::implement_storage!(JsonBuffer, json_buffer, jillclimb_interpreter::JsonRecord);
+    jillclimb_host::implement_storage!(JsonBuffer, json_buffer, jillclimb::JsonRecord);
 }
 
-impl<C: Copy + Send> jillclimb_interpreter::StackHost<C> for Services {
+impl<C: Copy + Send> jillclimb::StackHost<C> for Services {
     type Callers = Self;
 
     fn frame_provider(&self) -> &Self::Callers {
         self
     }
 
-    fn call_limit(&self) -> Option<jillclimb_interpreter::CallLimit> {
+    fn call_limit(&self) -> Option<jillclimb::CallLimit> {
         self.call_limit.get().copied()
     }
 }

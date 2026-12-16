@@ -4,11 +4,11 @@
 
 use std::collections::TryReserveError;
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     Capability, CompileOptions, ErrorKind, ExecutionError, ExtensionHost, Fault, Host, Limit,
     Policy, Program, Realm, Resource, Value, compile,
 };
+use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 struct Denied;

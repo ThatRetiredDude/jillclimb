@@ -8,12 +8,12 @@ use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
-use jillclimb_host::run;
-use jillclimb_interpreter::{
+use jillclimb::{
     Cancellation, CodeHost, Fault, ImageHost, JsonModule, JsonModuleError, JsonModuleSlot,
     JsonModuleStorage, Limit, PatternAccess, PatternHost, PatternSlot, Policy, Resource,
     TextModule, VerificationAccess, VerificationHost, VerificationSlot,
 };
+use jillclimb_host::run;
 
 const JSON: &str = r#"{"k":["v",-0]}"#;
 

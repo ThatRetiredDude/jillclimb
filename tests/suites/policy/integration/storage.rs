@@ -10,12 +10,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     CacheError, CompileError, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault,
     Host, HostBinding, OwnValue, Policy, Pristine, Program, Realm, Resource, SnapshotError, Value,
     compile, export_cache, import_cache,
 };
+use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 macro_rules! storage {
@@ -272,7 +272,7 @@ impl<T> AsMut<[T]> for Buffer<T> {
     }
 }
 
-impl jillclimb_interpreter::StringCompilationHost for Probe {
+impl jillclimb::StringCompilationHost for Probe {
     type Compilation = jillclimb_host::ScriptGrant;
 
     fn string_compilation(&self) -> &Self::Compilation {
@@ -288,7 +288,7 @@ impl Host for Probe {
     }
 }
 
-impl jillclimb_interpreter::ClockHost<io::Error> for Probe {
+impl jillclimb::ClockHost<io::Error> for Probe {
     type Clock = jillclimb_host::ManualClock;
 
     fn clock(&self) -> &Self::Clock {
@@ -539,7 +539,7 @@ fn inspection_excludes_reentry() {
             .unwrap();
         assert_eq!(
             realm.error_kind(error).unwrap(),
-            Some(jillclimb_interpreter::ErrorKind::Syntax)
+            Some(jillclimb::ErrorKind::Syntax)
         );
         drop(realm);
         assert_eq!(host.live.load(Relaxed), 0);
@@ -988,10 +988,7 @@ fn cancelled_timer_scan() {
         run(realm.execute(&code)).unwrap();
         let remaining = &host.heap_read.remaining;
         remaining.store(usize::MAX, Relaxed);
-        assert_eq!(
-            run(realm.poll_timeout()).unwrap(),
-            jillclimb_interpreter::Timeout::Idle
-        );
+        assert_eq!(run(realm.poll_timeout()).unwrap(), jillclimb::Timeout::Idle);
         let reads = usize::MAX - remaining.load(Relaxed);
         assert_ne!(reads, 0);
         host.heap_read.cancel.store(true, Relaxed);
@@ -1040,7 +1037,7 @@ fn finite_wait_storage() {
                     let start = host.trace.lock().unwrap().len();
                     assert!(matches!(
                         pin!(realm.poll_timeout()).await?,
-                        jillclimb_interpreter::Timeout::Fired
+                        jillclimb::Timeout::Fired
                     ));
                     assert!(
                         host.trace.lock().unwrap()[start..]

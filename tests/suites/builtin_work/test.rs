@@ -4,10 +4,10 @@
 
 use std::thread;
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
 };
+use jillclimb_host::{Local, run};
 
 /// Sorting a copy and sorting in place preserve their separate identities.
 /// The same verified code runs in fresh realms under both presets.

@@ -4,11 +4,11 @@
 
 use std::pin::pin;
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     CompileOptions, ExecutionError, Goal, Limit, Policy, Program, Realm, Resource, Value, compile,
     export_cache, import_cache,
 };
+use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 const BODY: &str = "

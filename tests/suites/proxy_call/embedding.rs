@@ -8,11 +8,11 @@ use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault, Host, HostBinding, HostCall,
     HostResult, Policy, Realm, Value, compile,
 };
+use jillclimb_host::{Local, run};
 
 const DEFER: ExtensionId = ExtensionId::new(27);
 

@@ -1,6 +1,7 @@
 """Check compiler actions and join package-local inventories without a second crate list."""
 
 load("@rules_rust//rust:defs.bzl", "rust_clippy_aspect", "rust_common")
+load("//build:cargo.bzl", "CargoPackages")
 
 _Inventory = provider(fields = ["entries"])
 
@@ -18,7 +19,7 @@ def _crate(target):
 
 # A top-level package can declare exactly one Rust policy. Core boundaries
 # require InterpreterTree; host crates require the checked flags from HostTree.
-InterpreterTree = provider(fields = ["prefix", "roots", "libraries"])
+InterpreterTree = provider(fields = ["prefix", "namespace_crate", "roots", "libraries"])
 _HostTree = provider(fields = ["prefix", "tests_only"])
 
 def _tree_root(testonly):
@@ -56,7 +57,8 @@ def host_tree(tests_only = False):
 
 def _tree_impl(ctx):
     tree = ctx.label.package
-    prefix = (ctx.attr.namespace or tree) + "_"
+    namespace = ctx.attr.namespace or tree
+    prefix = namespace + "_"
     roots = []
     for child in ctx.attr.subdirs:
         if not child or child.startswith(".") or "/" in child:
@@ -64,38 +66,50 @@ def _tree_impl(ctx):
         roots.append(tree + "/" + child)
     if not roots:
         roots = [tree]
-    libraries = {path: prefix for path in roots}
+
+    # A bare facade must match the whole --extern name, not just its prefix.
+    imports = ("--extern=" + prefix,)
+    if ctx.attr.export_namespace:
+        imports += ("--extern=" + namespace + "=",)
+    libraries = {path: imports for path in roots}
     for dep in ctx.attr.deps:
         libraries.update(dep[InterpreterTree].libraries)
-    return [InterpreterTree(prefix = prefix, roots = roots, libraries = libraries)]
+    return [InterpreterTree(
+        prefix = prefix,
+        namespace_crate = namespace if ctx.attr.export_namespace else None,
+        roots = roots,
+        libraries = libraries,
+    )]
 
 _tree = rule(
     implementation = _tree_impl,
     attrs = {
         "deps": attr.label_list(providers = [InterpreterTree]),
+        "export_namespace": attr.bool(),
         "namespace": attr.string(),
         "subdirs": attr.string_list(),
     },
 )
 
-def interpreter_tree(deps = [], namespace = "", subdirs = []):
+def interpreter_tree(deps = [], namespace = "", subdirs = [], export_namespace = False):
     """Declare which interpreter trees this tree may import, transitively."""
     _tree_root(testonly = False)
     _tree(
         name = "rust_tree",
         deps = deps,
+        export_namespace = export_namespace,
         namespace = namespace,
         subdirs = subdirs,
         visibility = ["//visibility:public"],
     )
 
 def _check_core_paths(label, args, root, sysroot, tree):
-    libraries = {root + "/" + path + "/": prefix for path, prefix in tree.libraries.items()}
+    libraries = {root + "/" + path + "/": names for path, names in tree.libraries.items()}
     profiler = root + "/build/toolchains/coverage"
     coverage = "-Cinstrument-coverage" in args
     for i, arg in enumerate(args):
         if arg.startswith("--extern"):
-            if not any([arg.startswith("--extern=" + prefix) and arg.split("=")[-1].startswith(path) for path, prefix in libraries.items()]):
+            if not any([arg.startswith(names) and arg.split("=")[-1].startswith(path) for path, names in libraries.items()]):
                 fail("%s has an external interpreter dependency: %s" % (label, arg))
         elif arg == "-L":
             arg = args[i + 1]
@@ -144,7 +158,8 @@ def check_invocations(ctx, target, prefix, core_root = None, tree = None):
     """Check the actions in the actual configuration, including Clippy and metadata builds."""
     crate = _crate(target)
     label = target.label
-    if not crate.name.startswith(prefix) or crate.name.count(prefix) != 1:
+    namespace_crate = tree and crate.name == tree.namespace_crate
+    if not namespace_crate and (not crate.name.startswith(prefix) or crate.name.count(prefix) != 1):
         fail("%s has invalid crate name %s" % (label, crate.name))
     if crate.name.startswith(prefix + "probe_") or crate.name == prefix + "typecheck_client":
         fail("%s uses a name reserved for compiler controls" % label)
@@ -200,6 +215,7 @@ def _inventory_impl(ctx):
         fail("%s declares Rust roots %s, but has sources %s" % (ctx.label.package, roots.keys(), files.keys()))
     return [
         _Inventory(entries = depset(entries, transitive = [t[_Inventory].entries for t in ctx.attr.children])),
+        CargoPackages(packages = depset(transitive = [t[CargoPackages].packages for t in ctx.attr.core + ctx.attr.children])),
         OutputGroupInfo(interpreter_rlibs = depset(
             [_crate(t).output for t in ctx.attr.core],
             transitive = [t[OutputGroupInfo].interpreter_rlibs for t in ctx.attr.children] + [

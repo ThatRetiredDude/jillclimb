@@ -7,13 +7,13 @@ use std::error::Error;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     Atom, Budget, Capability, Checkpoint, CompileOptions, ExecutionError, ExtensionHost,
     ExtensionId, Fault, Host, HostBinding, HostCall, HostResult, Limit, Policy, Realm, RealmSetup,
     Resource, SnapshotError, SnapshotReader, SnapshotRecordError, SnapshotWriter, Timeout, Value,
     compile,
 };
+use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Input, Output};
 
 const CHILD: ExtensionId = ExtensionId::new(10);
@@ -53,7 +53,7 @@ impl Services {
     }
 }
 
-impl jillclimb_interpreter::SecondaryRealmHost for Services {
+impl jillclimb::SecondaryRealmHost for Services {
     type Realms = jillclimb_host::ChildGrant;
 
     fn secondary_realms(&self) -> &Self::Realms {
@@ -61,7 +61,7 @@ impl jillclimb_interpreter::SecondaryRealmHost for Services {
     }
 }
 
-impl jillclimb_interpreter::StringCompilationHost for Services {
+impl jillclimb::StringCompilationHost for Services {
     type Compilation = jillclimb_host::ScriptGrant;
 
     fn string_compilation(&self) -> &Self::Compilation {
@@ -77,7 +77,7 @@ impl Host for Services {
     }
 }
 
-impl jillclimb_interpreter::ClockHost<TryReserveError> for Services {
+impl jillclimb::ClockHost<TryReserveError> for Services {
     type Clock = jillclimb_host::ManualClock;
 
     fn clock(&self) -> &Self::Clock {

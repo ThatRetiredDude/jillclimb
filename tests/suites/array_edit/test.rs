@@ -2,8 +2,8 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use jillclimb::{CompileOptions, Policy, Realm, Value, compile};
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{CompileOptions, Policy, Realm, Value, compile};
 
 fn check(source: &str) {
     let program = run(compile(
@@ -127,7 +127,7 @@ fn abrupt_traps() {
 /// Frame exhaustion during either operation escapes guest handlers.
 #[test]
 fn nested_edits() {
-    use jillclimb_interpreter::{ExecutionError, Fault, Limit, Resource};
+    use jillclimb::{ExecutionError, Fault, Limit, Resource};
     std::thread::Builder::new()
         .stack_size(128 * 1024)
         .spawn(|| {

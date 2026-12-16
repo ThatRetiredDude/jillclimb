@@ -2,10 +2,10 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     CompileOptions, ErrorKind, ExecutionError, Policy, Pristine, Realm, Value, compile,
 };
+use jillclimb_host::{Local, run};
 
 /// Reused code keeps each realm's storage independent. View aliases survive
 /// across top-level evaluations without retaining the original source.

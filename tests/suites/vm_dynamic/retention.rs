@@ -9,11 +9,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     Capability, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault, Host,
     HostBinding, HostCall, HostResult, Policy, Program, Realm, Value, compile,
 };
+use jillclimb_host::{Local, run};
 
 macro_rules! storage {
     (BytecodeBuffer, $request:ident, $item:ty) => {
@@ -98,7 +98,7 @@ impl Provider {
         Ok(buffer)
     }
     fn probe(&self, realm: &Realm<'_, Self>, code: &Program<Vec<u8>>) {
-        use jillclimb_interpreter::{StringCompilationHost, StringCompilationPermission};
+        use jillclimb::{StringCompilationHost, StringCompilationPermission};
 
         let mut operation = pin!(realm.execute(code));
         let mut cx = Context::from_waker(Waker::noop());
@@ -151,7 +151,7 @@ impl Provider {
     }
 }
 
-impl jillclimb_interpreter::StringCompilationHost for Provider {
+impl jillclimb::StringCompilationHost for Provider {
     type Compilation = jillclimb_host::ScriptGrant;
 
     fn string_compilation(&self) -> &Self::Compilation {

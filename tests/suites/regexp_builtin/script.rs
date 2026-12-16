@@ -2,10 +2,10 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
 };
+use jillclimb_host::{Local, run};
 
 /// Intrinsic hooks select and collect matches, preserve search state and
 /// apply substitutions and captured separators through real guest calls.

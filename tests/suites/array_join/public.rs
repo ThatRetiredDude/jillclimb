@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use jillclimb::{CompileOptions, Policy, Realm, Value, compile};
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{CompileOptions, Policy, Realm, Value, compile};
 
 fn check(source: &str) {
     let program = run(compile(
@@ -412,16 +412,11 @@ fn nested_storage() {
             ))
             .unwrap();
             let mut limited = Policy::permissive();
-            limited.set(
-                jillclimb_interpreter::Resource::Frames,
-                jillclimb_interpreter::Limit::Finite(8),
-            );
+            limited.set(jillclimb::Resource::Frames, jillclimb::Limit::Finite(8));
             assert!(matches!(
                 run(Realm::new(&Local, &limited).execute(&program)),
-                Err(jillclimb_interpreter::ExecutionError::Fault(
-                    jillclimb_interpreter::Fault::Exhausted(
-                        jillclimb_interpreter::Resource::Frames
-                    )
+                Err(jillclimb::ExecutionError::Fault(
+                    jillclimb::Fault::Exhausted(jillclimb::Resource::Frames)
                 ))
             ));
             assert_eq!(

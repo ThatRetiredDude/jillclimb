@@ -5,11 +5,11 @@ use std::collections::{BTreeMap, BTreeSet, TryReserveError};
 use std::error::Error;
 use std::io::Write;
 
-use jillclimb_host::{Deadline, conformance_policy, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     CompileOptions, ExecutionError, ExtensionHost, Fault, Host, Kind, Node, Policy, Realm, Value,
     compile, parse,
 };
+use jillclimb_host::{Deadline, conformance_policy, run};
 
 use Identity::{Function, Getter};
 

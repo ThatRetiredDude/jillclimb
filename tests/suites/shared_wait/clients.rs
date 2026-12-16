@@ -10,7 +10,7 @@ use jillclimb_compile_fail::check;
 fn membership_is_exclusive_and_borrowed() {
     let client = r"
         use std::convert::Infallible;
-        use jillclimb_interpreter::{BindError, Policy, Realm, Runtime, WaitQueue, WaitSlot};
+        use jillclimb::{BindError, Policy, Realm, Runtime, WaitQueue, WaitSlot};
 
         pub fn enroll<H: Runtime>(host: &H) -> Result<(), BindError<Infallible>> {
             let mut slots = [WaitSlot::default()];
@@ -45,7 +45,7 @@ fn membership_is_exclusive_and_borrowed() {
 fn signal_cannot_escape_its_registration() {
     check(
         r"
-        use jillclimb_interpreter::WaitSignal;
+        use jillclimb::WaitSignal;
         pub fn static_signal(flag: WaitSignal<'static>) -> bool { flag.notified() }
         pub fn observe(signal: WaitSignal<'_>) -> bool {
             signal.notified()
@@ -66,7 +66,7 @@ fn scheduler_future_must_be_send() {
         use std::collections::TryReserveError;
         use std::pin::Pin;
         use std::task::{Context, Poll};
-        use jillclimb_interpreter::{BufferHost, BufferSlot, Host, WaitSignal};
+        use jillclimb::{BufferHost, BufferSlot, Host, WaitSignal};
 
         struct Scheduler;
         impl Host for Scheduler {

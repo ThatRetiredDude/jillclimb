@@ -2,11 +2,11 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     CompileOptions, ErrorKind, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value,
     compile,
 };
+use jillclimb_host::{Local, run};
 
 fn execute(realm: &Realm<'_, Local>, source: &str) -> Value {
     let program = run(compile(

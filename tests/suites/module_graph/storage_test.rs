@@ -10,13 +10,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
-use jillclimb_host::{Local, RealmSlot, poll, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     Capability, CompileOptions, ErrorKind, ExecutionError, ExtensionHost, Fault, FuelPump,
     FuelState, Goal, Host, Limit, ModuleError, ModuleKey, ModuleLoader, ModuleRequest,
     ModuleResolution, ModuleSlot, Policy, Program, PumpError, Realm, Request, Resource,
     SnapshotError, Value, compile,
 };
+use jillclimb_host::{Local, RealmSlot, poll, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 macro_rules! storage {

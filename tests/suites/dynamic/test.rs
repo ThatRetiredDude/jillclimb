@@ -8,16 +8,16 @@ use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
+use jillclimb::{
+    CacheReader, CompileError, CompileOptions, ExecutionError, Goal, GrammarSyntax, Realm,
+    SyntaxCause, compile, export_cache, parse,
+};
 use jillclimb_bytecode::{
     CallKind, Cursor, FunctionId, ImageHost, Instruction, Register, Target, VerificationHost,
 };
 use jillclimb_dynamic::{Constructor, DynamicHost, Entry, EvalScope, Rejection, Source};
 use jillclimb_heap::Heap;
 use jillclimb_heap_test_host::{Local, ready};
-use jillclimb_interpreter::{
-    CacheReader, CompileError, CompileOptions, ExecutionError, Goal, GrammarSyntax, Realm,
-    SyntaxCause, compile, export_cache, parse,
-};
 use jillclimb_lower::{LowerFrame, LowerHost};
 use jillclimb_parser::{Node, NodeHost, ParseFrame, ParseFrameHost, PatternHost, PatternSlot};
 use jillclimb_policy::{Budget, Cancellation, Capability, Fault, Limit, Policy, Resource, Stop};
@@ -55,7 +55,7 @@ impl Storage {
     }
 }
 
-impl jillclimb_interpreter::StringCompilationHost for Storage {
+impl jillclimb::StringCompilationHost for Storage {
     type Compilation = jillclimb_host::ScriptGrant;
 
     fn string_compilation(&self) -> &Self::Compilation {
@@ -388,13 +388,11 @@ fn eval_goal_is_internal() {
         Err(ExecutionError::Fault(Fault::InvalidState))
     ));
     assert!(matches!(
-        ready(jillclimb_interpreter::compile(
-            &host, "42", options, &policy
-        )),
+        ready(jillclimb::compile(&host, "42", options, &policy)),
         Err(CompileError::Fault(Fault::InvalidState))
     ));
     assert!(matches!(
-        ready(jillclimb_interpreter::parse(&host, "42", options, &policy)),
+        ready(jillclimb::parse(&host, "42", options, &policy)),
         Err(CompileError::Fault(Fault::InvalidState))
     ));
 }
@@ -524,7 +522,7 @@ fn host_script_goal() {
         assert_eq!(compiled.code.options(), CompileOptions::default());
         let realm = Realm::new(&jillclimb_host::Local, &policy);
         ready(realm.execute(&compiled.code)).unwrap();
-        let check = ready(jillclimb_interpreter::compile(
+        let check = ready(jillclimb::compile(
             &jillclimb_host::Local,
             "lexical+result===42 && !delete result",
             CompileOptions::default(),
@@ -713,7 +711,7 @@ fn grammar_causes() {
 /// and executable bytecode retain current syntax, even after rejection.
 #[test]
 fn syntax_restrictions_are_local() {
-    use jillclimb_interpreter::{PatternGrammar, SyntaxFeatures, parse_with_features};
+    use jillclimb::{PatternGrammar, SyntaxFeatures, parse_with_features};
     let host = Storage::default();
     let options = CompileOptions::default();
     let policy = Policy::default();

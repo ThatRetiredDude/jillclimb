@@ -2,8 +2,8 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use jillclimb::{CompileOptions, Policy, Pristine, Realm, Resource, Value, compile};
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{CompileOptions, Policy, Pristine, Realm, Resource, Value, compile};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 /// Locale methods use the host's initial realm configuration even after

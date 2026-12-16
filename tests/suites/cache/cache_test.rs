@@ -7,17 +7,17 @@ use std::error::Error;
 use std::slice::Iter;
 use std::sync::{Arc, Mutex};
 
-use jillclimb_cache::import_with_budget;
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::bytecode::{
+use jillclimb::bytecode::{
     BYTECODE_VERSION, BytecodeError, Constant, ConstantId, Cursor, Declaration, Function,
     FunctionId, FunctionKind, Instruction, Layout, ModuleEntry, Register, Sections, Target, Text,
 };
-use jillclimb_interpreter::{
+use jillclimb::{
     Budget, CacheError, CacheHeader, CacheReader, CacheRecord, CacheRecordError, Capability,
     CompileOptions, ExecutionError, ExtensionHost, Fault, Goal, Host, Limit, Policy, Realm,
     Resource, Value, compile, export_cache, import_cache,
 };
+use jillclimb_cache::import_with_budget;
+use jillclimb_host::{Local, run};
 
 use jillclimb_snapshot_examples::{Encoding, Output};
 
@@ -50,7 +50,7 @@ impl Host for Services {
     }
 }
 
-impl jillclimb_interpreter::ClockHost<TryReserveError> for Services {
+impl jillclimb::ClockHost<TryReserveError> for Services {
     type Clock = RecordedClock;
 
     fn clock(&self) -> &Self::Clock {
@@ -63,7 +63,7 @@ struct RecordedClock {
     millis: i64,
 }
 
-impl jillclimb_interpreter::Clock for RecordedClock {
+impl jillclimb::Clock for RecordedClock {
     type Error = TryReserveError;
 
     async fn utc_millis(&self) -> Result<Option<i64>, Self::Error> {
@@ -72,7 +72,7 @@ impl jillclimb_interpreter::Clock for RecordedClock {
     }
 }
 
-impl jillclimb_interpreter::EntropyHost<TryReserveError> for Services {
+impl jillclimb::EntropyHost<TryReserveError> for Services {
     type Entropy = RecordedEntropy;
 
     fn entropy(&self) -> &Self::Entropy {
@@ -82,7 +82,7 @@ impl jillclimb_interpreter::EntropyHost<TryReserveError> for Services {
 
 struct RecordedEntropy(Arc<Mutex<Vec<Capability>>>);
 
-impl jillclimb_interpreter::Entropy for RecordedEntropy {
+impl jillclimb::Entropy for RecordedEntropy {
     type Error = TryReserveError;
 
     async fn random_bits(&self) -> Result<Option<u64>, Self::Error> {

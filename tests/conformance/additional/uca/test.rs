@@ -13,8 +13,8 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
+use jillclimb::{Budget, Ducet, Fault};
 use jillclimb_host::{Deadline, conformance_policy};
-use jillclimb_interpreter::{Budget, Ducet, Fault};
 use jillclimb_observations::{Outcome, Sha256};
 use jillclimb_subject::{Error, supervise};
 

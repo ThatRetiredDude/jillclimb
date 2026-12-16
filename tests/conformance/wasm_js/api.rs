@@ -7,10 +7,10 @@ use std::path::Path;
 use std::task::Poll;
 use std::{env, fs};
 
+use jillclimb::{CompileOptions, Limit, Program, Resource, Value, compile};
 use jillclimb_host::{Local, conformance_policy, poll, run};
-use jillclimb_interpreter::{CompileOptions, Limit, Program, Resource, Value, compile};
 use jillclimb_wasm_js_host::{Javascript, SERVICE, Wasm};
-use willclimb_interpreter::Limits;
+use willclimb::Limits;
 
 // Check registrations as well as WPT status. A premature shell completion
 // must never turn missing assertions into a passing result.
@@ -90,9 +90,9 @@ fn script(spec: &Path, name: &str, cache: &mut Programs) -> Result<usize, String
     if name.starts_with("js-string/") {
         policy.set(Resource::MemoryBytes, Limit::Finite(1024 * 1024 * 1024));
     }
-    let wasm = Wasm::with_limits(extension_wasm::WEB_LIMITS);
+    let wasm = Wasm::with_limits(jillclimb_extension_wasm::WEB_LIMITS);
     let host = Javascript::new(&wasm, policy.clone(), Limits::default());
-    let realm = run(extension_wasm::realm(&host, &policy, SERVICE))
+    let realm = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE))
         .map_err(|e| format!("installing extension: {e:?}"))?;
     let mut execute = |source: String| {
         if !cache.contains_key(&source) {

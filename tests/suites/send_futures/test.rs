@@ -5,12 +5,12 @@
 use std::collections::TryReserveError;
 use std::future::Future;
 
-use jillclimb_host::Local;
-use jillclimb_interpreter::{
+use jillclimb::{
     Budget, Checkpoint, CompileOptions, Goal, GrammarAccess, HostBinding, LowerAccess, ModuleKey,
     ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot, ParseHost, Policy, Pristine,
     Program, Realm, Resource, Runtime, SnapshotReader, Timeout, Value, compile, parse,
 };
+use jillclimb_host::Local;
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 struct Loader;

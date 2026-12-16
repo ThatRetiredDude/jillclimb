@@ -33,6 +33,7 @@ platform(
 )
 
 exports_files([
+    "cargo_workspace_test.sh",
     "check_layout.sh",
     "upstream_memory.sh",
 ])

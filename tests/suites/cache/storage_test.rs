@@ -12,13 +12,13 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 
-use jillclimb_cache::import_with_budget;
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     Budget, CacheError, CacheReader, CacheRecord, Cancellation, CodeHost, CompileOptions, Fault,
     ImageHost, Limit, PatternHost, PatternSlot, Policy, Program, Resource, VerificationHost,
     VerificationSlot, compile, export_cache, import_cache,
 };
+use jillclimb_cache::import_with_budget;
+use jillclimb_host::{Local, run};
 
 const SOURCE: &str = "{ let x = '🪁'; /abc/; /(🪁)+/du; x; }";
 
@@ -350,10 +350,7 @@ fn suspension() {
                 host.check_cleanup(&budget);
                 if stop == Stop::Cancel {
                     host.cancelled.store(false, Ordering::Relaxed);
-                    assert_eq!(
-                        budget.poll(&host),
-                        Err(jillclimb_interpreter::Stop::Cancelled)
-                    );
+                    assert_eq!(budget.poll(&host), Err(jillclimb::Stop::Cancelled));
                 } else {
                     retry(&host, &mut budget, &original);
                 }
@@ -461,10 +458,7 @@ fn interrupted_reader() {
                 if cancel {
                     assert_eq!(error, CacheError::Fault(Fault::Cancelled));
                     host.cancelled.store(false, Ordering::Relaxed);
-                    assert_eq!(
-                        budget.poll(&host),
-                        Err(jillclimb_interpreter::Stop::Cancelled)
-                    );
+                    assert_eq!(budget.poll(&host), Err(jillclimb::Stop::Cancelled));
                 } else {
                     let cause = error.source().unwrap().downcast_ref::<Injected>();
                     assert_eq!(cause, Some(&Injected::Codec(stop)));

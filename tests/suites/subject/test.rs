@@ -4,8 +4,8 @@
 
 use std::time::Duration;
 
+use jillclimb::{Policy, Realm, export_cache, import_cache};
 use jillclimb_host::{Local, conformance_policy, run};
-use jillclimb_interpreter::{Policy, Realm, export_cache, import_cache};
 use jillclimb_subject::{
     Capability, CompileOptions, Error, ErrorKind, Fault, Grants, Observed, Resource, Subject,
 };

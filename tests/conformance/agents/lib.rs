@@ -15,12 +15,12 @@ use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use jillclimb_host::Deadline;
-use jillclimb_interpreter::{
+use jillclimb::{
     CompileError, ExecutionError, ExtensionHost, ExtensionId, Fault, HostCall, HostResult,
     IsolatedShared, ObjectId, SharedArgument, SharedError, SharedId, SharedMemory, Value,
     WaitQueue, WaitSignal, WaitSlot,
 };
+use jillclimb_host::Deadline;
 
 // Limits on this test host's external work. Guest compilation, execution
 // and attachment are also subject to each interpreter's resource policy.

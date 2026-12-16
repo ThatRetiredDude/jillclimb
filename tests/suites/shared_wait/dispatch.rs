@@ -8,13 +8,13 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     BindError, Capability, Checkpoint, CompileOptions, DynamicRequest, ExecutionError, Fault, Goal,
     Limit, ModuleKey, ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot, Policy, Program,
     Realm, Resource, SharedId, SharedMemory, SnapshotError, Timeout, Value, WaitQueue, WaitSlot,
     compile,
 };
+use jillclimb_host::{Local, run};
 use jillclimb_shared_probe::Probe;
 use jillclimb_snapshot_examples::{Encoding, Output};
 

@@ -5,8 +5,8 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{fmt, io, thread};
 
+use jillclimb::{Budget, Fault, Host, Policy};
 use jillclimb_host::Local;
-use jillclimb_interpreter::{Budget, Fault, Host, Policy};
 use jillclimb_iterator_state::State;
 use jillclimb_snapshot::Atom::{U8, U16, U32, U64};
 use jillclimb_snapshot::{

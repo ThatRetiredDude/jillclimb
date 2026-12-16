@@ -4,10 +4,8 @@
 
 use std::pin::pin;
 
+use jillclimb::{CompileOptions, ExecutionError, Policy, Realm, Resource, Value, compile};
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
-    CompileOptions, ExecutionError, Policy, Realm, Resource, Value, compile,
-};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 /// Interleaved writes, older keys and symbols break up ordered runs. Reads

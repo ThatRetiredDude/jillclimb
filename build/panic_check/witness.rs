@@ -10,7 +10,7 @@ use core::num::NonZeroUsize;
 use core::pin::pin;
 use core::task::{Context, Poll};
 
-use jillclimb_interpreter as js;
+use jillclimb as js;
 
 macro_rules! request {
     ($method:ident, $buffer:ident, $element:ty) => {

@@ -2,13 +2,13 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use jillclimb_call::{BuiltinStep, Call, CallStep, WorkStep};
-use jillclimb_heap::{GeneratorState, Heap, JointItem, JointKind, ObjectKind, ZipMode};
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     Budget, CompileOptions, ExecutionError, Fault, Limit, ObjectId, Policy, Realm, Resource, Value,
     compile,
 };
+use jillclimb_call::{BuiltinStep, Call, CallStep, WorkStep};
+use jillclimb_heap::{GeneratorState, Heap, JointItem, JointKind, ObjectKind, ZipMode};
+use jillclimb_host::{Local, run};
 use jillclimb_intrinsic::{Builtin, FunctionMethod, Intrinsic, IteratorMethod, WellKnownSymbol};
 use jillclimb_iterator_joint_step::Resume;
 use jillclimb_snapshot_examples::{Encoding, Output};

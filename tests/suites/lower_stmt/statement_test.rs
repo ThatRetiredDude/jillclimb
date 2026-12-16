@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use jillclimb::bytecode::{Instruction, Target};
+use jillclimb::{CompileOptions, Limit, Policy, Realm, Resource, Value, compile};
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::bytecode::{Instruction, Target};
-use jillclimb_interpreter::{CompileOptions, Limit, Policy, Realm, Resource, Value, compile};
 
 fn check(cases: &[(&str, Value)]) {
     let policy = Policy::default();

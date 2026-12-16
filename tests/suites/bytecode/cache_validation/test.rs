@@ -7,15 +7,15 @@ use std::error::Error;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::bytecode::{
+use jillclimb::bytecode::{
     BytecodeError, CallKind, ConstantId, FunctionKind, Instruction, ModuleEntry, Register,
 };
-use jillclimb_interpreter::{
+use jillclimb::{
     CacheError, CacheReader, CacheRecord, CompileOptions, ExecutionError, Fault, Goal, Host,
     ImageHost, Limit, PatternHost, PatternSlot, Policy, Program, Realm, Resource, Value,
     VerificationHost, VerificationSlot, compile, export_cache, import_cache,
 };
+use jillclimb_host::{Local, run};
 
 struct Edited<R> {
     reader: R,

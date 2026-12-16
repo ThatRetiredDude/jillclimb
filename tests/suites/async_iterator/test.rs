@@ -2,11 +2,11 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use jillclimb_bytecode::{Builder, Constant, Instruction, Layout, Register, Text};
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     CompileOptions, ExecutionError, Fault, Goal, Limit, Policy, Realm, Resource, Value, compile,
 };
+use jillclimb_bytecode::{Builder, Constant, Instruction, Layout, Register, Text};
+use jillclimb_host::{Local, run};
 use jillclimb_policy::Budget;
 use jillclimb_snapshot_examples::{Encoding, Output};
 

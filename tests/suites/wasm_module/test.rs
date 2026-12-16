@@ -6,8 +6,8 @@ use std::sync::atomic::Ordering;
 
 use jillclimb_wasm_host::{Local, wat};
 use wasmparser::{Validator, WasmFeatures};
-use willclimb_interpreter::module::{HeapType, Layout, Span, ValType, decode, parse_sized};
-use willclimb_interpreter::{Limits, ParseError, parse};
+use willclimb::module::{HeapType, Layout, Span, ValType, decode, parse_sized};
+use willclimb::{Limits, ParseError, parse};
 
 const EXAMPLE: &str = r#"(module
     (type $pair (struct (field (mut i32)) (field f32)))

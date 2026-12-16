@@ -10,10 +10,8 @@ use std::sync::atomic::AtomicU64;
 use std::task::{Context, Waker};
 use std::thread;
 
+use jillclimb::{CompileOptions, Policy, Program, Realm, SharedId, SharedMemory, Value, compile};
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
-    CompileOptions, Policy, Program, Realm, SharedId, SharedMemory, Value, compile,
-};
 use jillclimb_shared_probe::{Action, Probe, Purpose};
 
 const SETUP: &str = "var block = new SharedArrayBuffer(8), b = new Uint8Array(block),

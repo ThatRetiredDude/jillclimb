@@ -10,11 +10,11 @@ use std::sync::{Arc, LockResult, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     Clock, ClockHost, CompileOptions, EnvironmentSlot, ExecutionError, ExtensionHost, Fault, Host,
     Policy, Program, Realm, Value, compile,
 };
+use jillclimb_host::{Local, run};
 
 macro_rules! storage {
     (EnvironmentBuffer, environment_buffer, $element:ty) => {

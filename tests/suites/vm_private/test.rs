@@ -2,15 +2,15 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use jillclimb::{
+    Budget, CompileOptions, ExecutionError, Fault, Policy, Realm, Value, compile, export_cache,
+    import_cache,
+};
 use jillclimb_bytecode::{
     Builder, Constant, ConstantId, Declaration, Function, FunctionId, FunctionKind, Instruction,
     Layout, PrivateMethodKind, Register, Sections, Text,
 };
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
-    Budget, CompileOptions, ExecutionError, Fault, Policy, Realm, Value, compile, export_cache,
-    import_cache,
-};
 
 fn check(source: &str) {
     let program = run(compile(
@@ -323,7 +323,7 @@ fn private_method_authority() {
                     };
                     assert_eq!(
                         realm.error_kind(error).unwrap(),
-                        Some(jillclimb_interpreter::ErrorKind::Type)
+                        Some(jillclimb::ErrorKind::Type)
                     );
                 }
             }

@@ -4,11 +4,11 @@
 
 use std::collections::TryReserveError;
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     Capability, CompileOptions, ExecutionError, Fault, Policy, Program, Realm, Value, compile,
     export_cache, import_cache,
 };
+use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 const NO_LOADER: Fault<TryReserveError> = Fault::MissingCapability(Capability::ModuleLoader);

@@ -7,13 +7,13 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use jillclimb_agents::{Agent, ElapsedClock, Task};
-use jillclimb_host::Deadline;
-use jillclimb_interpreter::{
+use jillclimb::{
     CompileOptions, ErrorKind, ExecutionError, ExtensionHost, ExtensionId, Fault, Host,
     HostBinding, HostCall, HostResult, ObjectId, OwnValue, Policy, Realm, RealmSetup, SharedId,
     SharedMemory, Timeout, Value, compile,
 };
+use jillclimb_agents::{Agent, ElapsedClock, Task};
+use jillclimb_host::Deadline;
 
 pub use jillclimb_agents::{AgentError, AgentGrant};
 
@@ -33,7 +33,7 @@ macro_rules! storage {
 
         async fn suspend(
             &self,
-            signal: jillclimb_interpreter::WaitSignal<'_>,
+            signal: jillclimb::WaitSignal<'_>,
             deadline: Option<i64>,
         ) -> Result<Option<()>, Self::Error> {
             let Some(agent) = &self.agent else {
@@ -184,7 +184,7 @@ impl<'a, 'b> Services<'a, 'b> {
     pub fn execute(
         &self,
         realm: &Realm<'_, Self>,
-        program: &jillclimb_interpreter::Program<Vec<u8>>,
+        program: &jillclimb::Program<Vec<u8>>,
     ) -> Result<Value, ExecutionError<TryReserveError>> {
         self.drive(pin!(realm.execute(program)))
     }
@@ -394,7 +394,7 @@ impl<'a, 'b> Services<'a, 'b> {
     }
 }
 
-impl jillclimb_interpreter::SecondaryRealmHost for Services<'_, '_> {
+impl jillclimb::SecondaryRealmHost for Services<'_, '_> {
     type Realms = jillclimb_host::ChildGrant;
 
     fn secondary_realms(&self) -> &Self::Realms {
@@ -402,7 +402,7 @@ impl jillclimb_interpreter::SecondaryRealmHost for Services<'_, '_> {
     }
 }
 
-impl jillclimb_interpreter::StringCompilationHost for Services<'_, '_> {
+impl jillclimb::StringCompilationHost for Services<'_, '_> {
     type Compilation = jillclimb_host::ScriptGrant;
 
     /// Tests may invoke eval or a function constructor. Their source uses
@@ -429,9 +429,8 @@ impl Host for Services<'_, '_> {
     /// in the host report even though the interpreter observes cancellation.
     fn refill(
         &self,
-        request: jillclimb_interpreter::Request,
-    ) -> impl Future<Output = Result<std::num::NonZeroUsize, jillclimb_interpreter::PumpError>> + Send
-    {
+        request: jillclimb::Request,
+    ) -> impl Future<Output = Result<std::num::NonZeroUsize, jillclimb::PumpError>> + Send {
         self.fault
             .lock()
             .unwrap()
@@ -441,7 +440,7 @@ impl Host for Services<'_, '_> {
     }
 }
 
-impl jillclimb_interpreter::ClockHost<TryReserveError> for Services<'_, '_> {
+impl jillclimb::ClockHost<TryReserveError> for Services<'_, '_> {
     type Clock = TimeSource;
 
     fn clock(&self) -> &Self::Clock {
@@ -457,7 +456,7 @@ pub struct TimeSource {
     counter: AtomicI64,
 }
 
-impl jillclimb_interpreter::Clock for TimeSource {
+impl jillclimb::Clock for TimeSource {
     type Error = TryReserveError;
 
     async fn utc_millis(&self) -> Result<Option<i64>, Self::Error> {
@@ -473,7 +472,7 @@ impl jillclimb_interpreter::Clock for TimeSource {
     }
 }
 
-impl jillclimb_interpreter::EntropyHost<TryReserveError> for Services<'_, '_> {
+impl jillclimb::EntropyHost<TryReserveError> for Services<'_, '_> {
     type Entropy = SplitMix64;
 
     fn entropy(&self) -> &Self::Entropy {
@@ -485,7 +484,7 @@ impl jillclimb_interpreter::EntropyHost<TryReserveError> for Services<'_, '_> {
 #[derive(Default)]
 pub struct SplitMix64(AtomicU64);
 
-impl jillclimb_interpreter::Entropy for SplitMix64 {
+impl jillclimb::Entropy for SplitMix64 {
     type Error = TryReserveError;
 
     async fn random_bits(&self) -> Result<Option<u64>, Self::Error> {
@@ -559,7 +558,7 @@ impl ExtensionHost for Services<'_, '_> {
     }
 }
 
-impl jillclimb_interpreter::ImportHost for Services<'_, '_> {
+impl jillclimb::ImportHost for Services<'_, '_> {
     type Imports = jillclimb_host::Imports;
     const IMPORT_TYPE: bool = true;
 
@@ -568,17 +567,17 @@ impl jillclimb_interpreter::ImportHost for Services<'_, '_> {
     }
 }
 
-impl<C: Copy + Send> jillclimb_interpreter::StackHost<C> for Services<'_, '_> {
+impl<C: Copy + Send> jillclimb::StackHost<C> for Services<'_, '_> {
     type Callers = Self;
 
     fn frame_provider(&self) -> &Self::Callers {
         self
     }
 
-    fn call_limit(&self) -> Option<jillclimb_interpreter::CallLimit> {
+    fn call_limit(&self) -> Option<jillclimb::CallLimit> {
         self.limited_stack
             .load(Ordering::Acquire)
-            .then_some(jillclimb_interpreter::CallLimit {
+            .then_some(jillclimb::CallLimit {
                 depth: 1024,
                 prototype: None,
             })

@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     CompileError, CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value,
     compile,
 };
+use jillclimb_host::{Local, run};
 
 const SCRIPT: &str = "1 + 2 * 3;";
 

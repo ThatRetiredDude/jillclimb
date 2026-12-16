@@ -8,11 +8,11 @@ use std::sync::atomic::Ordering::SeqCst;
 use std::task::{Context, Waker};
 use std::thread;
 
-use jillclimb_host::{Local, Wakes, poll, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     CompileOptions, ExecutionError, Fault, Goal, Limit, Policy, Realm, Resource, SnapshotError,
     Value, compile,
 };
+use jillclimb_host::{Local, Wakes, poll, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 fn eval(realm: &Realm<'_, Local>, source: &str) -> Value {

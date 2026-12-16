@@ -1,12 +1,67 @@
 load("@rules_license//rules:license.bzl", "license")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//build:cargo.bzl", "cargo_workspace")
 load("//build:inventory.bzl", "crate_inventory_test")
 
 crate_inventory_test(
     name = "crate_inventory_test",
     facades = {
-        "//jillclimb": "jillclimb_interpreter",
-        "//willclimb": "willclimb_interpreter",
+        "//extensions/wasm": "jillclimb_extension_wasm",
+        "//jillclimb": "jillclimb",
+        "//willclimb": "willclimb",
     },
+)
+
+INTERPRETER_TREES = [
+    "//extensions:_rust_inventory",
+    "//jillclimb:_rust_inventory",
+    "//lib:_rust_inventory",
+    "//willclimb:_rust_inventory",
+]
+
+cargo_workspace(
+    name = "cargo_workspace",
+    tags = ["manual"],
+    trees = INTERPRETER_TREES,
+)
+
+cargo_workspace(
+    name = "cargo_placeholders",
+    placeholders = True,
+    tags = ["manual"],
+    trees = INTERPRETER_TREES,
+)
+
+CARGO_TEST_ARGS = [
+    "$(rootpath :cargo_workspace)",
+    "$(rootpath :cargo_placeholders)",
+    "$(rootpath @rules_rust//cargo:current_cargo_toolchain)",
+    "$(rootpath @rules_rust//rust/toolchain:current_rustc_files)",
+]
+
+CARGO_TEST_DATA = [
+    ":cargo_placeholders",
+    ":cargo_workspace",
+    "@rules_rust//cargo:current_cargo_toolchain",
+    "@rules_rust//rust/toolchain:current_rust_toolchain",
+    "@rules_rust//rust/toolchain:current_rustc_files",
+]
+
+sh_test(
+    name = "cargo_workspace_test",
+    size = "medium",
+    srcs = ["//build:cargo_workspace_test.sh"],
+    args = CARGO_TEST_ARGS,
+    data = CARGO_TEST_DATA,
+)
+
+sh_test(
+    name = "cargo_publish_test",
+    size = "large",
+    srcs = ["//build:cargo_workspace_test.sh"],
+    args = CARGO_TEST_ARGS + ["--dry-run"],
+    data = CARGO_TEST_DATA,
+    tags = ["manual"],
 )
 
 license(

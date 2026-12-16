@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use jillclimb::{CompileOptions, Goal, Policy, Program, compile};
 use jillclimb_bytecode::{
     Constant, ConstantId, Declaration, FunctionId, Instruction, ModuleEntry, ModuleEntryId, Target,
 };
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{CompileOptions, Goal, Policy, Program, compile};
 
 fn module(source: &str) -> Program<Vec<u8>> {
     let options = CompileOptions {

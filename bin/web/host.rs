@@ -8,7 +8,7 @@ use std::ops::ControlFlow;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
-use jillclimb_interpreter::{
+use jillclimb::{
     Atom, BigInt, BigIntId, Budget, Checkpoint, CompileOptions, ExecutionError, ExtensionHost,
     ExtensionId, GlobalBinding, Host, HostBinding, HostCall, HostResult, ObjectId, ObjectPreview,
     OrdinaryProperty, OwnValue, Policy, Realm, Resource, SnapshotWriter, StringId, Value, compile,

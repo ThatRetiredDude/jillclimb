@@ -6,14 +6,14 @@ use std::collections::TryReserveError;
 use std::convert::Infallible;
 use std::sync::Mutex;
 
-use jillclimb_default_export::identity;
-use jillclimb_host::{JsonScratch, Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     Budget, CacheError, Capability, CompileError, CompileOptions, ErrorKind, ExecutionError, Fault,
     Goal, JsonModule, JsonModuleError, JsonModuleSlot, Limit, ModuleError, ModuleKey, ModuleLoader,
     ModuleRequest, ModuleResolution, ModuleSlot, Policy, Program, Realm, Resource, Stop,
     TextModule, Value, compile, export_cache, import_cache, module_specifier,
 };
+use jillclimb_default_export::identity;
+use jillclimb_host::{JsonScratch, Local, run};
 
 use jillclimb_snapshot_examples::{Encoding, Output};
 
@@ -29,9 +29,9 @@ impl ModuleLoader for Loader {
 
     const STATIC_IMPORT_ATTRIBUTES: &[&str] = &["a", "z", "🐈"];
 
-    fn identity(&self, key: ModuleKey) -> Option<jillclimb_interpreter::ModuleIdentity> {
+    fn identity(&self, key: ModuleKey) -> Option<jillclimb::ModuleIdentity> {
         self.shared
-            .then_some(jillclimb_interpreter::ModuleIdentity(u64::from(key.0)))
+            .then_some(jillclimb::ModuleIdentity(u64::from(key.0)))
     }
 
     async fn module_buffer(&self, count: usize) -> Result<Self::ModuleBuffer, Self::Error> {
@@ -996,9 +996,9 @@ fn snapshot_aliases() {
                 &checkpoint,
                 &mut output.input()
             )),
-            Err(jillclimb_interpreter::SnapshotError::Fault(
-                Fault::Exhausted(Resource::Modules)
-            ))
+            Err(jillclimb::SnapshotError::Fault(Fault::Exhausted(
+                Resource::Modules
+            )))
         ));
         ceiling.set(Resource::Modules, Limit::Finite(4));
         let restored = run(Realm::restore(
@@ -1396,8 +1396,7 @@ fn static_resolver_does_not_authorize_import_calls() {
     for policy in [Policy::default(), Policy::permissive()] {
         let source = r"import('\ud800')";
         let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
-        let request =
-            jillclimb_interpreter::DynamicRequest::new(code.borrowed().unwrap(), &[0xd800]);
+        let request = jillclimb::DynamicRequest::new(code.borrowed().unwrap(), &[0xd800]);
         assert_eq!(request.referrer_id(), None);
         assert_eq!(request.referrer().source(), Some(source));
         assert_eq!(request.specifier(), &[0xd800]);
@@ -1405,8 +1404,8 @@ fn static_resolver_does_not_authorize_import_calls() {
             run(loader.resolve_dynamic(request)).unwrap(),
             ModuleResolution::Denied
         ));
-        assert!(!jillclimb_interpreter::ImportPermission::granted(
-            jillclimb_interpreter::ImportHost::imports(&Local)
+        assert!(!jillclimb::ImportPermission::granted(
+            jillclimb::ImportHost::imports(&Local)
         ));
     }
     assert!(loader.requests.lock().unwrap().is_empty());
@@ -1417,9 +1416,7 @@ fn static_resolver_does_not_authorize_import_calls() {
 #[test]
 fn namespace_jobs_and_reciprocal_owners() {
     use Atom::{U8, U32, U64};
-    use jillclimb_interpreter::{
-        Atom, SnapshotError, SnapshotReader, SnapshotRecordError, SnapshotWriter,
-    };
+    use jillclimb::{Atom, SnapshotError, SnapshotReader, SnapshotRecordError, SnapshotWriter};
     let sources = registry(&[
         "import * as b from '1'; import {live, set} from '2';
          saved=b; read=()=>live; const index=++count;
@@ -1871,7 +1868,7 @@ fn pending_graph_rejects_inconsistent_records() {
 }
 
 fn check_pending_records(loader: &Loader) {
-    use jillclimb_interpreter::{
+    use jillclimb::{
         Atom::{self, U8, U32, U64},
         SnapshotError, SnapshotReader, SnapshotWriter,
     };

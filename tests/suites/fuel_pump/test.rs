@@ -9,8 +9,8 @@ use std::sync::atomic::Ordering::SeqCst;
 use std::task::{Context, Poll, Waker};
 use std::thread;
 
+use jillclimb::{FuelPump, FuelState, GrantError, PumpError, Request, Resource};
 use jillclimb_host::{RealmSlot, Wakes, run};
-use jillclimb_interpreter::{FuelPump, FuelState, GrantError, PumpError, Request, Resource};
 
 /// Partial credit stays parked. Only the current ticket can change the
 /// allowance, and a grant at the exact maximum wakes just once.

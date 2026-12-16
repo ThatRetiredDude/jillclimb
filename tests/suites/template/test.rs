@@ -4,12 +4,12 @@
 
 use std::error::Error as _;
 
+use jillclimb::{
+    CompileError, CompileOptions, Goal, LiteralSyntax, Policy, Realm, SyntaxCause, compile, parse,
+};
 use jillclimb_bytecode::{Instruction, Program, Target};
 use jillclimb_heap::{Heap, Integrity, ObjectKind, TemplateSite};
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
-    CompileError, CompileOptions, Goal, LiteralSyntax, Policy, Realm, SyntaxCause, compile, parse,
-};
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
 use jillclimb_policy::{Budget, Fault, Limit, Resource};
 use jillclimb_programs::CodeId;

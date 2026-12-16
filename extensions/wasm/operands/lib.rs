@@ -3,9 +3,9 @@
 #![forbid(unsafe_code)]
 
 use climb_float::{SINGLE, from_int64, low_word, to_int64};
-use jillclimb_interpreter::Value as Js;
-use willclimb_interpreter::module::{Composite, HeapType, Item, ValType, View};
-use willclimb_interpreter::{Error, Extern, Reference, Value};
+use jillclimb::Value as Js;
+use willclimb::module::{Composite, HeapType, Item, ValType, View};
+use willclimb::{Error, Extern, Reference, Value};
 
 /// Addresses must round trip through an ECMAScript safe integer.
 pub fn number(id: usize) -> Result<f64, Error> {

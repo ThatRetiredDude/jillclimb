@@ -6,12 +6,12 @@ use std::convert::Infallible;
 use std::error::Error;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     Atom, Budget, Cancellation, Checkpoint, CompileOptions, ExecutionError, Fault, Limit, Policy,
     Realm, Resource, SnapshotError, SnapshotReader, SnapshotRecordError, SnapshotWriter, Stop,
     Value, compile,
 };
+use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Input, Output};
 
 // This signal provides no storage, codec, clock or realm services.
@@ -728,7 +728,7 @@ fn module_captures() {
     ))
     .unwrap();
     let options = CompileOptions {
-        goal: jillclimb_interpreter::Goal::Module,
+        goal: jillclimb::Goal::Module,
         strict: false,
     };
     let module = run(compile(

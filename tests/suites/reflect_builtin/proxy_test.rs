@@ -4,11 +4,11 @@
 
 use std::thread;
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     CompileOptions, ErrorKind, ExecutionError, Fault, Limit, Policy, Pristine, Realm, Resource,
     Value, compile,
 };
+use jillclimb_host::{Local, run};
 
 fn check(scripts: &[&str], error: Option<ErrorKind>) {
     let policy = Policy::default();

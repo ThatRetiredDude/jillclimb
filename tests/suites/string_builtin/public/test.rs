@@ -4,10 +4,10 @@
 
 use std::thread;
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
 };
+use jillclimb_host::{Local, run};
 
 /// Fresh realms reuse immutable bytecode after source disposal. Unpaired
 /// surrogates survive replacement, splitting, locale casing and normalization.

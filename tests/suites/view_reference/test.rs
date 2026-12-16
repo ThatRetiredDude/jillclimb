@@ -2,10 +2,8 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use jillclimb::{CompileOptions, ErrorKind, ExecutionError, Policy, Realm, Value, compile};
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
-    CompileOptions, ErrorKind, ExecutionError, Policy, Realm, Value, compile,
-};
 
 fn cases(programs: &[&str]) {
     for policy in [Policy::default(), Policy::permissive()] {

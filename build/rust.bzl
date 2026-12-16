@@ -6,6 +6,7 @@ load("@rules_rs//rs:rust_library.bzl", "rust_library")
 load("@rules_rs//rs:rust_shared_library.bzl", "rust_shared_library")
 load("@rules_rs//rs:rust_test.bzl", "rust_test")
 load("@rules_rust//rust:defs.bzl", "rust_clippy_aspect", "rust_clippy_test", "rust_common", "rustfmt_aspect", "rustfmt_test")
+load("//build:cargo.bzl", "cargo_package")
 load("//build:inventory.bzl", "InterpreterTree", "check_invocations", "rust_inventory")
 load("//build/toolchains:coverage.bzl", "coverage_flags")
 
@@ -83,6 +84,7 @@ def _boundary_impl(ctx):
     groups = lib[OutputGroupInfo]
     return [
         _dependency_policy(ctx, lib),
+        cargo_package(lib[rust_common.crate_info], ctx.files.compile_data),
         lib[DefaultInfo],
         lib[rust_common.crate_info],
         lib[rust_common.dep_info],
@@ -97,6 +99,7 @@ def _boundary_impl(ctx):
 _boundary = rule(
     implementation = _boundary_impl,
     attrs = {
+        "compile_data": attr.label_list(cfg = _core_only, allow_files = True),
         "deps": attr.label_list(cfg = _core_only, providers = [_Interpreter]),
         "host_service": attr.bool(),
         "uses_services": attr.string_list(),
@@ -211,6 +214,7 @@ def interpreter_library(
         deps = [],
         visibility = None,
         compile_data = [],
+        crate_name = None,
         namespace = None,
         host_service = False,
         uses_services = [],
@@ -225,7 +229,6 @@ def interpreter_library(
     Additional validations run when building the library or its consumers.
     """
     tree = native.package_name().split("/")[0]
-    suffix = "interpreter" if tree == native.package_name() else name
     _check_library_name(name)
     inner = name + "_core_only"
     _crate(
@@ -235,13 +238,14 @@ def interpreter_library(
         "interpreter",
         compile_data = compile_data,
         deps = deps,
-        crate_name = _crate_name(suffix, True, namespace or tree),
+        crate_name = crate_name or _crate_name(name, True, namespace or tree),
         target_compatible_with = ["//build:core_only"],
         visibility = ["//visibility:private"],
         tags = ["manual"],
     )
     _boundary(
         name = name,
+        compile_data = compile_data,
         package_metadata = ["//:license"],
         lib = ":" + inner,
         tree = "//%s:rust_tree" % tree,

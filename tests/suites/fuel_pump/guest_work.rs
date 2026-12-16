@@ -8,11 +8,11 @@ use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::task::Poll;
 
-use jillclimb_host::{RealmSlot, poll, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     CompileOptions, ExtensionHost, FuelPump, FuelState, Host, Limit, Policy, PumpError, Realm,
     Request, Resource, Value, compile,
 };
+use jillclimb_host::{RealmSlot, poll, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 #[derive(Default)]

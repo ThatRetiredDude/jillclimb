@@ -5,11 +5,11 @@
 use std::collections::TryReserveError;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
+use jillclimb::{
     Capability, CompileOptions, ExecutionError, ExtensionHost, Fault, Host, Policy, Program, Realm,
     SharedId, SharedMemory, Value, compile,
 };
+use jillclimb_host::{Local, run};
 
 macro_rules! storage {
     (BufferBytes, buffer_bytes, $element:ty) => {

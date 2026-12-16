@@ -2,10 +2,8 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use jillclimb::{CompileOptions, ExecutionError, Limit, Policy, Realm, Resource, Value, compile};
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
-    CompileOptions, ExecutionError, Limit, Policy, Realm, Resource, Value, compile,
-};
 
 /// An empty try result becomes undefined. Normal finalizers preserve the
 /// preceding completion, while abrupt finalizers replace it.
