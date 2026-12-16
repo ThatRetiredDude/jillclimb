@@ -14,6 +14,7 @@ interpreter_library(
         "//jillclimb/runtime/bytecode/flow",
         "//jillclimb/runtime/bytecode/image_snapshot",
         "//jillclimb/runtime/bytecode/image_storage",
+        "//jillclimb/runtime/bytecode/module_rows",
         "//jillclimb/runtime/bytecode/patches",
         "//jillclimb/runtime/bytecode/pattern_verify",
         "//jillclimb/runtime/bytecode/records",

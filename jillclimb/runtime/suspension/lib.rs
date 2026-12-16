@@ -6,6 +6,7 @@ use core::error::Error;
 use core::future::Future;
 use core::marker::PhantomData;
 use core::mem;
+use core::num::NonZeroU32;
 use core::pin::pin;
 
 use jillclimb_frames::{
@@ -322,6 +323,7 @@ where
         };
         let entry = Entry {
             owner: saved.owner,
+            children: [None; 2],
             context: saved.context,
             window: plan.window,
             values,
@@ -563,6 +565,83 @@ where
     V: AsRef<[Value]> + AsMut<[Value]>,
     S: AsRef<[Slot<C, V>]> + AsMut<[Slot<C, V>]>,
 {
+    /// Reuse the owner index for each independent identity domain.
+    /// Rows stay in snapshot order and none of these links are serialized.
+    pub fn check_unique<H, R>(
+        &mut self,
+        input: &mut Decoder<'_, H, R>,
+        key: impl Fn(&C) -> Option<u32>,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        H: Host,
+        R: Reader,
+    {
+        let mut index = Index::default();
+        let slots = self
+            .slots
+            .write()?
+            .get_mut(..self.len)
+            .ok_or(Fault::Capacity)?;
+        for at in 0..slots.len() {
+            input.check()?;
+            let entry = slots
+                .get_mut(at)
+                .and_then(|slot| slot.0.as_mut())
+                .ok_or(SnapshotError::Invalid)?;
+            entry.children = [None; 2];
+            if let Some(id) = key(&entry.context) {
+                index.insert(input, slots, at, id, |prior| key(&prior.context))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Replace the uniqueness indexes with a permutation grouped by
+    /// program. Only the two scratch words move; the snapshot order of
+    /// frames and all their values remains unchanged.
+    pub fn group_by<H, R>(
+        &mut self,
+        input: &mut Decoder<'_, H, R>,
+        key: impl Fn(&C) -> Option<u32>,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        H: Host,
+        R: Reader,
+    {
+        let slots = self
+            .slots
+            .write()?
+            .get_mut(..self.len)
+            .ok_or(Fault::Capacity)?;
+        for (i, slot) in slots.iter_mut().enumerate() {
+            input.check()?;
+            let entry = slot.0.as_mut().ok_or(SnapshotError::Invalid)?;
+            // u32::MAX cannot be a valid ordinal in a u32-sized table.
+            let group = key(&entry.context).unwrap_or(u32::MAX);
+            let index = u32::try_from(i).map_err(|_| Fault::Overflow)?;
+            entry.children = [NonZeroU32::new(group), NonZeroU32::new(index)];
+        }
+        jillclimb_index_sort::sort(
+            slots,
+            |slot| Some(&mut slot.0.as_mut()?.children),
+            |a, b| {
+                input.check()?;
+                Ok(a.cmp(&b))
+            },
+        )
+    }
+
+    pub fn grouped_entry(&self, at: usize) -> Result<Saved<'_, C>, Fault<Infallible>> {
+        let entry = self
+            .slots
+            .read()?
+            .get(at)
+            .and_then(|s| s.0.as_ref())
+            .ok_or(Fault::Capacity)?;
+        let [_, index] = entry.children;
+        self.entry(usize::try_from(index.map_or(0, NonZeroU32::get)).map_err(|_| Fault::Overflow)?)
+    }
+
     /// A realm can verify each continuation with temporary host storage
     /// before reserving its window. Links to other frames are checked against
     /// the already validated prefix while both reservations are still armed.
@@ -614,8 +693,9 @@ where
             len: 0,
             slot: PhantomData,
         };
+        let mut owners = Index::default();
         for next_len in 1..=len {
-            let header = staged.read_header(input)?;
+            let header = staged.read_header(input, &mut owners)?;
             // Forward the cursor or error directly. Both can be large in a
             // concrete host, so avoid extra copies in the polling frame.
             let context = match pin!(reader.context(
@@ -642,6 +722,7 @@ where
             };
             let entry = Entry {
                 owner: header.owner,
+                children: [None; 2],
                 context,
                 window,
                 values,
@@ -697,17 +778,22 @@ where
 
     /// Reject duplicates before decoding either window length.
     fn read_header<H, R>(
-        &self,
+        &mut self,
         input: &mut Decoder<'_, H, R>,
+        owners: &mut Index,
     ) -> Result<Header, SnapshotError<H::Error, R::Error>>
     where
         H: Host,
         R: Reader,
     {
         let owner = ObjectId::new(input.u32()?);
-        if self.lookup(owner, || input.check())?.is_some() {
-            return Err(SnapshotError::Invalid);
-        }
+        owners.insert(
+            input,
+            self.slots.write()?,
+            self.len,
+            owner.index(),
+            |entry| Some(entry.owner.index()),
+        )?;
         let arguments = input.size()?;
         let registers = input.size()?;
         Ok(Header {
@@ -800,6 +886,63 @@ impl<C, R> Default for Slot<C, R> {
     }
 }
 
+/// Digital search over exact 32-bit identities. At most 32 links
+/// can separate the root from a record, even for adversarial order.
+#[derive(Default)]
+struct Index {
+    root: Option<usize>,
+}
+
+impl Index {
+    fn insert<H, R, C, V>(
+        &mut self,
+        input: &mut Decoder<'_, H, R>,
+        slots: &mut [Slot<C, V>],
+        at: usize,
+        key: u32,
+        read: impl Fn(&Entry<C, V>) -> Option<u32>,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        H: Host,
+        R: Reader,
+    {
+        let Some(mut current) = self.root else {
+            self.root = Some(at);
+            return Ok(());
+        };
+        let mut bits = key;
+        for _ in 0..=u32::BITS {
+            input.check()?;
+            let node = slots
+                .get_mut(current)
+                .ok_or(Fault::Capacity)?
+                .0
+                .as_mut()
+                .ok_or(SnapshotError::Invalid)?;
+            let value = read(node).ok_or(SnapshotError::Invalid)?;
+            if value == key {
+                return Err(SnapshotError::Invalid);
+            }
+            let link = node
+                .children
+                .get_mut(usize::from(bits & 1 != 0))
+                .ok_or(Fault::InvalidState)?;
+            let Some(child) = *link else {
+                *link = Some(
+                    u32::try_from(at)
+                        .ok()
+                        .and_then(NonZeroU32::new)
+                        .ok_or(SnapshotError::Invalid)?,
+                );
+                return Ok(());
+            };
+            current = usize::try_from(child.get()).map_err(|_| Fault::Overflow)?;
+            bits >>= 1;
+        }
+        Err(SnapshotError::Invalid)
+    }
+}
+
 struct Insertion {
     len: usize,
     window: WindowLayout,
@@ -807,6 +950,8 @@ struct Insertion {
 
 struct Entry<C, R> {
     owner: ObjectId,
+    // Restore-only scratch: links (children are later rows), then a permutation.
+    children: [Option<NonZeroU32>; 2],
     context: C,
     window: WindowLayout,
     values: R,

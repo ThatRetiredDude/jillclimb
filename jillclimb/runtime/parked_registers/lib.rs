@@ -1,16 +1,17 @@
 //! Check private slots in a restored, verified guest register window.
 #![no_std]
 
+use core::cmp::Ordering;
 use core::ops::Range;
 
 use jillclimb_bytecode::{
-    Constant, ConstantId, FunctionId, Instruction, Program, Register, Target,
+    Constant, ConstantId, FunctionId, Instruction, Program, Target, VerificationSlot,
 };
 use jillclimb_environment::{EnvironmentArena, ScopeBuffer};
 use jillclimb_heap::{ForInId, Heap, HeapHost};
 use jillclimb_policy::{Fault, Host};
 use jillclimb_snapshot::{Decoder, Reader, SnapshotError};
-use jillclimb_suspension::{ParkedFrames, Saved, Slot as SuspensionSlot};
+use jillclimb_suspension::Saved;
 use jillclimb_value::Value;
 
 struct Region<'a, B> {
@@ -19,113 +20,188 @@ struct Region<'a, B> {
     count: u32,
 }
 
-impl<B> Region<'_, B>
+impl<'a, B> Region<'a, B>
 where
     B: AsRef<[u8]>,
 {
-    fn access<E>(&self, pc: u32) -> Result<Option<Access>, Fault<E>> {
-        let instruction = self
-            .code
-            .instruction(Target(pc))
-            .ok_or(Fault::InvalidState)?;
-        let access = if let Instruction::ForInStart { dst, .. } = instruction {
-            Access::Enumeration(dst.register(self.count).ok_or(Fault::InvalidState)?)
+    fn new<E>(code: &'a Program<B>, function: Option<FunctionId>) -> Result<Self, Fault<E>> {
+        let bounds = code.bounds(function).ok_or(Fault::InvalidState)?;
+        let count = if let Some(id) = function {
+            code.function(id).ok_or(Fault::InvalidState)?.registers
+        } else {
+            code.layout().registers
+        };
+        Ok(Self {
+            code,
+            pcs: bounds.start.0..bounds.end.0,
+            count,
+        })
+    }
+
+    fn indices<E>(&self) -> Result<Range<usize>, Fault<E>> {
+        let start = usize::try_from(self.pcs.start).map_err(|_| Fault::Overflow)?;
+        let end = usize::try_from(self.pcs.end).map_err(|_| Fault::Overflow)?;
+        Ok(start..end)
+    }
+
+    fn access<E>(&self, instruction: Instruction) -> Result<Option<Access<'static>>, Fault<E>> {
+        let (at, slot) = if let Instruction::ForInStart { dst, .. } = instruction {
+            (dst.register(self.count), Slot::Enumeration)
         } else if let Instruction::StartList { list } = instruction {
-            Access::List(list.register(self.count).ok_or(Fault::InvalidState)?)
+            (list.register(self.count), Slot::List)
         } else if let Instruction::ResolveName { dst, name } = instruction {
-            let [text, base] = dst.pair(self.count).ok_or(Fault::InvalidState)?;
-            Access::Reference { text, base, name }
+            let [_, base] = dst.pair(self.count).ok_or(Fault::InvalidState)?;
+            (Some(base), Slot::Literal(name))
         } else if let Instruction::ForInNext { enumerator: id, .. }
         | Instruction::AppendList { list: id, .. }
         | Instruction::CallList { list: id, .. } = instruction
         {
-            Access::Read(id.register(self.count).ok_or(Fault::InvalidState)?)
+            (id.register(self.count), Slot::Read)
         } else if let Instruction::WithBase { reference, .. }
         | Instruction::GetResolved { reference, .. }
         | Instruction::PutResolved { reference, .. } = instruction
         {
             let [_, base] = reference.pair(self.count).ok_or(Fault::InvalidState)?;
-            Access::Read(base)
+            (Some(base), Slot::Read)
         } else {
             return Ok(None);
         };
-        Ok(Some(access))
+        Ok(Some(Access {
+            at: at.ok_or(Fault::InvalidState)?.0,
+            slot,
+        }))
     }
 
-    // Private slots can be reused and overlapping reference pairs can leave
-    // a dormant half. Check each initialized slot against its own producers.
+    fn key<E>(&self, pc: u32) -> Result<Access<'static>, Fault<E>> {
+        let instruction = self
+            .code
+            .instruction(Target(pc))
+            .ok_or(Fault::InvalidState)?;
+        self.access(instruction)?.ok_or(Fault::InvalidState)
+    }
+
+    fn name<E>(&self, id: ConstantId) -> Result<impl ExactSizeIterator<Item = u16> + '_, Fault<E>> {
+        let Some(Constant::String(text)) = self.code.constant(id) else {
+            return Err(Fault::InvalidState);
+        };
+        self.code.text(text).ok_or(Fault::InvalidState)
+    }
+
+    // The name and base of a reference occupy adjacent private slots.
+    // A base matches any spelling; a name must match a producer exactly.
+    fn compare<H, R>(
+        &self,
+        input: &mut Decoder<'_, H, R>,
+        pc: u32,
+        other: Access<'_>,
+    ) -> Result<Ordering, SnapshotError<H::Error, R::Error>>
+    where
+        H: Host,
+        R: Reader,
+    {
+        input.check()?;
+        let a = self.key(pc)?;
+        let order = (a.at, a.slot.kind()).cmp(&(other.at, other.slot.kind()));
+        if order == Ordering::Equal
+            && let Slot::Literal(name) = a.slot
+        {
+            match other.slot {
+                Slot::Literal(id) if id != name => {
+                    return compare_names(input, self.name(name)?, self.name(id)?);
+                }
+                Slot::Name(units) => {
+                    return compare_names(input, self.name(name)?, units.iter().copied());
+                }
+                Slot::Read | Slot::Enumeration | Slot::List | Slot::Base | Slot::Literal(_) => {}
+            }
+        }
+        Ok(order)
+    }
+
+    fn prepare<H, R>(
+        &self,
+        input: &mut Decoder<'_, H, R>,
+        layout: &mut [VerificationSlot],
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        H: Host,
+        R: Reader,
+    {
+        let mut count = 0;
+        let mut parameters = None;
+        let rows = layout.get_mut(self.indices()?).ok_or(Fault::Capacity)?;
+        for (i, pc) in self.pcs.clone().enumerate() {
+            input.check()?;
+            let instruction = self
+                .code
+                .instruction(Target(pc))
+                .ok_or(SnapshotError::Invalid)?;
+            // Only an earlier EnterBody can change this PC's variable scope.
+            rows.get_mut(i)
+                .ok_or(Fault::Capacity)?
+                .start_layout(parameters.unwrap_or(false));
+            if let Instruction::EnterBody {
+                parameter_expressions,
+            } = instruction
+            {
+                parameters.get_or_insert(parameter_expressions);
+            }
+            if self.access(instruction)?.is_some() {
+                *rows.get_mut(count).ok_or(Fault::Capacity)?.access_mut() = pc;
+                count = count.checked_add(1).ok_or(Fault::Overflow)?;
+            }
+        }
+        // Only access PCs move. Lexical depths and body markers must
+        // stay at the original instructions, including unreachable ones.
+        jillclimb_index_sort::sort(
+            rows.get_mut(..count).ok_or(Fault::Capacity)?,
+            |row| Some(row.access_mut()),
+            |a, b| self.compare(input, a, self.key(b)?),
+        )
+    }
+
+    // Reused registers and overlapping pairs can leave a dormant half.
+    // Probe each initialized slot independently, in its own function.
     fn check<H, R>(
         &self,
         input: &mut Decoder<'_, H, R>,
-        at: Register,
+        mut rows: &[VerificationSlot],
+        ordinal: u32,
         slot: Slot<'_>,
     ) -> Result<(), SnapshotError<H::Error, R::Error>>
     where
         H: Host,
         R: Reader,
     {
-        for pc in self.pcs.clone() {
+        let at = if matches!(slot, Slot::Name(_)) {
+            ordinal.checked_sub(1).ok_or(SnapshotError::Invalid)?
+        } else {
+            ordinal
+        };
+        while !rows.is_empty() {
             input.check()?;
-            let Some(producer) = self.access(pc)? else {
+            let (left, rest) = rows
+                .split_at_checked(rows.len() >> 1)
+                .ok_or(Fault::Capacity)?;
+            let (middle, right) = rest.split_first().ok_or(Fault::Capacity)?;
+            let Some(pc) = middle.access() else {
+                rows = left;
                 continue;
             };
-            if let Access::Reference { text, name, .. } = producer
-                && text == at
-                && let Slot::Name(units) = slot
-            {
-                let Some(Constant::String(expected)) = self.code.constant(name) else {
-                    return Err(SnapshotError::Invalid);
-                };
-                let expected = self.code.text(expected).ok_or(SnapshotError::Invalid)?;
-                if expected.len() == units.len() {
-                    let mut same = true;
-                    for (a, b) in expected.zip(units) {
-                        input.check()?;
-                        if a != *b {
-                            same = false;
-                            break;
-                        }
-                    }
-                    if same {
-                        return Ok(());
-                    }
-                }
-            } else if producer.first() == at
-                && matches!(
-                    (producer, slot),
-                    (Access::Enumeration(_), Slot::Enumeration)
-                        | (Access::List(_), Slot::List)
-                        | (Access::Reference { .. }, Slot::Base)
-                )
-            {
-                return Ok(());
-            }
+            rows = match self.compare(input, pc, Access { at, slot })? {
+                Ordering::Less => right,
+                Ordering::Greater => left,
+                Ordering::Equal => return Ok(()),
+            };
         }
         Err(SnapshotError::Invalid)
     }
 }
 
 #[derive(Clone, Copy)]
-enum Access {
-    Read(Register),
-    Enumeration(Register),
-    List(Register),
-    Reference {
-        text: Register,
-        base: Register,
-        name: ConstantId,
-    },
-}
-
-impl Access {
-    const fn first(self) -> Register {
-        match self {
-            Self::Read(id)
-            | Self::Enumeration(id)
-            | Self::List(id)
-            | Self::Reference { base: id, .. } => id,
-        }
-    }
+struct Access<'a> {
+    at: u32,
+    slot: Slot<'a>,
 }
 
 #[derive(Clone, Copy)]
@@ -134,49 +210,90 @@ enum Slot<'a> {
     List,
     Name(&'a [u16]),
     Base,
+    Literal(ConstantId),
+    Read,
+}
+
+impl Slot<'_> {
+    const fn kind(self) -> u8 {
+        match self {
+            Self::Enumeration => 0,
+            Self::List => 1,
+            Self::Name(_) | Self::Base | Self::Literal(_) => 2,
+            Self::Read => 3,
+        }
+    }
+}
+
+fn compare_names<H, R>(
+    input: &mut Decoder<'_, H, R>,
+    a: impl ExactSizeIterator<Item = u16>,
+    b: impl ExactSizeIterator<Item = u16>,
+) -> Result<Ordering, SnapshotError<H::Error, R::Error>>
+where
+    H: Host,
+    R: Reader,
+{
+    let length = a.len().cmp(&b.len());
+    if length != Ordering::Equal {
+        return Ok(length);
+    }
+    for (a, b) in a.zip(b) {
+        input.check()?;
+        if a != b {
+            return Ok(a.cmp(&b));
+        }
+    }
+    Ok(Ordering::Equal)
+}
+
+/// Build each function's private index once, in the flow worklist.
+pub fn prepare<H, R, B>(
+    input: &mut Decoder<'_, H, R>,
+    code: &Program<B>,
+    layout: &mut [VerificationSlot],
+) -> Result<(), SnapshotError<H::Error, R::Error>>
+where
+    H: Host,
+    R: Reader,
+    B: AsRef<[u8]>,
+{
+    Region::new(code, None)?.prepare(input, layout)?;
+    for id in 0..code.sections().functions {
+        input.check()?;
+        Region::new(code, Some(FunctionId(id)))?.prepare(input, layout)?;
+    }
+    Ok(())
 }
 
 /// Verify the private suffix and return only guest-accessible registers.
 /// The bytecode verifier guarantees every guest operand and call window is
 /// below every private producer. Unwritten registers start as undefined.
-pub fn public<'a, H, R, B, C, V, S>(
+pub fn public<'a, H, R, B, C>(
     input: &mut Decoder<'_, H, R>,
     code: &Program<B>,
     function: Option<FunctionId>,
+    layout: &[VerificationSlot],
     heap: &Heap<H>,
     scopes: &EnvironmentArena<impl ScopeBuffer, H::Error>,
-    earlier: &ParkedFrames<C, V, S>,
     saved: &Saved<'a, C>,
 ) -> Result<&'a [Value], SnapshotError<H::Error, R::Error>>
 where
     H: HeapHost,
-    V: AsRef<[Value]>,
-    S: AsRef<[SuspensionSlot<C, V>]>,
     R: Reader,
     B: AsRef<[u8]>,
     C: Copy,
 {
-    let bounds = code.bounds(function).ok_or(SnapshotError::Invalid)?;
-    let count = if let Some(id) = function {
-        code.function(id).ok_or(SnapshotError::Invalid)?.registers
-    } else {
-        code.layout().registers
-    };
+    let region = Region::new(code, function)?;
+    let rows = layout.get(region.indices()?).ok_or(Fault::Capacity)?;
+    let count = region.count;
     if usize::try_from(count).ok() != Some(saved.registers.len()) {
         return Err(SnapshotError::Invalid);
     }
-    let region = Region {
-        code,
-        pcs: bounds.start.0..bounds.end.0,
-        count,
+    let first = match rows.first().and_then(|row| row.access()) {
+        Some(pc) => region.key(pc)?.at,
+        None => count,
     };
-    let mut first = count;
-    for pc in region.pcs.clone() {
-        input.check()?;
-        if let Some(producer) = region.access(pc)? {
-            first = first.min(producer.first().0);
-        }
-    }
     let (public, private) = saved
         .registers
         .split_at_checked(usize::try_from(first).map_err(|_| SnapshotError::Invalid)?)
@@ -197,22 +314,7 @@ where
             }
             Value::Null => Slot::Base,
             Value::Object(id) => {
-                // Neither token can be copied to any other register by
-                // verified code. In particular, an enumerator mutates on next.
-                let to = usize::try_from(ordinal).map_err(|_| SnapshotError::Invalid)?;
-                distinct(
-                    input,
-                    saved.registers.get(..to).ok_or(SnapshotError::Invalid)?,
-                    value,
-                )?;
-                for frame in 0..earlier.len() {
-                    input.check()?;
-                    distinct(
-                        input,
-                        earlier.entry(frame).map_err(Fault::widen)?.registers,
-                        value,
-                    )?;
-                }
+                // The final pass claims each token once across all windows.
                 match heap.for_in(ForInId(id.index())) {
                     Ok(_) => Slot::Enumeration,
                     Err(Fault::InvalidState) => {
@@ -226,25 +328,7 @@ where
                 return Err(SnapshotError::Invalid);
             }
         };
-        region.check(input, Register(ordinal), slot)?;
+        region.check(input, rows, ordinal, slot)?;
     }
     Ok(public)
-}
-
-fn distinct<H, R>(
-    input: &mut Decoder<'_, H, R>,
-    values: &[Value],
-    token: Value,
-) -> Result<(), SnapshotError<H::Error, R::Error>>
-where
-    H: Host,
-    R: Reader,
-{
-    for &value in values {
-        input.check()?;
-        if value == token {
-            return Err(SnapshotError::Invalid);
-        }
-    }
-    Ok(())
 }

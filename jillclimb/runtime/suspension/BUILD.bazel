@@ -11,6 +11,7 @@ interpreter_library(
     deps = [
         "//jillclimb/runtime/frames",
         "//jillclimb/runtime/heap_storage",
+        "//jillclimb/runtime/index_sort",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/registers",
         "//jillclimb/runtime/snapshot",

@@ -1,4 +1,4 @@
-//! Temporary worklists for reachability and lexical depth checks.
+//! Temporary worklists for module names, reachability and lexical depths.
 #![no_std]
 
 use core::error::Error;
@@ -20,7 +20,7 @@ pub trait VerificationHost: Sync {
     ) -> impl Future<Output = Result<Self::VerificationSlots, Self::Error>> + Send;
 }
 
-/// The verifier can skip this provider when every instruction preserves depth zero.
+/// Images with no module rows or depth changes can skip this provider.
 pub trait VerificationAccess: Cancellation {
     type VerificationError: Error + Send + 'static;
     type Verification: VerificationHost<Error: Into<Self::VerificationError>>;

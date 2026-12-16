@@ -6,8 +6,10 @@ interpreter_library(
     visibility = ["//jillclimb/runtime/bytecode:__subpackages__"],
     deps = [
         "//jillclimb/runtime/bytecode/errors",
+        "//jillclimb/runtime/bytecode/flow",
         "//jillclimb/runtime/bytecode/records",
         "//jillclimb/runtime/bytecode/sections",
+        "//jillclimb/runtime/index_sort",
         "//jillclimb/runtime/policy",
     ],
 )

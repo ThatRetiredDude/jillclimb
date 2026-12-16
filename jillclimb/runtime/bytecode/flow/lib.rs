@@ -12,13 +12,60 @@ use jillclimb_sections::Image;
 // less than the u32 instruction count. A back edge cannot increase depth.
 const NONE: u32 = u32::MAX;
 
-/// Opaque temporary state for one instruction. The verifier initializes
-/// every slot and releases the whole worklist before exposing a program.
+/// Temporary state for a module row or instruction. Each pass
+/// initializes its view before reading it.
 #[derive(Clone, Copy)]
 pub struct VerificationSlot {
     depth: u32,
     handler: u32,
     next: u32,
+}
+
+impl VerificationSlot {
+    /// Module linking precedes flow analysis. Reuse its worklist rather
+    /// than reserving a second buffer for the sorted declaration index.
+    pub const fn module(ordinal: u32, scope: u32) -> Self {
+        Self {
+            depth: ordinal,
+            handler: scope,
+            next: NONE,
+        }
+    }
+
+    pub const fn row(self) -> (u32, u32) {
+        (self.depth, self.handler)
+    }
+
+    pub const fn depth(self) -> Option<u32> {
+        if self.depth == NONE {
+            None
+        } else {
+            Some(self.depth)
+        }
+    }
+
+    /// Once flow has finished, only depth is live. Reuse the other
+    /// words for the parameter environment and private access index.
+    pub const fn start_layout(&mut self, parameters: bool) {
+        self.handler = if parameters { 1 } else { 0 };
+        self.next = NONE;
+    }
+
+    pub const fn has_parameters(self) -> bool {
+        self.handler == 1
+    }
+
+    pub const fn access_mut(&mut self) -> &mut u32 {
+        &mut self.next
+    }
+
+    pub const fn access(self) -> Option<u32> {
+        if self.next == NONE {
+            None
+        } else {
+            Some(self.next)
+        }
+    }
 }
 
 impl Default for VerificationSlot {
@@ -208,28 +255,9 @@ where
     })
 }
 
-/// Use the same reachable edges to check a parked frame at import time.
-/// An unreachable instruction has no depth, even in a scope-free program.
-pub fn depth<E, F>(
-    image: &Image,
-    bytes: &[u8],
-    slots: &mut [VerificationSlot],
-    at: usize,
-    work: impl FnMut(usize) -> Result<(), F>,
-) -> Result<Option<u32>, F>
-where
-    F: From<Fault<E>>,
-{
-    walk(image, bytes, slots, work)?;
-    let slot = slots
-        .get(at)
-        .ok_or(Fault::Bytecode(BytecodeError::ControlFlow))?;
-    Ok((slot.depth != NONE).then_some(slot.depth))
-}
-
-// Both callers charge the worklist length before allocating. Poll for
-// cancellation throughout initialization and charge each additional step.
-fn walk<E, F>(
+/// Resolve all reachable depths together. An unreachable instruction
+/// has no depth, even in a scope-free program.
+pub fn walk<E, F>(
     image: &Image,
     bytes: &[u8],
     slots: &mut [VerificationSlot],

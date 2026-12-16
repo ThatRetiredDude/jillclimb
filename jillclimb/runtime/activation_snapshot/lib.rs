@@ -5,7 +5,7 @@ use core::pin::pin;
 
 use jillclimb_activation_site::{Site, YieldSource, site};
 use jillclimb_bigint_store::{BigIntHost, BigInts};
-use jillclimb_bytecode::{FunctionId, Instruction, Program, Target};
+use jillclimb_bytecode::{FunctionId, Program, Target, VerificationSlot};
 use jillclimb_cursor::{AsyncBody, Cursor};
 use jillclimb_environment::{EnvironmentArena, ScopeBuffer, ScopeKind};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
@@ -118,13 +118,97 @@ where
             budget,
             input,
             self,
-            |input, earlier, saved| self.check_values(input, earlier, saved),
+            |input, _, saved| self.check_values(input, saved),
         ))
         .await;
-        match result {
-            Err(SnapshotError::Fault(Fault::InvalidState)) => Err(SnapshotError::Invalid),
-            other => other,
+        let mut restored = match result {
+            Err(SnapshotError::Fault(Fault::InvalidState)) => return Err(SnapshotError::Invalid),
+            other => other?,
+        };
+        restored.check_unique(input, |context| {
+            jillclimb_parked_owner::generator(context).map(ObjectId::index)
+        })?;
+        restored.check_unique(input, |context| match context {
+            Activation::Guest(cursor) => Some(cursor.base.index()),
+            Activation::Native(_) => None,
+        })?;
+        restored.group_by(input, |context| match context {
+            Activation::Guest(cursor) => cursor.code.map(|code| code.0),
+            Activation::Native(_) => None,
+        })?;
+        let mut at = 0;
+        while at < restored.len() {
+            input.check()?;
+            let frame = restored.grouped_entry(at).map_err(Fault::widen)?;
+            let Activation::Guest(cursor) = frame.context else {
+                // Native continuations sort last and have no guest registers.
+                break;
+            };
+            let id = cursor.code.ok_or(SnapshotError::Invalid)?;
+            let code = self.programs.borrowed(id).map_err(SnapshotError::link)?;
+            let frames = &mut restored;
+            let next = &mut at;
+            let image = &code;
+            let result = pin!(code.check_snapshot_frames(
+                host,
+                budget,
+                input,
+                move |input, layout| { self.check_image(input, image, id, layout, frames, next) }
+            ))
+            .await;
+            match result {
+                Err(SnapshotError::Fault(Fault::InvalidState)) => {
+                    return Err(SnapshotError::Invalid);
+                }
+                other => other?,
+            }
         }
+        Ok(restored)
+    }
+
+    // The owner, site and window size are known before reading each
+    // window. Now check PC-dependent constraints in program order,
+    // while the realm is still unpublished.
+    fn check_image<R>(
+        &self,
+        input: &mut Decoder<'_, H, R>,
+        image: &Program<&[u8]>,
+        id: CodeId,
+        layout: &mut [VerificationSlot],
+        frames: &Suspensions<H, Activation>,
+        next: &mut usize,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        H: SuspensionAccess<Activation, StackError = <H as Host>::Error>,
+        R: Reader,
+    {
+        jillclimb_parked_registers::prepare(input, image, layout)?;
+        while *next < frames.len() {
+            input.check()?;
+            let saved = frames.grouped_entry(*next).map_err(Fault::widen)?;
+            let Activation::Guest(cursor) = saved.context else {
+                break;
+            };
+            if cursor.code != Some(id) {
+                break;
+            }
+            self.check_scopes(input, image, layout, cursor)?;
+            let public = jillclimb_parked_registers::public(
+                input,
+                image,
+                cursor.function,
+                layout,
+                self.heap,
+                self.environments,
+                &saved,
+            )?;
+            for &value in public {
+                input.check()?;
+                self.guest(value)?;
+            }
+            *next = next.checked_add(1).ok_or(Fault::Overflow)?;
+        }
+        Ok(())
     }
 
     fn read_context<R>(
@@ -271,16 +355,13 @@ where
         Ok(())
     }
 
-    fn function_scope<R>(
+    fn function_scope<E>(
         &self,
-        input: &mut Decoder<'_, H, R>,
+        parameters: bool,
         cursor: &Cursor,
         code: &Program<&[u8]>,
         callee: ObjectId,
-    ) -> Result<(bool, u32), SnapshotError<H::Error, R::Error>>
-    where
-        R: Reader,
-    {
+    ) -> Result<(bool, u32), SnapshotError<H::Error, E>> {
         let ObjectKind::Function {
             function,
             environment,
@@ -311,38 +392,31 @@ where
         }
         // Parameter expressions put the variable environment inside the base.
         // Sloppy functions also have a separate parameter environment.
-        let mut variables = 0;
-        for pc in meta.entry.0..cursor.pc.0 {
-            input.check()?;
-            if let Instruction::EnterBody {
-                parameter_expressions,
-            } = code.instruction(Target(pc)).ok_or(SnapshotError::Invalid)?
-            {
-                if parameter_expressions {
-                    variables = if meta.strict { 1 } else { 2 };
-                }
-                break;
-            }
-        }
+        let variables = match (parameters, meta.strict) {
+            (false, _) => 0,
+            (true, true) => 1,
+            (true, false) => 2,
+        };
         Ok((meta.strict, variables))
     }
 
-    async fn check_scopes<R>(
+    fn check_scopes<R>(
         &self,
-        host: &H,
-        budget: &mut Budget,
         input: &mut Decoder<'_, H, R>,
+        code: &Program<&[u8]>,
+        layout: &[VerificationSlot],
         cursor: Cursor,
     ) -> Result<(), SnapshotError<H::Error, R::Error>>
     where
         R: Reader,
     {
-        let code = self
-            .programs
-            .borrowed(cursor.code.ok_or(SnapshotError::Invalid)?)
-            .map_err(SnapshotError::link)?;
+        let at = usize::try_from(cursor.pc.0).map_err(|_| SnapshotError::Invalid)?;
+        let slot = layout.get(at).ok_or(SnapshotError::Invalid)?;
+        if slot.depth() != Some(cursor.depth) {
+            return Err(SnapshotError::Invalid);
+        }
         let (strict, variables) = if let Some(callee) = cursor.callee {
-            self.function_scope(input, &cursor, &code, callee)?
+            self.function_scope(slot.has_parameters(), &cursor, code, callee)?
         } else {
             // read_context derived this strict module from its base.
             (true, 0)
@@ -367,34 +441,18 @@ where
         if scope != cursor.base || (variables == 0 && cursor.variable_scope != scope) {
             return Err(SnapshotError::Invalid);
         }
-        if pin!(code.snapshot_depth(host, budget, input, cursor.pc)).await? != cursor.depth {
-            return Err(SnapshotError::Invalid);
-        }
         Ok(())
     }
 
-    fn check_values<R, V, S>(
+    fn check_values<R>(
         &self,
         input: &mut Decoder<'_, H, R>,
-        earlier: &ParkedFrames<Activation, V, S>,
         saved: &Saved<'_, Activation>,
     ) -> Result<(), SnapshotError<H::Error, R::Error>>
     where
         R: Reader,
-        V: AsRef<[Value]>,
-        S: AsRef<[Slot<Activation, V>]>,
     {
         let origin = jillclimb_parked_owner::origin(self.heap, &saved.context)?;
-        for index in 0..earlier.len() {
-            input.check()?;
-            let prior = earlier.entry(index).map_err(Fault::widen)?;
-            if jillclimb_parked_owner::generator(&prior.context) == Some(origin)
-                || matches!((&prior.context, &saved.context),
-                    (Activation::Guest(a), Activation::Guest(b)) if a.base == b.base)
-            {
-                return Err(SnapshotError::Invalid);
-            }
-        }
         for &value in saved.arguments {
             input.check()?;
             // Original arguments predate their owner. Registers can point
@@ -442,23 +500,6 @@ where
             };
             self.heap.kind(id)?;
         }
-        let code = self
-            .programs
-            .borrowed(cursor.code.ok_or(SnapshotError::Invalid)?)
-            .map_err(SnapshotError::link)?;
-        let public = jillclimb_parked_registers::public(
-            input,
-            &code,
-            cursor.function,
-            self.heap,
-            self.environments,
-            earlier,
-            saved,
-        )?;
-        for &value in public {
-            input.check()?;
-            self.guest(value)?;
-        }
         Ok(())
     }
 
@@ -479,8 +520,8 @@ where
 {
     async fn context<R>(
         &self,
-        host: &H,
-        meter: &mut Budget,
+        _host: &H,
+        _meter: &mut Budget,
         input: &mut Decoder<'_, H, R>,
         owner: ObjectId,
         registers: usize,
@@ -499,9 +540,6 @@ where
         )? != role
         {
             return Err(SnapshotError::Invalid);
-        }
-        if let Activation::Guest(cursor) = context {
-            pin!(self.check_scopes(host, meter, input, cursor)).await?;
         }
         Ok(context)
     }

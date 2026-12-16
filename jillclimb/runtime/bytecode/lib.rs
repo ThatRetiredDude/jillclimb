@@ -153,9 +153,8 @@ impl<B: AsRef<[u8]>> Program<B> {
         ))
     }
 
-    /// Derive the lexical depth at a reachable instruction in verified
-    /// code. The caller checks the frame's function, site and actual scopes.
-    /// No result from the snapshot or an instance cache is trusted here.
+    /// Query a single reachable PC in verified code. Realm restore uses
+    /// `check_snapshot_frames` instead so sibling frames share the analysis.
     pub async fn snapshot_depth<H, R>(
         &self,
         host: &H,
@@ -169,30 +168,59 @@ impl<B: AsRef<[u8]>> Program<B> {
         R: Reader,
     {
         budget.check(host)?;
-        let count = usize::try_from(self.image.layout.instructions).map_err(|_| Fault::Overflow)?;
-        let at = usize::try_from(pc.0).map_err(|_| SnapshotError::Invalid)?;
-        if at >= count {
+        if pc.0 >= self.image.layout.instructions {
             return Err(SnapshotError::Invalid);
         }
+        let at = usize::try_from(pc.0).map_err(|_| SnapshotError::Invalid)?;
+        pin!(self.check_snapshot_frames(host, budget, input, |_, slots| {
+            slots
+                .get(at)
+                .and_then(|slot| slot.depth())
+                .ok_or(SnapshotError::Invalid)
+        }))
+        .await
+    }
+
+    /// Check all parked frames in this image using one flow analysis.
+    /// Never trust reachability or scope depths from the snapshot.
+    pub async fn check_snapshot_frames<H, R, T>(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        input: &mut Decoder<'_, H, R>,
+        check: impl FnOnce(
+            &mut Decoder<'_, H, R>,
+            &mut [VerificationSlot],
+        ) -> Result<T, SnapshotError<H::Error, R::Error>>
+        + Send,
+    ) -> Result<T, SnapshotError<H::Error, R::Error>>
+    where
+        B: Sync,
+        H: Host + VerificationAccess<VerificationError = <H as Host>::Error>,
+        R: Reader,
+    {
+        budget.check(host)?;
+        let count = usize::try_from(self.image.layout.instructions).map_err(|_| Fault::Overflow)?;
         input.check()?;
         let (mut slots, mut scratch) =
             pin!(jillclimb_verification_storage::reserve(host, budget, count)).await?;
         let bytes = self.bytes();
         scratch.check(host)?;
-        let depth = if let Some(bytes) = bytes {
+        let result = if let Some(bytes) = bytes {
             let view = slots.as_mut();
             scratch.check(host)?;
-            jillclimb_flow::depth(&self.image, bytes, view, at, |_| input.check())
+            jillclimb_flow::walk(&self.image, bytes, view, |_| input.check())
+                .and_then(|()| check(input, view))
         } else {
             Err(SnapshotError::Fault(Fault::Capacity))
         };
         drop(slots);
         // Keep the first failure of either view while latching a cleanup stop.
         let cleanup = input.after_cleanup(scratch.poll(host));
-        if !matches!(depth, Err(SnapshotError::Fault(Fault::Capacity))) {
+        if !matches!(result, Err(SnapshotError::Fault(Fault::Capacity))) {
             cleanup?;
         }
-        depth?.ok_or(SnapshotError::Invalid)
+        result
     }
 
     /// Uniform view for frames executing borrowed or realm-retained code.
@@ -838,11 +866,33 @@ where
         Ok(analysis) => analysis,
         Err(error) => return Err(error.widen()),
     };
-    if analysis.depths {
-        let Ok(count) = usize::try_from(image.layout.instructions) else {
+    // Text and JSON modules have exactly one binding and its export.
+    // Keep their verification allocation-free, even with a tight budget.
+    let module_rows = match image.sections.module_entries {
+        0 => 0,
+        1 | 2 => {
+            let mut inline = [VerificationSlot::default(); 2];
+            jillclimb_module_rows::link(host, budget, image, bytes, &mut inline)
+                .map_err(Fault::widen)?;
+            0
+        }
+        rows => rows,
+    };
+    let instructions = if analysis.depths {
+        image.layout.instructions
+    } else {
+        0
+    };
+    if module_rows != 0 || instructions != 0 {
+        let Ok(count) = usize::try_from(instructions.max(module_rows)) else {
             return Err(Fault::Overflow);
         };
-        if let Err(stop) = budget.spend(host, Resource::VerifyWork, count) {
+        let Ok(depths) = usize::try_from(instructions) else {
+            return Err(Fault::Overflow);
+        };
+        if depths != 0
+            && let Err(stop) = budget.spend(host, Resource::VerifyWork, depths)
+        {
             return Err(stop.fault());
         }
         let (mut slots, mut scratch) =
@@ -851,7 +901,19 @@ where
         if let Err(stop) = scratch.poll(host) {
             return Err(stop.fault());
         }
-        let result = jillclimb_flow::verify(host, &mut scratch, image, bytes, view);
+        let result = (|| {
+            if view.len() != count {
+                return Err(Fault::Capacity);
+            }
+            if module_rows != 0 {
+                jillclimb_module_rows::link(host, &mut scratch, image, bytes, view)?;
+            }
+            if depths != 0 {
+                let flow = view.get_mut(..depths).ok_or(Fault::Capacity)?;
+                jillclimb_flow::verify(host, &mut scratch, image, bytes, flow)?;
+            }
+            Ok(())
+        })();
         drop(slots);
         // Latch a stop from the destructor without hiding an earlier bad view.
         if let Err(stop) = scratch.poll(host)

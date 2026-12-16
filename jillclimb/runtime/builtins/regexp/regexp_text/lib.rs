@@ -198,47 +198,53 @@ impl<'a> Cursor<'a> {
         flags: Flags,
         step: &mut impl FnMut() -> Result<(), E>,
     ) -> Result<Captures, Error<E>> {
-        let mut captures = Captures::default();
-        let mut class_depth = 0usize;
-        let mut escaped = false;
-        let literal = matches!(self.rest, Source::Literal(_) | Source::Encoded(_));
-        while let Some(unit) = self.head {
+        let mut state = CaptureScan::default();
+        while !self.done() {
             step().map_err(Error::Work)?;
-            let ch = self.ascii();
-            self.advance();
-            if literal && matches!(unit, 10 | 13 | 0x2028 | 0x2029) {
+            self.count_unit(flags, &mut state)?;
+        }
+        Ok(state.captures)
+    }
+
+    /// Consume one unit so a runtime caller can park during the prepass.
+    pub fn count_unit<E>(&mut self, flags: Flags, state: &mut CaptureScan) -> Result<(), Error<E>> {
+        let unit = self.head.ok_or(Error::InvalidState)?;
+        let literal = matches!(self.rest, Source::Literal(_) | Source::Encoded(_));
+        let ch = self.ascii();
+        self.advance();
+        if literal && matches!(unit, 10 | 13 | 0x2028 | 0x2029) {
+            return Err(Error::Syntax(Syntax::Pattern));
+        }
+        if state.escaped {
+            state.escaped = false;
+            return Ok(());
+        }
+        match ch {
+            Some(b'\\') => state.escaped = true,
+            Some(b'[') if state.class_depth == 0 || flags.unicode_sets() => {
+                state.class_depth = state.class_depth.checked_add(1).ok_or(Error::Overflow)?;
+            }
+            Some(b']') => state.class_depth = state.class_depth.saturating_sub(1),
+            Some(b'/') if literal && state.class_depth == 0 => {
                 return Err(Error::Syntax(Syntax::Pattern));
             }
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            match ch {
-                Some(b'\\') => escaped = true,
-                Some(b'[') if class_depth == 0 || flags.unicode_sets() => {
-                    class_depth = class_depth.checked_add(1).ok_or(Error::Overflow)?;
+            Some(b'(') if state.class_depth == 0 => {
+                let mut after = self.clone();
+                if after.eat(b'?') {
+                    if !after.eat(b'<') || matches!(after.ascii(), Some(b'=' | b'!')) {
+                        return Ok(());
+                    }
+                    state.captures.named = true;
                 }
-                Some(b']') => class_depth = class_depth.saturating_sub(1),
-                Some(b'/') if literal && class_depth == 0 => {
+                state.captures.count =
+                    state.captures.count.checked_add(1).ok_or(Error::Overflow)?;
+                if state.captures.count == u32::MAX {
                     return Err(Error::Syntax(Syntax::Pattern));
                 }
-                Some(b'(') if class_depth == 0 => {
-                    let mut after = self.clone();
-                    if after.eat(b'?') {
-                        if !after.eat(b'<') || matches!(after.ascii(), Some(b'=' | b'!')) {
-                            continue;
-                        }
-                        captures.named = true;
-                    }
-                    captures.count = captures.count.checked_add(1).ok_or(Error::Overflow)?;
-                    if captures.count == u32::MAX {
-                        return Err(Error::Syntax(Syntax::Pattern));
-                    }
-                }
-                _ => {}
             }
+            _ => {}
         }
-        Ok(captures)
+        Ok(())
     }
 
     /// Consume modifiers after "(?". Reject duplicates across both lists.
@@ -439,15 +445,38 @@ impl<'a> Cursor<'a> {
         &mut self,
         step: &mut impl FnMut() -> Result<(), E>,
     ) -> Result<char, Error<E>> {
-        let cp = if self.eat(b'\\') {
+        let mut digits = None;
+        loop {
+            if let Some(ch) = self.name_step(&mut digits)? {
+                return Ok(ch);
+            }
+            step().map_err(Error::Work)?;
+        }
+    }
+
+    /// A braced escape can have arbitrarily many leading zeros. Keep
+    /// its partial value, consuming just one digit per subsequent step.
+    pub fn name_step<E>(&mut self, digits: &mut Option<u32>) -> Result<Option<char>, Error<E>> {
+        let cp = if let Some(value) = digits {
+            if !self.braced_digit(value)? {
+                return Ok(None);
+            }
+            digits.take().ok_or(Error::InvalidState)?
+        } else if self.eat(b'\\') {
             if !self.eat(b'u') {
                 return Err(Error::Syntax(Syntax::Pattern));
             }
-            self.unicode_escape(true, false, step)?
+            if self.eat(b'{') {
+                *digits = Some(0);
+                return Ok(None);
+            }
+            self.fixed_escape(true, false)?
         } else {
             self.point(true).ok_or(Error::Syntax(Syntax::Pattern))?
         };
-        char::from_u32(cp).ok_or(Error::Syntax(Syntax::Pattern))
+        char::from_u32(cp)
+            .map(Some)
+            .ok_or(Error::Syntax(Syntax::Pattern))
     }
 
     // Called on a non-zero digit. Either consume the complete reference or
@@ -505,6 +534,19 @@ impl<'a> Cursor<'a> {
         Some(value)
     }
 
+    fn braced_digit<E>(&mut self, value: &mut u32) -> Result<bool, Error<E>> {
+        let ch = self.ascii().ok_or(Error::Syntax(Syntax::Pattern))?;
+        let digit = char::from(ch)
+            .to_digit(16)
+            .ok_or(Error::Syntax(Syntax::Pattern))?;
+        *value = (*value << 4) | digit;
+        if *value > 0x10_ffff {
+            return Err(Error::Syntax(Syntax::Pattern));
+        }
+        self.advance();
+        Ok(self.eat(b'}'))
+    }
+
     fn unicode_escape<E>(
         &mut self,
         unicode: bool,
@@ -515,20 +557,15 @@ impl<'a> Cursor<'a> {
             let mut value = 0u32;
             loop {
                 step().map_err(Error::Work)?;
-                let ch = self.ascii().ok_or(Error::Syntax(Syntax::Pattern))?;
-                let digit = char::from(ch)
-                    .to_digit(16)
-                    .ok_or(Error::Syntax(Syntax::Pattern))?;
-                value = (value << 4) | digit;
-                if value > 0x10_ffff {
-                    return Err(Error::Syntax(Syntax::Pattern));
-                }
-                self.advance();
-                if self.eat(b'}') {
+                if self.braced_digit(&mut value)? {
                     return Ok(value);
                 }
             }
         }
+        self.fixed_escape(unicode, legacy)
+    }
+
+    fn fixed_escape<E>(&mut self, unicode: bool, legacy: bool) -> Result<u32, Error<E>> {
         let Some(first) = self.hex(4) else {
             if !legacy {
                 return Err(Error::Syntax(Syntax::Pattern));
@@ -555,6 +592,13 @@ enum Source<'a> {
     Units(&'a [u16]),
     Encoded(&'a [[u8; 2]]),
     Literal(SourceUnits<'a>),
+}
+
+#[derive(Default)]
+pub struct CaptureScan {
+    pub captures: Captures,
+    class_depth: usize,
+    escaped: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]

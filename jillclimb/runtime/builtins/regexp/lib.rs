@@ -7,12 +7,12 @@ use core::num::NonZeroUsize;
 
 use jillclimb_character::{is_identifier_part, is_identifier_start};
 use jillclimb_regexp_properties::{MAX_EXPRESSION_LEN, MAX_SEQUENCE_UNITS, Property};
-use jillclimb_regexp_text::{Captures, Context, Cursor, Escape, Quantifier};
+use jillclimb_regexp_text::{CaptureScan, Captures, Context, Cursor, Escape, Quantifier};
 
 pub use jillclimb_regexp_text::{Error, Flags, Syntax};
 
 /// Charge scans within a term synchronously. A running interpreter can
-/// also suspend between terms without losing the parse stack or cursor.
+/// also suspend between terms, capture-count units and name steps.
 pub trait Work {
     type Error;
 
@@ -201,8 +201,8 @@ pub struct Slot(Entry);
 
 impl Slot {
     pub const fn letter(&self) -> Option<u32> {
-        if let Entry::Letter(value) = self.0 {
-            Some(value)
+        if let Entry::Letter(letter) = self.0 {
+            Some(letter.point)
         } else {
             None
         }
@@ -216,17 +216,24 @@ enum Entry {
     Named(Id),
     Node(Node),
     Set(SetInfo),
-    Letter(u32),
+    Letter(Letter),
     String(usize),
     Name(Name),
     Branch(Branch),
     Class(Class),
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct Letter {
+    point: u32,
+    siblings: [Option<Id>; 2],
+    next: Option<Id>,
+    name: Option<Id>,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Name {
     start: usize,
-    previous: Option<Id>,
     last_capture: u32,
 }
 
@@ -303,6 +310,23 @@ enum Operand {
     Set(Id),
 }
 
+enum Role {
+    Definition,
+    Reference,
+}
+
+struct Reading {
+    role: Role,
+    start: usize,
+    prefix: Option<Id>,
+    digits: Option<u32>,
+}
+
+enum Pending {
+    Name(Reading),
+    Check { id: Id, frame: usize },
+}
+
 // Captures then pattern nodes grow from the front. Open groups and
 // nested classes grow from the back. Neither end can overwrite the other.
 struct Parser<'p, 'n, F> {
@@ -312,6 +336,8 @@ struct Parser<'p, 'n, F> {
     used: usize,
     stack: usize,
     names: Option<Id>,
+    unresolved: usize,
+    pending: Option<Pending>,
     captures: Captures,
     next: u32,
     work: F,
@@ -326,22 +352,34 @@ impl<'p, 'n, E, F: Work<Error = E>> Parser<'p, 'n, F> {
     ) -> Result<Self, Error<E>> {
         let captures = cursor.clone().captures(flags, &mut || work.tick())?;
         let used = usize::try_from(captures.count).map_err(|_| Error::Overflow)?;
-        let stack = slots.len();
         for slot in slots.get_mut(..used).ok_or(Error::Capacity)? {
             work.tick().map_err(Error::Work)?;
             *slot = Slot::default();
         }
-        Ok(Self {
+        Ok(Self::counted(cursor, slots, work, captures, used))
+    }
+
+    const fn counted(
+        cursor: Cursor<'p>,
+        slots: &'n mut [Slot],
+        work: F,
+        captures: Captures,
+        used: usize,
+    ) -> Self {
+        let stack = slots.len();
+        Self {
             grammar: PatternGrammar::CURRENT,
             cursor,
             slots,
             used,
             stack,
             names: None,
+            unresolved: 0,
+            pending: None,
             captures,
             next: 1,
             work,
-        })
+        }
     }
 
     fn tick(&mut self) -> Result<(), Error<E>> {
@@ -384,7 +422,7 @@ impl<'p, 'n, E, F: Work<Error = E>> Parser<'p, 'n, F> {
         let mut branch = Branch::new(Group::Plain, flags, self.next);
         loop {
             self.tick()?;
-            if self.cursor.done() {
+            if self.cursor.done() && self.pending.is_none() {
                 return self.finish(branch, flags);
             }
             branch = self.term(branch)?;
@@ -406,21 +444,23 @@ impl<'p, 'n, E, F: Work<Error = E>> Parser<'p, 'n, F> {
     }
 
     fn term(&mut self, mut branch: Branch) -> Result<Branch, Error<E>> {
+        if let Some(pending) = self.pending.take() {
+            return self.resume_name(branch, pending);
+        }
         if self.cursor.eat(b'|') {
             branch.choice = Some(self.finish_branch(branch)?);
             branch.sequence = None;
             branch.cut = self.next;
         } else if self.cursor.eat(b'(') {
             self.push(Entry::Branch(branch))?;
-            branch = self.open_group(branch.flags)?;
+            branch = self.open_group(branch)?;
         } else if self.cursor.eat(b')') {
             let Entry::Branch(mut parent) = self.pop()? else {
                 return Err(Error::InvalidState);
             };
             self.close_group(&mut parent, branch)?;
             branch = parent;
-        } else {
-            let node = self.atom(branch.flags)?;
+        } else if let Some(node) = self.atom(branch.flags)? {
             let can_repeat = !matches!(node, Node::Start(_) | Node::End(_) | Node::Boundary { .. });
             let id = self.node(node)?;
             self.append(&mut branch, id, self.next, can_repeat)?;
@@ -486,7 +526,8 @@ impl<'p, 'n, E, F: Work<Error = E>> Parser<'p, 'n, F> {
         Ok(())
     }
 
-    fn open_group(&mut self, mut flags: Flags) -> Result<Branch, Error<E>> {
+    fn open_group(&mut self, parent: Branch) -> Result<Branch, Error<E>> {
+        let mut flags = parent.flags;
         let kind = if self.cursor.eat(b'?') {
             let behind = self.cursor.eat(b'<');
             if behind && self.grammar.edition < 2018 {
@@ -503,9 +544,8 @@ impl<'p, 'n, E, F: Work<Error = E>> Parser<'p, 'n, F> {
                     behind,
                 }
             } else if behind {
-                let name = self.name()?;
-                self.define(name)?;
-                Group::Capture(self.next)
+                self.begin_name(Role::Definition);
+                return Ok(parent);
             } else {
                 if self.grammar.edition < 2025 && self.cursor.ascii() != Some(b':') {
                     return Err(Error::Syntax(Syntax::Pattern));
@@ -519,6 +559,10 @@ impl<'p, 'n, E, F: Work<Error = E>> Parser<'p, 'n, F> {
         } else {
             Group::Capture(self.next)
         };
+        self.group(kind, flags)
+    }
+
+    fn group(&mut self, kind: Group, flags: Flags) -> Result<Branch, Error<E>> {
         if matches!(kind, Group::Capture(_)) {
             if self.next > self.captures.count {
                 return Err(Error::InvalidState);
@@ -546,38 +590,139 @@ impl<'p, 'n, E, F: Work<Error = E>> Parser<'p, 'n, F> {
         self.append(parent, id, first, can_repeat)
     }
 
-    fn name(&mut self) -> Result<Id, Error<E>> {
-        let start = self.used;
-        let first = self.cursor.name_character(&mut || self.work.tick())?;
-        if !is_identifier_start(first) {
-            return Err(Error::Syntax(Syntax::Pattern));
-        }
-        self.emit(Entry::Letter(u32::from(first)))?;
-        while !self.cursor.eat(b'>') {
-            self.tick()?;
-            let ch = self.cursor.name_character(&mut || self.work.tick())?;
-            if !is_identifier_part(ch) {
+    const fn begin_name(&mut self, role: Role) {
+        self.pending = Some(Pending::Name(Reading {
+            role,
+            start: self.used,
+            prefix: None,
+            digits: None,
+        }));
+    }
+
+    // Keep the parent branch until the complete name has been decoded
+    // and any duplicate definition has passed MightBothParticipate.
+    fn resume_name(&mut self, mut branch: Branch, pending: Pending) -> Result<Branch, Error<E>> {
+        let (id, frame) = match pending {
+            Pending::Name(mut reading) => {
+                let Some(id) = self.name_step(&mut reading)? else {
+                    self.pending = Some(Pending::Name(reading));
+                    return Ok(branch);
+                };
+                if matches!(reading.role, Role::Reference) {
+                    let node = self.node(Node::NamedBackref(id, branch.flags))?;
+                    self.append(&mut branch, node, self.next, true)?;
+                    return Ok(branch);
+                }
+                (id, self.stack)
+            }
+            Pending::Check { id, frame } => (id, frame),
+        };
+        let mut name = self.read_name(id)?;
+        // Only the latest occurrence needs checking. For A, B, C in
+        // source order, the disjunctions separating A/B and B/C both
+        // enclose B. The outer one therefore also separates A and C.
+        if name.last_capture == 0 {
+            self.unresolved = self.unresolved.checked_sub(1).ok_or(Error::InvalidState)?;
+        } else {
+            if self.grammar.edition < 2025 || frame == self.slots.len() {
                 return Err(Error::Syntax(Syntax::Pattern));
             }
-            self.emit(Entry::Letter(u32::from(ch)))?;
-        }
-        let mut previous = self.names;
-        while let Some(id) = previous {
-            self.tick()?;
-            let name = self.read_name(id)?;
-            if self.same_text(start, name.start, id.index())? {
-                self.used = start;
-                return Ok(id);
+            let Some(Slot(Entry::Branch(parent))) = self.slots.get(frame) else {
+                return Err(Error::InvalidState);
+            };
+            if !parent.disjoint(name.last_capture) {
+                self.pending = Some(Pending::Check {
+                    id,
+                    frame: frame.checked_add(1).ok_or(Error::Overflow)?,
+                });
+                return Ok(branch);
             }
-            previous = name.previous;
         }
-        let id = self.emit(Entry::Name(Name {
-            start,
-            previous: self.names,
-            last_capture: 0,
+        let index = capture_index(self.next).ok_or(Error::InvalidState)?;
+        *self.slots.get_mut(index).ok_or(Error::InvalidState)? = Slot(Entry::Named(id));
+        name.last_capture = self.next;
+        *self.slots.get_mut(id.index()).ok_or(Error::InvalidState)? = Slot(Entry::Name(name));
+        self.group(Group::Capture(self.next), branch.flags)
+    }
+
+    fn name_step(&mut self, reading: &mut Reading) -> Result<Option<Id>, Error<E>> {
+        if let Some(prefix) = reading.prefix
+            && reading.digits.is_none()
+            && self.cursor.eat(b'>')
+        {
+            if let Some(id) = self.letter(prefix)?.name {
+                // A duplicate followed only existing edges, so its entire
+                // scratch spelling can be discarded.
+                self.used = reading.start;
+                return Ok(Some(id));
+            }
+            let id = self.emit(Entry::Name(Name {
+                start: reading.start,
+                last_capture: 0,
+            }))?;
+            self.letter(prefix)?.name = Some(id);
+            self.unresolved = self.unresolved.checked_add(1).ok_or(Error::Overflow)?;
+            return Ok(Some(id));
+        }
+        let Some(ch) = self.cursor.name_step(&mut reading.digits)? else {
+            return Ok(None);
+        };
+        let valid = if reading.prefix.is_none() {
+            is_identifier_start(ch)
+        } else {
+            is_identifier_part(ch)
+        };
+        if !valid {
+            return Err(Error::Syntax(Syntax::Pattern));
+        }
+        reading.prefix = Some(self.extend(reading.prefix, u32::from(ch))?);
+        Ok(None)
+    }
+
+    fn letter(&mut self, id: Id) -> Result<&mut Letter, Error<E>> {
+        let Some(Slot(Entry::Letter(letter))) = self.slots.get_mut(id.index()) else {
+            return Err(Error::InvalidState);
+        };
+        Ok(letter)
+    }
+
+    // Each distinct prefix is indexed by one of its decoded letters.
+    // Sibling edges consume one scalar bit at a time: no hashes, no
+    // unbounded collision chains and no extra pattern slots. Still emit
+    // every letter so Pattern::letters returns a contiguous spelling.
+    fn extend(&mut self, prefix: Option<Id>, point: u32) -> Result<Id, Error<E>> {
+        let id = self.emit(Entry::Letter(Letter {
+            point,
+            ..Letter::default()
         }))?;
-        self.names = Some(id);
-        Ok(id)
+        let first = if let Some(parent) = prefix {
+            &mut self.letter(parent)?.next
+        } else {
+            &mut self.names
+        };
+        let Some(mut at) = *first else {
+            *first = Some(id);
+            return Ok(id);
+        };
+        let mut bits = point;
+        for _ in 0..=21 {
+            self.tick()?;
+            let letter = self.letter(at)?;
+            if letter.point == point {
+                return Ok(at);
+            }
+            let edge = letter
+                .siblings
+                .get_mut(usize::from(bits & 1 != 0))
+                .ok_or(Error::InvalidState)?;
+            let Some(next) = *edge else {
+                *edge = Some(id);
+                return Ok(id);
+            };
+            at = next;
+            bits >>= 1;
+        }
+        Err(Error::InvalidState)
     }
 
     fn read_name(&self, id: Id) -> Result<Name, Error<E>> {
@@ -588,74 +733,17 @@ impl<'p, 'n, E, F: Work<Error = E>> Parser<'p, 'n, F> {
         }
     }
 
-    fn same_text(&mut self, start: usize, from: usize, to: usize) -> Result<bool, Error<E>> {
-        let left = self
-            .slots
-            .get(start..self.used)
-            .ok_or(Error::InvalidState)?;
-        let right = self.slots.get(from..to).ok_or(Error::InvalidState)?;
-        if left.len() != right.len() {
-            return Ok(false);
-        }
-        for (l, r) in left.iter().zip(right) {
-            self.work.tick().map_err(Error::Work)?;
-            if l.letter() != r.letter() {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    fn define(&mut self, id: Id) -> Result<(), Error<E>> {
-        let mut name = self.read_name(id)?;
-        // Only the latest occurrence needs checking. For A, B, C in
-        // source order, the disjunctions separating A/B and B/C both
-        // enclose B. The outer one therefore also separates A and C.
-        if name.last_capture != 0 {
-            self.tick()?;
-            if self.grammar.edition < 2025 || !self.disjoint(name.last_capture)? {
-                return Err(Error::Syntax(Syntax::Pattern));
-            }
-        }
-        let index = capture_index(self.next).ok_or(Error::InvalidState)?;
-        *self.slots.get_mut(index).ok_or(Error::InvalidState)? = Slot(Entry::Named(id));
-        name.last_capture = self.next;
-        *self.slots.get_mut(id.index()).ok_or(Error::InvalidState)? = Slot(Entry::Name(name));
-        Ok(())
-    }
-
-    // ECMA-262 MightBothParticipate. The stack includes the immediate
-    // parent of the opening capture, then every enclosing disjunction.
-    fn disjoint(&mut self, previous: u32) -> Result<bool, Error<E>> {
-        for slot in self.slots.get(self.stack..).ok_or(Error::InvalidState)? {
-            self.work.tick().map_err(Error::Work)?;
-            let Entry::Branch(branch) = slot.0 else {
-                return Err(Error::InvalidState);
-            };
-            if branch.disjoint(previous) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    fn check_references(&mut self) -> Result<(), Error<E>> {
+    fn check_references(&self) -> Result<(), Error<E>> {
         if self.next.checked_sub(1) != Some(self.captures.count) {
             return Err(Error::InvalidState);
         }
-        let mut names = self.names;
-        while let Some(id) = names {
-            self.tick()?;
-            let name = self.read_name(id)?;
-            if name.last_capture == 0 {
-                return Err(Error::Syntax(Syntax::Backreference));
-            }
-            names = name.previous;
+        if self.unresolved != 0 {
+            return Err(Error::Syntax(Syntax::Backreference));
         }
         Ok(())
     }
 
-    fn atom(&mut self, flags: Flags) -> Result<Node, Error<E>> {
+    fn atom(&mut self, flags: Flags) -> Result<Option<Node>, Error<E>> {
         match self.cursor.ascii() {
             Some(b'*' | b'+' | b'?') => return Err(Error::Syntax(Syntax::AtomCharacter)),
             Some(b']' | b'}' | b'{') if !self.grammar.annex_b || flags.full_unicode() => {
@@ -669,32 +757,33 @@ impl<'p, 'n, E, F: Work<Error = E>> Parser<'p, 'n, F> {
             _ => {}
         }
         if self.cursor.eat(b'^') {
-            return Ok(Node::Start(flags));
+            return Ok(Some(Node::Start(flags)));
         }
         if self.cursor.eat(b'$') {
-            return Ok(Node::End(flags));
+            return Ok(Some(Node::End(flags)));
         }
         if self.cursor.eat(b'.') {
-            return Ok(Node::Dot(flags));
+            return Ok(Some(Node::Dot(flags)));
         }
         if self.cursor.eat(b'[') {
-            return Ok(Node::Class(self.class(flags)?, flags));
+            return Ok(Some(Node::Class(self.class(flags)?, flags)));
         }
         if self.cursor.eat(b'\\') {
             let escape = self.escape(flags, Context::Atom)?;
             return match escape {
-                Escape::Point(point) => Ok(Node::Literal(point, flags)),
-                Escape::Boundary(negative) => Ok(Node::Boundary { negative, flags }),
-                Escape::Backref(n) => Ok(Node::Backref(n, flags)),
+                Escape::Point(point) => Ok(Some(Node::Literal(point, flags))),
+                Escape::Boundary(negative) => Ok(Some(Node::Boundary { negative, flags })),
+                Escape::Backref(n) => Ok(Some(Node::Backref(n, flags))),
                 Escape::NamedBackref => {
                     if !self.grammar.annex_b && !flags.full_unicode() && self.grammar.edition < 2023
                     {
                         return Err(Error::Syntax(Syntax::Backreference));
                     }
-                    Ok(Node::NamedBackref(self.name()?, flags))
+                    self.begin_name(Role::Reference);
+                    Ok(None)
                 }
                 Escape::Digit(_) | Escape::Word(_) | Escape::Space(_) | Escape::Property(_) => {
-                    Ok(Node::Class(self.set_escape(escape, flags)?, flags))
+                    Ok(Some(Node::Class(self.set_escape(escape, flags)?, flags)))
                 }
                 Escape::Strings => Err(Error::InvalidState),
             };
@@ -703,7 +792,7 @@ impl<'p, 'n, E, F: Work<Error = E>> Parser<'p, 'n, F> {
             .cursor
             .point(flags.full_unicode())
             .ok_or(Error::Syntax(Syntax::Pattern))?;
-        Ok(Node::Literal(cp, flags))
+        Ok(Some(Node::Literal(cp, flags)))
     }
 
     fn set_info(&self, id: Id) -> Result<SetInfo, Error<E>> {
@@ -1006,7 +1095,10 @@ impl<'p, 'n, E, F: Work<Error = E>> Parser<'p, 'n, F> {
                         .set_character()
                         .ok_or(Error::Syntax(Syntax::Pattern))?
                 };
-                self.emit(Entry::Letter(point))?;
+                self.emit(Entry::Letter(Letter {
+                    point,
+                    ..Letter::default()
+                }))?;
             }
             let mut id = if self.used.checked_sub(start) == Some(1) {
                 let cp = self
@@ -1051,19 +1143,31 @@ pub fn parse<'n, E>(
     Parser::new(Cursor::pattern(pattern), flags, slots, step)?.parse(flags)
 }
 
-/// Runtime patterns can revisit earlier names and enclosing groups for
-/// each new capture. Settle those scans before starting another term.
+/// Keep capture counting, name decoding and duplicate checks resumable,
+/// including forward references and arbitrarily nested disjunctions.
 pub async fn parse_runtime<'n, E>(
     pattern: &[u16],
     flags: Flags,
     slots: &'n mut [Slot],
-    work: impl Work<Error = E> + Send,
+    mut work: impl Work<Error = E> + Send,
 ) -> Result<Pattern<'n>, Error<E>> {
-    let mut parser = Parser::new(Cursor::pattern(pattern), flags, slots, work)?;
+    let cursor = Cursor::pattern(pattern);
+    let mut scan = CaptureScan::default();
+    let mut source = cursor.clone();
+    while !source.done() {
+        work.step().await.map_err(Error::Work)?;
+        source.count_unit(flags, &mut scan)?;
+    }
+    let used = usize::try_from(scan.captures.count).map_err(|_| Error::Overflow)?;
+    for slot in slots.get_mut(..used).ok_or(Error::Capacity)? {
+        work.step().await.map_err(Error::Work)?;
+        *slot = Slot::default();
+    }
+    let mut parser = Parser::counted(cursor, slots, work, scan.captures, used);
     let mut branch = Branch::new(Group::Plain, flags, parser.next);
     loop {
         parser.work.step().await.map_err(Error::Work)?;
-        if parser.cursor.done() {
+        if parser.cursor.done() && parser.pending.is_none() {
             return parser.finish(branch, flags);
         }
         branch = parser.term(branch)?;

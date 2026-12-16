@@ -9,6 +9,22 @@ use jillclimb_regexp::{Error, Flags};
 use jillclimb_regexp_host::{PatternAccess, PatternExtent};
 use jillclimb_snapshot::{Decoder, Reader, SnapshotError};
 
+/// Only i/m/s and the Unicode mode affect the compiled pattern. The
+/// d/g/y flags affect execution and results. Parse *all* flags before
+/// sharing validation so malformed or repeated flags cannot hit a cache.
+pub fn key(flags: &[u16]) -> Option<(usize, u8)> {
+    let flags = Flags::parse(flags)?;
+    let mode = if flags.unicode_sets() {
+        2
+    } else {
+        usize::from(flags.unicode())
+    };
+    let modifiers = u8::from(flags.ignore_case())
+        | (u8::from(flags.multiline()) << 1)
+        | (u8::from(flags.dot_all()) << 2);
+    Some((mode, 1u8.checked_shl(u32::from(modifiers))?))
+}
+
 pub async fn check<H, R>(
     host: &H,
     budget: &mut Budget,

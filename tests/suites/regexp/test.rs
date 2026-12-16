@@ -478,3 +478,54 @@ fn rejects_malformed_name_and_set_operands() {
         assert_eq!(syntax(good), Ok(()), "{good}");
     }
 }
+
+/// Each decoded name character, including in a forward reference, permits
+/// the runtime to suspend, even inside a braced Unicode escape.
+#[test]
+fn resumable_names() {
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    struct Bounded(usize);
+
+    impl jillclimb_regexp::Work for Bounded {
+        type Error = Infallible;
+
+        fn tick(&mut self) -> Result<(), Infallible> {
+            self.0 += 1;
+            assert!(self.0 < 64, "unbounded name scan");
+            Ok(())
+        }
+
+        async fn step(&mut self) -> Result<(), Infallible> {
+            self.0 = 0;
+            Ok(())
+        }
+    }
+
+    let prefix = "a".repeat(1024);
+    let zeros = "0".repeat(1024);
+    let input = format!(r"\k<{prefix}>(?<{prefix}b>)(?<{prefix}>)(?<{prefix}\u{{{zeros}63}}>)");
+    let units: Vec<_> = input.encode_utf16().collect();
+    let mut slots = vec![Slot::default(); capacity(units.len()).unwrap()];
+    let mut parse = pin!(jillclimb_regexp::parse_runtime(
+        &units,
+        Flags::default(),
+        &mut slots,
+        Bounded(0)
+    ));
+    let Poll::Ready(Ok(pattern)) = parse.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+    else {
+        panic!("missing capture");
+    };
+    let name = pattern.name(2).unwrap();
+    assert_eq!(pattern.letters(name).unwrap().len(), prefix.len());
+    assert_ne!(name, pattern.name(1).unwrap());
+    assert_ne!(name, pattern.name(3).unwrap());
+    syntax(r"/(?<abc>x)|(?<ab\u0063>y)/").unwrap();
+    assert_eq!(
+        syntax(r"/(?<abc>x)(?<ab\u0063>y)/"),
+        Err(Error::Syntax(Syntax::Pattern))
+    );
+}

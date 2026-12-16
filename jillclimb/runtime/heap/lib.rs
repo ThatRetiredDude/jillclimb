@@ -103,7 +103,7 @@ impl<H: HeapHost> Heap<H> {
 
     /// External class and code references to check after restoring environments.
     pub fn private_at(&self, index: u32) -> Result<Option<PrivateBinding>, Fault<H::Error>> {
-        if let Entry::Private(link) = self.slot(index)? {
+        if let Entry::Private(link, _) = self.slot(index)? {
             Ok(Some(link.binding()))
         } else {
             Ok(None)
@@ -595,7 +595,7 @@ impl<H: HeapHost> Heap<H> {
         if let Entry::Symbol(description) = slot {
             return Ok(Symbol::Unique(description));
         }
-        if let Entry::RegisteredSymbol(key) = slot {
+        if let Entry::RegisteredSymbol(key, _) = slot {
             return Ok(Symbol::Registered(key));
         }
         Err(Fault::InvalidState)
@@ -614,7 +614,7 @@ impl<H: HeapHost> Heap<H> {
         Ok(SymbolId::new(self.push(
             host,
             budget,
-            Entry::RegisteredSymbol(key),
+            Entry::RegisteredSymbol(key, Proof::default()),
         )?))
     }
 
@@ -625,19 +625,6 @@ impl<H: HeapHost> Heap<H> {
         key: StringId,
     ) -> Result<Option<SymbolId>, Fault<H::Error>> {
         budget.charge(host, Resource::Fuel, 1)?;
-        self.lookup_registered(key, || budget.charge(host, Resource::Fuel, 1))
-    }
-
-    /// Live queries and snapshot admission search the same interned keys.
-    /// Each caller charges its own quota for every slot visited.
-    fn lookup_registered<E>(
-        &self,
-        key: StringId,
-        mut work: impl FnMut() -> Result<(), E>,
-    ) -> Result<Option<SymbolId>, E>
-    where
-        E: From<Fault<H::Error>>,
-    {
         self.string(key)?;
         // A registration can only name an already interned string. Restore
         // validates in that same order and rollback discards a whole suffix.
@@ -650,8 +637,8 @@ impl<H: HeapHost> Heap<H> {
         let slots = self.slots()?;
         let candidates = slots.get(start..).ok_or(Fault::<H::Error>::InvalidState)?;
         for (index, slot) in (start..slots.len()).zip(candidates) {
-            work()?;
-            if matches!(slot.0, Entry::RegisteredSymbol(name) if name == key) {
+            budget.charge(host, Resource::Fuel, 1)?;
+            if matches!(slot.0, Entry::RegisteredSymbol(name, _) if name == key) {
                 return Ok(Some(SymbolId::new(encode::<H::Error>(index)?)));
             }
         }
@@ -996,6 +983,7 @@ impl<H: HeapHost> Heap<H> {
     ) -> Result<StringId, Fault<Infallible>> {
         let end = self.cursor.units.checked_add(len).ok_or(Fault::Overflow)?;
         let entry = Entry::String {
+            validated: Validation::default(),
             start: encode(start)?,
             end: encode(end)?,
             index,
@@ -1034,6 +1022,7 @@ impl<H: HeapHost> Heap<H> {
             return Err(Fault::InvalidState);
         };
         let entry = Entry::String {
+            validated: Validation::default(),
             start: start
                 .checked_add(encode(range.start)?)
                 .ok_or(Fault::Overflow)?,
@@ -1381,6 +1370,7 @@ impl<H: HeapHost> Heap<H> {
                 site: current,
                 value,
                 previous,
+                ..
             } = self.slot(index)?
             else {
                 return Err(Fault::InvalidState.into());
@@ -1580,7 +1570,11 @@ impl<H: HeapHost> Heap<H> {
         } else {
             0
         };
-        Ok(Entry::Argument { count, item })
+        Ok(Entry::Argument {
+            count,
+            item,
+            claimed: false,
+        })
     }
 
     /// Only a private register can hold this token. Its slot cannot
@@ -1642,7 +1636,7 @@ impl<H: HeapHost> Heap<H> {
         let mut first = Value::Undefined;
         loop {
             budget.charge(host, Resource::Fuel, 1)?;
-            let Entry::Argument { count, item } = self.slot(list.0)? else {
+            let Entry::Argument { count, item, .. } = self.slot(list.0)? else {
                 return Err(Fault::InvalidState);
             };
             if offset(count)? != remaining {
@@ -1860,7 +1854,7 @@ impl<H: HeapHost> Heap<H> {
     }
 
     fn private_entry(&self, index: u32) -> Result<Link, Fault<H::Error>> {
-        let Entry::Private(link) = self.slot(index)? else {
+        let Entry::Private(link, _) = self.slot(index)? else {
             return Err(Fault::InvalidState);
         };
         Ok(link)
@@ -1915,8 +1909,14 @@ impl<H: HeapHost> Heap<H> {
             member,
             previous,
         };
-        self.link_entry(host, budget, owner, object, Entry::Private(link))
-            .map_err(Fault::widen)
+        self.link_entry(
+            host,
+            budget,
+            owner,
+            object,
+            Entry::Private(link, Proof::default()),
+        )
+        .map_err(Fault::widen)
     }
 
     /// Install the constructor's private methods before running any fields.
@@ -1966,7 +1966,7 @@ impl<H: HeapHost> Heap<H> {
                     previous,
                     ..link
                 };
-                let id = batch.push(host, budget, Entry::Private(installed))?;
+                let id = batch.push(host, budget, Entry::Private(installed, Proof::default()))?;
                 previous = Some(NonZeroU32::new(id).ok_or(Fault::InvalidState)?);
             }
         }
@@ -2011,7 +2011,7 @@ impl<H: HeapHost> Heap<H> {
             }
             Some((_, PrivateElement::Accessor { set: Some(id), .. })) => Ok(PrivateSet::Setter(id)),
             Some((index, PrivateElement::Field(_))) => {
-                let Entry::Private(link) = self.slot_mut(offset(index)?)? else {
+                let Entry::Private(link, _) = self.slot_mut(offset(index)?)? else {
                     return Err(Fault::InvalidState);
                 };
                 budget.check(host)?;
@@ -2649,9 +2649,20 @@ impl<H: HeapHost> Heap<H> {
         })
     }
 
+    /// Private list and enumeration tokens are linear: verified code
+    /// cannot copy one between registers. Claim them in the unpublished
+    /// heap only after every register has passed its producer checks.
+    pub fn claim_parked_token(&mut self, id: ObjectId) -> Result<bool, Fault<H::Error>> {
+        let slot = self.slot_mut(offset(id.index())?)?;
+        if let Entry::ForIn(_, _, claimed) | Entry::Argument { claimed, .. } = slot {
+            return Ok(!core::mem::replace(claimed, true));
+        }
+        Ok(true)
+    }
+
     /// Cursor identities never resolve as guest object references.
     pub fn for_in(&self, id: ForInId) -> Result<ForIn, Fault<H::Error>> {
-        let Entry::ForIn(state) = self.slot(id.0)? else {
+        let Entry::ForIn(state, ..) = self.slot(id.0)? else {
             return Err(Fault::InvalidState);
         };
         Ok(state)
@@ -2664,7 +2675,7 @@ impl<H: HeapHost> Heap<H> {
         id: ForInKeyId,
         list: ForInList,
     ) -> Result<ForInKey, Fault<H::Error>> {
-        let Entry::ForInKey(key) = self.slot(id.0)? else {
+        let Entry::ForInKey(key, _) = self.slot(id.0)? else {
             return Err(Fault::InvalidState);
         };
         if !key.belongs_to(owner, id, list) {
@@ -3457,11 +3468,11 @@ impl<H: HeapHost> Heap<H> {
                 Entry::FinalizationCell { owner, cell, .. } => {
                     Record::FinalizationCell(owner, cell)
                 }
-                Entry::ForIn(state) => Record::ForIn(state.object),
+                Entry::ForIn(state, ..) => Record::ForIn(state.object),
                 Entry::Argument { item, .. } => {
                     Record::Argument(item.map(|(previous, value)| (previous.0, value)))
                 }
-                Entry::ForInKey(key) => {
+                Entry::ForInKey(key, _) => {
                     let state = self.for_in(key.owner())?;
                     Record::ForInKey {
                         owner: key.owner().0,
@@ -3469,7 +3480,7 @@ impl<H: HeapHost> Heap<H> {
                         role: state.role(ForInKeyId(encode(index)?), &key),
                     }
                 }
-                Entry::Private(link) => Record::Private {
+                Entry::Private(link, _) => Record::Private {
                     owner: link.owner,
                     name: link.name,
                     member: link.member,
@@ -3516,7 +3527,7 @@ impl<H: HeapHost> Heap<H> {
                     }
                 }
                 Entry::Symbol(id) => Record::Symbol(id),
-                Entry::RegisteredSymbol(name) => Record::RegisteredSymbol(name),
+                Entry::RegisteredSymbol(name, _) => Record::RegisteredSymbol(name),
                 Entry::Resource { root, action, .. } => Record::Resource { root, action },
                 Entry::Object(obj) => Record::Object {
                     realm: obj.realm,
@@ -3657,6 +3668,10 @@ impl<H: HeapHost> Heap<H> {
             None => Err(SnapshotError::Invalid),
         };
         let mut parameter_group = None;
+        let mut for_in_keys = Claims::default();
+        let mut private_names = Claims::default();
+        let mut templates = Claims::default();
+        let mut registrations = Claims::default();
         let mut max_module = None;
         jillclimb_heap_sequence::read(input, slot_count, |input, record, slot, capture| {
             let entry = match record {
@@ -3710,11 +3725,11 @@ impl<H: HeapHost> Heap<H> {
                     if !linked {
                         return Err(SnapshotError::Invalid);
                     }
-                    self.read_private(input, owner, name, member)?
+                    self.read_private(input, &mut private_names, owner, name, member)?
                 }
-                Record::ForIn(object) => Entry::ForIn(ForIn::new(object)),
+                Record::ForIn(object) => Entry::ForIn(ForIn::new(object), None, false),
                 Record::ForInKey { owner, name, role } => {
-                    self.read_for_in_key(input, ForInId(owner), name, role)?
+                    self.read_for_in_key(input, &mut for_in_keys, ForInId(owner), name, role)?
                 }
                 Record::Parameter { cell, attached } => {
                     if !linked {
@@ -3753,17 +3768,17 @@ impl<H: HeapHost> Heap<H> {
                             .cursor
                             .last_template
                             .is_some_and(|prev| prev >= cooked.index())
-                        || self
-                            .find_template(site, self.realm_of(cooked)?, || input.check())?
-                            .is_some()
                     {
                         return Err(SnapshotError::Invalid);
                     }
+                    let realm = self.realm_of(cooked)?.index();
+                    let proof = templates.insert(self, input, [target, program, realm], None)?;
                     let previous = self.cursor.last_template.replace(slot);
                     Entry::Template {
                         site,
                         value: cooked,
                         previous,
+                        proof,
                     }
                 }
                 Record::Symbol(id) => {
@@ -3773,10 +3788,9 @@ impl<H: HeapHost> Heap<H> {
                     Entry::Symbol(id)
                 }
                 Record::RegisteredSymbol(id) => {
-                    if self.lookup_registered(id, || input.check())?.is_some() {
-                        return Err(SnapshotError::Invalid);
-                    }
-                    Entry::RegisteredSymbol(id)
+                    self.string(id)?;
+                    let proof = registrations.insert(self, input, [id.index(), 0, 0], None)?;
+                    Entry::RegisteredSymbol(id, proof)
                 }
                 Record::Resource { root, action } => {
                     if let Action::Adopt { value, .. } = action {
@@ -3938,7 +3952,12 @@ impl<H: HeapHost> Heap<H> {
             return Err(SnapshotError::Invalid);
         };
         self.cursor.last_string = Some(StringId::new(slot));
-        Ok(Entry::String { start, end, index })
+        Ok(Entry::String {
+            start,
+            end,
+            index,
+            validated: Validation::default(),
+        })
     }
 
     fn read_string<R>(
@@ -3979,6 +3998,7 @@ impl<H: HeapHost> Heap<H> {
         self.cursor.last_string = Some(StringId::new(slot));
         self.cursor.units = limit;
         Ok(Entry::String {
+            validated: Validation::default(),
             start: encode(start)?,
             end,
             index: links,
@@ -3988,7 +4008,7 @@ impl<H: HeapHost> Heap<H> {
     /// Values and mutable prototypes can point forward. Resolve them after
     /// constructing the complete table of stable, typed identities.
     fn check_slots<R>(
-        &self,
+        &mut self,
         input: &mut Decoder<'_, H, R>,
         external: &impl Fn(ObjectKind) -> Result<(), SnapshotError<H::Error, R::Error>>,
     ) -> Result<(), SnapshotError<H::Error, R::Error>>
@@ -3997,9 +4017,9 @@ impl<H: HeapHost> Heap<H> {
     {
         let mut installed_end = 0;
         let mut realm = RealmId::PRIMARY;
-        for (index, slot) in self.slots()?.iter().enumerate() {
+        for index in 0..self.cursor.slots {
             input.check()?;
-            match slot.0 {
+            match self.slot(encode(index)?)? {
                 Entry::Realm(_) => {
                     realm = RealmId::new(encode(index.checked_add(1).ok_or(Fault::Overflow)?)?);
                     self.check_intrinsics(&mut input.traversal(), realm)?;
@@ -4043,7 +4063,7 @@ impl<H: HeapHost> Heap<H> {
                     }
                     self.check_descriptor(d)?;
                 }
-                Entry::ForIn(state) => {
+                Entry::ForIn(state, ..) => {
                     if let Some(id) = state.object {
                         self.object(id)?;
                     }
@@ -4051,13 +4071,13 @@ impl<H: HeapHost> Heap<H> {
                         return Err(SnapshotError::Invalid);
                     }
                 }
-                Entry::ForInKey(key) => {
+                Entry::ForInKey(key, _) => {
                     let state = self.for_in(key.owner())?;
                     if state.object.is_some() && state.visited.is_none() {
                         return Err(SnapshotError::Invalid);
                     }
                 }
-                Entry::Private(link) => match link.member {
+                Entry::Private(link, _) => match link.member {
                     Member::Own(PrivateElement::Field(value)) => {
                         check_bigint(value, external)?;
                         self.check_value(value)?;
@@ -4096,7 +4116,7 @@ impl<H: HeapHost> Heap<H> {
                 | Entry::JointItem(_)
                 | Entry::String { .. }
                 | Entry::Symbol(_)
-                | Entry::RegisteredSymbol(_)
+                | Entry::RegisteredSymbol(_, _)
                 | Entry::Resource { .. }
                 | Entry::Property(_) => {}
             }
@@ -4313,6 +4333,7 @@ impl<H: HeapHost> Heap<H> {
     fn read_private<R>(
         &mut self,
         input: &mut Decoder<'_, H, R>,
+        seen: &mut Claims,
         owner: ObjectId,
         name: PrivateId,
         member: Member,
@@ -4329,22 +4350,14 @@ impl<H: HeapHost> Heap<H> {
             previous,
         };
         link.check(owner, index)?;
-        let mut next = previous;
-        while let Some(id) = next {
-            input.check()?;
-            let prior = self.private_entry(id.get())?;
-            prior.check(owner, id)?;
-            next = prior.previous;
-            // A derived constructor may stamp its own class object.
-            if prior.name == name
-                && !matches!((member, prior.member),
-                    (Member::Instance(origin), Member::Definition(_)) if origin == id)
-            {
-                return Err(SnapshotError::Invalid);
-            }
-        }
+        let stamp = if let Member::Instance(origin) = member {
+            Some(origin)
+        } else {
+            None
+        };
+        let proof = seen.insert(self, input, [name.index(), owner.index(), 0], stamp)?;
         self.object_mut(owner)?.private = Some(index);
-        Ok(Entry::Private(link))
+        Ok(Entry::Private(link, proof))
     }
 
     /// The first closure precedes its definition. A complementary
@@ -4413,6 +4426,7 @@ impl<H: HeapHost> Heap<H> {
     fn read_for_in_key<R>(
         &mut self,
         input: &mut Decoder<'_, H, R>,
+        seen: &mut Claims,
         owner: ForInId,
         name: StringId,
         role: KeyRole,
@@ -4420,36 +4434,39 @@ impl<H: HeapHost> Heap<H> {
     where
         R: Reader,
     {
-        let mut state = self.for_in(owner)?;
+        let Entry::ForIn(mut state, mut pending_tail, _) = self.slot(owner.0)? else {
+            return Err(SnapshotError::Invalid);
+        };
         self.string(name)?;
         let id = ForInKeyId(encode(self.cursor.slots)?);
         let replay = state.replay(id, role).ok_or(SnapshotError::Invalid)?;
         let Replay::Insert(list, head) = replay else {
             let (key, _) = ForInKey::insert(owner, ForInList::Pending, name, None);
-            return Ok(Entry::ForInKey(key));
+            return Ok(Entry::ForInKey(key, Proof::default()));
         };
-        let mut next = head;
-        let mut adjacent = head;
-        while let Some(previous) = next {
-            input.check()?;
-            let key = self.for_in_key(owner, previous, list)?;
-            if key.name == name {
-                return Err(SnapshotError::Invalid);
-            }
-            if list == ForInList::Pending {
-                adjacent = Some(previous);
-            }
-            next = key.next;
-        }
+        let visited = list == ForInList::Visited;
+        // The same name can occur both in the visited set and on a
+        // later prototype. Within either list it must be unique.
+        let proof = seen.insert(
+            self,
+            input,
+            [name.index(), owner.0, u32::from(visited)],
+            None,
+        )?;
+        let adjacent = if visited {
+            head
+        } else {
+            pending_tail.replace(id)
+        };
         let (key, tail) = ForInKey::insert(owner, list, name, adjacent);
         if let Some(tail) = tail {
-            let Entry::ForInKey(previous) = self.slot_mut(offset(tail.0)?)? else {
+            let Entry::ForInKey(previous, _) = self.slot_mut(offset(tail.0)?)? else {
                 return Err(SnapshotError::Invalid);
             };
             previous.next = Some(id);
         }
-        *self.slot_mut(offset(owner.0)?)? = Entry::ForIn(state);
-        Ok(Entry::ForInKey(key))
+        *self.slot_mut(offset(owner.0)?)? = Entry::ForIn(state, pending_tail, false);
+        Ok(Entry::ForInKey(key, proof))
     }
 
     /// Check the frozen object pairs of a staged heap before publication.
@@ -4472,6 +4489,7 @@ impl<H: HeapHost> Heap<H> {
                 site,
                 value: cooked,
                 previous,
+                ..
             } = self.slot(slot)?
             else {
                 return Err(SnapshotError::Invalid);
@@ -4734,7 +4752,7 @@ impl<H: HeapHost> Heap<H> {
     }
 
     fn check_object<R>(
-        &self,
+        &mut self,
         input: &mut Decoder<'_, H, R>,
         index: u32,
         object: Object,
@@ -5007,7 +5025,7 @@ impl<H: HeapHost> Heap<H> {
         let mut index = head;
         while index > floor {
             input.check()?;
-            let Entry::Argument { count, item } = self.slot(index)? else {
+            let Entry::Argument { count, item, .. } = self.slot(index)? else {
                 return Ok(false);
             };
             if index == head && !counts.contains(&count) {
@@ -5261,7 +5279,7 @@ impl<H: HeapHost> Heap<H> {
     // JSON.stringify trusts this brand to bypass quoting. The object must
     // retain its sole immutable property and valid primitive JSON spelling.
     fn check_raw_json<R>(
-        &self,
+        &mut self,
         input: &mut Decoder<'_, H, R>,
         object: Object,
     ) -> Result<(), SnapshotError<H::Error, R::Error>>
@@ -5292,12 +5310,51 @@ impl<H: HeapHost> Heap<H> {
         {
             return Err(SnapshotError::Invalid);
         }
+        // Only the immutable spelling is shared; every wrapper must
+        // still pass the descriptor and integrity checks above.
+        // Single units are immediate handles, not heap slots.
+        let stored = text.index() < jillclimb_string_unit::BASE;
+        if stored && self.validation(text)?.raw_json {
+            return Ok(());
+        }
         jillclimb_json::raw(self.string(text)?, || input.check()).map_err(|e| match e {
             jillclimb_json::ParseError::Syntax(_) => SnapshotError::Invalid,
             jillclimb_json::ParseError::Interrupted(e) => e,
             jillclimb_json::ParseError::Capacity => Fault::Capacity.into(),
-            jillclimb_json::ParseError::Overflow => Fault::Overflow.into(),
-        })
+            jillclimb_json::ParseError::Overflow => SnapshotError::from(Fault::Overflow),
+        })?;
+        if stored {
+            self.validation(text)?.raw_json = true;
+        }
+        Ok(())
+    }
+
+    /// Only for a staged restore: the caller must check the first
+    /// occurrence of each pattern or discard the entire heap.
+    pub fn claim_pattern(
+        &mut self,
+        source: StringId,
+        (mode, bit): (usize, u8),
+    ) -> Result<bool, Fault<H::Error>> {
+        // Single-unit patterns are immediate and constant-sized.
+        if source.index() >= jillclimb_string_unit::BASE {
+            return Ok(true);
+        }
+        let word = self
+            .validation(source)?
+            .patterns
+            .get_mut(mode)
+            .ok_or(Fault::InvalidState)?;
+        let first = *word & bit == 0;
+        *word |= bit;
+        Ok(first)
+    }
+
+    fn validation(&mut self, id: StringId) -> Result<&mut Validation, Fault<H::Error>> {
+        let Entry::String { validated, .. } = self.slot_mut(offset(id.index())?)? else {
+            return Err(Fault::InvalidState);
+        };
+        Ok(validated)
     }
 
     fn check_property<R>(
@@ -5929,7 +5986,10 @@ impl<'a> Strings<'a> {
 
     fn stored(self, id: StringId) -> Option<Prefix<'a>> {
         let slot = self.slots.get(usize::try_from(id.index()).ok()?)?;
-        let Entry::String { start, end, index } = &slot.0 else {
+        let Entry::String {
+            start, end, index, ..
+        } = &slot.0
+        else {
             return None;
         };
         let start = usize::try_from(*start).ok()?;
@@ -6145,7 +6205,7 @@ impl<'a, H: HeapHost> Batch<'a, H> {
         Ok(ForInId(self.heap.push(
             host,
             budget,
-            Entry::ForIn(state),
+            Entry::ForIn(state, None, false),
         )?))
     }
 
@@ -6169,9 +6229,13 @@ impl<'a, H: HeapHost> Batch<'a, H> {
             }
         }
         let (key, tail) = ForInKey::insert(owner, list, name, previous);
-        let id = ForInKeyId(self.heap.push(host, budget, Entry::ForInKey(key))?);
+        let id = ForInKeyId(self.heap.push(
+            host,
+            budget,
+            Entry::ForInKey(key, Proof::default()),
+        )?);
         if let Some(tail) = tail {
-            let Entry::ForInKey(key) = self.heap.slot_mut(offset(tail.0)?)? else {
+            let Entry::ForInKey(key, _) = self.heap.slot_mut(offset(tail.0)?)? else {
                 return Err(Fault::InvalidState);
             };
             budget.check(host)?;
@@ -6190,7 +6254,7 @@ impl<'a, H: HeapHost> Batch<'a, H> {
     ) -> Result<(), Fault<H::Error>> {
         budget.charge(host, Resource::Fuel, 1)?;
         self.heap.floor = self.floor;
-        let Entry::ForIn(current) = self.heap.slot_mut(offset(owner.0)?)? else {
+        let Entry::ForIn(current, ..) = self.heap.slot_mut(offset(owner.0)?)? else {
             return Err(Fault::InvalidState);
         };
         budget.check(host)?;
@@ -6520,7 +6584,7 @@ impl<'a, H: HeapHost> Batch<'a, H> {
                 return Ok(false);
             };
             self.heap.floor = self.floor;
-            let Entry::Private(link) = self.heap.slot_mut(offset(index.get())?)? else {
+            let Entry::Private(link, _) = self.heap.slot_mut(offset(index.get())?)? else {
                 return Err(Fault::InvalidState);
             };
             budget.check(host)?;
@@ -6580,6 +6644,7 @@ impl<'a, H: HeapHost> Batch<'a, H> {
             site,
             value,
             previous: self.heap.cursor.last_template,
+            proof: Proof::default(),
         };
         let index = self.heap.push(host, budget, entry)?;
         self.heap.cursor.last_template = Some(index);
@@ -6822,6 +6887,97 @@ enum Symbol {
     Registered(StringId),
 }
 
+// Restore scratch in the unpublished string slot. Never serialized:
+// each restore must prove the syntax again from the incoming units.
+#[derive(Clone, Copy, Default)]
+struct Validation {
+    raw_json: bool,
+    patterns: [u8; 3],
+}
+
+// A digital search tree over exact record identities. Nodes live in
+// unpublished slots; neither allocation nor a serialized index is needed.
+#[derive(Clone, Copy, Default)]
+struct Proof {
+    key: [u32; 3],
+    children: [Option<NonZeroU32>; 2],
+    stamped: bool,
+}
+
+#[derive(Default)]
+struct Claims {
+    root: Option<u32>,
+}
+
+impl Claims {
+    fn insert<H, R>(
+        &mut self,
+        heap: &mut Heap<H>,
+        input: &mut Decoder<'_, H, R>,
+        key: [u32; 3],
+        stamp: Option<NonZeroU32>,
+    ) -> Result<Proof, SnapshotError<H::Error, R::Error>>
+    where
+        H: HeapHost,
+        R: Reader,
+    {
+        let id = encode(heap.cursor.slots)?;
+        let proof = Proof {
+            key,
+            ..Proof::default()
+        };
+        let Some(mut next) = self.root else {
+            self.root = Some(id);
+            return Ok(proof);
+        };
+        // At most one edge per key bit, plus the terminal node.
+        let [a, b, c] = key;
+        let mut bits = u128::from(a) | (u128::from(b) << 32) | (u128::from(c) << 64);
+        for _ in 0..=96 {
+            input.check()?;
+            let entry = heap.slot_mut(offset(next)?)?;
+            let definition = matches!(
+                entry,
+                Entry::Private(
+                    Link {
+                        member: Member::Definition(_),
+                        ..
+                    },
+                    _
+                )
+            );
+            let (Entry::ForInKey(_, node)
+            | Entry::Template { proof: node, .. }
+            | Entry::RegisteredSymbol(_, node)
+            | Entry::Private(_, node)) = entry
+            else {
+                return Err(SnapshotError::Invalid);
+            };
+            if node.key == key {
+                // A derived constructor may stamp its own class object
+                // once with the method defined at exactly this slot.
+                if definition && !node.stamped && stamp.is_some_and(|origin| origin.get() == next) {
+                    node.stamped = true;
+                    return Ok(proof);
+                }
+                return Err(SnapshotError::Invalid);
+            }
+            let edge = node
+                .children
+                .get_mut(usize::from(bits & 1 != 0))
+                .ok_or(Fault::InvalidState)?;
+            let Some(child) = *edge else {
+                // Children always follow an earlier record.
+                *edge = Some(NonZeroU32::new(id).ok_or(SnapshotError::Invalid)?);
+                return Ok(proof);
+            };
+            next = child.get();
+            bits >>= 1;
+        }
+        Err(SnapshotError::Invalid)
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 enum Entry {
     #[default]
@@ -6833,6 +6989,7 @@ enum Entry {
     BoundArgument(Value),
     JointItem(JointItem),
     Argument {
+        claimed: bool,
         count: u32,
         item: Option<(ArgumentList, Value)>,
     },
@@ -6848,9 +7005,10 @@ enum Entry {
         start: u32,
         end: u32,
         index: Index,
+        validated: Validation,
     },
     Symbol(Option<StringId>),
-    RegisteredSymbol(StringId),
+    RegisteredSymbol(StringId, Proof),
     Resource {
         root: ObjectId,
         previous: Option<ResourceId>,
@@ -6860,19 +7018,20 @@ enum Entry {
         site: TemplateSite,
         value: ObjectId,
         previous: Option<u32>,
+        proof: Proof,
     },
     Object(Object),
     Property(Property),
     Namespace(jillclimb_namespace::Export),
     Parameter(Parameter),
     ClassField(FieldLink),
-    Private(Link),
+    Private(Link, Proof),
     Export {
         owner: u32,
         value: Option<Value>,
     },
-    ForIn(ForIn),
-    ForInKey(ForInKey),
+    ForIn(ForIn, Option<ForInKeyId>, bool),
+    ForInKey(ForInKey, Proof),
 }
 
 #[derive(Clone, Copy)]

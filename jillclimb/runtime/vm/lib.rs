@@ -2318,7 +2318,7 @@ impl<H: Runtime> State<H> {
     {
         pin!(self.restore_scopes(host, input)).await?;
         let frames = input.expected(Resource::Frames);
-        let Some(heap) = self.heap.as_ref() else {
+        let Some(slots) = self.heap.as_ref().map(Heap::slot_count).transpose()? else {
             return if frames == 0 {
                 Ok(())
             } else {
@@ -2327,12 +2327,19 @@ impl<H: Runtime> State<H> {
         };
         let programs = &self.programs;
         let mut owners = jillclimb_activation_snapshot::Coverage::new(frames);
-        for index in 0..heap.slot_count()? {
+        for index in 0..slots {
+            let heap = self.heap.as_ref().ok_or(SnapshotError::Invalid)?;
             let Some(kind) = self.check_restored_slot(input, heap, index)? else {
                 continue;
             };
             owners = owners.claim(kind).ok_or(SnapshotError::Invalid)?;
             if let ObjectKind::RegExp { source, flags, .. } = kind {
+                let key = jillclimb_regexp_snapshot::key(heap.string(flags)?)
+                    .ok_or(SnapshotError::Invalid)?;
+                let heap = self.heap.as_mut().ok_or(SnapshotError::Invalid)?;
+                if !heap.claim_pattern(source, key)? {
+                    continue;
+                }
                 pin!(jillclimb_regexp_snapshot::check(
                     host,
                     &mut self.budget,
@@ -2348,6 +2355,7 @@ impl<H: Runtime> State<H> {
         if !owners.complete() {
             return Err(SnapshotError::Invalid);
         }
+        let heap = self.heap.as_ref().ok_or(SnapshotError::Invalid)?;
         heap.check_fields(input, |field, ordinal| {
             let code = programs.borrowed(CodeId(field.program))?;
             Ok(jillclimb_vm_function::valid_field(
@@ -2365,7 +2373,21 @@ impl<H: Runtime> State<H> {
                 environments: &self.environments,
                 integers: &self.integers,
             };
-            self.suspensions = pin!(links.read(host, &mut self.budget, input)).await?;
+            let parked = pin!(links.read(host, &mut self.budget, input)).await?;
+            let heap = self.heap.as_mut().ok_or(SnapshotError::Invalid)?;
+            for at in 0..parked.len() {
+                input.check()?;
+                let frame = parked.entry(at).map_err(Fault::widen)?;
+                for &value in frame.registers {
+                    input.check()?;
+                    if let Value::Object(id) = value
+                        && !heap.claim_parked_token(id)?
+                    {
+                        return Err(SnapshotError::Invalid);
+                    }
+                }
+            }
+            self.suspensions = parked;
         }
         Ok(())
     }
