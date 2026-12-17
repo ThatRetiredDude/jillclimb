@@ -39,7 +39,19 @@ _strict_test = rule(
 )
 
 def additional_suite(name, src, title, fixtures, count, digest, known_failures = [], shards = 1, size = "large", paths = {}, data = [], compile_data = [], deps = [], exceptions = {}, implementation_details = [], merged_corrections = {}):
-    """Require the same ordered inventory, fixtures and failures in both modes."""
+    """Require the same ordered inventory, fixtures and failures in both modes.
+
+    Pin the count and SHA-256 of all ordered, LF-terminated UTF-8 IDs,
+    including ungraded cases. New profiles expect every case to pass unless
+    its exact ID appears in known_failures or another declaration.
+
+    Use implementation_details for cases that depend on engine-specific
+    diagnostics, including substrings and printed transcripts. List the exact
+    ID of the smallest graded unit (LibJS callback, Boa sequence or script).
+    Keep error types, user messages and standard formatting graded. If a case
+    mixes these checks with wording, cover the portable behavior separately
+    in //tests/suites/error_conditions.
+    """
     if shards < 1 or shards > count:
         fail("invalid profile shards or count")
     describe(name + "_strict", title, count, shards, implementation_details = implementation_details, merged_corrections = merged_corrections)

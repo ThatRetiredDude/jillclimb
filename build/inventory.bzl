@@ -174,7 +174,7 @@ def check_invocations(ctx, target, prefix, core_root = None, tree = None):
             continue
         found[kind] = True
         args = action.argv
-        if [arg for arg in args if arg in _UNSAFE_LEVELS] != ["-Funsafe_code"]:
+        if core_root and [arg for arg in args if arg in _UNSAFE_LEVELS] != ["-Funsafe_code"]:
             fail("%s %s must set exactly one unsafe_code level, -Funsafe_code" % (label, kind))
         command = args.index("--") + 1
         driver, source = args[command:command + 2]

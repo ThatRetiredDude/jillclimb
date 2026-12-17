@@ -74,6 +74,8 @@ pub trait Runtime:
 }
 
 /// One isolated guest instance. Cumulative execution charges survive calls.
+/// A suspended execution future retains exclusive access. Cancelling or
+/// dropping it can retire the realm and cannot undo completed host effects.
 ///
 /// Host service grants require an `ObjectHandle` from this instance.
 /// Guest values, including thrown values and promise results, use numeric
@@ -134,9 +136,10 @@ impl<'h, H: Runtime> Realm<'h, H> {
     }
 
     /// Save now, or wait for a turn boundary at which all continuations
-    /// can be serialized. The host must continue polling guest operations
-    /// and driving jobs, notifications and timers. This future never runs
-    /// guest code and never touches the writer while waiting.
+    /// can be serialized. Keep polling and funding the active operation,
+    /// drive async disposal jobs and deliver or expire external atomic waits.
+    /// The waiter runs no guest code and leaves the writer untouched while
+    /// waiting. A wake requests a recheck without reserving the next turn.
     ///
     /// Only one waiter can register. A second returns `Busy`. Dropping
     /// the future withdraws the request. Permanent errors are returned
@@ -244,8 +247,19 @@ impl<'h, H: Runtime> Realm<'h, H> {
         out.finish()
     }
 
-    /// Bind host services explicitly and validate a guest snapshot in
-    /// isolation. Publish no realm until all sections and EOF are checked.
+    /// Validate all sections and EOF in isolation under the tighter of
+    /// the saved and current limits. Spent fuel above the new limit stays
+    /// recorded and leaves zero credit.
+    ///
+    /// Duplicate checks temporarily count against the memory limit.
+    /// Compact `BigInt` tables with more than 32 entries need four bytes
+    /// per entry. Indexed tables reuse their buckets. Heavy collisions
+    /// in the string index require 12 bytes per string record plus 12
+    /// bytes per UTF-16 unit in the physical span of possible duplicates.
+    ///
+    /// Host functions start unbound. Recover a trusted handle with
+    /// [`Self::trusted_restored_object`] and call [`Self::bind_function`]
+    /// only if every alias may use the service.
     pub async fn restore<R>(
         host: &'h H,
         policy: &Policy,
@@ -1295,6 +1309,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
 
     /// Authorize and execute one dynamic load at the head of the FIFO.
     /// Returns false if the next job is an ordinary reaction or absent.
+    /// In that case, try [`Self::run_next_job`] to advance the queue.
     /// Guest load and evaluation errors reject the original import promise.
     pub async fn run_next_module_job<B, L>(
         &self,

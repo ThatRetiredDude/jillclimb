@@ -404,6 +404,7 @@ function controls() {
   input.readOnly = busy;
   run.disabled = !turns.length || (busy && !running);
   run.querySelector("span").textContent = running ? "Stop" : "Run";
+  run.title = running ? "Reload the saved timeline and discard unsaved changes" : "Run this script (Enter)";
   run.classList.toggle("stop", running);
 }
 
@@ -431,7 +432,7 @@ function receive(message) {
     const reopenedTip = (pending === "init" || pending === "stop") && index === turns.length - 1;
     preview(index, pending === "run" || reopenedTip);
     if (pending === "stop" && !warning) {
-      hint(historyChanged ? "saved history changed; check the last result before retrying"
+      hint(historyChanged ? "saved history changed. check the last result before retrying"
         : "Stopped. Restored the saved checkpoint.");
     }
     if (pending === "run" || pending === "stop") input.focus({preventScroll: true});
@@ -637,7 +638,7 @@ function caseList(profile, label, cases, explanation) {
 function showScores(content, source) {
   const report = JSON.parse(source);
   if (report === null) {
-    content.textContent = "This build has no conformance results. To include them, run mise run web-with-conformance.";
+    content.textContent = "This build has no conformance results. Build with mise run web-with-conformance to include them.";
     return;
   }
   const {profiles, started, commit, cachedShards} = report;
@@ -657,8 +658,8 @@ function showScores(content, source) {
   const ratio = score => `${score.passed.toLocaleString("en-US")} / ${score.total.toLocaleString("en-US")}`;
   const categories = {
     CONFLICT: "Conflicting requirements",
-    EXCEPTION: "Accepted gaps (won’t fix)",
-    XFAIL: "TODOs (will fix)",
+    EXCEPTION: "Accepted gaps",
+    XFAIL: "Known bugs",
     FAIL: "Unexpected failures",
     ERROR: "Runner errors",
     XPASS: "Unexpected passes (review baseline)",
@@ -717,7 +718,7 @@ function showScores(content, source) {
         ({id, verdict, reason: reason ? `${verdict} · ${reason}` : verdict}));
       notes.append(caseList(title,
         `Test262 staging · ${ratio(staging)} passed · excluded from the raw rate`, cases,
-        "Test262 applies fewer review and style requirements to staging tests. We report these cases separately, including any unfinished proposals in staging."));
+        "Staging cases can fail strict grading. This group also includes unfinished proposals in staging. A proposal miss alone does not affect the grade."));
     }
     if (proposals.total) {
       const misses = proposals.cases.length.toLocaleString("en-US");
@@ -766,7 +767,7 @@ function reportDialog(linkId, id, render) {
       content.hidden = false;
       status.textContent = "";
     } catch {
-      status.textContent = `could not load ${link.textContent}; reopen this dialog to retry`;
+      status.textContent = `could not load ${link.textContent}. reopen this dialog to retry`;
     } finally {
       loading = false;
     }
@@ -787,7 +788,7 @@ function reportDialog(linkId, id, render) {
     // Only the Close button and Escape should change history.
     modal.onsubmit = modal.oncancel = () => {
       if (location.hash !== link.hash) return;
-      // Undo an in-page click, but never send a direct visitor back to the blog.
+      // Closing a direct link should keep the visitor on the demo page.
       if (history.state?.report === id) history.back();
       else history.replaceState(history.state, "", location.pathname + location.search);
     };

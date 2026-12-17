@@ -8,7 +8,7 @@ use jillclimb::{
     CompileError, CompileOptions, ExecutionError, Fault, Policy, Pristine, Realm, Value, compile,
 };
 use jillclimb_host::{Deadline, Local, conformance_policy, run};
-use jillclimb_services::{AgentError, AgentGrant, Services, Signal, with_agents};
+use jillclimb_services::{AgentError, AgentGrant, Services, ShellGrant, Signal, with_agents};
 
 const AGENTS: AgentGrant = AgentGrant::Concurrent { can_block: true };
 
@@ -619,7 +619,34 @@ fn request_deadlines() {
         services.execute(&realm, &code).unwrap(),
         Value::Number(42.0)
     );
-    assert!(!services.deadline().expired());
+    assert_eq!(services.deadline().remaining(), None);
+}
+
+/// Resetting a shell timer restores the original deadline, if any.
+#[test]
+fn guest_timers() {
+    let policy = conformance_policy();
+    let options = CompileOptions::default();
+    for timeout in [None, Some(Duration::from_secs(60))] {
+        let services = Services::new(timeout.map_or_else(Deadline::default, Deadline::new));
+        let realm = Realm::new(&services, &policy);
+        run(services.install_shell(&realm, ShellGrant::Timeout)).unwrap();
+        let eval = |source| {
+            let code = run(compile(&services, source, options, &policy)).unwrap();
+            services.execute(&realm, &code).unwrap()
+        };
+        assert_eq!(
+            eval("$guestTimeout(120); $guestTimeout()"),
+            Value::Number(120.0)
+        );
+        let remaining = services.deadline().remaining().unwrap();
+        assert!(remaining <= timeout.unwrap_or(Duration::from_secs(120)));
+        assert_eq!(
+            eval("$guestTimeout(-1); $guestTimeout()"),
+            Value::Number(-1.0)
+        );
+        assert_eq!(services.deadline().remaining().is_some(), timeout.is_some());
+    }
 }
 
 /// A deadline that expires before realm setup is still an agent timeout.

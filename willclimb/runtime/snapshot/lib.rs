@@ -17,12 +17,13 @@ pub trait SnapshotReader: Send {
     fn read(&mut self) -> Result<Option<Record<'_>>, SnapshotError>;
 }
 
-/// Only persistence can reject a version or a record that disagrees with
-/// the checkpoint. Preserve the original cause of shared runtime failures.
+/// Only store and bridge snapshot operations and their codecs can reject
+/// a version or a record that disagrees with the checkpoint.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SnapshotError {
     Version,
     Identity,
+    /// The original error, including cancellation, host denial or quota failure.
     Runtime(Error),
 }
 impl From<Error> for SnapshotError {

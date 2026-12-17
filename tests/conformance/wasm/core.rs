@@ -1,7 +1,6 @@
-//! Strict runner for WebAssembly/spec test/core. WAST supplies the text
+//! Shared runner for WebAssembly/spec test/core. WAST supplies the text
 //! parser and encoder. willclimb alone decodes, validates and executes binaries.
 #![forbid(unsafe_code)]
-#![cfg(test)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -16,8 +15,8 @@ use wast::core::{
 use wast::token::{F32, F64, Id};
 use wast::{QuoteWat, Wast, WastArg, WastDirective, WastExecute, WastInvoke, WastRet, parser};
 use willclimb::{
-    Error, Extern, Instance, Limit, Limits, Module, ParseError, Policy, Reference, Resource,
-    SnapshotError, Store, Trap, Value, export_cache, import_cache, parse,
+    Error, Extern, Instance, Limits, Module, ParseError, Policy, Reference, SnapshotError, Store,
+    Trap, Value, export_cache, import_cache, parse,
 };
 
 // The signatures, initializers and limits are from interpreter/host/spectest.ml.
@@ -44,6 +43,7 @@ const SPECTEST: &str = r#"
 struct Inventory {
     directives: usize,
     assertions: usize,
+    exhaustions: usize,
     malformed_text: usize,
     malformed_binary: usize,
     invalid: usize,
@@ -62,9 +62,7 @@ struct Script<'a> {
 }
 
 impl<'a> Script<'a> {
-    fn new(host: &'a Local, spectest: &'a Module<Local>) -> Self {
-        let mut policy = Policy::permissive();
-        policy.set(Resource::Frames, Limit::Finite(1024));
+    fn new(host: &'a Local, spectest: &'a Module<Local>, policy: Policy) -> Self {
         let mut store = Store::new(host, policy);
         let instance = run(store.instantiate(spectest, |_, _, _| None)).unwrap();
         Self {
@@ -241,7 +239,9 @@ fn prepare(
     counts: &mut Inventory,
 ) -> Result<Option<Module<Local>>, String> {
     counts.directives += 1;
-    if !matches!(
+    if matches!(directive, WastDirective::AssertExhaustion { .. }) {
+        counts.exhaustions += 1;
+    } else if !matches!(
         directive,
         WastDirective::Module(_)
             | WastDirective::ModuleDefinition(_)
@@ -504,7 +504,14 @@ fn discover(dir: &Path, files: &mut BTreeSet<PathBuf>) {
     }
 }
 
-fn script(host: &Local, spectest: &Module<Local>, path: &Path, text: &str, counts: &mut Inventory) {
+fn script(
+    host: &Local,
+    spectest: &Module<Local>,
+    path: &Path,
+    text: &str,
+    counts: &mut Inventory,
+    exhaustion: Option<&Policy>,
+) {
     let mut lexer = wast::lexer::Lexer::new(text);
     lexer.allow_confusing_unicode(true);
     let buffer = parser::ParseBuffer::new_with_lexer(lexer).unwrap();
@@ -517,7 +524,11 @@ fn script(host: &Local, spectest: &Module<Local>, path: &Path, text: &str, count
         .iter_mut()
         .map(|d| prepare(host, d, counts))
         .collect::<Vec<_>>();
-    let mut script = Script::new(host, spectest);
+    let mut script = Script::new(
+        host,
+        spectest,
+        exhaustion.cloned().unwrap_or_else(Policy::permissive),
+    );
     let before = counts.failures;
     let mid = modules.len() / 2;
     for range in [0..mid, mid..modules.len()] {
@@ -525,6 +536,11 @@ fn script(host: &Local, spectest: &Module<Local>, path: &Path, text: &str, count
             .iter()
             .zip(&modules[range]);
         for (directive, module) in steps {
+            // Only the integration test supplies a finite stack. Preserve
+            // directive positions so cached runs restore at the same point.
+            if exhaustion.is_none() && matches!(directive, WastDirective::AssertExhaustion { .. }) {
+                continue;
+            }
             let outcome = match module {
                 Ok(m) => script.step(directive, m.as_ref()),
                 Err(e) => Err(e.clone()),
@@ -554,7 +570,11 @@ fn script(host: &Local, spectest: &Module<Local>, path: &Path, text: &str, count
     }
 }
 
-fn suite(cached: bool) {
+/// Run every Core script and publish only the assertions checked here.
+///
+/// # Panics
+/// Panics if an assertion, checkpoint, inventory or output check fails.
+pub fn suite(cached: bool) {
     let mut paths = BTreeSet::new();
     let root = PathBuf::from(env::var("SPEC_LICENSE").unwrap()).with_file_name("core");
     discover(&root, &mut paths);
@@ -563,7 +583,10 @@ fn suite(cached: bool) {
         cached,
         ..Inventory::default()
     };
-    let host = Local::default();
+    let host = Local {
+        capacity_bytes: usize::MAX,
+        ..Local::default()
+    };
     let spectest = parse(&host, &wat(SPECTEST), Limits::default()).unwrap();
     for path in paths {
         let text = fs::read_to_string(&path).unwrap();
@@ -573,11 +596,13 @@ fn suite(cached: bool) {
             path.strip_prefix(&root).unwrap(),
             &text,
             &mut counts,
+            None,
         );
     }
     println!("260 core scripts: {counts:?}");
     assert_eq!(counts.directives, 65_535);
-    assert_eq!(counts.assertions, 62_804);
+    assert_eq!(counts.assertions, 62_789);
+    assert_eq!(counts.exhaustions, 15);
     assert_eq!(counts.malformed_text, 1284);
     assert_eq!(counts.malformed_binary, 712);
     assert_eq!(counts.invalid, 2765);
@@ -593,15 +618,23 @@ fn suite(cached: bool) {
     fs::write(Path::new(&dir).join(name), counts.assertions.to_string()).unwrap();
 }
 
-/// All pinned scripts and assertions must run without skips or expected failures.
-#[test]
-fn core() {
-    suite(false);
-}
-
-/// Import every valid module through the cache. Restore each store halfway
-/// through the script and again at the end, checking every checkpoint and record.
-#[test]
-fn core_from_cache() {
-    suite(true);
+/// Replay a complete script under the integration test's frame policy.
+/// Return the number of checked `assert_exhaustion` directives.
+///
+/// # Panics
+/// Panics if the script, a checkpoint or any assertion fails.
+pub fn check_exhaustion(name: &str, policy: &Policy, cached: bool) -> usize {
+    let path = PathBuf::from(env::var("SPEC_LICENSE").unwrap())
+        .with_file_name("core")
+        .join(name);
+    let text = fs::read_to_string(&path).unwrap();
+    let host = Local::default();
+    let spectest = parse(&host, &wat(SPECTEST), Limits::default()).unwrap();
+    let mut counts = Inventory {
+        cached,
+        ..Inventory::default()
+    };
+    script(&host, &spectest, &path, &text, &mut counts, Some(policy));
+    assert_eq!(counts.failures, 0, "{name}");
+    counts.exhaustions
 }

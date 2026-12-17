@@ -42,6 +42,31 @@ macro_rules! shell_storage {
 }
 
 const PRINT: ExtensionId = ExtensionId::new(1);
+const SHELL_HELP: &str = "With no input argument, the shell starts the REPL on a terminal and
+reads a single UTF-8 script from redirected stdin. Use - or --module
+to read stdin to EOF even on a terminal.
+
+The REPL shares one realm and fuel budget across lines. Syntax errors,
+guest exceptions and unhandled rejections leave it open. Running out of
+fuel or memory ends the session. Enter .exit or send EOF to quit.
+
+The shell drains ready promise jobs and prints non-undefined results.
+print and console.log separate arguments with spaces. Objects and symbols
+print as placeholders. Use JSON.stringify to inspect serializable data.
+In batch mode, errors, unhandled rejections and pending module evaluations
+produce a nonzero exit status.
+
+Each limit accepts an inclusive count (including 0) or 'unlimited'.
+--source-bytes and --bytecode-bytes default to unlimited even with
+--bounded. REPL line endings do not count toward --source-bytes.
+Guest memory excludes host input and output buffers.
+
+The guest has no timers, clock, randomness or shared memory service.
+
+Examples
+  jillclimb --bounded --fuel 100000 script.js
+  jillclimb --module -e 'console.log(await Promise.resolve(42))'
+  jillclimb --repl";
 
 struct Shell {
     policy: Policy,
@@ -56,15 +81,16 @@ struct Shell {
 impl Shell {
     fn parse() -> (Self, Input) {
         let mut cmd = Command::new("jillclimb")
-            .about("Run JavaScript in jillclimb. With no input argument, read stdin or start a REPL on a terminal.")
-            .after_help("Only run trusted code without limits. Each quota accepts an inclusive count (including 0) or 'unlimited'.")
+            .about("Run JavaScript in jillclimb. Use the default unlimited quotas only for trusted code.")
+            .after_help("Use --help for input modes, limits and examples.")
+            .after_long_help(SHELL_HELP)
             .arg(Arg::new("file")
                 .value_name("FILE")
                 .help("Read a UTF-8 file, or - for stdin")
                 .value_parser(value_parser!(PathBuf)))
             .arg(Arg::new("eval").short('e').long("eval")
                 .value_name("CODE").allow_hyphen_values(true)
-                .help("Run a string").conflicts_with("file"))
+                .help("Run JavaScript from the command line").conflicts_with("file"))
             .arg(Arg::new("repl").short('i').long("repl")
                 .action(ArgAction::SetTrue).conflicts_with_all(["file", "eval", "module"])
                 .help("Read one script per line in the same realm"))
@@ -77,7 +103,7 @@ impl Shell {
             .arg(Arg::new("quiet").short('q').long("quiet").action(ArgAction::SetTrue)
                 .help("Suppress the completion value. print and console.log still write to stdout"))
             .arg(Arg::new("bounded").long("bounded").action(ArgAction::SetTrue)
-                .help("Start with the bounded policy instead of unlimited quotas"));
+                .help("Use the listed finite quotas. Individual limits override this preset"));
         let bounded = Policy::bounded();
         for &resource in Resource::ALL {
             let mut help = resource.description().to_owned();
@@ -89,9 +115,12 @@ impl Shell {
         let mut args = cmd
             .arg(
                 limit_arg("source-bytes")
-                    .help("Bytes per input script, REPL line or generated source buffer"),
+                    .help("UTF-8 bytes per script, REPL line or generated source buffer"),
             )
-            .arg(limit_arg("bytecode-bytes").help("Bytes per bytecode buffer"))
+            .arg(
+                limit_arg("bytecode-bytes")
+                    .help("Bytes per bytecode buffer, including its copy of the source"),
+            )
             .get_matches();
         let mut policy = if args.get_flag("bounded") {
             bounded

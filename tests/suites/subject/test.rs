@@ -55,25 +55,6 @@ fn granted_job_checkpoint() {
     assert!(matches!(engine.script("typeof runQueuedPromiseJobs === 'undefined' && typeof detachArrayBuffer === 'undefined'"), Ok(Observed::Boolean(true))));
 }
 
-/// Overflow unwinds both ordinary and spread calls. Each throw uses a
-/// fresh intrinsic `RangeError` even after the global constructor is replaced.
-#[test]
-fn stack_error_identity() {
-    let engine = Subject::new().unwrap();
-    let result = engine.script(
-        r"
-        const Original = RangeError;
-        RangeError = TypeError;
-        function recurse() { return 1 + recurse(); }
-        function spread() { return 1 + spread(...[]); }
-        function take(f) { try { f(); } catch (error) { return error; } }
-        const a = take(recurse), b = take(spread);
-        a !== b && a instanceof Original && b instanceof Original
-        ",
-    );
-    assert!(matches!(result, Ok(Observed::Boolean(true))), "{result:?}");
-}
-
 /// Compilation alone never invokes code. A single session shares declarations,
 /// and subsequent cases never inherit globals.
 #[test]

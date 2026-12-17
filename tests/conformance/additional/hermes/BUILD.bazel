@@ -4,8 +4,8 @@ load("//tests/conformance/additional:suite.bzl", "additional_suite")
 additional_suite(
     name = "hermes",
     src = "test.rs",
-    count = 39,
-    digest = "85ad0af58603fc3d4e7dcf07b039885013cdd62da3fa75964636cfbfbed8888a",
+    count = 38,
+    digest = "2712119f5852d4fc1de168bcdd4aa9be17f65547c358e9e3c9938d28d7eb6031",
     exceptions = {
         "test/hermes/bigint-prototype-tolocalestring.js": exception(
             kind = "CONFLICT",
@@ -17,7 +17,6 @@ additional_suite(
     # FileCheck expects exception text in the transcript.
     implementation_details = [
         "test/hermes/bigint-binary-addition.js",
-        "test/hermes/bigint-binary-exponentiate.js",
         "test/hermes/for-of-close-1.js",
     ],
     title = "Hermes",

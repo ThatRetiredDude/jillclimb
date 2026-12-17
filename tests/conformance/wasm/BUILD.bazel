@@ -1,4 +1,4 @@
-load("//build:rust.bzl", "host_test")
+load("//build:rust.bzl", "host_library", "host_test")
 load("//tests/conformance:catalog.bzl", "describe")
 
 describe(
@@ -7,13 +7,13 @@ describe(
         "assertions",
         "cached-assertions",
     ],
-    title = "WebAssembly Core",
+    title = "WebAssembly Core (excluding stack exhaustion)",
 )
 
 host_test(
     name = "core",
     size = "large",
-    src = "core.rs",
+    src = "test.rs",
     args = ["--nocapture"],
     data = [
         "@wasm_spec//:LICENSE",
@@ -21,6 +21,14 @@ host_test(
     ],
     env = {"SPEC_LICENSE": "$(rootpath @wasm_spec//:LICENSE)"},
     visibility = ["//tests/conformance:__pkg__"],
+    deps = [":wasm"],
+)
+
+host_library(
+    name = "wasm",
+    testonly = True,
+    src = "core.rs",
+    visibility = ["//tests/suites/willclimb:__pkg__"],
     deps = [
         "//tests/suites/wasm_host",
         "//willclimb",

@@ -19,7 +19,6 @@ function fail(message) {
 /^[[:space:]]*$/ { separated = 1; next }
 /^\/\// { next }
 !items && /^#!\[.*\]$/ {
-    if ($0 == "#![forbid(unsafe_code)]") safe = 1
     if ($0 == "#![no_std]") no_std = 1
     next
 }
@@ -44,7 +43,6 @@ function fail(message) {
     separated = 0
 }
 END {
-    if (profile == "global" && !safe) fail("missing #![forbid(unsafe_code)] in host crate preamble")
     if (profile == "interpreter" && !no_std) fail("missing #![no_std] in crate preamble")
     if (failed) exit 1
 }

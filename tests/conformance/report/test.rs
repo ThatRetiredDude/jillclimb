@@ -164,7 +164,8 @@ fn declared_replays() -> Result<()> {
     Ok(())
 }
 
-/// Strict grading, raw passes and unfinished proposals have separate denominators.
+/// Reviewed misses can pass strict grading while lowering the required pass
+/// rate. Unfinished proposals have a separate score.
 #[test]
 fn reviewed_misses() -> Result<()> {
     let mut f = Fixture::new("review", 5, 2)?;
@@ -250,8 +251,8 @@ fn invalid_test() -> Result<()> {
     Ok(())
 }
 
-/// Test262 staging cases count once, keep their verdicts, and participate in
-/// strict grading and peer comparisons even when they cover proposals.
+/// `Test262` counts staging cases once. In staging, `FAIL` breaks the strict
+/// grade and `PROPOSAL_FAIL` preserves it. Both qualify for peer replay.
 #[test]
 fn staging() -> Result<()> {
     let mut f = Fixture::new("staging", 5, 2)?;
@@ -400,8 +401,8 @@ fn upstream_links() -> Result<()> {
     Ok(())
 }
 
-/// Review exceptions and proposal misses get separate observations. A stale
-/// baseline, a shell crash or guest markup cannot change the raw grades.
+/// Peer observations for reviewed mismatches and proposal misses stay private
+/// and cannot change the score. A stale baseline on a pass needs no replay.
 #[test]
 fn comparisons() -> Result<()> {
     let mut f = Fixture::new("compare", 5, 1)?;
@@ -498,7 +499,8 @@ fn failed_grade() -> Result<()> {
     Ok(())
 }
 
-/// Only the exception ID and reviewed reason accompany the raw counts.
+/// Publish the exception ID, verdict and reviewed reason. Keep the raw
+/// observation and ordinary passing IDs private.
 #[test]
 fn public_metadata() -> Result<()> {
     let mut f = Fixture::new("markup", 25_000, 0)?;

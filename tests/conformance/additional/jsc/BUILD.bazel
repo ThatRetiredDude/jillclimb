@@ -3,8 +3,8 @@ load("//tests/conformance/additional:suite.bzl", "additional_suite")
 additional_suite(
     name = "jsc",
     src = "test.rs",
-    count = 54,
-    digest = "6b00946ead3d1ff93492a8b10dcaed6ebdf5706f5af3d98caffb663c7af1ad79",
+    count = 53,
+    digest = "6e39d3d5834a77ee2ced27e324dfca93198e65d04e4eeaecc65f5a18a5bae996",
     fixtures = "@additional_jsc",
     # These scripts compare exception strings or a diagnostic substring.
     implementation_details = [

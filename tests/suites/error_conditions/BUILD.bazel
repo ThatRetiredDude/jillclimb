@@ -12,5 +12,10 @@ host_test(
         "iterator_helpers.js",
         "proxy.js",
     ],
-    deps = ["//tests/conformance/additional/subject"],
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/additional/subject",
+        "//tests/conformance/host",
+        "//tests/suites/limited_host",
+    ],
 )

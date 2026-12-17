@@ -1,4 +1,6 @@
-//! The public style and notation composition tests from `FormatJS`.
+//! Each expanded Vitest title counts once. All its comparisons must match
+//! the pinned `FormatJS` expectations, even when locale data differs. The
+//! guest uses jillclimb's native `Intl.NumberFormat` throughout.
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
@@ -14,8 +16,8 @@ const PERCENT: &str = "style:'percent',notation:'compact'";
 const ACCOUNTING: &str = "style:'currency',currency:'USD',currencySign:'accounting'";
 const MODES: [&str; 5] = ["auto", "always", "never", "exceptZero", "negative"];
 
-// The last two decimal columns have expectations but no FormatJS it().
-// Test262 calls both, as well as every other cell of these two tables.
+// FormatJS skips the last two decimal columns. Test262 exercises every
+// cell in the same-named .js files under intl402/NumberFormat/prototype/format/.
 const DECIMAL_INPUTS: [(&str, &str); 9] = [
     ("negativeInfinity", "-Infinity"),
     ("negative", "-987"),
@@ -212,8 +214,8 @@ where
     }
 }
 
-// Equality alone would credit two empty results, two ignored sign options or
-// fallback to a locale with different defaults. Keep these guards distinct.
+// Equality alone would credit two empty results, ignored sign options or
+// fallback from ar-SS to ar, which can change the regional defaults.
 fn affixes(
     session: &Session<'_>,
     value: &str,
@@ -272,6 +274,8 @@ fn affixes(
     Ok(detail)
 }
 
+// ECMA-402 GetNumberFormatPattern distinguishes negative zero from other
+// negative values for the negative and exceptZero sign modes.
 fn supported_signs(parts: &[Part], value: &str, mode: &str) -> bool {
     let negative = value.starts_with('-');
     let zero = matches!(value, "0" | "-0" | "NaN");
@@ -428,6 +432,8 @@ fn notation(source: &str) -> jillclimb_observations::Result<Vec<(String, Case)>>
     );
     add(57, "accounting-long", "", 1, vec![long])?;
 
+    // Keep the decimal strings exact. With default precision, a carry from
+    // 999.5% gives 1.0K% while an exact 1000% gives 1K%.
     for line in 69..=71 {
         let [value, expected] = row(source, line)?;
         let group = Group::new(
@@ -566,8 +572,8 @@ fn overlap(subject: &Subject, root: &Path) -> jillclimb_observations::Result<()>
     Ok(())
 }
 
-/// Run every notation case. The requested sign tables overlap `Test262` and
-/// have a separate unscored report even on strict runs.
+/// Only notation cases count toward the score. The overlapping sign tables
+/// must still produce a complete report in both modes.
 #[test]
 fn profile() -> jillclimb_observations::Result<()> {
     let root = jillclimb_observations::upstream()?.join(ROOT);

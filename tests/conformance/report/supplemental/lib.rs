@@ -15,7 +15,7 @@ pub fn script(profile: &str, id: &str) -> Result<Option<String>> {
     let (key, path) = match profile {
         "jerry" if id.starts_with("tests/jerry/regexp-") => ("JERRY", id.to_owned()),
         "mjsunit" if id.starts_with("es6/") => ("MJSUNIT", format!("test/mjsunit/{id}.js")),
-        // This fixture requires a second realm via WScript.LoadScript.
+        // Skip shift_unshift.js because it needs a second realm via WScript.LoadScript.
         "chakra" if id.starts_with("test/Array/") && id != "test/Array/shift_unshift.js" => {
             ("CHAKRA", id.to_owned())
         }

@@ -1,7 +1,17 @@
-//! Fixed-work measurements on the deterministic test host.
+//! Measure fixed workloads in fresh realms with deterministic time and entropy.
+//!
+//! Wall time and Callgrind counts cover JS compilation through verification.
+//! The source size includes adapter code and embedded literals. Execution
+//! includes realm setup, guest checks and teardown, and all ready jobs.
+//! Fixture I/O, final host checks and realm destruction fall outside both phases.
+//!
+//! Wasm binaries are decompressed before measurement. Installing the API,
+//! copying assets, validating and instantiating modules, and calling across
+//! engines all count toward execution. Resource totals include the JavaScript
+//! realm and the Wasm store.
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet, TryReserveError};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -9,12 +19,11 @@ use std::time::Instant;
 
 use jillclimb::{
     CompileError, CompileOptions, ExecutionError, Fault, HostBinding, Limit, Policy, Program,
-    Realm, Resource, Runtime, Value, compile,
+    Realm, Resource, Value, compile,
 };
 use jillclimb_callgrind::Profiler;
-use jillclimb_host::run;
-use jillclimb_services::Services;
-use jillclimb_wasm_js_host::{ASSET, Javascript, SERVICE, Wasm};
+use jillclimb_host::{TickClock, run};
+use jillclimb_wasm_js_host::{ASSET, Error, Javascript, SERVICE, Wasm};
 
 pub struct Suite {
     name: String,
@@ -291,7 +300,9 @@ fn measure(
 ) -> Result<(usize, usize), String> {
     // Date comparisons in validator.js require a contemporary reference time.
     const JAN_1_2020_UTC: i64 = 1_577_836_800_000;
-    let host = Services::with_clock(JAN_1_2020_UTC);
+    let mut wasm = Wasm::default();
+    wasm.local.capacity_bytes = usize::MAX;
+    let host = Javascript::for_sample(&wasm, TickClock::new(JAN_1_2020_UTC), assets);
     let start = timing.as_ref().map(|_| Instant::now());
     let program = profile_compile(&host, source, policy).map_err(|e| {
         assert!(!matches!(e, CompileError::Fault(Fault::Host(_))), "{e}");
@@ -301,39 +312,30 @@ fn measure(
         t.compile_ns = start.map(|s| s.elapsed().as_nanos());
     }
 
-    if !assets.is_empty() {
-        let mut wasm = Wasm::default();
-        wasm.local.capacity_bytes = usize::MAX;
-        let js = Javascript::benchmark(&wasm, host, assets);
-        let start = timing.as_ref().map(|_| Instant::now());
-        let (realm, value) = profile_execute_wasm(&js, policy, &program)?;
-        if let Some(t) = timing {
-            t.execute_ns = start.map(|s| s.elapsed().as_nanos());
-        }
-        let (fuel, live) = checked(&realm, value)?;
-        let guard = js.bridge.lock().unwrap();
-        let (wasm_fuel, wasm_live) = guard
-            .as_ref()
-            .and_then(jillclimb_extension_wasm::Bridge::usage)
-            .ok_or("no Wasm execution")?;
-        return Ok((fuel + wasm_fuel, live + wasm_live));
-    }
     let start = timing.as_ref().map(|_| Instant::now());
-    let (realm, value) = profile_execute(&host, policy, &program).map_err(execution_error)?;
+    let (realm, value) = if assets.is_empty() {
+        profile_execute(&host, policy, &program)?
+    } else {
+        profile_execute_wasm(&host, policy, &program)?
+    };
     if let Some(t) = timing {
         t.execute_ns = start.map(|s| s.elapsed().as_nanos());
     }
-
-    checked(&realm, value)
+    let (fuel, live) = checked(&realm, value)?;
+    if assets.is_empty() {
+        return Ok((fuel, live));
+    }
+    let guard = host.bridge.lock().unwrap();
+    let (wasm_fuel, wasm_live) = guard
+        .as_ref()
+        .and_then(jillclimb_extension_wasm::Bridge::usage)
+        .ok_or("no Wasm execution")?;
+    Ok((fuel + wasm_fuel, live + wasm_live))
 }
 
-fn checked<H>(realm: &Realm<'_, H>, value: Value) -> Result<(usize, usize), String>
-where
-    H: Runtime,
-    H::Error: std::fmt::Display + std::fmt::Debug,
-{
-    // Observing promises and scanning for detached rejections spend fuel.
-    // Exclude those host checks from both time and resource measurements.
+fn checked(realm: &Realm<'_, Javascript<'_>>, value: Value) -> Result<(usize, usize), String> {
+    // Sample at the same boundary as execution time, before the host inspects
+    // the result and scans the heap for unhandled rejections.
     let fuel = realm.used(Resource::Fuel).unwrap();
     let live_bytes = realm.used(Resource::MemoryBytes).unwrap();
     let completed = match value {
@@ -352,28 +354,25 @@ where
     Ok((fuel, live_bytes))
 }
 
-// Callgrind toggles collection on entry and return. Keep these two symbols
+// Callgrind toggles collection on entry and return. Keep these symbols
 // synchronous so their call trees include every poll, through verification
 // and the last ready job, but exclude final observation and teardown.
 #[inline(never)]
 fn profile_compile(
-    host: &Services<'_, '_>,
+    host: &Javascript<'_>,
     source: &str,
     policy: &Policy,
-) -> Result<Program<Vec<u8>>, CompileError<TryReserveError>> {
+) -> Result<Program<Vec<u8>>, CompileError<Error>> {
     run(compile(host, source, CompileOptions::default(), policy))
 }
 
 #[inline(never)]
-fn profile_execute<'h>(
-    host: &'h Services<'static, 'static>,
+fn profile_execute<'h, 'w>(
+    host: &'h Javascript<'w>,
     policy: &Policy,
     program: &Program<Vec<u8>>,
-) -> Result<(Realm<'h, Services<'static, 'static>>, Value), ExecutionError<TryReserveError>> {
-    let realm = Realm::new(host, policy);
-    let value = host.execute(&realm, program)?;
-    host.drain(&realm)?;
-    Ok((realm, value))
+) -> Result<(Realm<'h, Javascript<'w>>, Value), String> {
+    execute(Realm::new(host, policy), program)
 }
 
 #[inline(never)]
@@ -393,16 +392,19 @@ fn profile_execute_wasm<'h, 'w>(
         },
     ))
     .map_err(execution_error)?;
+    execute(realm, program)
+}
+
+fn execute<'h, 'w>(
+    realm: Realm<'h, Javascript<'w>>,
+    program: &Program<Vec<u8>>,
+) -> Result<(Realm<'h, Javascript<'w>>, Value), String> {
     let value = run(realm.execute(program)).map_err(|e| describe(&realm, e))?;
     while run(realm.run_next_job()).map_err(|e| describe(&realm, e))? {}
     Ok((realm, value))
 }
 
-fn describe<H>(realm: &Realm<'_, H>, error: ExecutionError<H::Error>) -> String
-where
-    H: Runtime,
-    H::Error: std::fmt::Display + std::fmt::Debug,
-{
+fn describe(realm: &Realm<'_, Javascript<'_>>, error: ExecutionError<Error>) -> String {
     if let ExecutionError::Exception(Value::String(id)) = error
         && let Ok(text) = realm.with_string(id, String::from_utf16_lossy)
     {
@@ -411,10 +413,7 @@ where
     execution_error(error)
 }
 
-fn execution_error<E>(error: ExecutionError<E>) -> String
-where
-    E: std::fmt::Display,
-{
+fn execution_error(error: ExecutionError<Error>) -> String {
     assert!(
         !matches!(
             error,

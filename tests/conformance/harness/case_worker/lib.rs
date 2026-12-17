@@ -26,8 +26,8 @@ pub struct Worker {
 }
 
 impl Worker {
-    /// Allow the child time to read the frame, cooperatively cancel, release
-    /// guest state and report its own failure before enforcing a hard stop.
+    /// The supervisor can stop a stuck worker even when the guest runs
+    /// without a timer.
     pub const TIMEOUT: Duration =
         jillclimb_request_limits::TIMEOUT.saturating_add(Duration::from_secs(60));
 

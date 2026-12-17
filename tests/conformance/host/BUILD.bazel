@@ -19,6 +19,5 @@ host_library(
     deps = [
         "//bin/local_storage",
         "//jillclimb",
-        "//tests/conformance/request_limits",
     ],
 )

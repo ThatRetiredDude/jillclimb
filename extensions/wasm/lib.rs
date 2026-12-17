@@ -115,7 +115,8 @@ impl<'a, H: Modules> Bridge<'a, H> {
     }
 
     /// Restore code and instance state without running any start function.
-    /// The JS realm must be restored separately from the same checkpoint pair.
+    /// Authenticate the paired snapshots before restoring either. Restore the
+    /// JS realm separately and use [`Checkpoint::trusted_rebind`] to reconnect it.
     pub async fn restore(
         host: &'a H,
         policy: Policy,

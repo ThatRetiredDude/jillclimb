@@ -115,7 +115,7 @@ fn compiled_listings() {
     assert_eq!(raw("$instructions()"), "throw ReferenceError\n");
 }
 
-/// A guest timer can shorten the receipt. Shell grants do not leak
+/// A guest timer can cancel its request. Shell grants do not leak
 /// between requests, and local buffer aliases share writes in both directions.
 #[test]
 fn shell_capabilities() {

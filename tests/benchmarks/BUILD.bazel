@@ -25,7 +25,6 @@ host_library(
         "//extensions/wasm",
         "//jillclimb",
         "//tests/benchmarks/callgrind",
-        "//tests/conformance/embedder/services",
         "//tests/conformance/host",
         "//tests/suites/wasm_js_host",
         "@crates//miniz_oxide",

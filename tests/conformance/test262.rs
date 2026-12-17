@@ -39,9 +39,6 @@ impl Shell {
                 shell.counted = Some("disassembly");
                 shell.check = "$checkAssertions(1);";
             }
-            "staging/sm/extensions/recursion.js" => {
-                shell.check = "assert(typeof r === 'object' && r.length === 0);";
-            }
             "built-ins/Object/defineProperty/S15.2.3.6_A1.js" => {
                 shell.setup = include_str!("shell/form.js");
                 shell.check =
@@ -228,8 +225,10 @@ impl<'a> Metadata<'a> {
     }
 
     fn requirement(&self) -> Requirement {
-        // Unfinished proposals in the pinned Test262 features.txt. See the
-        // TC39 registry revision and promotion policy in the README.
+        // Only proposals below Stage 4 belong here. Test262's features.txt
+        // can lag TC39, as it does for text imports, iterator join, Intl locale
+        // info, era and month codes, and number format v3 at this pin.
+        // https://github.com/tc39/proposals/tree/442c38c9d02aafadd1e2cb43416c777427adf121
         for &feature in &self.features {
             if matches!(
                 feature,
@@ -273,6 +272,9 @@ impl<'a> Metadata<'a> {
 /// count the results, including detached callbacks.
 fn witness(path: &str, variant: &str, code: &str) -> Result<Option<(String, String)>> {
     let (needle, opposite, count) = match (path, variant) {
+        // The block function replaces the implicit arguments binding but
+        // preserves an explicit parameter. Once the pin includes tc39/test262#5112,
+        // remove this control, its INVALID_TEST row and merged_corrections entry.
         ("annexB/language/function-code/block-decl-func-skip-arguments.js", "sloppy") => (
             "  }\n  assert.sameValue(arguments.toString(), \"[object Arguments]\");",
             "  }\n  assert.sameValue(typeof arguments, 'function'); assert.sameValue(arguments(), undefined); $witnesses++;",

@@ -23,16 +23,18 @@ pub trait Writer {
 }
 
 /// Return `None` only at the end of the stream. A partial encoded field
-/// must produce a codec error. The codec is responsible for framing.
+/// must produce a codec error. The codec must check framing and bound
+/// encoded size and decoding work, including decompression.
 pub trait Reader: Send {
     type Error: Error + 'static;
 
     fn read(&mut self) -> Result<Option<Atom>, Self::Error>;
 }
 
-/// Host-controlled authorization for restoring a specific snapshot. Keep it
-/// with the snapshot in trusted storage. Applications preventing forks or
-/// rollback must separately control which checkpoints can still be used.
+/// Host-controlled authorization for restoring a specific snapshot.
+/// Keep it in trusted storage and authenticate it together with the
+/// stream. To prevent forks or rollback, restrict which checkpoints
+/// can still be used.
 #[derive(Debug)]
 pub struct Checkpoint {
     budget: Budget,

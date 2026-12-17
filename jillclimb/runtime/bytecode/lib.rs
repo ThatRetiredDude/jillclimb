@@ -276,10 +276,13 @@ impl<B: AsRef<[u8]>> Program<B> {
         self.options
     }
 
+    /// Image size in bytes, including the source. To bound borrowed code,
+    /// check this and [`Self::source_len`] before execution.
     pub const fn byte_len(&self) -> usize {
         self.image.bytes
     }
 
+    /// Source size in bytes using the program's [`Self::source_encoding`].
     pub const fn source_len(&self) -> usize {
         self.image.source
     }

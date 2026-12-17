@@ -19,7 +19,7 @@ fn script_goal() -> Result<()> {
     Ok(())
 }
 
-/// The two arrow bodies differ by a literal. Only the shell exposes trees.
+/// Only `SpiderMonkey` detects the tree difference between the two arrow bodies.
 #[test]
 fn paired_inputs() -> Result<()> {
     for engine in ENGINES {

@@ -29,6 +29,8 @@ pub trait Host: Storage {
 
     /// An explicit import binding authorizes this service. The completed
     /// call is never replayed while waiting for a subsequent fuel grant.
+    /// Bound direct imports here. [`Self::allow_callback`] applies only
+    /// to stepped execution.
     fn call(
         &self,
         _key: u32,

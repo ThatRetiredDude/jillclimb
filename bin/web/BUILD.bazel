@@ -23,8 +23,9 @@ host_test(
 host_shared_library(
     name = "engine",
     src = "engine.rs",
-    # Binaryen narrows addresses to 32 bits. Leave room for the guest, its
-    # checkpoints and the host allocator, well below the 4 GiB boundary.
+    # Binaryen narrows addresses to 32 bits but keeps Rust's usize and the
+    # checkpoint format at 64 bits. The cap covers guest and host allocations
+    # together, including checkpoints, well below the 4 GiB boundary.
     rustc_flags = select({
         "@rules_rs//rs/platforms/config:wasm64-unknown-unknown": ["-Clink-arg=--max-memory=268435456"],
         "//conditions:default": [],
@@ -36,7 +37,8 @@ host_shared_library(
     ],
 )
 
-# The license applies to these source files, not to every future bundle input.
+# Each asset group and data generator needs its own license metadata.
+# Use //:license only for first-party files.
 filegroup(
     name = "ui",
     srcs = [

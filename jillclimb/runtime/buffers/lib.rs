@@ -67,18 +67,20 @@ pub trait BufferHost: Host {
         None
     }
 
-    /// Look up the permanent token for a live, host-retained block. Every
-    /// alias must identify the same block. Never recycle tokens. The host
-    /// owns the registry and retention lifetime. This bounded lookup must
-    /// not perform I/O or change the registry.
+    /// Look up the permanent token for a live block. Use one token for
+    /// all aliases and never recycle it. Retain the entry while any
+    /// checkpoint can reopen it. Keep the block alive for all live grants.
+    /// The host handles cleanup even after failed exports and restores.
+    /// This bounded lookup must not perform I/O or change the registry.
     fn escrow_shared(&self, _key: SharedId) -> Result<Option<SharedToken>, Self::Error> {
         Ok(None)
     }
 
-    /// Look up a local grant preauthorized for this authenticated snapshot.
-    /// Knowing a token alone must never confer authority. Prepare the
-    /// grants before restore. This bounded lookup must not perform I/O or
-    /// change the registry. Revoke subsequent accesses via `shared_memory`.
+    /// Look up a local grant. Before restore, scope grants to the tenant
+    /// and authenticated checkpoint. A token alone grants no authority.
+    /// Restore reconnects to live storage, including writes and growth
+    /// since export. This bounded lookup must not perform I/O or change
+    /// the registry. Revoke subsequent accesses via `shared_memory`.
     fn authorize_shared(&self, _token: SharedToken) -> Result<Option<SharedId>, Self::Error> {
         Ok(None)
     }

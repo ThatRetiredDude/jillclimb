@@ -1,9 +1,9 @@
-//! Shared bounds for upstream test hosts and the embedding protocol.
+//! Shared bounds for the worker protocol and its external supervisors.
 #![forbid(unsafe_code)]
 
 use std::time::Duration;
 
-/// Applies to each complete request, including compilation and job draining.
+/// Both process watchdogs add one minute for protocol and cleanup work.
 pub const TIMEOUT: Duration = Duration::from_hours(6);
 
 /// The framed protocol accepts at most this many payload bytes.

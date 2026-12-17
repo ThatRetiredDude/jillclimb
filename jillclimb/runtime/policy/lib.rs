@@ -49,7 +49,10 @@ pub trait Cancellation: Sync {
     }
 }
 
-/// Services shared by all host interfaces.
+/// Services shared by all host interfaces. Bound source and JSON input
+/// and allocator overhead separately from guest storage. When limiting
+/// concurrency across realms, hold each service permit until completion
+/// and release it if the future is dropped early.
 pub trait Host: Sync {
     /// This type affects native stack use even when every host call succeeds.
     /// Keep large diagnostics in host-owned storage and return a small typed
@@ -63,7 +66,8 @@ pub trait Host: Sync {
 
     /// Wait for CPU or memory credit from the scheduler. The future owns
     /// the request until granted or dropped. Park without self-waking and
-    /// arrange for cancellation to wake a parked task.
+    /// arrange for cancellation to wake a parked task. The default never
+    /// supplies credit.
     fn refill(
         &self,
         _request: Request,

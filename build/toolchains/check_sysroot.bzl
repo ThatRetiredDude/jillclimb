@@ -3,6 +3,8 @@
 load("@rules_rust//rust:defs.bzl", "rust_common")
 load(":coverage.bzl", "coverage_flags")
 
+INTERPRETER_FLAGS = ["-Funsafe_code"]
+
 _CONTROLS = {
     "std": ("extern crate std;", "error[E0463]: can't find crate for `std`"),
     "alloc": ("extern crate alloc;", "error[E0463]: can't find crate for `alloc`"),
@@ -14,9 +16,9 @@ _CONTROLS = {
 
 def _check_impl(ctx):
     tc = ctx.toolchains[rust_common.toolchain_type]
-    flags = tc.extra_rustc_flags
-    if "-Funsafe_code" not in flags or flags != tc.extra_exec_rustc_flags:
-        fail("interpreter target and exec toolchain flags must agree and forbid unsafe code")
+    if tc.extra_rustc_flags != tc.extra_exec_rustc_flags:
+        fail("interpreter target and exec toolchain flags must agree")
+    flags = tc.extra_rustc_flags + INTERPRETER_FLAGS
     inputs = tc.all_files
     if ctx.file.profiler:
         flags = flags + coverage_flags(ctx.bin_dir.path, True, ctx.attr.branch_llvm != None)

@@ -347,11 +347,15 @@ upstream_files(
     revision = "06785cf861ac44855f168cbbe829278c2802e6de",
 )
 
-# Identical to the inflated JetStream 3 inputs. See README.md for verification.
+# These JetStream 2.2 files match the inflated 3.0 assets byte for byte.
+# Loading them directly avoids a guest decompressor and file access.
+# Each comment records the 3.0 .js.z SHA-256 and inflated byte count.
 upstream_files(
     name = "benchmark_jetstream3_assets",
     files = {
+        # 0a8666ba24e8a33665f976eaa3d047b817f8e4cdc898747ac810098d61caff07 (12,210,905 bytes)
         "RexBench/FlightPlanner/waypoints.js": "1f6f498992ff133d3401fd007ef79fbaf32160b161a7bc6039c06f1eadf0a92e",
+        # 1732d22ea0b5e3f1d02739b84454fb9a6382aa59d471f2a7e516929dfac46e4a (7,336,062 bytes)
         "SeaMonster/inspector-json-payload.js": "e872884149325d5b010ddbebbe96805abd712b22d30d627cc3d8c386acb1fa2b",
     },
     project = "WebKit/JetStream",

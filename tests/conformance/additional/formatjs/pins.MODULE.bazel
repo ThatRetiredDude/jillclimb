@@ -1,3 +1,8 @@
+# packages/intl-numberformat/tests tree 5e934230468a6d4a395ce28a60bfe47aaa2937cb
+# Score the complete notation-composition family. Keep the two zh-TW sign
+# tables for comparison with Test262. The other 106 files cover generated
+# snapshots and drivers (92), polyfill internals (5) and other families (9).
+# MIT license, copyright © 2023 FormatJS.
 upstream_files = use_repo_rule("//build:upstream_files.bzl", "upstream_files")
 
 upstream_files(

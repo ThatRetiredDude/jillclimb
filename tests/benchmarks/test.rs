@@ -6,6 +6,20 @@ use std::path::PathBuf;
 
 use jillclimb_benchmarks::Suite;
 
+/// A plain sample keeps its fixed clock and accepts deep calls, JSON and eval.
+#[test]
+fn unbounded_sample() {
+    let source = r#"
+        function depth(n) { return n === 0 ? 0 : 1 + depth(n - 1); }
+        const calls = 1025, containers = 1025, grammar = 8193;
+        const nested = "[".repeat(containers) + "0" + "]".repeat(containers);
+        Date.now() === Date.UTC(2020, 0, 1) && typeof WebAssembly === "undefined" &&
+            depth(calls) === calls && Array.isArray(JSON.parse(nested)) &&
+            eval("(".repeat(grammar) + "1" + ")".repeat(grammar)) === 1
+    "#;
+    jillclimb_benchmarks::profile(source, &[]).unwrap();
+}
+
 /// A thrown, rejected, pending or wrong result must never look fast.
 #[test]
 fn only_successful_runs_have_execution_metrics() {

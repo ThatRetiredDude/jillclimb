@@ -602,6 +602,7 @@ fn validate<T>(
     if !baseline.is_empty() && !baseline.ends_with('\n') {
         return Err("unterminated baseline entry".into());
     }
+    // Legacy baselines invert the list with a leading * and mark passes as !id.
     let default_failure = baseline.starts_with("*\n");
     let mut exceptions = BTreeSet::new();
     for line in baseline

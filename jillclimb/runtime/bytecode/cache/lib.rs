@@ -1,7 +1,7 @@
 //! Format-neutral streaming of immutable bytecode. The embedder bounds the
 //! transport and codec, including any buffering or decompression. Structural
 //! verification and exact source matching cannot prove that an instruction
-//! was compiled from that source. The embedder controls cache provenance.
+//! was compiled from that source. Authenticate cache entries before import.
 #![no_std]
 
 use core::convert::Infallible;
@@ -344,8 +344,9 @@ where
     }
 }
 
-/// Import one program under caller-supplied limits. The reader supplies no
-/// authority, runtime state or resource balances. Execution uses realm policy.
+/// Import an authenticated program under caller-supplied limits. The source
+/// check cannot prove that the instructions came from that source. Execution
+/// uses the receiving realm's authority, state and resource balances.
 pub async fn import_cache<H, R>(
     host: &H,
     source: &str,
@@ -368,11 +369,10 @@ where
     .await
 }
 
-/// Import against an existing budget. Verification charges one header, each
-/// expected source byte and structural
-/// work. On success the caller owns the live charge of `Program::byte_len()`
-/// bytes and must release it when dropping the program. Failure releases
-/// all live charges.
+/// Like [`import_cache`], but use an existing budget. Verification charges
+/// for the header, each expected source byte and structural checks. On
+/// success the caller must release `Program::byte_len()` bytes when dropping
+/// the program. On failure the import releases its live charges.
 pub async fn import_with_budget<H, R>(
     host: &H,
     budget: &mut Budget,

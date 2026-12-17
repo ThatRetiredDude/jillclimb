@@ -87,7 +87,10 @@ type Programs = BTreeMap<String, Program<Vec<u8>>>;
 
 fn script(spec: &Path, name: &str, cache: &mut Programs) -> Result<usize, String> {
     let policy = conformance_policy();
-    let wasm = Wasm::with_limits(jillclimb_extension_wasm::WEB_LIMITS);
+    // The JS API mandates exact validation and runtime bounds for this
+    // embedding (document/js-api/index.bs#limits in the pinned spec).
+    let mut wasm = Wasm::with_limits(jillclimb_extension_wasm::WEB_LIMITS);
+    wasm.local.capacity_bytes = usize::MAX;
     let host = Javascript::new(&wasm, policy.clone(), Limits::default());
     let realm = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE))
         .map_err(|e| format!("installing extension: {e:?}"))?;
@@ -156,8 +159,7 @@ fn api() {
     let mut cache = Programs::new();
     let mut passed = 0;
     let mut failed = 0;
-    // Allow developers to try additional upstream files without weakening
-    // the selected suite's checks or editing any upstream inputs.
+    // Extra scripts must pass but cannot inflate the pinned subtest count.
     let extra = env::var("WASM_JS_EXTRA").unwrap_or_default();
     let cases = CASES.iter().map(|&(name, n)| (name, Some(n)));
     for (name, expected) in cases.chain(extra.split_whitespace().map(|p| (p, None))) {
@@ -165,9 +167,9 @@ fn api() {
             Ok(count) => {
                 if let Some(expected) = expected {
                     assert_eq!(count, expected, "{name}");
+                    passed += count;
                 }
                 println!("{name} passed {count}");
-                passed += count;
             }
             Err(message) => {
                 eprintln!("{name} failed\n{message}");

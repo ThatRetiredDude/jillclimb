@@ -11,8 +11,7 @@ use jillclimb::{
     Value,
 };
 use jillclimb_extension_wasm::{Bridge, Modules};
-use jillclimb_host::storage;
-use jillclimb_services::Services;
+use jillclimb_host::{SplitMix64, TickClock, storage};
 use jillclimb_wasm_host::{Local, Slots};
 use willclimb::{self as wasm, Limits, Module, Policy, PumpError, Request, Storage};
 
@@ -113,7 +112,8 @@ impl Modules for Wasm {
 }
 
 pub struct Javascript<'a> {
-    services: Services<'static, 'static>,
+    clock: TickClock,
+    random: SplitMix64,
     children: bool,
     assets: Option<&'a [Vec<u8>]>,
     pub bridge: Mutex<Option<Bridge<'a, Wasm>>>,
@@ -122,26 +122,31 @@ pub struct Javascript<'a> {
 impl<'a> Javascript<'a> {
     pub fn new(host: &'a Wasm, policy: Policy, limits: Limits) -> Self {
         Self {
-            services: Services::default(),
+            clock: TickClock::default(),
+            random: SplitMix64::default(),
             children: false,
             assets: None,
             bridge: Mutex::new(Some(Bridge::new(host, policy, limits))),
         }
     }
+
+    /// Plain JavaScript samples need neither a Wasm store nor an asset service.
+    pub fn for_sample(host: &'a Wasm, clock: TickClock, assets: &'a [Vec<u8>]) -> Self {
+        let assets = (!assets.is_empty()).then_some(assets);
+        Self {
+            clock,
+            random: SplitMix64::default(),
+            children: false,
+            assets,
+            bridge: Mutex::new(
+                assets.map(|_| Bridge::new(host, Policy::permissive(), Limits::default())),
+            ),
+        }
+    }
+
     pub fn with_children(mut self) -> Self {
         self.children = true;
         self
-    }
-
-    pub fn benchmark(
-        host: &'a Wasm,
-        services: Services<'static, 'static>,
-        assets: &'a [Vec<u8>],
-    ) -> Self {
-        let mut js = Self::new(host, Policy::permissive(), Limits::default());
-        js.services = services;
-        js.assets = Some(assets);
-        js
     }
 }
 
@@ -165,11 +170,7 @@ impl Clock for Javascript<'_> {
     type Error = Error;
 
     async fn utc_millis(&self) -> Result<Option<i64>, Error> {
-        self.services
-            .clock()
-            .utc_millis()
-            .await
-            .map_err(Error::Storage)
+        self.clock.utc_millis().await.map_err(Error::Storage)
     }
 }
 
@@ -185,11 +186,7 @@ impl Entropy for Javascript<'_> {
     type Error = Error;
 
     async fn random_bits(&self) -> Result<Option<u64>, Error> {
-        self.services
-            .entropy()
-            .random_bits()
-            .await
-            .map_err(Error::Storage)
+        self.random.random_bits().await.map_err(Error::Storage)
     }
 }
 

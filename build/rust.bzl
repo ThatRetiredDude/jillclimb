@@ -8,6 +8,7 @@ load("@rules_rs//rs:rust_test.bzl", "rust_test")
 load("@rules_rust//rust:defs.bzl", "rust_clippy_aspect", "rust_clippy_test", "rust_common", "rustfmt_aspect", "rustfmt_test")
 load("//build:cargo.bzl", "cargo_package")
 load("//build:inventory.bzl", "InterpreterTree", "check_invocations", "rust_inventory")
+load("//build/toolchains:check_sysroot.bzl", "INTERPRETER_FLAGS")
 load("//build/toolchains:coverage.bzl", "coverage_flags")
 
 _Interpreter = provider(fields = {
@@ -125,9 +126,7 @@ def lint_flags(profile):
         cmd = """
 LC_ALL=C awk '
     !/^-[ADFW][a-z_][a-z_0-9:]*$$/ { print "invalid lint option at line " NR; exit 1 }
-    /^-[ADW]unsafe_code$$/ { print "conflicting unsafe_code level"; exit 1 }
-    /^-Funsafe_code$$/ { safe++ }
-    END { if (safe != 1) { print "expected one -Funsafe_code"; exit 1 } }
+    /^-[ADFW]unsafe_code$$/ { print "set unsafe_code on the crate, outside the lint file"; exit 1 }
 ' $< >&2 && cp $< $@
 """,
         tags = ["manual"],
@@ -236,6 +235,7 @@ def interpreter_library(
         inner,
         src,
         "interpreter",
+        rustc_flags = INTERPRETER_FLAGS,
         compile_data = compile_data,
         deps = deps,
         crate_name = crate_name or _crate_name(name, True, namespace or tree),

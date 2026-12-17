@@ -1,11 +1,26 @@
 ---
 name: public-demo
-description: Use when asked to publish or republish the jillclimb browser demo from main.
+description: Publish or refresh the jillclimb browser demo from origin/main when the user requests deployment.
 ---
 
-1. Fetch `origin` and use a clean checkout of `origin/main`. Preserve any local work.
-2. Run `mise run web-with-conformance` and `bazel test //bin/web:site_with_conformance_test`. Stop if either fails.
-3. Follow `$sites:sites` to update https://jillclimb.openai.chatgpt.site/ without changing its audience.
-   Copy all of `bazel-bin/bin/web/site_with_conformance/`, including `NOTICES.txt`, into the site's writable `dist/`.
-   Before publishing, verify the checkout is still clean and `dist/conformance.json` names the checked-out `origin/main` commit.
-   Confirm deployment and report the commit and live URL.
+Use a clean checkout of freshly fetched `origin/main`. Preserve local work.
+Both commands must pass before publication.
+
+```sh
+mise run web-with-conformance
+bazel test //bin/web:site_with_conformance_test
+```
+
+The test checks the packaged files against the native report. A complete
+report can include failed grades.
+
+Use `$sites:sites` to update the [existing demo](https://jillclimb.openai.chatgpt.site/)
+without changing its audience. Before publishing, verify the checkout is
+still clean, `dist/` matches `bazel-bin/bin/web/site_with_conformance/`
+including `NOTICES.txt`, and `dist/conformance.json` names the checked-out
+commit.
+
+On the live site, the console loads, Conformance shows the published
+commit and Compare shows its first eight characters. The server delivers
+compressed `.wasm` as `application/wasm` and `NOTICES.txt` as UTF-8 text.
+Report the URL and commit.

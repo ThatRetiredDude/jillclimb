@@ -14,10 +14,12 @@ upstream_links(name = "conformance_sources")
 http_archive(
     name = "test262_data",
     build_file_content = """
-exports_files(["LICENSE"])
+# Infinite recursion requires a bounded host in //tests/suites/limited_host.
+RECURSION = "test/staging/sm/extensions/recursion.js"
+exports_files(["LICENSE", RECURSION])
 filegroup(
     name = "suite",
-    srcs = glob(["harness/**", "test/**"]),
+    srcs = glob(["harness/**", "test/**"], exclude = [RECURSION]),
     visibility = ["//visibility:public"],
 )
 """,

@@ -97,6 +97,11 @@ pub enum Operand {
     CallbackResult(usize),
 }
 
+/// The store retains instances, objects and exceptions until dropped.
+/// Shared memories and atomics work within one agent. Blocking waits trap.
+///
+/// A trap ends the call and preserves completed writes. Dropping an
+/// unfinished instantiation or invocation can retire the store.
 pub struct Store<'a, H: Host> {
     task: Task<'a, H>,
     ready: bool,
@@ -336,8 +341,11 @@ impl<'a, H: Host> Store<'a, H> {
 
     /// Supply the validated modules in allocation order, preserving sharing
     /// (one module per distinct saved image). Authorize each host binding
-    /// explicitly. Start functions and initializers never run. The memory
-    /// limit must also cover temporary names for distinct host imports.
+    /// explicitly. Start functions and initializers never run.
+    ///
+    /// The tighter of the saved and current limits applies. For temporary
+    /// name validation, allow up to 21 machine words above the saved live
+    /// bytes per distinct host import slot, counting each image once.
     pub async fn restore(
         host: &'a H,
         mut policy: Policy,

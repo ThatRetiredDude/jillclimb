@@ -1,6 +1,20 @@
 load("//build:rust.bzl", "host_test")
 
 host_test(
+    name = "exhaustion",
+    src = "exhaustion.rs",
+    data = [
+        "@wasm_spec//:LICENSE",
+        "@wasm_spec//:core",
+    ],
+    env = {"SPEC_LICENSE": "$(rootpath @wasm_spec//:LICENSE)"},
+    deps = [
+        "//tests/conformance/wasm",
+        "//willclimb",
+    ],
+)
+
+host_test(
     name = "willclimb",
     src = "example.rs",
     deps = [

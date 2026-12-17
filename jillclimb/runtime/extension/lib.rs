@@ -481,8 +481,9 @@ pub enum HostResult {
         function: ObjectId,
         intrinsic: RealmIntrinsic,
     },
-    /// Request a conservative moving collection under the active budget.
-    /// Every published guest handle remains a root.
+    /// Compact storage and release spare capacity under the active budget.
+    /// Every published handle remains a root, so unreachable objects and
+    /// cycles can survive collection.
     CollectGarbage,
     /// Drain ready Promise jobs on the active guest stack. This never
     /// performs an import, polls an agent or re-enters the interpreter.

@@ -10,7 +10,8 @@ use jillclimb_engine::Engine;
 
 const OBSERVE: &str = include_str!("observe.js");
 
-/// A positive case compares two trees, not just two successful parses.
+/// For positive cases, check both the original and explicit forms. Only
+/// `SpiderMonkey` also exposes syntax trees for comparison.
 pub fn observe(id: &str, engine: Engine) -> Result<String> {
     let (group, name) = id.split_once('/').context("missing parser case group")?;
     let stem = name.strip_suffix(".js").context("expected a .js file")?;

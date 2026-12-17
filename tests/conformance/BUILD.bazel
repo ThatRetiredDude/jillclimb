@@ -118,9 +118,9 @@ suite(
     name = "test262",
     src = "test262.rs",
     compile_data = ["vendor/test262/rejection_probes.tsv"] + glob(["shell/*.js"]),
-    count = 103416,
+    count = 103415,
     data = ["@test262_data//:suite"],
-    digest = "58e9dbafeeadeb02",
+    digest = "8fa2c42469ecaf58",
     exceptions = "test262_exceptions.tsv",
     known_failures = KNOWN_FAILURES["test262"],
     merged_corrections = {
@@ -129,7 +129,7 @@ suite(
     paths = {"LICENSE": "@test262_data//:LICENSE"},
     proposal_inventory = (1481, "93892a421e5c7ee0"),
     shards = 16,
-    staging_count = 2791,
+    staging_count = 2790,
     title = "Test262",
     deps = ["//tests/conformance/support"],
 )

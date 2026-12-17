@@ -69,8 +69,10 @@ pub fn run(suite: &mut Suite, name: &str, payload: &str) {
             };
             await b.runIteration(0);"
         }
-        // The fixture compiles DOM and WebWorker declarations together with
-        // noEmit. Check all diagnostic text, including file and position.
+        // The noEmit fixture combines DOM and Web Worker declarations, omits
+        // Node's process and imports immerClass from a table keyed by immerclass.
+        // Compiling its 118 files separately with TypeScript 5.9.3 reproduced
+        // the bundled 5.9.2 diagnostic count and hash, including positions.
         "typescript-lib" => {
             "
             const stats = TypeScriptCompileTest.compileTest(b.tsConfig, b.fileData);

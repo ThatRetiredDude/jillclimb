@@ -1,3 +1,13 @@
+# Count each portable tests/test_*.js file once, without a second copy from
+# Bellard's QuickJS. Of the 16 files at this pin, these 12 need extra services
+# or engine-specific diagnostics and stay out in full.
+#   array_to_gc and std need the QuickJS standard library.
+#   bjson uses binary serialization and builtin imports the OS module.
+#   language calls the shell's GC in test_arguments.
+#   worker and worker_module require workers. tests.conf skips the helper.
+#   base64, domexception and queue_microtask need host globals.
+#   dynamic_import_line_numbers and for_of_line_numbers inspect stack traces.
+# The MIT license retains the upstream copyright notices.
 upstream_files = use_repo_rule("//build:upstream_files.bzl", "upstream_files")
 
 upstream_files(

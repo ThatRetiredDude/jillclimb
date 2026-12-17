@@ -129,7 +129,6 @@ where
             pass.load(dst, Constant::Undefined)
         };
     }
-    // TODO(anp) lower additional syntax as its runtime operations land.
     Err(Fault::Unsupported)
 }
 

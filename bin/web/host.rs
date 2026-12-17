@@ -1,4 +1,4 @@
-//! A bounded script realm and its private, rewindable browser checkpoints.
+//! A bounded script realm with rewindable checkpoints stored in the browser.
 #![forbid(unsafe_code)]
 
 use std::cell::RefCell;
@@ -51,8 +51,8 @@ impl Repl {
         Ok(Self { realm, log })
     }
 
-    /// Restore only records from this worker's trusted store. The envelope
-    /// authorizes both the spent counters and the original console method.
+    /// Restore only trusted checkpoints. Any script on this origin can
+    /// replace the spent counters and console method ID in IndexedDB.
     pub fn restore(mut bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() > MAX_SNAPSHOT || !bytes.starts_with(MAGIC) {
             return Err("invalid or incompatible browser checkpoint".into());
@@ -94,8 +94,8 @@ impl Repl {
         Ok(bytes)
     }
 
-    /// Guest errors are part of the transcript. On a host fault or exhausted
-    /// credit the caller discards this realm and keeps the last checkpoint.
+    /// Record compilation errors and guest exceptions in the transcript.
+    /// On `Err`, the caller discards this realm and keeps the last checkpoint.
     pub fn run(&self, source: &str) -> Result<Json, String> {
         if source.len() > MAX_SOURCE {
             return Err("script exceeds 64 KiB".into());
@@ -168,8 +168,9 @@ impl Repl {
         Ok((fuel, memory))
     }
 
-    /// Copy only presentation data out of the idle realm. Each visitor holds
-    /// the realm lease, so defer all other reads until after it returns.
+    /// Preview global bindings and one level of properties without running
+    /// guest code. Each visitor holds the realm lease, so defer all other
+    /// reads until after it returns.
     pub fn variables(&self) -> Result<Json, String> {
         let mut bindings = Vec::new();
         let mut truncated = false;

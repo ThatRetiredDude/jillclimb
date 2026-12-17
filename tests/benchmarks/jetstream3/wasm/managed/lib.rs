@@ -83,6 +83,8 @@ pub fn run(suite: &mut Suite, case: &str) {
             "local Compose and Skiko modules, all seven workloads and frame counts checked",
         ),
         "dotnet-aot-wasm" | "dotnet-interp-wasm" => {
+            // The managed task returns no image or checksum. The driver must
+            // finish the batch and ray trace before we check its exports.
             let flavor = if case == "dotnet-aot-wasm" {
                 "aot"
             } else {

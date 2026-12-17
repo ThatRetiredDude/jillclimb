@@ -3,7 +3,8 @@
 //! Select direct `test/hermes` scripts whose filenames contain bigint, destr,
 //! iterator-close or for-of-close. Exclude regress-bigint-add-gc (requires gc)
 //! and regress-intl-number-format-bigint-input (crash-only, no `FileCheck`).
-//! Execute each original Script once. Optimization, compiler and bytecode
+//! The bounded integration host runs bigint-binary-exponentiate.
+//! Run each remaining script once. Optimization, compiler and bytecode
 //! variants share one set of assertions. Retain Hermes diagnostic and locale
 //! expectations even when ECMAScript allows different output.
 //!
@@ -197,7 +198,7 @@ fn horizontal_space(line: &str) -> String {
         .join(" ")
 }
 
-/// Every pinned script runs in its own realm with only a bounded print sink.
+/// Verify the complete pin before selecting scripts for unbounded execution.
 #[test]
 fn hermes() -> jillclimb_observations::Result<()> {
     let mut cases = Vec::new();
@@ -231,6 +232,8 @@ fn hermes() -> jillclimb_observations::Result<()> {
     if hash.finish() != CHECK_DIGEST {
         return Err("Hermes FileCheck inventory changed".into());
     }
+    // The power test expects a host cap on otherwise representable results.
+    cases.retain(|(id, _)| id != "test/hermes/bigint-binary-exponentiate.js");
     let subject = Subject::new()?;
     jillclimb_observations::run(cases, |(script, guard_shift)| {
         script.evaluate(&subject, guard_shift)

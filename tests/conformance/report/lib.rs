@@ -419,6 +419,9 @@ impl Profile {
                     kind != "IMPLEMENTATION_DETAIL",
                     "unexpected exclusion for {id}"
                 );
+                // Test262 relaxes review requirements in staging, even for
+                // standard features. Count these cases separately regardless
+                // of proposal status. See Test262's CONTRIBUTING.md#staging.
                 if self.label == "//tests/conformance:test262" && id.starts_with("staging/") {
                     &mut self.staging
                 } else if proposal {

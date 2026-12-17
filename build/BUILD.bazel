@@ -82,6 +82,12 @@ config_setting(
 )
 
 host_test(
+    name = "host_policy_test",
+    size = "small",
+    src = "host_policy_test.rs",
+)
+
+host_test(
     name = "sandbox_test",
     size = "small",
     src = "sandbox_test.rs",

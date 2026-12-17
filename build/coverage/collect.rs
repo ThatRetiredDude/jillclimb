@@ -1,98 +1,17 @@
-//! # Rust source coverage
+//! Match each instrumented Bazel test shard to its configured executable,
+//! invocation ID and sealed profiles. Each child needs its own profile and
+//! receipt, even when it shares the parent's build ID. The seals establish
+//! consistency within a trusted build. They cannot authenticate its producer.
 //!
-//! Use a clean 64-bit Linux checkout with the README's locked setup. Reserve
-//! several GiB of disk space for the unfiltered exports. Run the following
-//! from the checkout root. Keep the tree and Bazel outputs unchanged until
-//! auditing finishes. The first build saves **uninstrumented** reporting tools.
-//! The opt-in test build keeps the core-only transition and validation actions.
+//! The launcher and inventory identify a child by its `EMBEDDER` runfile or
+//! the variable named in `JILLCLIMB_TEST_PROGRAM`. Only supplemental profiles
+//! may name their own test executable as `PROFILE_WORKER`.
 //!
-//! ```sh
-//! set -eu
-//! evidence=$(mktemp -d)
-//! echo "Writing coverage evidence to $evidence"
-//! test -z "$(git status --porcelain)"
-//! git rev-parse HEAD HEAD^{tree} > "$evidence/revision"
-//! git ls-files -- '*.rs' > "$evidence/tracked.txt"
-//! run=$(cat /proc/sys/kernel/random/uuid)
-//! echo "$run" > "$evidence/run.txt"
-//! bazel build //build/coverage:collect //build/coverage_report
-//! cp bazel-bin/build/coverage/collect bazel-bin/build/coverage_report/coverage_report "$evidence/"
-//! bazel query 'labels(crate_root, labels(lib, kind("_boundary", //...)))' > "$evidence/roots.txt"
-//! objects='kind("^(rust_test|rust_binary|_boundary) rule$", //...) except attr(tags, "manual", //...)'
-//! bazel query "$objects" > "$evidence/targets.txt"
-//! bazel cquery --config=source_coverage --output=starlark \
-//!   --starlark:file=build/coverage/inventory.star "$objects" > "$evidence/objects.tsv"
-//! bazel build --config=source_coverage //build/toolchains:coverage_tools
-//! cp bazel-bin/build/toolchains/coverage_tools.versions "$evidence/"
-//! bazel test --nocache_test_results --config=source_coverage --invocation_id="$run" \
-//!   --test_env=JILLCLIMB_COVERAGE_RUN="$run" --build_event_json_file="$evidence/events.json" //...
-//! "$evidence/collect" "$evidence"
-//! git rev-parse HEAD HEAD^{tree} | cmp - "$evidence/revision"
-//! test -z "$(git status --porcelain)"
-//! lines=0
-//! branches=0
-//! "$evidence/coverage_report" "$PWD" "$evidence" > "$evidence/lines.tsv" || lines=$?
-//! "$evidence/coverage_report" "$PWD" "$evidence" --branches > "$evidence/branches.tsv" || branches=$?
-//! echo "Line report exit $lines, branch report exit $branches"
-//! test "$lines" = 0
-//! test "$branches" = 0
-//! ```
-//!
-//! Only use trusted builds. Preserve the Bazel transcript, events, test
-//! outputs and original configured artifacts alongside the evidence. The
-//! collector checks every Rust test action against its configured binary,
-//! shard, invocation ID and sealed output files. Tests launching a first-party
-//! program supply its runfile via `EMBEDDER` or name the corresponding variable
-//! in `JILLCLIMB_TEST_PROGRAM`. A supplemental profile may select its own
-//! configured test executable through `PROFILE_WORKER`. Every process, even
-//! one sharing the parent build ID, needs its own PID and sealed raw profile.
-//! The seal checks consistency. It cannot prove the authenticity of a
-//! producer or prevent replacement of the whole output.
-//!
-//! Before reporting a result, independently reconcile the effective options,
-//! Bazel graph, events, test logs, file digests and all process launches.
-//! A child killed before entering the launcher leaves no receipt. For each
-//! action compare the executed spawn/output sites in the parent's LLVM profile
-//! with the child markers and raw files. Inspect nested launches too. Require
-//! exact agreement for every child, including synthetic transport peers.
-//! External lint runners must still pass. They do not emit Rust profiles.
-//!
-//! `members.tsv` and `objects.sha256` identify the executable and archive inputs.
-//! The LCOV exports include all functions. `coverage.json` holds the global
-//! file segments and summaries. To keep LLVM's JSON exporter within memory,
-//! full function records are in `archive.json` and `functions/*/coverage.json`.
-//! `functions/objects.tsv` assigns each executable to one partition by build
-//! ID. Compare the partitions' `profiles.txt` files with the global list.
-//! For shared function identities, require identical locations and add the
-//! counters across partitions. Check the union and counts against global
-//! FN/FNDA entries. Use the global summaries for grouped function and region
-//! totals. Compare all these maps and `lines.tsv` against every first-party
-//! source root. Report generic instantiations, physical lines outside the
-//! maps, wholly unmapped sources and missing branch metrics.
-//! The default report measures the union of mapped lines per source. The
-//! separate branch report counts unmerged LCOV outcomes and lists misses
-//! by line:pair:outcome. Require both reports. Each exits 0 for ratios strictly
-//! above 99% overall and in every code-bearing library, 1 for a shortfall,
-//! 2 for missing or ambiguous maps and 3 for rejected input.
-//! The pinned stable Rust compiler currently emits no branch maps. Zero
-//! outcomes cannot prove a library has no decisions. Keep branch coverage
-//! unavailable in that case. Also withhold it when grouped summaries and
-//! individual outcomes cannot be reconciled. Unmerged pairs keep distinct
-//! counters at identical locations, including multiple instantiations.
-//! Pair numbers are local to each line and export. Independently compare the
-//! function records and file-level JSON by source span, retaining repeated
-//! occurrences and folded branches absent from LCOV. Do not infer a source
-//! branch percentage from LCOV alone. Multiline patterns can start outside
-//! the mapped lines. A `branch-line-unmapped` row needs that span audit and
-//! blocks the branch result without discarding the ordinary line report.
-//! Bodyless trait libraries receive no percentage. The optional
-//! `declarations.sha256` seal pairs each source with its complete archive.
-//! Require the pinned metadata's remapped path, size, line count and file
-//! hash to agree before sealing. Rust's MD5 is only a consistency check.
-//! Keep the trusted, immutable build inputs, objects and raw profiles available
-//! for verification by the reporter. A passing observed ratio still
-//! requires an independent denominator audit. Run the uninstrumented build,
-//! test and strict conformance profiles separately at the same revision.
+//! `members.tsv` and `objects.sha256` identify the inputs to the linked,
+//! empty-profile and archive-only exports. Unused code still contributes to
+//! the denominator. `coverage.json` holds global segments and summaries.
+//! Full function records live in `archive.json` and the executable partitions
+//! listed by build ID in `functions/objects.tsv`.
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};

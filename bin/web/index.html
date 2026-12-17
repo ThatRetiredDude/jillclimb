@@ -68,7 +68,7 @@
     <aside id="inspector" aria-label="Inspector">
       <div class="bar">
         <h2><svg viewBox="0 0 24 24"><path d="M9 3H8q-3 0-3 3v3q0 3-3 3 3 0 3 3v3q0 3 3 3h1m6-18h1q3 0 3 3v3q0 3 3 3-3 0-3 3v3q0 3-3 3h-1"/></svg>Variables <span id="count"></span></h2>
-        <span class="scope">Global scope</span>
+        <span class="scope" title="Hover over a highlighted name to see its value at the previous checkpoint">Global scope</span>
       </div>
       <section id="variables" tabindex="0" aria-label="Global variables"></section>
       <section id="runtime" aria-label="Runtime at selected checkpoint">
@@ -450,8 +450,8 @@
       <div class="report-scroll" role="region" aria-label="Conformance results" tabindex="0">
         <div id="case-counts">
           <span><strong id="conflicts"></strong> conflicting requirements</span>
-          <span><strong id="gaps"></strong> accepted gaps (won’t fix)</span>
-          <span><strong id="todos"></strong> TODOs (will fix)</span>
+          <span><strong id="gaps"></strong> accepted gaps</span>
+          <span><strong id="todos"></strong> known bugs</span>
           <span><strong id="invalid-tests"></strong> excluded as invalid</span>
         </div>
         <table>
@@ -462,7 +462,7 @@
         </table>
       </div>
       <footer>
-        <p>Conflicts and accepted gaps in required cases lower the raw rate and can pass strict grading.</p>
+        <p>Conflicts and accepted gaps in required cases lower the raw rate. Strict grading accepts both and fails on known bugs.</p>
         <a href="./conformance.json?v=BUILD" download>Download JSON</a>
       </footer>
     </div>

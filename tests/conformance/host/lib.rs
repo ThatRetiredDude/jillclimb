@@ -35,6 +35,26 @@ macro_rules! grant {
     };
 }
 
+/// Scored JavaScript allows string compilation and uses the interpreter's
+/// representation bounds for calls, generated code, JSON and `BigInt` results.
+#[macro_export]
+macro_rules! conformance_host {
+    ($host:ty => $storage:path; $($extra:ident),+) => {
+        impl jillclimb::StringCompilationHost for $host {
+            type Compilation = $crate::ScriptGrant;
+
+            fn string_compilation(&self) -> &Self::Compilation {
+                Self::Compilation::select(true)
+            }
+        }
+
+        $crate::implement_storage!(
+            $host => $storage, <$crate::Local as jillclimb::BufferHost>::ADDRESSABLE_BYTES;
+            scripts, $($extra),+
+        );
+    };
+}
+
 /// Permission for new and restored realms. Changing it never affects a live realm.
 #[derive(Default)]
 pub struct Imports(AtomicBool);
@@ -66,55 +86,6 @@ impl jillclimb::ImportPermission for AllowImports {
 
 grant!(ChildGrant, SecondaryRealmPermission);
 grant!(ScriptGrant, StringCompilationPermission);
-
-/// Scored JavaScript uses the same catchable limits and string compilation
-/// permission across hosts. Guest fuel and live storage are independent.
-#[macro_export]
-macro_rules! conformance_host {
-    ($host:ty => $storage:path; $($extra:ident),+) => {
-        impl jillclimb::StringCompilationHost for $host {
-            type Compilation = $crate::ScriptGrant;
-
-            fn string_compilation(&self) -> &Self::Compilation {
-                Self::Compilation::select(true)
-            }
-
-            fn compilation_depth_limit(&self) -> Option<usize> {
-                Some(8192)
-            }
-        }
-
-        impl<C: Copy + Send> jillclimb::StackHost<C> for $host {
-            type Callers = Self;
-
-            fn frame_provider(&self) -> &Self::Callers {
-                self
-            }
-
-            fn call_limit(&self) -> Option<usize> {
-                Some(1024)
-            }
-        }
-
-        impl jillclimb::BigIntHost for $host {
-            const MAX_RESULT_LIMBS: usize = 1 << 27;
-            $storage!(BigIntBuffer, bigint_buffer, u32);
-        }
-
-        impl jillclimb::JsonHost for $host {
-            fn max_json_depth(&self) -> usize {
-                1024
-            }
-
-            $storage!(JsonBuffer, json_buffer, jillclimb::JsonRecord);
-        }
-
-        $crate::implement_storage!(
-            $host => $storage, <$crate::Local as jillclimb::BufferHost>::ADDRESSABLE_BYTES;
-            scripts, callers, bigints, json, $($extra),+
-        );
-    };
-}
 
 /// Each ordinary request advances one virtual millisecond per read.
 #[derive(Default)]
@@ -156,39 +127,32 @@ impl jillclimb::Entropy for SplitMix64 {
     }
 }
 
-/// Wall-clock supervision for one conformance request. Copies, including
-/// those used by the fixture compiler, preserve the original start time.
-/// This clock is private to the test host and grants no guest capabilities.
-#[derive(Clone, Copy)]
-pub struct Deadline {
-    start: Instant,
-    timeout: Duration,
-}
+/// Scored requests have no interpreter deadline. A guest timer or an
+/// explicit test can set one, shared by all copies including fixture compilers.
+#[derive(Clone, Copy, Default)]
+pub struct Deadline(Option<Instant>);
 
 impl Deadline {
-    pub const TIMEOUT: Duration = jillclimb_request_limits::TIMEOUT;
-
     pub fn new(timeout: Duration) -> Self {
-        Self {
-            start: Instant::now(),
-            timeout,
+        // A deadline beyond the clock's range cannot expire.
+        Self(Instant::now().checked_add(timeout))
+    }
+
+    pub fn earlier(self, other: Self) -> Self {
+        match (self.0, other.0) {
+            (Some(a), Some(b)) => Self(Some(a.min(b))),
+            _ => Self(self.0.or(other.0)),
         }
     }
 
-    /// Subordinate services start with only the unspent portion.
-    pub fn remaining(&self) -> Duration {
-        self.timeout.saturating_sub(self.start.elapsed())
+    pub fn remaining(&self) -> Option<Duration> {
+        self.0
+            .map(|at| at.saturating_duration_since(Instant::now()))
     }
 
     /// A late result cannot earn credit even if no cancellation was polled.
     pub fn expired(&self) -> bool {
-        self.start.elapsed() >= self.timeout
-    }
-}
-
-impl Default for Deadline {
-    fn default() -> Self {
-        Self::new(Self::TIMEOUT)
+        self.0.is_some_and(|at| Instant::now() >= at)
     }
 }
 

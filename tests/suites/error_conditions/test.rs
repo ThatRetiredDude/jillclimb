@@ -2,6 +2,9 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use jillclimb::{Policy, Realm, Value, compile};
+use jillclimb_host::run;
+use jillclimb_limited_host::Limited;
 use jillclimb_subject::{CompileOptions, Error, Grants, Observed, Subject};
 
 fn check(source: &str) {
@@ -35,16 +38,47 @@ fn invalid_first_key() {
     );
 }
 
-/// Cyclic lookups throw a catchable `RangeError` at the conformance host's
-/// call limit. The proxy remains usable after the cycle is removed.
+fn check_limited(source: &str) {
+    let policy = Policy::permissive();
+    let realm = Realm::new(&Limited, &policy);
+    let source = format!("{}\n{source}", include_str!("assert.js"));
+    let code = run(compile(
+        &Limited,
+        &source,
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
+}
+
+/// Overflow unwinds both ordinary and spread calls. Each throw uses a
+/// fresh intrinsic `RangeError` even after the global constructor is replaced.
+#[test]
+fn stack_error_identity() {
+    check_limited(
+        r"
+        const Original = RangeError;
+        RangeError = TypeError;
+        function recurse() { return 1 + recurse(); }
+        function spread() { return 1 + spread(...[]); }
+        function take(f) { try { f(); } catch (error) { return error; } }
+        const a = take(recurse), b = take(spread);
+        a !== b && a instanceof Original && b instanceof Original
+        ",
+    );
+}
+
+/// Cyclic lookups throw a catchable `RangeError` at the host's call limit.
+/// The proxy remains usable after the cycle is removed.
 #[test]
 fn cyclic_proxy_lookup() {
-    check(
+    check_limited(
         r"
-        for (const cycleInHandler of [true, false]) {
+        for (const cycle of ['handler', 'target', 'indirect']) {
             const target = {}, handler = {}, proxy = new Proxy(target, handler);
-            const link = cycleInHandler ? handler : target;
-            Object.setPrototypeOf(link, proxy);
+            const link = cycle === 'handler' ? handler : target;
+            Object.setPrototypeOf(link, cycle === 'indirect' ? Object.create(proxy) : proxy);
             throws(RangeError, () => proxy.key);
             throws(RangeError, () => 'key' in proxy);
             throws(RangeError, () => proxy.key = 3);

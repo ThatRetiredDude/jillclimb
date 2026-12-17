@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::task::{Context, Poll, Waker};
 
 use jillclimb::{CompileOptions, Program, Realm, Value, compile};
-use jillclimb_host::{Local, conformance_policy, run};
+use jillclimb_host::{Local, TickClock, conformance_policy, run};
 use jillclimb_wasm_host::{Stream, wat};
 use jillclimb_wasm_js_host::{Javascript, SERVICE, Wasm};
 use willclimb::{Limit, Limits, Resource};
@@ -46,6 +46,26 @@ where
             }
         }
     }
+}
+
+/// Scored scripts and benchmark samples use only representation bounds.
+#[test]
+fn javascript_limits() {
+    use jillclimb::{Activation, BigIntHost, JsonHost, StackHost, StringCompilationHost};
+
+    let wasm = Wasm::default();
+    let assets = [vec![]];
+    for host in [
+        Javascript::new(&wasm, conformance_policy(), Limits::default()),
+        Javascript::for_sample(&wasm, TickClock::default(), &[]),
+        Javascript::for_sample(&wasm, TickClock::default(), &assets),
+    ] {
+        assert_eq!(StackHost::<Activation>::call_limit(&host), None);
+        assert_eq!(host.compilation_depth_limit(), None);
+        assert_eq!(host.max_json_depth(), usize::MAX);
+    }
+    // Checking the type avoids allocating a multi-gigabyte BigInt.
+    assert_eq!(Javascript::MAX_RESULT_LIMBS, Local::MAX_RESULT_LIMBS);
 }
 
 /// Enabling the Wasm API preserves the common JavaScript guest contract.
@@ -566,48 +586,6 @@ fn shared_memory() {
         include_str!("shared.js")
     ));
     assert_eq!(run(realm.execute(&test)).unwrap(), Value::Boolean(true));
-}
-
-/// If the language call limit interrupts creation, the next read must not
-/// reuse a wrapper without the native identity needed for the reverse trip.
-#[test]
-fn interrupted_wrapper() {
-    let bytes = wat(r#"(module
-            (type $item (struct))
-            (table (export "items") 1 (ref null $item))
-            (func $init i32.const 0 struct.new $item table.set)
-            (start $init))"#);
-    let policy = conformance_policy();
-    let wasm = Wasm::default();
-    let host = Javascript::new(&wasm, policy.clone(), Limits::default());
-    let realm = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
-    let source = format!(
-        "const bytes = new Uint8Array({bytes:?});\n{}",
-        r"
-        const {items} = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
-        let attempts = 0, item;
-        function read() {
-            try { read(); } catch (e) { if (!(e instanceof RangeError)) throw e; }
-            if (item === undefined) {
-                ++attempts;
-                item = items.get(0);
-            }
-        }
-        read();
-        if (attempts < 2 || item === null || items.get(0) !== item) throw 1;
-        let valid = true;
-        try { items.set(0, item); }
-        catch (e) {
-            if (!(e instanceof TypeError)) throw e;
-            valid = false;
-        }
-        valid
-        ",
-    );
-    assert_eq!(
-        run(realm.execute(&program(&source))).unwrap(),
-        Value::Boolean(true)
-    );
 }
 
 /// Each exposed memory accumulates its own writes. Bulk operations, unaligned
@@ -1141,79 +1119,6 @@ fn callback_realm() {
         include_str!("callbacks.js")
     ));
     assert_eq!(run(realm.execute(&code)).unwrap(), Value::Number(0.0));
-}
-
-/// A callback interrupted between native suspension and dispatch must
-/// never receive a reply intended for an earlier invocation.
-#[test]
-fn interrupted_callback() {
-    interrupted_entry("call $nested", "return 40");
-}
-
-/// A thrown reply must unwind the caller's handlers, not those of the
-/// deepest interrupted callback.
-#[test]
-fn interrupted_throw() {
-    interrupted_entry("call $nested", "throw 40");
-}
-
-/// A shared notification also suspends the current native invocation.
-#[test]
-fn interrupted_notification() {
-    interrupted_entry("i32.const 0 i32.const 50 memory.atomic.notify", "return 40");
-}
-
-fn interrupted_entry(step: &str, reply: &str) {
-    let bytes = wat(&format!(
-        r#"(module
-          (import "" "outer" (func $outer (result i32)))
-          (import "" "nested" (func $nested (result i32)))
-          (memory (export "mem") 1 1 shared)
-          (func (export "outer") (result i32)
-            try (result i32) call $outer catch_all i32.const 40 end
-            i32.const 2 i32.add)
-          (func (export "inner") (result i32)
-            try (result i32) {step} catch_all i32.const 40 end
-            i32.const 10 i32.add))"#
-    ));
-    // Probe both sides of the catchable call limit without assuming how
-    // many frames the bridge or an exposed memory refresh will consume.
-    let code = program(&format!(
-        r#"
-        const mod = new WebAssembly.Module(new Uint8Array({bytes:?}));
-        let attempts = 0, failures = 0, successes = 0;
-        function probe() {{
-            try {{ probe(); }} catch (e) {{ if (!(e instanceof RangeError)) throw e; }}
-            if (attempts++ < 24) {{
-                try {{ x.inner(); successes++; }}
-                catch (e) {{ if (!(e instanceof RangeError)) throw e; failures++; }}
-            }}
-        }}
-        const x = new WebAssembly.Instance(mod, {{"": {{
-            outer() {{ probe(); {reply}; }},
-            nested() {{ return 0; }}
-        }}}}).exports;
-        // An exposed memory adds stack checks before native entry. Probe
-        // both paths so an interrupted reply cannot hide behind those checks.
-        const first = x.outer() === 42 && failures && successes;
-        x.mem.buffer;
-        attempts = failures = successes = 0;
-        const result = x.outer();
-        first && failures && successes && result
-        "#
-    ));
-    let policy = conformance_policy();
-    let wasm = Wasm::default();
-    let host = Javascript::new(&wasm, policy.clone(), Limits::default());
-    let realm = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
-    assert_eq!(run(realm.execute(&code)).unwrap(), Value::Number(42.0));
-    host.bridge
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .snapshot(&mut Stream::default())
-        .unwrap();
 }
 
 fn with_legacy_callable(

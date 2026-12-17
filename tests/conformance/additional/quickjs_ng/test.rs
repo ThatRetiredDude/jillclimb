@@ -1,5 +1,6 @@
-//! Whole portable QuickJS-NG classic regression files. Only an untouched
-//! original is eligible. A second, isolated run checks assertion coverage.
+//! Each QuickJS-NG file must finish unmodified and drain its jobs. A fresh
+//! replay checks the total assertion count and a deliberate failure. The
+//! count alone cannot prove that each assertion ran exactly once.
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
@@ -108,8 +109,7 @@ impl Goal<'_> {
     }
 }
 
-/// Every upstream file runs once in its original goal, with a fresh realm
-/// and only its explicitly declared module fixtures.
+/// Both runs preserve the original script or module goal and its fixtures.
 #[test]
 fn profile() -> jillclimb_observations::Result<()> {
     let root = jillclimb_observations::upstream()?.join("tests");
@@ -123,9 +123,14 @@ fn profile() -> jillclimb_observations::Result<()> {
                 helper: &helper,
                 exports: None,
             },
+            // 60 comparisons, 6 arithmetic, 11 string conversions (two checks per
+            // expected throw), 3 × 1,337 Map iterations, 6 other Map and 19 width checks.
             4113,
         ),
+        // 22 direct checks plus two three-iteration loops.
         ("test_closure.js", Goal::Script, 28),
+        // 18 iteration and nine exception checks. Success skips the last
+        // assertion in test_try_catch1.
         ("test_loop.js", Goal::Script, 27),
         (
             "test_string_exports.js",

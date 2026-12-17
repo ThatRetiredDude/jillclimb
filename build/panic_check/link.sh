@@ -23,6 +23,8 @@ symbol() {
 }
 
 names "$core"
+# Rust emits these guards for polling a completed or panicked future.
+# Exempting them can also hide a bad poll in the interpreter itself.
 prefix=core::panicking::panic_const
 completed=$(symbol "$prefix::panic_const_async_fn_resumed")
 poisoned=$(symbol "$prefix::panic_const_async_fn_resumed_panic")

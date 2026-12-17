@@ -1,26 +1,25 @@
 # Interpreter threat model
 
-Assume an untrusted guest runs JavaScript or WebAssembly in the embedder's
-process. Review the compilers, runtimes, shared libraries and interpreter
-extensions, including the JavaScript/WebAssembly bridge.
+An untrusted guest runs JavaScript or WebAssembly in the embedder's process.
+The guest controls its source, WebAssembly binaries, values and callbacks.
+It can also influence the state the host saves in a snapshot.
 
-The guest controls its own JavaScript and WebAssembly source code and
-WebAssembly binaries, not the interpreter's source code or binaries.
-Guest code can supply values and callbacks and shape the state the host
-saves in an authentic snapshot.
+## In scope
 
-Report paths by which a guest can:
+jillclimb's threat model covers the compilers, runtimes, shared libraries
+and extensions, including the JavaScript–WebAssembly bridge. Report
+interpreter flaws that let a guest do any of the following.
 
-* Access another realm or store, forge an identity, or exercise authority
-  the host did not grant.
-* Crash the host, corrupt state, or bypass the host's resource limits.
-  Include guest-controlled work that can monopolize a thread between fuel
-  waits, even if the interpreter charges for it later.
-* Cause disproportionate work during save or restore. Snapshot processing
-  must preserve guest fuel, not spend it.
+* Gain unauthorized access to another realm or store, forge an identity or
+  use a capability the host withheld.
+* Crash the process, corrupt state or bypass a host limit.
+* Monopolize a thread between fuel checks, even if the interpreter charges
+  for the work later.
+* Force disproportionate work during save or restore. Both operations must
+  preserve spent fuel without charging the guest.
 
-Assume the embedder follows the documented API contracts, authenticates
-snapshots, and bounds its own services. Shell and demo policy, output and
-log quotas, and the cost of a host-selected import resolver are out of scope.
-Use those programs as examples of reachability, but report an issue only if
-it crosses an interpreter boundary or defeats an interpreter guarantee.
+## Out of scope
+
+Host responsibilities fall outside jillclimb's threat model. We assume the
+host supplies the interpreter, follows its API contracts, authenticates
+snapshots and bytecode caches, and bounds its own services.

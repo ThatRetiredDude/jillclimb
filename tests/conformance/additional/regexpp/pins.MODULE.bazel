@@ -1,3 +1,5 @@
+# Pin all 48 JSON files directly under test/fixtures/parser/literal and
+# their MIT license. Skip the nested test262/ tree to avoid duplicate cases.
 upstream_files = use_repo_rule("//build:upstream_files.bzl", "upstream_files")
 
 upstream_files(

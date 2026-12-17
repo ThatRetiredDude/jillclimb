@@ -60,12 +60,13 @@ pub type Code = Program<Vec<u8>>;
 /// Share only pristine intrinsics between sessions.
 pub struct Subject {
     policy: Policy,
-    timeout: Duration,
+    timeout: Option<Duration>,
     template: Pristine<Services>,
 }
 
 impl Subject {
-    /// Use the same permissive policy as the original upstream suites.
+    /// Share the primary suites' policy so a change of adapter cannot
+    /// introduce a guest quota.
     pub fn new() -> Result<Self, Error> {
         Self::initialize(conformance_policy())
     }
@@ -85,10 +86,10 @@ impl Subject {
         Self::initialize(policy)
     }
 
-    /// Shorten every request's deadline for first-party timeout controls.
+    /// Set a fresh deadline for each request in a first-party timeout test.
     pub fn with_timeout(timeout: Duration) -> Result<Self, Error> {
         let mut subject = Self::new()?;
-        subject.timeout = timeout.min(Deadline::TIMEOUT);
+        subject.timeout = Some(timeout);
         Ok(subject)
     }
 
@@ -96,19 +97,23 @@ impl Subject {
         let template = run(Pristine::new(&Services::default(), &policy))?;
         Ok(Self {
             policy,
-            timeout: Deadline::TIMEOUT,
+            timeout: None,
             template,
         })
     }
 
+    fn deadline(&self) -> Deadline {
+        self.timeout.map_or_else(Deadline::default, Deadline::new)
+    }
+
     pub fn parse(&self, source: &str, options: CompileOptions) -> Result<Tree<Vec<Node>>, Error> {
-        supervise(Deadline::new(self.timeout), |host| {
+        supervise(self.deadline(), |host| {
             Ok(run(parse(host, source, options, &self.policy))?)
         })
     }
 
     pub fn compile(&self, source: &str, options: CompileOptions) -> Result<Code, Error> {
-        supervise(Deadline::new(self.timeout), |host| {
+        supervise(self.deadline(), |host| {
             Ok(run(compile(host, source, options, &self.policy))?)
         })
     }
@@ -126,7 +131,7 @@ impl Subject {
         grants: Grants,
         action: impl FnOnce(&Session<'_>) -> Result<T, Error>,
     ) -> Run<T> {
-        let deadline = Deadline::new(self.timeout);
+        let deadline = self.deadline();
         let services = Services {
             deadline,
             ..Services::default()

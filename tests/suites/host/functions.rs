@@ -201,14 +201,14 @@ fn native_callbacks() {
 }
 
 /// A copied deadline cannot renew time or disguise cancelled dependency
-/// compilation as a syntax error. A fresh request starts independently.
+/// compilation as a syntax error. Scored requests have no default deadline.
 #[test]
 fn compiler_deadlines() {
     let policy = conformance_policy();
     let original = Deadline::new(Duration::ZERO);
     let child = original;
     assert!(original.expired());
-    assert_eq!(child.remaining(), Duration::ZERO);
+    assert_eq!(child.remaining(), Some(Duration::ZERO));
     let options = CompileOptions::default();
     assert!(matches!(
         run(compile(&child, "function", options, &policy)),
@@ -224,7 +224,7 @@ fn compiler_deadlines() {
     ));
 
     let fresh = Deadline::default();
-    assert!(fresh.remaining() <= Deadline::TIMEOUT);
+    assert_eq!(fresh.remaining(), None);
     assert!(matches!(
         run(compile(&fresh, "function", options, &policy)),
         Err(CompileError::Syntax { .. })

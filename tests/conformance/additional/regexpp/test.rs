@@ -1,4 +1,6 @@
-//! Project regexpp's pinned literal fixtures onto public Script parsing and compilation.
+//! Use the `ast` and `error` cases from regexpp's `test/parser.ts` to check
+//! literal acceptance by both the public parser and compiler. We do not
+//! compare regexpp's trees, diagnostics, offsets or match behavior.
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
@@ -9,6 +11,8 @@ use std::path::Path;
 use jillclimb_observations::{Outcome, Result, Sha256};
 use jillclimb_subject::{CompileOptions, Error, Kind, Subject};
 
+// The ID digest alone cannot detect changed options, literals or expectations
+// at the same file and ordinal. Repeated spellings remain separate cases.
 const ROW_DIGEST: &str = "b9f0bef5e88beb33a5d8024988ba75469890a7154f464a944c1f3f1952f758cd";
 
 struct Case {
@@ -103,6 +107,9 @@ impl Inventory {
             }
             self.digest
                 .update(format!("{id}\t{edition}\t{strict}\t{tag}\t{hex}\n").as_bytes());
+            // In regexpp's src/validator.ts, strict disables Annex B extensions.
+            // Record both options for review against conflicts.tsv. jillclimb
+            // always uses the current grammar with Annex B enabled.
             let detail =
                 format!("ecmaVersion={edition} strict={strict} expected={tag} utf16be={hex}");
             self.rows.push((
@@ -190,6 +197,7 @@ fn observe(subject: &Subject, literal: &str) -> std::result::Result<Reading, Out
         Err(Error::Syntax(offset)) => Reading::Syntax(offset),
         Err(error) => return Err(error.into()),
     };
+    // Both entry points must report the same byte offset in the wrapper.
     if compiled != parsed {
         return Err(Outcome::Ambiguous(format!(
             "parse={parsed:?} compile={compiled:?}"

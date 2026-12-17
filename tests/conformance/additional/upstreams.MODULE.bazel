@@ -1,4 +1,4 @@
-# Pinned supplemental data, kept separate from the original six suites.
+# Each supplemental profile pins its own fixtures and upstream notices.
 include("//tests/conformance/additional/jerry:pins.MODULE.bazel")
 include("//tests/conformance/additional/mjsunit:pins.MODULE.bazel")
 include("//tests/conformance/additional/non262:pins.MODULE.bazel")

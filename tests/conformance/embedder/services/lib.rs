@@ -124,32 +124,14 @@ impl<'a, 'b> Services<'a, 'b> {
         }
     }
 
-    /// Start the deterministic clock at the fixture's reference time.
-    pub fn with_clock(millis: i64) -> Self {
-        Self {
-            clock: TimeSource {
-                counter: TickClock::new(millis),
-                ..TimeSource::default()
-            },
-            ..Self::default()
-        }
-    }
-
-    /// A guest timeout can only shorten the host request deadline.
+    /// The guest can reset its own timer without extending a test deadline.
     ///
     /// # Panics
     /// Panics if a test host thread poisoned the timer lock.
     pub fn deadline(&self) -> Deadline {
         match self.guest_timeout.get() {
             None => self.deadline,
-            Some(timer) => {
-                let (_, guest) = *timer.lock().unwrap();
-                if guest.remaining() < self.deadline.remaining() {
-                    guest
-                } else {
-                    self.deadline
-                }
-            }
+            Some(timer) => timer.lock().unwrap().1,
         }
     }
 
@@ -331,10 +313,7 @@ impl<'a, 'b> Services<'a, 'b> {
                     let Ok(timeout) = Duration::try_from_secs_f64(*seconds) else {
                         return HostResult::Error(ErrorKind::Range);
                     };
-                    *timer = (
-                        *seconds,
-                        Deadline::new(timeout.min(self.deadline.remaining())),
-                    );
+                    *timer = (*seconds, self.deadline.earlier(Deadline::new(timeout)));
                 }
                 HostResult::Return(Value::Undefined)
             }

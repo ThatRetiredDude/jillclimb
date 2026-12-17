@@ -517,7 +517,8 @@ impl<H: HeapHost> Context<'_, H> {
             | StringMethod::ReplaceAll
             | StringMethod::Split
             | StringMethod::Next => Err(Fault::InvalidState),
-            // TODO(anp) wire RegExp and Intl operations.
+            // string_call handles RegExp hooks and normalization.
+            // intl_dispatch routes localeCompare to the collator.
             StringMethod::Match
             | StringMethod::MatchAll
             | StringMethod::Search

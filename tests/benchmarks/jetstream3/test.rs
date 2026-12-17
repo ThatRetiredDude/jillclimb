@@ -4,6 +4,9 @@
 
 use jillclimb_benchmarks::Suite;
 
+// JetStreamDriver.js groups 12 SunSpider cases under one of its 77 defaults.
+// Of the 88 individual workloads, wasm/test.rs covers 12 and only bomb-workers
+// and segmentation need browser workers. The remaining cases run here.
 const CASES: &str = include_str!("cases.tsv");
 const TIMER: &str = "const performance = { now: Date.now };";
 
@@ -144,6 +147,8 @@ fn iteration(name: &str, seeded: bool) -> String {
             new Benchmark().runIteration(0);
             particles.length === 8000 && sample.position.x === x &&
             sample.position.y === y && renderer.info.render.calls > 0;"),
+        // Python's cryptography Ed25519 implementation signed the same 32-byte
+        // message with the fixture's fixed key to produce the reference below.
         "bigint-noble-ed25519" => format!("{reset}
             const ed = nobleModules(1);
             const sign = ed.sign;

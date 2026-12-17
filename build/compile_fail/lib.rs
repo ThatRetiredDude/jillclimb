@@ -95,7 +95,6 @@ fn compiler(config: &str) -> Command {
     assert!(!name.contains('/') && name.ends_with("_rust_toolchain"));
     assert_eq!(path, format!("{root}/bin/rustc"));
     assert!(lines.next().unwrap().starts_with("--target="));
-    assert_eq!(lines.next(), Some("-Funsafe_code"));
     for arg in lines {
         assert!(
             arg.starts_with("--extern=") || arg.starts_with("-Ldependency="),

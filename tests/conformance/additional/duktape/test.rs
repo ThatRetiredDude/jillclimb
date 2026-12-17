@@ -79,7 +79,6 @@ impl Script {
             "dec-string" => Guard::Count(262_144, 1024),
             "enc-string" => Guard::Count(0, 262_144),
             "enc-codepoints" => Guard::Count(65_536, 0),
-            "dec-reviver-array-rec" | "dec-reviver-object-rec" => Guard::Reviver,
             _ if expected.contains("SyntaxError") => Guard::Parse,
             _ => Guard::None,
         };
@@ -119,9 +118,6 @@ impl Script {
         let check = match self.guard {
             Guard::None => return Outcome::Pass("completed".into()),
             Guard::Parse => "JSON.parse('17') === 17",
-            Guard::Reviver => {
-                r#"JSON.parse('{"v":1}',function(k,v){return k === 'v' ? 42 : v;}).v === 42"#
-            }
             Guard::Count(parsed, serialized) => return self.count(subject, parsed, serialized),
         };
         match subject.script(check) {
@@ -172,7 +168,6 @@ impl Script {
 enum Guard {
     None,
     Parse,
-    Reviver,
     Count(u32, u32),
 }
 
@@ -235,7 +230,13 @@ fn profile() -> Result<()> {
             sha256(&script.expected)
         );
         inventory.update(row.as_bytes());
-        cases.push((id, script));
+        // These use a finite JSON depth in //tests/suites/limited_host.
+        if !matches!(
+            suffix,
+            "dec-reclimit" | "enc-reclimit" | "dec-reviver-array-rec" | "dec-reviver-object-rec"
+        ) {
+            cases.push((id, script));
+        }
     }
     if inventory.finish() != "47fb6ffe801cc1d73c99f58c7e85a63610477ed9c4845f2b2686304698d47d08" {
         return Err("Duktape input or expected output changed".into());

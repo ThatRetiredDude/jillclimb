@@ -20,6 +20,11 @@ pub trait FuelLock: Sync {
 
 /// Use one pump per independently executing instance. The host delegates
 /// `Host::refill` to this pump and the executor funds the current request.
+/// After `Pending`, check [`Self::request`]. The task may be waiting for
+/// I/O instead of credit. Resume the same future to preserve its progress.
+///
+/// Fuel is cooperative. Synchronous work can continue until the next
+/// suspension point. Enforce wall-clock deadlines separately.
 pub struct FuelPump<L> {
     slot: L,
 }
