@@ -66,7 +66,7 @@ impl Operation {
                 if result.written() > 0 {
                     let target = Span::bytes(view.backing.id, bounds.start, result.written())?;
                     pin!(
-                        target.replace(host, state.budget, state.buffers, |_, out, budget| result
+                        target.replace(host, state.budget, state.buffers, |out, budget| result
                             .write(host, budget, batch.string(string)?, out))
                     )
                     .await?;

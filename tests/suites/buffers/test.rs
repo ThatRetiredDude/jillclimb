@@ -978,8 +978,8 @@ fn span_copy_rejects_incompatible_views() {
     }
 }
 
-/// Writing just beyond an isolated subview must discard earlier staged
-/// edits, even when the rejected index is inside the backing buffer.
+/// Only indices in the subview reach the converter. A fault in the last
+/// conversion must discard the earlier staged edit.
 #[test]
 fn span_edit_is_limited_to_its_subview() {
     for policy in [Policy::default(), Policy::permissive()] {
@@ -993,24 +993,22 @@ fn span_edit_is_limited_to_its_subview() {
             .unwrap();
         store.get_mut(id).unwrap().1.copy_from_slice(&[1, 2, 3, 4]);
         let span = Span::bytes::<Refused>(id, 1, 2).unwrap();
-        for (last, fault) in [(2, Fault::InvalidState), (usize::MAX, Fault::Overflow)] {
-            let result = finish(span.edit(&host, &mut budget, &mut store, |writes, meter| {
-                host.check(meter, SLOT + 8);
-                writes.set(meter, 0, Numeric::Number(42.0))?;
-                writes.set(meter, last, Numeric::Number(43.0))
-            }));
-            assert_eq!(result, Err(fault));
-            assert_eq!(store.get(id).unwrap().1, [1, 2, 3, 4]);
-            host.check(&budget, SLOT + 4);
-        }
-        finish(
-            span.replace(&host, &mut budget, &mut store, |old, bytes, _| {
-                assert_eq!(bytes, [2, 3]);
-                bytes.reverse();
-                assert_eq!(old.get(id)?.1, [1, 2, 3, 4]);
-                Ok(())
-            }),
-        )
+        let result = finish(span.assign(&host, &mut budget, &mut store, |meter, index| {
+            host.check(meter, SLOT + 8);
+            match index {
+                0 => Ok(Ok::<_, ()>(Numeric::Number(42.0))),
+                1 => Err(Fault::InvalidState),
+                _ => unreachable!(),
+            }
+        }));
+        assert_eq!(result, Err(Fault::InvalidState));
+        assert_eq!(store.get(id).unwrap().1, [1, 2, 3, 4]);
+        host.check(&budget, SLOT + 4);
+        finish(span.replace(&host, &mut budget, &mut store, |bytes, _| {
+            assert_eq!(bytes, [2, 3]);
+            bytes.reverse();
+            Ok(())
+        }))
         .unwrap();
         assert_eq!(store.get(id).unwrap().1, [1, 3, 2, 4]);
         host.check(&budget, SLOT + 4);

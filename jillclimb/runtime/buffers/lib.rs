@@ -317,6 +317,23 @@ impl<H: BufferHost> Buffers<H> {
         id: BufferId,
         write: impl FnOnce(&Self, &mut [u8], &mut Budget) -> Result<T, Fault<H::Error>>,
     ) -> Result<T, Fault<H::Error>> {
+        pin!(
+            self.update_async(host, budget, id, async |original, bytes, meter| {
+                write(original, bytes, meter)
+            })
+        )
+        .await
+    }
+
+    /// The destination here is always a private replacement. Reading another
+    /// agent's source into it may suspend without publishing a partial edit.
+    pub async fn update_async<T>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        id: BufferId,
+        write: impl AsyncFnOnce(&Self, &mut [u8], &mut Budget) -> Result<T, Fault<H::Error>>,
+    ) -> Result<T, Fault<H::Error>> {
         let original = self.get(id)?.0;
         if original.is_detached() || original.is_immutable() {
             return Err(Fault::InvalidState);
@@ -326,7 +343,7 @@ impl<H: BufferHost> Buffers<H> {
         let mut replacement = pin!(Self::allocate(host, &mut memory, original)).await?;
         let bytes = replacement.bytes_mut()?;
         copy_and_zero(host, &mut memory, self.get(id)?.1, bytes).map_err(Stop::fault)?;
-        let result = write(self, bytes, &mut memory)?;
+        let result = pin!(write(self, bytes, &mut memory)).await?;
         if matches!(self.slot(id)?, Slot::Fixed(_) | Slot::Prefix { .. }) {
             // An older wrapper can only overwrite its own visible prefix.
             memory.charge_fuel(host, bytes.len()).await?;
@@ -928,6 +945,24 @@ impl<H: BufferHost> Prepared<'_, H> {
         E: From<Fault<H::Error>>,
     {
         write(self.buffers, self.entry.bytes_mut()?, &mut self.memory)?;
+        Ok(self)
+    }
+
+    /// Keep the grant private across fuel waits. An interrupted initializer
+    /// drops the unpublished buffer and its memory reservation.
+    pub async fn initialize_async<E>(
+        mut self,
+        write: impl AsyncFnOnce(&Buffers<H>, &mut [u8], &mut Budget) -> Result<(), E>,
+    ) -> Result<Self, E>
+    where
+        E: From<Fault<H::Error>>,
+    {
+        pin!(write(
+            self.buffers,
+            self.entry.bytes_mut()?,
+            &mut self.memory
+        ))
+        .await?;
         Ok(self)
     }
 

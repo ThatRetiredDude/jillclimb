@@ -11,7 +11,7 @@ use jillclimb_buffers::BufferHost;
 use jillclimb_call::ErrorKind;
 use jillclimb_heap::HeapHost;
 use jillclimb_length::Length;
-use jillclimb_policy::{Fault, Resource};
+use jillclimb_policy::Fault;
 use jillclimb_value::Value;
 use jillclimb_view_access::{Indexed, Views, numeric};
 
@@ -148,42 +148,24 @@ impl<'a> Update<'a> {
                 pin!(span.copy_from(host, state.budget, state.buffers, input, overlap)).await?;
             }
             Operation::Reverse => {
-                pin!(
-                    span.edit(host, state.budget, state.buffers, |writes, budget| {
-                        writes.reverse(budget)
-                    })
-                )
-                .await?;
+                pin!(span.reverse(host, state.budget, state.buffers)).await?;
             }
-            Operation::Write(values) => {
-                let error = pin!(
-                    span.edit(host, state.budget, state.buffers, |writes, budget| {
-                        budget.charge(host, Resource::Fuel, self.count)?;
-                        for index in 0..self.count {
-                            let value = match values {
-                                Values::Fill(n) => n,
-                                Values::List(items) => {
-                                    let item = *items.get(index).ok_or(Fault::InvalidState)?;
-                                    match numeric(
-                                        host,
-                                        budget,
-                                        state.heap,
-                                        state.integers,
-                                        element,
-                                        item,
-                                    ) {
-                                        Ok(n) => n,
-                                        Err(Failure::Guest(error)) => return Ok(Some(error)),
-                                        Err(Failure::Fault(fault)) => return Err(fault),
-                                    }
-                                }
-                            };
-                            writes.set(budget, index, value)?;
-                        }
-                        Ok(None)
-                    })
-                )
-                .await?;
+            Operation::Write(Values::Fill(value)) => {
+                pin!(span.fill(host, state.budget, state.buffers, value)).await?;
+            }
+            Operation::Write(Values::List(items)) => {
+                let error =
+                    pin!(
+                        span.assign(host, state.budget, state.buffers, |budget, index| {
+                            let item = *items.get(index).ok_or(Fault::InvalidState)?;
+                            match numeric(host, budget, state.heap, state.integers, element, item) {
+                                Ok(n) => Ok(Ok(n)),
+                                Err(Failure::Guest(error)) => Ok(Err(error)),
+                                Err(Failure::Fault(fault)) => Err(fault),
+                            }
+                        })
+                    )
+                    .await?;
                 if let Some(error) = error {
                     return Err(Failure::Guest(error));
                 }

@@ -4,11 +4,16 @@
 
 use std::future::poll_fn;
 use std::io;
+use std::num::NonZeroUsize;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 
-use jillclimb::{ExtensionHost, Host, SharedId, SharedMemory, SharedToken};
+use jillclimb::{
+    ExtensionHost, FuelPump, FuelState, Host, PumpError, Request, SharedId, SharedMemory,
+    SharedToken,
+};
+use jillclimb_host::RealmSlot;
 
 macro_rules! storage {
     (BufferBytes, buffer_bytes, $element:ty) => {
@@ -67,6 +72,7 @@ macro_rules! storage {
 
 /// Keys zero and one deliberately alias. Key two addresses another block.
 pub struct Probe<'a> {
+    pub pump: FuelPump<RealmSlot<FuelState>>,
     first: &'a SharedMemory<'a>,
     second: &'a SharedMemory<'a>,
     plan: Mutex<Option<(Purpose, Action)>>,
@@ -80,8 +86,9 @@ pub struct Probe<'a> {
 }
 
 impl<'a> Probe<'a> {
-    pub const fn new(first: &'a SharedMemory<'a>, second: &'a SharedMemory<'a>) -> Self {
+    pub fn new(first: &'a SharedMemory<'a>, second: &'a SharedMemory<'a>) -> Self {
         Self {
+            pump: FuelPump::default(),
             first,
             second,
             plan: Mutex::new(None),
@@ -176,6 +183,10 @@ impl<'a> Probe<'a> {
 
 impl Host for Probe<'_> {
     type Error = io::Error;
+
+    async fn refill(&self, request: Request) -> Result<NonZeroUsize, PumpError> {
+        self.pump.refill(request).await
+    }
 
     fn cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)

@@ -145,15 +145,16 @@ impl Creation<'_> {
             state.budget.check(host)?;
             return Err(Failure::Guest(ErrorKind::Type));
         }
-        let mut pending = pending.initialize(|buffers, bytes, budget| {
+        let mut pending = pin!(pending.initialize_async(async |buffers, bytes, budget| {
             let mut input = Inputs {
                 host,
                 budget,
                 heap: state.heap,
                 buffers,
             };
-            source.initialize(&mut input, state.integers, element, bytes)
-        })?;
+            pin!(source.initialize(&mut input, state.integers, element, bytes)).await
+        }))
+        .await?;
         pin!(state.heap.reserve(host, pending.budget(), 2, 0)).await?;
         let mut batch = state.heap.batch();
         let kind = ObjectKind::ArrayBuffer(pending.id());
@@ -195,7 +196,7 @@ pub enum Source<'a> {
 }
 
 impl Source<'_> {
-    pub fn initialize<H>(
+    async fn initialize<H>(
         &self,
         input: &mut Inputs<'_, H>,
         integers: &BigInts<H>,
@@ -217,7 +218,9 @@ impl Source<'_> {
         }
         let chunks = bytes.chunks_exact_mut(element.size());
         for (k, out) in (0..chunks.len()).zip(chunks) {
-            input.budget.charge(input.host, Resource::Fuel, 1)?;
+            // Keep only the private destination and the next index across
+            // the wait. Acquire any shared source lane after payment.
+            input.budget.charge_fuel(input.host, 1).await?;
             let value = match *self {
                 Self::View(_, Selection::With { index, value }) if k == index => value,
                 Self::View(indexed, Selection::With { .. })

@@ -7,8 +7,12 @@ use core::pin::pin;
 use jillclimb_binary::{ByteOrder, ElementType, Numeric};
 use jillclimb_buffers::{BufferHost, BufferId, Buffers};
 use jillclimb_heap_storage::Storage;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault, Limit, Resource};
 use jillclimb_typed_array::{Buffer, TypedArray};
+
+const MAX_ELEMENT_BYTES: usize = ElementType::Float64.size();
+const SWAP_ELEMENTS: usize = 2;
+const CHUNK_ELEMENTS: usize = 256;
 
 /// The requested range stays fixed across growth. It contains no backing
 /// reference or grant. Each access checks the actual store anew.
@@ -93,106 +97,172 @@ impl Span {
         } else {
             (self, source)
         };
+        let order = if backwards {
+            Order::Backward
+        } else if same && overlap != Overlap::Clone {
+            Order::Forward
+        } else {
+            Order::Original
+        };
+        let op = Operation::Copy(source, order);
         if shared && same && overlap == Overlap::Clone {
             return pin!(
-                target.replace(host, budget, buffers, |original, bytes, budget| {
+                target.stage(host, budget, buffers, async |original, bytes, meter| {
                     let scratch = Self {
                         start: 0,
                         end: bytes.len(),
                         ..target
                     };
-                    let mut writes = Writes {
-                        host,
-                        target: scratch,
-                        output: Output::Local { original, bytes },
-                    };
-                    writes.copy(budget, source, false, backwards)
+                    let mut transfer =
+                        Transfer::new(host, scratch, Output::Local { original, bytes })?;
+                    pin!(transfer.run(meter, op)).await
                 })
             )
             .await;
         }
-        pin!(target.edit(host, budget, buffers, |writes, budget| {
-            writes.copy(budget, source, same && overlap != Overlap::Clone, backwards)
-        }))
-        .await
+        pin!(target.run(host, budget, buffers, op)).await
     }
 
-    /// Stage isolated edits as a transaction. In external storage each
-    /// write is observable separately and never uses a stale replacement.
-    pub async fn edit<H, T>(
+    pub async fn reverse<H>(
         self,
         host: &H,
         budget: &mut Budget,
         buffers: &mut Buffers<H>,
-        edit: impl FnOnce(&mut Writes<'_, H>, &mut Budget) -> Result<T, Fault<H::Error>>,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: BufferHost,
+    {
+        pin!(self.run(host, budget, buffers, Operation::Reverse)).await
+    }
+
+    pub async fn fill<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        buffers: &mut Buffers<H>,
+        value: Numeric,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: BufferHost,
+    {
+        pin!(self.run(host, budget, buffers, Operation::Fill(value))).await
+    }
+
+    /// Convert exactly once in source order. A guest error preserves the
+    /// prefix. Settle any conversion debt before publishing the next value.
+    pub async fn assign<H, E>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        buffers: &mut Buffers<H>,
+        mut convert: impl FnMut(&mut Budget, usize) -> Result<Result<Numeric, E>, Fault<H::Error>>,
+    ) -> Result<Option<E>, Fault<H::Error>>
+    where
+        H: BufferHost,
+    {
+        pin!(self.edit(host, budget, buffers, async |transfer, meter| {
+            while !transfer.remaining.is_empty() {
+                let value = match convert(meter, transfer.remaining.start)? {
+                    Ok(value) => value,
+                    Err(error) => return Ok(Some(error)),
+                };
+                let chunk = pin!(transfer.fund(meter, Operation::Assign(value))).await?;
+                chunk.apply()?;
+            }
+            Ok(None)
+        }))
+        .await
+    }
+
+    async fn run<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        buffers: &mut Buffers<H>,
+        op: Operation<'_>,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: BufferHost,
+    {
+        pin!(self.edit(host, budget, buffers, async |transfer, meter| {
+            pin!(transfer.run(meter, op)).await
+        }))
+        .await
+    }
+
+    /// Only private replacements may be borrowed across suspension. Shared
+    /// edits retain the store identity and acquire each lane at access time.
+    async fn edit<H, T>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        buffers: &mut Buffers<H>,
+        edit: impl AsyncFnOnce(&mut Transfer<'_, H>, &mut Budget) -> Result<T, Fault<H::Error>>,
     ) -> Result<T, Fault<H::Error>>
     where
         H: BufferHost,
     {
         if self.check_target(host, buffers)? {
-            let mut writes = Writes {
-                host,
-                target: self,
-                output: Output::Shared(buffers),
-            };
-            return edit(&mut writes, budget);
+            let mut transfer = Transfer::new(host, self, Output::Shared(buffers))?;
+            return pin!(edit(&mut transfer, budget)).await;
         }
         pin!(
-            buffers.update(host, budget, self.id, |original, bytes, budget| {
-                let mut writes = Writes {
-                    host,
-                    target: self,
-                    output: Output::Local { original, bytes },
-                };
-                edit(&mut writes, budget)
+            buffers.update_async(host, budget, self.id, async |original, bytes, meter| {
+                let mut transfer = Transfer::new(host, self, Output::Local { original, bytes })?;
+                pin!(edit(&mut transfer, meter)).await
             })
         )
         .await
     }
 
-    /// Finish all fallible decoding or alias copying before the first
-    /// shared store. Never write back bytes outside this exact span.
+    /// Decoders can only mutate a private slice limited to the exact span.
     pub async fn replace<H>(
         self,
         host: &H,
         budget: &mut Budget,
         buffers: &mut Buffers<H>,
-        write: impl FnOnce(&Buffers<H>, &mut [u8], &mut Budget) -> Result<(), Fault<H::Error>>,
+        write: impl FnOnce(&mut [u8], &mut Budget) -> Result<(), Fault<H::Error>>,
     ) -> Result<(), Fault<H::Error>>
     where
         H: BufferHost,
     {
         if !self.check_target(host, buffers)? {
-            return pin!(
-                buffers.update(host, budget, self.id, |original, data, meter| {
-                    write(
-                        original,
-                        data.get_mut(self.range()).ok_or(Fault::Capacity)?,
-                        meter,
-                    )
-                })
-            )
+            return pin!(buffers.update(host, budget, self.id, |_, data, meter| {
+                write(data.get_mut(self.range()).ok_or(Fault::Capacity)?, meter)
+            }))
             .await;
         }
+        pin!(self.stage(host, budget, buffers, async |_, bytes, meter| {
+            write(bytes, meter)
+        }))
+        .await
+    }
+
+    /// Finish alias reads or decoding before the first shared store. Never
+    /// roll back a published prefix over racing writes.
+    async fn stage<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        buffers: &mut Buffers<H>,
+        write: impl AsyncFnOnce(&Buffers<H>, &mut [u8], &mut Budget) -> Result<(), Fault<H::Error>>,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: BufferHost,
+    {
         let size = self.range().len();
         budget.charge_fuel(host, size).await?;
         let (bytes, mut memory) =
             pin!(budget.storage(host, size, || host.buffer_bytes(size))).await?;
         let mut storage = Storage::accepted(bytes, size);
         let out = storage.write()?;
-        for chunk in out.chunks_mut(1024) {
+        for chunk in out.chunks_mut(CHUNK_ELEMENTS) {
             memory.check(host)?;
             chunk.fill(0);
         }
-        write(buffers, out, &mut memory)?;
-        // No suspension after staging. An interruption can only stop later
-        // accesses. Rolling back published stores would erase racing writes.
-        let count = self.count()?;
-        memory.charge_fuel(host, count).await?;
-        for (i, bytes) in (0..count).zip(out.chunks_exact(self.element.size())) {
-            buffers.write(host, &mut memory, self.id, self.at(i)?, bytes)?;
-        }
-        Ok(())
+        pin!(write(buffers, out, &mut memory)).await?;
+        let mut transfer = Transfer::new(host, self, Output::Shared(buffers))?;
+        pin!(transfer.run(&mut memory, Operation::Publish(out))).await
     }
 
     fn check_target<H>(self, host: &H, buffers: &Buffers<H>) -> Result<bool, Fault<H::Error>>
@@ -243,78 +313,162 @@ pub enum Overlap {
     Clone,
 }
 
-/// Access to exactly one destination for the duration of an edit.
-pub struct Writes<'a, H: BufferHost> {
+#[derive(Clone, Copy)]
+enum Order {
+    Original,
+    Forward,
+    Backward,
+}
+
+#[derive(Clone, Copy)]
+enum Operation<'a> {
+    Copy(Span, Order),
+    Fill(Numeric),
+    Assign(Numeric),
+    Reverse,
+    Publish(&'a [u8]),
+}
+
+struct Transfer<'a, H: BufferHost> {
     host: &'a H,
     target: Span,
     output: Output<'a, H>,
+    remaining: Range<usize>,
 }
 
-impl<H: BufferHost> Writes<'_, H> {
-    pub fn set(
-        &mut self,
-        budget: &mut Budget,
-        index: usize,
-        value: Numeric,
-    ) -> Result<(), Fault<H::Error>> {
-        let element = self.target.element;
-        let mut raw = [0; 8];
+impl<'a, H: BufferHost> Transfer<'a, H> {
+    fn new(host: &'a H, target: Span, output: Output<'a, H>) -> Result<Self, Fault<H::Error>> {
+        Ok(Self {
+            host,
+            target,
+            output,
+            remaining: 0..target.count()?,
+        })
+    }
+
+    async fn run(&mut self, budget: &mut Budget, op: Operation<'_>) -> Result<(), Fault<H::Error>> {
+        while !self.remaining.is_empty() {
+            let chunk = pin!(self.fund(budget, op)).await?;
+            chunk.apply()?;
+        }
+        Ok(())
+    }
+
+    async fn fund<'b>(
+        &'b mut self,
+        budget: &'b mut Budget,
+        op: Operation<'b>,
+    ) -> Result<FundedChunk<'b, 'a, H>, Fault<H::Error>> {
+        let available = match budget.policy().limit(Resource::Fuel) {
+            Limit::Finite(n) => n.saturating_sub(budget.used(Resource::Fuel)),
+            Limit::Unlimited => CHUNK_ELEMENTS,
+        };
+        let left = self.remaining.len();
+        let count = available.clamp(1, CHUNK_ELEMENTS).min(left);
+        // A swap pays for both stores before reading either element. The
+        // unpaired middle element keeps its charge but needs no access.
+        let count = match op {
+            Operation::Assign(_) => 1,
+            Operation::Reverse if count < left && !count.is_multiple_of(SWAP_ELEMENTS) => {
+                count.saturating_sub(1).max(SWAP_ELEMENTS)
+            }
+            Operation::Copy(..)
+            | Operation::Fill(_)
+            | Operation::Publish(_)
+            | Operation::Reverse => count,
+        };
+        budget.charge_fuel(self.host, count).await?;
+        Ok(FundedChunk {
+            transfer: self,
+            budget,
+            op,
+            count,
+        })
+    }
+}
+
+/// The exclusive cursor borrow binds this payment to one range and operation.
+/// Applying it consumes the payment. No shared lane survives a wait.
+#[must_use]
+struct FundedChunk<'b, 'a, H: BufferHost> {
+    transfer: &'b mut Transfer<'a, H>,
+    budget: &'b mut Budget,
+    op: Operation<'b>,
+    count: usize,
+}
+
+impl<H: BufferHost> FundedChunk<'_, '_, H> {
+    fn apply(mut self) -> Result<(), Fault<H::Error>> {
+        let end = self
+            .transfer
+            .remaining
+            .len()
+            .checked_sub(self.count)
+            .ok_or(Fault::InvalidState)?;
+        while self.transfer.remaining.len() > end {
+            let index = if matches!(self.op, Operation::Copy(_, Order::Backward)) {
+                self.transfer.remaining.next_back()
+            } else {
+                self.transfer.remaining.next()
+            }
+            .ok_or(Fault::InvalidState)?;
+            match self.op {
+                Operation::Fill(value) | Operation::Assign(value) => self.set(index, value)?,
+                Operation::Copy(source, order) => self.copy(source, order, index)?,
+                Operation::Publish(bytes) => {
+                    let width = self.transfer.target.element.size();
+                    let start = index.checked_mul(width).ok_or(Fault::Overflow)?;
+                    let end = start.checked_add(width).ok_or(Fault::Overflow)?;
+                    self.write(index, bytes.get(start..end).ok_or(Fault::Capacity)?)?;
+                }
+                Operation::Reverse => {
+                    if let Some(upper) = self.transfer.remaining.next_back() {
+                        self.swap(index, upper)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn set(&mut self, index: usize, value: Numeric) -> Result<(), Fault<H::Error>> {
+        let element = self.transfer.target.element;
+        let mut raw = [0; MAX_ELEMENT_BYTES];
         let bytes = raw.get_mut(..element.size()).ok_or(Fault::InvalidState)?;
         element
             .set(bytes, ByteOrder::Little, value)
             .map_err(|_| Fault::InvalidState)?;
-        self.write(budget, index, bytes)
+        self.write(index, bytes)
     }
 
-    /// Read both ends before writing lower, then upper. Never overwrite
-    /// another agent's writes to the middle of an odd-length view.
-    pub fn reverse(&mut self, budget: &mut Budget) -> Result<(), Fault<H::Error>> {
-        let size = self.target.element.size();
-        let mut a = [0; 8];
-        let mut b = [0; 8];
+    fn swap(&mut self, lower: usize, upper: usize) -> Result<(), Fault<H::Error>> {
+        let target = self.transfer.target;
+        let size = target.element.size();
+        let mut a = [0; MAX_ELEMENT_BYTES];
+        let mut b = [0; MAX_ELEMENT_BYTES];
         let left = a.get_mut(..size).ok_or(Fault::InvalidState)?;
         let right = b.get_mut(..size).ok_or(Fault::InvalidState)?;
-        let mut indices = 0..self.target.count()?;
-        budget.charge(self.host, Resource::Fuel, indices.len())?;
-        while let (Some(lower), Some(upper)) = (indices.next(), indices.next_back()) {
-            self.read(self.target, lower, true, left)?;
-            self.read(self.target, upper, true, right)?;
-            self.write(budget, lower, right)?;
-            self.write(budget, upper, left)?;
-        }
-        Ok(())
+        self.read(target, lower, true, left)?;
+        self.read(target, upper, true, right)?;
+        self.write(lower, right)?;
+        self.write(upper, left)
     }
 
-    fn copy(
-        &mut self,
-        budget: &mut Budget,
-        source: Span,
-        read_edits: bool,
-        backwards: bool,
-    ) -> Result<(), Fault<H::Error>> {
-        let mut indices = 0..self.target.count()?;
-        budget.charge(self.host, Resource::Fuel, indices.len())?;
-        let mut storage = [0; 8];
+    fn copy(&mut self, source: Span, order: Order, index: usize) -> Result<(), Fault<H::Error>> {
+        let mut storage = [0; MAX_ELEMENT_BYTES];
         let raw = storage
             .get_mut(..source.element.size())
             .ok_or(Fault::InvalidState)?;
-        while let Some(index) = if backwards {
-            indices.next_back()
+        self.read(source, index, !matches!(order, Order::Original), raw)?;
+        if source.element == self.transfer.target.element {
+            self.write(index, raw)
         } else {
-            indices.next()
-        } {
-            self.read(source, index, read_edits, raw)?;
-            if source.element == self.target.element {
-                self.write(budget, index, raw)?;
-            } else {
-                let value = source
-                    .element
-                    .get(raw, ByteOrder::Little)
-                    .map_err(|_| Fault::InvalidState)?;
-                self.set(budget, index, value)?;
-            }
+            let value = source
+                .element
+                .get(raw, ByteOrder::Little)
+                .map_err(|_| Fault::InvalidState)?;
+            self.set(index, value)
         }
-        Ok(())
     }
 
     fn read(
@@ -325,7 +479,7 @@ impl<H: BufferHost> Writes<'_, H> {
         out: &mut [u8],
     ) -> Result<(), Fault<H::Error>> {
         let range = source.at(index)?;
-        match &self.output {
+        match &self.transfer.output {
             Output::Local { original, bytes } if read_edits => {
                 if range.len() != out.len() {
                     return Err(Fault::InvalidState);
@@ -333,7 +487,7 @@ impl<H: BufferHost> Writes<'_, H> {
                 // A shorter destination wrapper stages only its prefix.
                 // Read any untouched suffix from the source's own extent.
                 if range.end > bytes.len() {
-                    original.read(self.host, source.id, range.clone(), out)?;
+                    original.read(self.transfer.host, source.id, range.clone(), out)?;
                 }
                 if range.start < bytes.len() {
                     let data = bytes
@@ -345,21 +499,18 @@ impl<H: BufferHost> Writes<'_, H> {
                 }
                 Ok(())
             }
-            Output::Local { original, .. } => original.read(self.host, source.id, range, out),
-            Output::Shared(store) => store.read(self.host, source.id, range, out),
+            Output::Local { original, .. } => {
+                original.read(self.transfer.host, source.id, range, out)
+            }
+            Output::Shared(store) => store.read(self.transfer.host, source.id, range, out),
         }
     }
 
-    fn write(
-        &mut self,
-        budget: &mut Budget,
-        index: usize,
-        src: &[u8],
-    ) -> Result<(), Fault<H::Error>> {
-        let range = self.target.at(index)?;
-        match &mut self.output {
+    fn write(&mut self, index: usize, src: &[u8]) -> Result<(), Fault<H::Error>> {
+        let range = self.transfer.target.at(index)?;
+        match &mut self.transfer.output {
             Output::Local { bytes, .. } => {
-                budget.check(self.host)?;
+                self.budget.check(self.transfer.host)?;
                 let slot = bytes.get_mut(range).ok_or(Fault::Capacity)?;
                 if slot.len() != src.len() {
                     return Err(Fault::InvalidState);
@@ -367,7 +518,13 @@ impl<H: BufferHost> Writes<'_, H> {
                 slot.copy_from_slice(src);
                 Ok(())
             }
-            Output::Shared(store) => store.write(self.host, budget, self.target.id, range, src),
+            Output::Shared(store) => store.write(
+                self.transfer.host,
+                self.budget,
+                self.transfer.target.id,
+                range,
+                src,
+            ),
         }
     }
 }

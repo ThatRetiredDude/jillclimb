@@ -1,4 +1,5 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "buffers_test",
@@ -11,5 +12,15 @@ host_test(
         "//jillclimb/runtime/builtins/typed_array",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/snapshot",
+    ],
+)
+
+compile_fail_test(
+    name = "transfer_clients",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/buffers",
+        "//jillclimb/runtime/builtins/buffer_span",
+        "//jillclimb/runtime/policy",
     ],
 )

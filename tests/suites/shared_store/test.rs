@@ -3,6 +3,7 @@
 #![cfg(test)]
 
 use std::error::Error;
+use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::task::{Context, Poll, Waker};
@@ -589,4 +590,174 @@ fn restore_requires_fresh_compatible_authority() {
     drop(realm);
     assert_eq!(spare[0].load(SeqCst), 0);
     assert_eq!(wider[0].load(SeqCst), 0);
+}
+
+fn with_fueled_writer(test: impl FnOnce(&Probe<'_>, &Realm<'_, Probe<'_>>, &Realm<'_, Probe<'_>>)) {
+    const SIZE: usize = 32 * 1024;
+    let mut words = [const { AtomicU64::new(0) }; SIZE / size_of::<u64>()];
+    let block = SharedMemory::new(&mut words, SIZE, None).unwrap();
+    let host = Probe::new(&block, &block).with_escrow();
+    let policy = Policy::default();
+    let peer = Realm::new(&host, &policy);
+    let buffer = object(
+        &peer,
+        &format!(
+            "var b = new Uint8Array(new SharedArrayBuffer({SIZE})),
+             half = b.length / 2, last = b.length - 1,
+             local = new Uint8Array(b.length).fill(2),
+             left = b.subarray(0, half);
+         b.buffer"
+        ),
+    );
+    run(peer.bind_shared(buffer, KEY)).unwrap();
+    let mut out = Output::new(Encoding::Fixed);
+    let saved = peer.snapshot(&mut out).unwrap();
+    let mut limited = policy.clone();
+    limited.set(
+        Resource::Fuel,
+        Limit::Finite(saved.budget().used(Resource::Fuel)),
+    );
+    let realm = run(Realm::restore(&host, &limited, &saved, &mut out.input())).unwrap();
+    test(&host, &realm, &peer);
+}
+
+fn transfer(
+    host: &Probe<'_>,
+    realm: &Realm<'_, Probe<'_>>,
+    operation: &str,
+    mut on_wait: impl FnMut(usize),
+) -> Result<Value, ExecutionError<std::io::Error>> {
+    const REFILL: NonZeroUsize = NonZeroUsize::new(512).unwrap();
+    let mut granted = 0;
+    let program = script(operation);
+    let mut task = pin!(realm.execute(&program));
+    loop {
+        if let Poll::Ready(result) = jillclimb_host::poll(task.as_mut()) {
+            return result;
+        }
+        let ticket = host.pump.request().unwrap();
+        assert_eq!(ticket.request().resource, Resource::Fuel);
+        on_wait(granted);
+        let amount = ticket.request().minimum.max(REFILL);
+        ticket.grant(amount).unwrap();
+        granted += amount.get();
+    }
+}
+
+/// No bulk write can run to completion on a tiny grant. A peer can edit
+/// the completed portion at a fuel wait without the writer replaying it.
+#[test]
+fn shared_transfers_preserve_progress_at_fuel_waits() {
+    with_fueled_writer(|host, realm, peer| {
+        let mut missing = Vec::new();
+
+        for (operation, partial, completed) in [
+            (
+                "b.fill(2)",
+                "b[0] === 2 && b[last] === 0 && (b[0] = 7)",
+                "b[0] === 7 && b[last] === 2",
+            ),
+            (
+                "b.set(local)",
+                "b[0] === 2 && b[last] === 0 && (b[0] = 7)",
+                "b[0] === 7 && b[last] === 2",
+            ),
+            (
+                "b.reverse()",
+                "b[0] === 0 && b[half-1] === 5 && (b[0] = 7)",
+                "b[0] === 7 && b[half] === 5 && b[last] === 1",
+            ),
+            (
+                "b.copyWithin(half-1, 0, half)",
+                "b[last-1] === 5 && b[half] === 0 && (b[last-1] = 7)",
+                "b[last-1] === 7 && b[half] === 1",
+            ),
+            (
+                "b.set(left, half-1)",
+                "b[half] === 1 && b[last-1] === 0 && (b[half] = 7)",
+                "b[half] === 7 && b[last-1] === 5",
+            ),
+        ] {
+            eval(peer, "b.fill(0); b.fill(1, 0, half); b[half-1] = 5");
+            let probe = script(partial);
+            let mut observed = false;
+            transfer(host, realm, operation, |_| {
+                if !observed {
+                    observed = run(peer.execute(&probe)).unwrap() == Value::Number(7.0);
+                }
+            })
+            .unwrap();
+            if observed {
+                assert_eq!(eval(peer, completed), Value::Boolean(true), "{operation}");
+            } else {
+                missing.push(operation);
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "no fuel wait between shared writes for {missing:?}"
+        );
+    });
+}
+
+/// A bulk read parks between its first and last byte, including when set
+/// must clone the source before writing through a view of the same block.
+#[test]
+fn shared_reads_span_fuel_grants() {
+    with_fueled_writer(|host, realm, peer| {
+        let update = script("b[0] = b[half-1] = b[0]+1");
+        let mut missing = Vec::new();
+        for operation in [
+            "local.set(left); local[0] !== local[half-1]",
+            "b.set(left, half); b[half] !== b[last]",
+            "var copy = new Uint8Array(left); copy[0] !== copy[half-1]",
+            "var copy = left.toReversed(); copy[0] !== copy[half-1]",
+            "var copy = left.with(1, 9); copy[0] !== copy[half-1]",
+            "var copy = left.slice(); copy[0] !== copy[half-1]",
+            "var copy = new Uint8Array(b.buffer.slice(0, half)); copy[0] !== copy[half-1]",
+        ] {
+            eval(peer, "b.fill(0)");
+            let outcome = transfer(host, realm, operation, |_| {
+                run(peer.execute(&update)).unwrap();
+            })
+            .unwrap();
+            if outcome != Value::Boolean(true) {
+                missing.push(operation);
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "no fuel wait between shared reads for {missing:?}"
+        );
+    });
+}
+
+/// Cancellation preserves the written prefix and never advances into the
+/// untouched suffix, even if the host grants the outstanding request.
+#[test]
+fn cancelled_shared_fill_preserves_prefix() {
+    with_fueled_writer(|host, realm, peer| {
+        let progress = script("b.indexOf(0)");
+        let mut stopped = None;
+        let result = transfer(host, realm, "b.fill(1)", |granted| {
+            let frontier = run(peer.execute(&progress)).unwrap();
+            let Value::Number(n) = frontier else {
+                panic!("expected a byte index");
+            };
+            assert!(
+                (0.0..=f64::from(u32::try_from(granted).unwrap())).contains(&n),
+                "first untouched byte {n}, granted {granted}"
+            );
+            if n > 0.0 {
+                stopped = Some(frontier);
+                host.cancel();
+            }
+        });
+        host.reset_cancellation();
+        assert!(
+            matches!(result, Err(ExecutionError::Fault(Fault::Cancelled))),
+            "{result:?}"
+        );
+        assert_eq!(Some(run(peer.execute(&progress)).unwrap()), stopped);
+    });
 }

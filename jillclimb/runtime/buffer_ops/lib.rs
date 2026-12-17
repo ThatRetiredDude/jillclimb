@@ -11,7 +11,7 @@ use jillclimb_call::{BuiltinStep, ErrorKind};
 use jillclimb_coerce::to_number;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_length::Length;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_typed_array::{Buffer, Error, Transfer};
 use jillclimb_value::{ObjectId, Value};
 
@@ -106,15 +106,16 @@ impl<H: HeapHost + BufferHost> State<'_, H> {
         let host = self.host;
         let mut prepared = pin!(self.buffers.prepare(host, self.budget, shape)).await?;
         if let Source::Slice(id, start) = source {
-            prepared = prepared.initialize(|store, data, meter| {
+            prepared = pin!(prepared.initialize_async(async |store, data, meter| {
                 let end = store.shape(host, id)?.byte_length();
                 for (index, byte) in (start..end).zip(data) {
-                    meter.charge(host, Resource::Fuel, 1)?;
+                    meter.charge_fuel(host, 1).await?;
                     let next = index.checked_add(1).ok_or(Fault::Overflow)?;
                     store.read(host, id, index..next, core::slice::from_mut(byte))?;
                 }
                 Ok::<_, Fault<H::Error>>(())
-            })?;
+            }))
+            .await?;
         }
         pin!(self.heap.reserve(host, prepared.budget(), 1, 0)).await?;
         let mut batch = self.heap.batch();
