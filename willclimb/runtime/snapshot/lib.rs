@@ -11,10 +11,24 @@ pub const SNAPSHOT_VERSION: u32 = 5;
 /// Synchronous codecs operate on memory only. The embedder bounds encoded
 /// size and work, performs I/O separately and discards incomplete streams.
 pub trait SnapshotWriter {
-    fn write(&mut self, record: Record<'_>) -> Result<(), Error>;
+    fn write(&mut self, record: Record<'_>) -> Result<(), SnapshotError>;
 }
 pub trait SnapshotReader: Send {
-    fn read(&mut self) -> Result<Option<Record<'_>>, Error>;
+    fn read(&mut self) -> Result<Option<Record<'_>>, SnapshotError>;
+}
+
+/// Only persistence can reject a version or a record that disagrees with
+/// the checkpoint. Preserve the original cause of shared runtime failures.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SnapshotError {
+    Version,
+    Identity,
+    Runtime(Error),
+}
+impl From<Error> for SnapshotError {
+    fn from(error: Error) -> Self {
+        Self::Runtime(error)
+    }
 }
 
 /// Trusted state. Authenticate the checkpoint and its associated stream
@@ -65,17 +79,17 @@ impl<'a, H: Host, W: SnapshotWriter> Output<'a, H, W> {
             },
         }
     }
-    pub fn put(&mut self, r: Record<'_>) -> Result<(), Error> {
+    pub fn put(&mut self, r: Record<'_>) -> Result<(), SnapshotError> {
         if self.host.cancelled() {
-            return Err(Error::Cancelled);
+            return Err(Error::Cancelled.into());
         }
         self.checkpoint.bytes = add(self.checkpoint.bytes, r.width()?)?;
         self.writer.write(r)
     }
-    pub fn count(&mut self, n: usize) -> Result<(), Error> {
+    pub fn count(&mut self, n: usize) -> Result<(), SnapshotError> {
         self.put(Record::Count(n))
     }
-    pub fn values(&mut self, v: &[Value]) -> Result<(), Error> {
+    pub fn values(&mut self, v: &[Value]) -> Result<(), SnapshotError> {
         for value in v {
             self.put(Record::Value(*value))?;
         }
@@ -96,54 +110,54 @@ impl<'a, H: Host, R: SnapshotReader> Input<'a, H, R> {
             left: bytes,
         }
     }
-    pub fn take(&mut self) -> Result<Record<'_>, Error> {
+    pub fn take(&mut self) -> Result<Record<'_>, SnapshotError> {
         if self.host.cancelled() {
-            return Err(Error::Cancelled);
+            return Err(Error::Cancelled.into());
         }
-        let r = self.reader.read()?.ok_or(Error::SnapshotIdentity)?;
+        let r = self.reader.read()?.ok_or(SnapshotError::Identity)?;
         self.left = self
             .left
             .checked_sub(r.width()?)
-            .ok_or(Error::SnapshotIdentity)?;
+            .ok_or(SnapshotError::Identity)?;
         Ok(r)
     }
-    pub fn count(&mut self) -> Result<usize, Error> {
+    pub fn count(&mut self) -> Result<usize, SnapshotError> {
         if let Record::Count(n) = self.take()? {
             Ok(n)
         } else {
-            Err(Error::SnapshotIdentity)
+            Err(SnapshotError::Identity)
         }
     }
-    pub fn value(&mut self) -> Result<Value, Error> {
+    pub fn value(&mut self) -> Result<Value, SnapshotError> {
         if let Record::Value(v) = self.take()? {
             Ok(v)
         } else {
-            Err(Error::SnapshotIdentity)
+            Err(SnapshotError::Identity)
         }
     }
-    pub fn binding(&mut self) -> Result<Extern, Error> {
+    pub fn binding(&mut self) -> Result<Extern, SnapshotError> {
         if let Record::Binding(e) = self.take()? {
             Ok(e)
         } else {
-            Err(Error::SnapshotIdentity)
+            Err(SnapshotError::Identity)
         }
     }
-    pub fn bytes(&mut self) -> Result<&[u8], Error> {
+    pub fn bytes(&mut self) -> Result<&[u8], SnapshotError> {
         if let Record::Bytes(b) = self.take()? {
             Ok(b)
         } else {
-            Err(Error::SnapshotIdentity)
+            Err(SnapshotError::Identity)
         }
     }
-    pub fn values(&mut self, list: &mut List<H, Value>, n: usize) -> Result<(), Error> {
+    pub fn values(&mut self, list: &mut List<H, Value>, n: usize) -> Result<(), SnapshotError> {
         for _ in 0..n {
             list.put(self.value()?)?;
         }
         Ok(())
     }
-    pub fn end(&mut self) -> Result<(), Error> {
+    pub fn end(&mut self) -> Result<(), SnapshotError> {
         if self.left != 0 || self.reader.read()?.is_some() {
-            return Err(Error::SnapshotIdentity);
+            return Err(SnapshotError::Identity);
         }
         Ok(())
     }

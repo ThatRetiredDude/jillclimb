@@ -59,8 +59,6 @@ pub enum Error {
     InvalidState,
     Argument,
     Host(HostError),
-    SnapshotVersion,
-    SnapshotIdentity,
 }
 impl From<willclimb_types::Error> for Error {
     fn from(_: willclimb_types::Error) -> Self {
@@ -86,7 +84,7 @@ pub struct Task<'h, H> {
     pub host: &'h H,
     pub policy: Policy,
     fuel: usize,
-    restoring: Option<usize>,
+    phase: Phase,
     memory: usize,
 }
 impl<'h, H: Host> Task<'h, H> {
@@ -95,7 +93,7 @@ impl<'h, H: Host> Task<'h, H> {
             host,
             policy,
             fuel: 0,
-            restoring: None,
+            phase: Phase::Executing,
             memory: 0,
         }
     }
@@ -104,16 +102,20 @@ impl<'h, H: Host> Task<'h, H> {
     pub fn begin_restore(&mut self, fuel: usize, memory: usize) -> Result<(), Error> {
         self.bound(Resource::Fuel, fuel)?;
         self.bound(Resource::MemoryBytes, memory)?;
-        self.restoring = Some(memory);
+        self.phase = Phase::Verifying { memory };
         Ok(())
     }
-    pub fn end_restore(&mut self, fuel: usize) -> Result<(), Error> {
-        if self.restoring != Some(self.memory) {
-            return Err(Error::SnapshotIdentity);
+    pub const fn exceeded_saved_memory(&self) -> bool {
+        matches!(self.phase, Phase::ExceededSavedMemory)
+    }
+    /// Do not switch back to execution unless every saved byte is accounted for.
+    pub const fn end_restore(&mut self, fuel: usize) -> Option<()> {
+        if !matches!(self.phase, Phase::Verifying { memory } if memory == self.memory) {
+            return None;
         }
-        self.restoring = None;
+        self.phase = Phase::Executing;
         self.fuel = fuel;
-        self.check()
+        Some(())
     }
     pub const fn spent(&self) -> usize {
         self.fuel
@@ -191,7 +193,7 @@ impl<'h, H: Host> Task<'h, H> {
     }
     pub async fn charge(&mut self, amount: usize) -> Result<(), Error> {
         let total = add(self.fuel, amount)?;
-        if self.restoring.is_some() {
+        if !matches!(self.phase, Phase::Executing) {
             self.bound(Resource::VerifyWork, total)?;
         } else if self.policy.limit(Resource::Fuel) < Limit::Finite(total) {
             self.admit(Resource::Fuel, total).await?;
@@ -212,10 +214,16 @@ impl<'h, H: Host> Task<'h, H> {
     }
     pub async fn reserve(&mut self, bytes: usize) -> Result<(), Error> {
         let total = add(self.memory, bytes)?;
-        if self.restoring.is_some_and(|max| total > max) {
-            return Err(Error::SnapshotIdentity);
+        match self.phase {
+            Phase::Executing => self.admit(Resource::MemoryBytes, total).await?,
+            Phase::Verifying { memory } if total <= memory => self.check()?,
+            Phase::Verifying { .. } | Phase::ExceededSavedMemory => {
+                // The saved extent is not refillable. Keep this distinct from
+                // a host limit on temporary storage when reporting the failure.
+                self.phase = Phase::ExceededSavedMemory;
+                return Err(Error::InvalidState);
+            }
         }
-        self.admit(Resource::MemoryBytes, total).await?;
         self.memory = total;
         Ok(())
     }
@@ -223,6 +231,12 @@ impl<'h, H: Host> Task<'h, H> {
         self.memory = sub(self.memory, bytes)?;
         Ok(())
     }
+}
+
+enum Phase {
+    Executing,
+    Verifying { memory: usize },
+    ExceededSavedMemory,
 }
 
 /// The stored capacity is the extent charged to the guest. Reserving a
@@ -308,7 +322,9 @@ impl<H: Host, T: Send + Sync> List<H, T> {
         task: &mut Task<'_, H>,
         item: T,
     ) -> Result<(), Error> {
-        let saved = task.restoring.ok_or(Error::InvalidState)?;
+        let Phase::Verifying { memory: saved } = task.phase else {
+            return Err(Error::InvalidState);
+        };
         if self.count() == self.capacity {
             let next = mul(self.capacity, 2)?.max(1);
             let peak = mul(add(self.capacity, next)?, size_of::<T>())?;

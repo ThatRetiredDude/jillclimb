@@ -12,7 +12,7 @@ use wast::Wat;
 use wast::parser::{ParseBuffer, parse};
 use willclimb::{
     Allocation, Buffer, Error, Extern, FuelLock, FuelPump, FuelState, Host, HostError, PumpError,
-    Record, Request, SnapshotReader, SnapshotWriter, Storage, Value,
+    Record, Request, SnapshotError, SnapshotReader, SnapshotWriter, Storage, Value,
 };
 
 pub struct Local {
@@ -175,7 +175,7 @@ pub enum Saved {
 pub struct Stream(pub Vec<Saved>);
 
 impl SnapshotWriter for Stream {
-    fn write(&mut self, record: Record<'_>) -> Result<(), Error> {
+    fn write(&mut self, record: Record<'_>) -> Result<(), SnapshotError> {
         self.0.try_reserve(1).map_err(|_| Error::Allocation)?;
         let value = match record {
             Record::Count(v) => Saved::Count(v),
@@ -201,7 +201,7 @@ pub struct Bounded<C> {
 }
 
 impl<C: SnapshotWriter> SnapshotWriter for Bounded<C> {
-    fn write(&mut self, record: Record<'_>) -> Result<(), Error> {
+    fn write(&mut self, record: Record<'_>) -> Result<(), SnapshotError> {
         self.remaining = self
             .remaining
             .checked_sub(record.width()?)
@@ -211,7 +211,7 @@ impl<C: SnapshotWriter> SnapshotWriter for Bounded<C> {
 }
 
 impl<C: SnapshotReader> SnapshotReader for Bounded<C> {
-    fn read(&mut self) -> Result<Option<Record<'_>>, Error> {
+    fn read(&mut self) -> Result<Option<Record<'_>>, SnapshotError> {
         let record = self.codec.read()?;
         if let Some(r) = record {
             self.remaining = self
@@ -226,7 +226,7 @@ impl<C: SnapshotReader> SnapshotReader for Bounded<C> {
 pub struct Reader<'a>(pub &'a [Saved]);
 
 impl SnapshotReader for Reader<'_> {
-    fn read(&mut self) -> Result<Option<Record<'_>>, Error> {
+    fn read(&mut self) -> Result<Option<Record<'_>>, SnapshotError> {
         let Some((item, rest)) = self.0.split_first() else {
             return Ok(None);
         };
@@ -242,9 +242,9 @@ impl SnapshotReader for Reader<'_> {
 
 /// Compare outgoing records against the first stream without cloning its memories.
 impl SnapshotWriter for Reader<'_> {
-    fn write(&mut self, record: Record<'_>) -> Result<(), Error> {
+    fn write(&mut self, record: Record<'_>) -> Result<(), SnapshotError> {
         if self.read()? != Some(record) {
-            return Err(Error::SnapshotIdentity);
+            return Err(SnapshotError::Identity);
         }
         Ok(())
     }

@@ -2,13 +2,14 @@
 #![no_std]
 
 use core::cmp::Ordering;
+use core::convert::Infallible;
 use core::future::Future;
 use core::mem::{size_of, size_of_val};
 use core::pin::pin;
 use core::ptr;
 
 use jillclimb_bigint::{BigInt, Error, Work};
-use jillclimb_policy::{Budget, Fault, Host, Limit, Reservation, Resource};
+use jillclimb_policy::{Budget, Fault, Host, Limit, Reservation, Resource, Stop};
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use jillclimb_value::BigIntId;
 
@@ -221,7 +222,7 @@ impl<H: BigIntHost> BigInts<H> {
             let (view, index) = self.parts(old)?;
             // Poll in place. Moving the nested search and reindex futures
             // adds their temporaries to every arithmetic caller's stack.
-            pin!(view.find::<H::Error, _>(index, value, &mut Fuel::new(host, budget))).await?
+            pin!(view.find(index, value, &mut Fuel::new(host, budget))).await?
         };
         let slot = match search {
             Search::Found(id) => {
@@ -280,7 +281,7 @@ impl<H: BigIntHost> BigInts<H> {
             *dest = *source;
         }
         pin!(parts.append(word, value, &mut tick)).await?;
-        if next.indexed && !pin!(parts.index::<H::Error, _>(&mut tick)).await? {
+        if next.indexed && !pin!(parts.index(&mut tick)).await? {
             return Err(Fault::InvalidState);
         }
         let replacement = Stored {
@@ -390,26 +391,28 @@ impl<H: BigIntHost> BigInts<H> {
         if !remaining.is_empty() {
             return Err(SnapshotError::Invalid);
         }
-        if last <= u32::BITS {
+        let mut traversal = input.traversal();
+        let mut tick = || traversal.check().map_err(Stop::fault);
+        let unique = if last <= u32::BITS {
             // Small tables never grow an index and may have no spare credit.
-            if !pin!(parts.index::<H::Error, _>(&mut || input.check())).await? {
-                return Err(SnapshotError::Invalid);
-            }
+            pin!(parts.index(&mut tick)).await
         } else {
             let view = View {
                 ends: parts.ends,
                 limbs: parts.limbs,
             };
             if indexed {
-                let order = parts.slots.get_mut(..count).ok_or(Fault::Capacity)?;
-                view.unique(order, input)?;
-                pin!(view.rebuild(parts.slots, input)).await?;
+                pin!(view.rebuild(parts.slots, &mut tick)).await
             } else {
                 let (scratch, _memory) =
                     pin!(guard.storage(host, count, || host.bigint_buffer(count))).await?;
                 let mut scratch = scratch;
-                view.unique(writable(&mut scratch, count)?, input)?;
+                view.unique(writable(&mut scratch, count)?, &mut tick)
             }
+        }
+        .map_err(Fault::widen)?;
+        if !unique {
+            return Err(SnapshotError::Invalid);
         }
         let store = Self {
             words: Some(Stored { buffer, location }),
@@ -648,27 +651,24 @@ impl<'a> View<'a> {
         BigInt::new(last & 1 != 0, magnitude).ok_or(Fault::InvalidState)
     }
 
-    async fn find<F, E>(
+    async fn find<E>(
         &self,
         slots: &[u32],
         value: BigInt<'_>,
-        tick: &mut impl Work<E>,
-    ) -> Result<Search, E>
-    where
-        E: From<Fault<F>>,
-    {
+        tick: &mut impl Work<Fault<E>>,
+    ) -> Result<Search, Fault<E>> {
         if slots.is_empty() {
             let last = u32::try_from(self.ends.len()).map_err(|_| Fault::Overflow)?;
             for index in 1..=last {
                 let id = BigIntId::new(index);
-                if pin!(self.get::<F>(id)?.compare(value, tick)).await? == Ordering::Equal {
+                if pin!(self.get(id)?.compare(value, tick)).await? == Ordering::Equal {
                     return Ok(Search::Found(id));
                 }
             }
             return Ok(Search::Vacant(0));
         }
         let mask = slots.len().saturating_sub(1);
-        let mut slot = pin!(bucket::<F, _>(value, mask, tick)).await?;
+        let mut slot = pin!(bucket(value, mask, tick)).await?;
         for _ in slots {
             tick.step().await?;
             let &index = slots.get(slot).ok_or(Fault::Capacity)?;
@@ -676,61 +676,57 @@ impl<'a> View<'a> {
                 return Ok(Search::Vacant(slot));
             }
             let id = BigIntId::new(index);
-            if pin!(self.get::<F>(id)?.compare(value, tick)).await? == Ordering::Equal {
+            if pin!(self.get(id)?.compare(value, tick)).await? == Ordering::Equal {
                 return Ok(Search::Found(id));
             }
             slot = slot.checked_add(1).ok_or(Fault::Overflow)? & mask;
         }
-        Err(Fault::InvalidState.into())
+        Err(Fault::InvalidState)
     }
 
     /// Sort IDs, not values. Group by width first so O(k log k) comparisons
     /// in a group of k equally wide integers cost at most O(log k) passes
     /// over that group's limbs, even when every high word is identical.
-    fn unique<H, R>(
+    fn unique(
         &self,
         mut order: &mut [u32],
-        input: &mut Decoder<'_, H, R>,
-    ) -> Result<(), SnapshotError<H::Error, R::Error>>
-    where
-        H: Host,
-        R: Reader,
-    {
+        tick: &mut impl FnMut() -> Result<(), Fault<Infallible>>,
+    ) -> Result<bool, Fault<Infallible>> {
         for (i, id) in order.iter_mut().enumerate() {
-            input.check()?;
+            tick()?;
             *id = u32::try_from(i)
                 .map_err(|_| Fault::Overflow)?
                 .checked_add(1)
                 .ok_or(Fault::Overflow)?;
         }
-        let value = |id| self.get::<H::Error>(BigIntId::new(id));
-        let width = |id| Ok::<_, Fault<H::Error>>(value(id)?.limbs().len());
+        let value = |id| self.get::<Infallible>(BigIntId::new(id));
+        let width = |id| value(id).map(|n| n.limbs().len());
         jillclimb_index_sort::sort(
             order,
             |id| Some(id),
             |a, b| {
-                input.check()?;
-                Ok::<_, SnapshotError<H::Error, R::Error>>(width(a)?.cmp(&width(b)?))
+                tick()?;
+                Ok::<_, Fault<Infallible>>(width(a)?.cmp(&width(b)?))
             },
         )?;
         while let Some(&first) = order.first() {
             let len = width(first)?;
             let mut count = 0usize;
             for &id in order.iter() {
-                input.check()?;
+                tick()?;
                 if width(id)? != len {
                     break;
                 }
                 count = count.checked_add(1).ok_or(Fault::Overflow)?;
             }
             let (group, rest) = order.split_at_mut_checked(count).ok_or(Fault::Capacity)?;
-            let mut compare = |a, b| -> Result<_, SnapshotError<H::Error, R::Error>> {
-                input.check()?;
+            let mut compare = |a, b| -> Result<_, Fault<Infallible>> {
+                tick()?;
                 let (a, b) = (value(a)?, value(b)?);
                 let mut result = a.negative().cmp(&b.negative());
                 if result == Ordering::Equal {
                     for (lhs, rhs) in a.limbs().iter().zip(b.limbs()).rev() {
-                        input.check()?;
+                        tick()?;
                         result = lhs.cmp(rhs);
                         if result != Ordering::Equal {
                             break;
@@ -742,45 +738,45 @@ impl<'a> View<'a> {
             jillclimb_index_sort::sort(group, |id| Some(id), &mut compare)?;
             for pair in group.windows(2) {
                 let &[a, b] = pair else {
-                    return Err(Fault::Capacity.into());
+                    return Err(Fault::Capacity);
                 };
                 if compare(a, b)? == Ordering::Equal {
-                    return Err(SnapshotError::Invalid);
+                    return Ok(false);
                 }
             }
             order = rest;
         }
-        Ok(())
+        Ok(true)
     }
 
-    /// Reinsert in ID order so subsequent live probes pay exactly the same
-    /// fuel. Linear probing during reconstruction could revisit every earlier
-    /// integer; skip occupied ranges instead now that uniqueness is known.
-    async fn rebuild<H, R>(
+    /// Borrow the buckets to rule out duplicates, then reinsert in ID order
+    /// so subsequent live probes pay exactly the same fuel. Once uniqueness
+    /// is known, we can skip occupied ranges instead of probing them again.
+    async fn rebuild(
         &self,
         slots: &mut [u32],
-        input: &mut Decoder<'_, H, R>,
-    ) -> Result<(), SnapshotError<H::Error, R::Error>>
-    where
-        H: Host,
-        R: Reader,
-    {
+        tick: &mut (impl FnMut() -> Result<(), Fault<Infallible>> + Send),
+    ) -> Result<bool, Fault<Infallible>> {
+        let order = slots.get_mut(..self.ends.len()).ok_or(Fault::Capacity)?;
+        if !self.unique(order, tick)? {
+            return Ok(false);
+        }
         for slot in slots.iter_mut() {
-            input.check()?;
+            tick()?;
             *slot = 0;
         }
         let last = u32::try_from(self.ends.len()).map_err(|_| Fault::Overflow)?;
         let mask = slots.len().checked_sub(1).ok_or(Fault::Capacity)?;
         for index in 1..=last {
-            let value = self.get::<H::Error>(BigIntId::new(index))?;
-            let home = pin!(bucket::<H::Error, _>(value, mask, &mut || input.check())).await?;
-            place(slots, home, index, input)?;
+            let value = self.get(BigIntId::new(index))?;
+            let home = pin!(bucket(value, mask, tick)).await?;
+            place(slots, home, index, tick)?;
         }
         for slot in slots {
-            input.check()?;
+            tick()?;
             *slot &= !FULL;
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -882,10 +878,7 @@ impl Parts<'_> {
         Ok(())
     }
 
-    async fn index<F, E>(&mut self, tick: &mut impl Work<E>) -> Result<bool, E>
-    where
-        E: From<Fault<F>>,
-    {
+    async fn index<E>(&mut self, tick: &mut impl Work<Fault<E>>) -> Result<bool, Fault<E>> {
         for dest in self.slots.iter_mut() {
             tick.step().await?;
             *dest = 0;
@@ -899,13 +892,12 @@ impl Parts<'_> {
                 .map_err(|_| Fault::Overflow)?
                 .checked_add(1)
                 .ok_or(Fault::Overflow)?;
-            let value = view.get::<F>(BigIntId::new(index))?;
+            let value = view.get(BigIntId::new(index))?;
             let previous = View {
                 ends: view.ends.get(..prior).ok_or(Fault::Capacity)?,
                 limbs: view.limbs,
             };
-            let Search::Vacant(slot) = pin!(previous.find::<F, _>(self.slots, value, tick)).await?
-            else {
+            let Search::Vacant(slot) = pin!(previous.find(self.slots, value, tick)).await? else {
                 return Ok(false);
             };
             if !self.slots.is_empty() {
@@ -931,11 +923,7 @@ impl<'a, H> Fuel<'a, H> {
 
 impl<H: Host> Work<Fault<H::Error>> for Fuel<'_, H> {
     async fn step(&mut self) -> Result<(), Fault<H::Error>> {
-        if !self
-            .budget
-            .try_fuel(self.host)
-            .map_err(jillclimb_policy::Stop::fault)?
-        {
+        if !self.budget.try_fuel(self.host).map_err(Stop::fault)? {
             self.budget.charge_fuel(self.host, 1).await?;
         }
         Ok(())
@@ -943,10 +931,11 @@ impl<H: Host> Work<Fault<H::Error>> for Fuel<'_, H> {
 }
 
 // FNV multiplication modulo 2^32. Fold the high bits down for small tables.
-async fn bucket<F, E>(value: BigInt<'_>, mask: usize, tick: &mut impl Work<E>) -> Result<usize, E>
-where
-    E: From<Fault<F>>,
-{
+async fn bucket<E>(
+    value: BigInt<'_>,
+    mask: usize,
+    tick: &mut impl Work<Fault<E>>,
+) -> Result<usize, Fault<E>> {
     let mut hash = 2_166_136_261_u32 ^ u32::from(value.negative());
     for &limb in value.limbs() {
         tick.step().await?;
@@ -955,7 +944,7 @@ where
     Ok(usize::try_from(hash ^ (hash >> 16)).map_err(|_| Fault::Overflow)? & mask)
 }
 
-fn full<E>(slots: &[u32], node: usize) -> Result<bool, Fault<E>> {
+fn full(slots: &[u32], node: usize) -> Result<bool, Fault<Infallible>> {
     if let Some(leaf) = node.checked_sub(slots.len()) {
         Ok(*slots.get(leaf).ok_or(Fault::Capacity)? & !FULL != 0)
     } else {
@@ -963,21 +952,17 @@ fn full<E>(slots: &[u32], node: usize) -> Result<bool, Fault<E>> {
     }
 }
 
-fn place<H, R>(
+fn place(
     slots: &mut [u32],
     home: usize,
     id: u32,
-    input: &mut Decoder<'_, H, R>,
-) -> Result<(), SnapshotError<H::Error, R::Error>>
-where
-    H: Host,
-    R: Reader,
-{
+    tick: &mut impl FnMut() -> Result<(), Fault<Infallible>>,
+) -> Result<(), Fault<Infallible>> {
     let mut node = slots.len().checked_add(home).ok_or(Fault::Overflow)?;
     // Climb past right children to the next sibling. Going past the
     // rightmost leaf wraps to the root, which is at most half full.
-    while full::<H::Error>(slots, node)? {
-        input.check()?;
+    while full(slots, node)? {
+        tick()?;
         node = node
             .checked_shr(node.trailing_ones())
             .ok_or(Fault::Overflow)?;
@@ -985,16 +970,16 @@ where
     }
     // Choose the first free leaf in that range.
     while node < slots.len() {
-        input.check()?;
+        tick()?;
         node = node.checked_mul(2).ok_or(Fault::Overflow)?;
-        if full::<H::Error>(slots, node)? {
+        if full(slots, node)? {
             node = node.checked_add(1).ok_or(Fault::Overflow)?;
         }
     }
     let leaf = node.checked_sub(slots.len()).ok_or(Fault::Overflow)?;
     *slots.get_mut(leaf).ok_or(Fault::Capacity)? |= id;
-    while node > 1 && full::<H::Error>(slots, node ^ 1)? {
-        input.check()?;
+    while node > 1 && full(slots, node ^ 1)? {
+        tick()?;
         node >>= 1;
         *slots.get_mut(node).ok_or(Fault::Capacity)? |= FULL;
     }

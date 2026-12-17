@@ -148,6 +148,10 @@ See [one module in two stores](tests/suites/willclimb/example.rs) and the
   per distinct host import slot, counting each image once. Restore
   preserves aliases, spent fuel and storage capacity. It checks the tighter
   policy and does not repeat initializers or start functions.
+  Store and bridge snapshots use `willclimb::SnapshotError`. Only those
+  operations and their codecs can report `Version` or `Identity`. A
+  `Runtime(error)` retains the original `willclimb::Error`, including
+  cancellation, host denial and quota failures.
 
 ## Compile once, run in separate realms
 

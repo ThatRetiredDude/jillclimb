@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering::SeqCst;
 use jillclimb_wasm_host::{Bounded, Local, Reader, Saved, Stream, run, wat};
 use willclimb::{
     Checkpoint, Error, Extern, HostError, Instance, Limit, Limits, Policy, Record, Reference,
-    Resource, SnapshotWriter, Store, Trap, Value, parse,
+    Resource, SnapshotError, SnapshotWriter, Store, Trap, Value, parse,
 };
 
 const SOURCE: &str = r#"(module
@@ -190,7 +190,10 @@ fn restore_imports() {
         &mut reader,
         |_, _, _, _| None,
     ));
-    assert_eq!(denied.err(), Some(Error::Unlinkable));
+    assert_eq!(
+        denied.err(),
+        Some(SnapshotError::Runtime(Error::Unlinkable))
+    );
     let mut authorized = 0;
     let mut clone = run(Store::restore(
         &host,
@@ -298,15 +301,15 @@ fn reject_corruption() {
     checkpoint.version += 1;
     assert_eq!(
         restore(&checkpoint, &stream.0),
-        Some(Error::SnapshotVersion)
+        Some(SnapshotError::Version)
     );
     checkpoint.version = old;
     let mut header = stream.0.clone();
     header[0] = Saved::Count(usize::MAX);
-    assert_eq!(restore(&checkpoint, &header), Some(Error::SnapshotVersion));
+    assert_eq!(restore(&checkpoint, &header), Some(SnapshotError::Version));
     header[0] = stream.0[0].clone();
     header[1] = Saved::Count(0);
-    assert_eq!(restore(&checkpoint, &header), Some(Error::SnapshotIdentity));
+    assert_eq!(restore(&checkpoint, &header), Some(SnapshotError::Identity));
     header[1] = stream.0[1].clone();
     // The fourth capacity record reserves storage for the defined globals.
     header[5] = Saved::Count(0);
@@ -325,7 +328,7 @@ fn reject_corruption() {
         &mut Reader(&stream.0),
         |_, _, _, _| None,
     ));
-    assert_eq!(wrong.err(), Some(Error::SnapshotIdentity));
+    assert_eq!(wrong.err(), Some(SnapshotError::Identity));
     for n in 0..stream.0.len() {
         assert!(
             restore(&checkpoint, &stream.0[..n]).is_some(),
@@ -342,7 +345,7 @@ fn reject_corruption() {
         );
         if matches!(stream.0[n], Saved::Value(Value::Ref(_))) {
             copy[n] = Saved::Value(Value::I32(42));
-            assert_eq!(restore(&checkpoint, &copy), Some(Error::SnapshotIdentity));
+            assert_eq!(restore(&checkpoint, &copy), Some(SnapshotError::Identity));
             copy[n] = Saved::Value(Value::Ref(Reference::Struct(usize::MAX)));
             assert!(
                 restore(&checkpoint, &copy).is_some(),
@@ -370,7 +373,8 @@ fn snapshot_limits() {
     call(&mut store, i, "f", &[]).unwrap();
     let (checkpoint, stream) = snapshot(&store);
     for remaining in [0, checkpoint.bytes - 1, checkpoint.bytes] {
-        let expected = (remaining < checkpoint.bytes).then_some(Error::Host(HostError::Denied));
+        let expected = (remaining < checkpoint.bytes)
+            .then_some(SnapshotError::Runtime(Error::Host(HostError::Denied)));
         let mut writer = Bounded {
             codec: Stream::default(),
             remaining,
@@ -469,7 +473,7 @@ fn alias_in_first_instance() {
         &mut Reader(&stream.0),
         |_, _, _, _| None,
     ));
-    assert_eq!(wrong.err(), Some(Error::SnapshotIdentity));
+    assert_eq!(wrong.err(), Some(SnapshotError::Identity));
 }
 
 /// Codec interruption leaves no usable partial snapshot. A later operation
@@ -478,7 +482,7 @@ fn alias_in_first_instance() {
 fn cancellation_and_checkpoint_bounds() {
     struct Cancel<'a>(&'a Local);
     impl SnapshotWriter for Cancel<'_> {
-        fn write(&mut self, _: Record<'_>) -> Result<(), Error> {
+        fn write(&mut self, _: Record<'_>) -> Result<(), SnapshotError> {
             self.0.cancelled.store(true, SeqCst);
             Ok(())
         }
@@ -487,7 +491,10 @@ fn cancellation_and_checkpoint_bounds() {
     let module = parse(&host, &wat("(module (func))"), Limits::default()).unwrap();
     let mut store = Store::new(&host, Policy::default());
     run(store.instantiate(&module, |_, _, _| None)).unwrap();
-    assert_eq!(store.snapshot(&mut Cancel(&host)), Err(Error::Cancelled));
+    assert_eq!(
+        store.snapshot(&mut Cancel(&host)),
+        Err(SnapshotError::Runtime(Error::Cancelled))
+    );
     host.cancelled.store(false, SeqCst);
     let (checkpoint, stream) = snapshot(&store);
     let restore = |policy, checkpoint: &Checkpoint| {
@@ -504,7 +511,7 @@ fn cancellation_and_checkpoint_bounds() {
     host.cancelled.store(true, SeqCst);
     assert_eq!(
         restore(Policy::default(), &checkpoint),
-        Some(Error::Cancelled)
+        Some(SnapshotError::Runtime(Error::Cancelled))
     );
     host.cancelled.store(false, SeqCst);
     for resource in [
@@ -515,20 +522,33 @@ fn cancellation_and_checkpoint_bounds() {
     ] {
         let mut policy = Policy::default();
         policy.set(resource, Limit::Finite(0));
-        assert_eq!(restore(policy, &checkpoint), Some(Error::Limit(resource)));
+        assert_eq!(
+            restore(policy, &checkpoint),
+            Some(SnapshotError::Runtime(Error::Limit(resource)))
+        );
     }
+    // A false saved extent is not a request for more credit. Reject the
+    // first capacity before allocating, even under a permissive host policy.
+    let mut empty = checkpoint.clone();
+    empty.memory = 0;
+    let before = host.reservations.load(SeqCst);
+    assert_eq!(
+        restore(Policy::permissive(), &empty),
+        Some(SnapshotError::Identity)
+    );
+    assert_eq!(host.reservations.load(SeqCst), before);
     for delta in [-1, 1] {
         let mut bad = checkpoint.clone();
         bad.bytes = checkpoint.bytes.checked_add_signed(delta).unwrap();
         assert_eq!(
             restore(Policy::default(), &bad),
-            Some(Error::SnapshotIdentity)
+            Some(SnapshotError::Identity)
         );
         let mut bad = checkpoint.clone();
         bad.memory = checkpoint.memory.checked_add_signed(delta).unwrap();
         assert_eq!(
             restore(Policy::default(), &bad),
-            Some(Error::SnapshotIdentity)
+            Some(SnapshotError::Identity)
         );
     }
 }
@@ -575,7 +595,7 @@ fn packed_fields() {
     ] {
         let mut changed = stream.0.clone();
         changed[pos] = replacement;
-        assert_eq!(restore(&changed), Some(Error::SnapshotIdentity));
+        assert_eq!(restore(&changed), Some(SnapshotError::Identity));
     }
 }
 
@@ -616,12 +636,12 @@ fn memory_and_segment_lengths() {
         changed[mem] = Saved::Bytes(vec![0; len]);
         let mut bad = checkpoint.clone();
         bad.bytes = bad.bytes - page + len;
-        assert_eq!(restore(&bad, &changed), Some(Error::SnapshotIdentity));
+        assert_eq!(restore(&bad, &changed), Some(SnapshotError::Identity));
     }
     stream.0[mem + 1] = Saved::Count(2);
     assert_eq!(
         restore(&checkpoint, &stream.0),
-        Some(Error::SnapshotIdentity)
+        Some(SnapshotError::Identity)
     );
 }
 
@@ -682,10 +702,10 @@ fn shared_module_payload() {
     // references is a direct reference to the first matching instance.
     for id in [63, 1, 2, usize::MAX] {
         corrupted[first + 3] = Saved::Count(id);
-        assert_eq!(restore(&modules, &corrupted), Err(Error::SnapshotIdentity));
+        assert_eq!(restore(&modules, &corrupted), Err(SnapshotError::Identity));
     }
     modules[63] = &other;
-    assert_eq!(restore(&modules, &stream.0), Err(Error::SnapshotIdentity));
+    assert_eq!(restore(&modules, &stream.0), Err(SnapshotError::Identity));
 }
 
 /// Unrelated earlier instances must not be searched for each incoming
@@ -904,12 +924,21 @@ fn shared_import_names() {
         saved.bytes
     );
     let (denied, attempted) = restore(budget, scratch, Some(calls));
-    assert_eq!(denied.err(), Some(Error::Unlinkable));
+    assert_eq!(
+        denied.err(),
+        Some(SnapshotError::Runtime(Error::Unlinkable))
+    );
     assert_eq!(attempted, calls);
     let (limited, _) = restore(bytes + 32 * N, scratch, None);
-    assert_eq!(limited.err(), Some(Error::Limit(Resource::VerifyWork)));
+    assert_eq!(
+        limited.err(),
+        Some(SnapshotError::Runtime(Error::Limit(Resource::VerifyWork)))
+    );
     // The four cached name pairs are scratch, not part of live guest state.
     let (no_scratch, attempted) = restore(budget, 0, None);
-    assert_eq!(no_scratch.err(), Some(Error::Limit(Resource::MemoryBytes)));
+    assert_eq!(
+        no_scratch.err(),
+        Some(SnapshotError::Runtime(Error::Limit(Resource::MemoryBytes)))
+    );
     assert_eq!(attempted, 0);
 }

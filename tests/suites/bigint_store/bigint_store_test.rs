@@ -25,6 +25,7 @@ struct TestHost {
     cancelled: AtomicBool,
     calls: AtomicUsize,
     checks: AtomicUsize,
+    cancel_at: AtomicUsize,
     failure: Mutex<Option<(usize, Failure)>>,
 }
 
@@ -32,8 +33,8 @@ impl Host for TestHost {
     type Error = fmt::Error;
 
     fn cancelled(&self) -> bool {
-        self.checks.fetch_add(1, Relaxed);
-        self.cancelled.load(Relaxed)
+        let check = self.checks.fetch_add(1, Relaxed) + 1;
+        self.cancelled.load(Relaxed) || check == self.cancel_at.load(Relaxed)
     }
 }
 
@@ -578,8 +579,8 @@ fn restore_work(count: u32, indexed: bool) -> usize {
         Decoder::new(&host, &mut stream, &checkpoint, &policy, 1).unwrap();
     host.checks.store(0, Relaxed);
     let mut restored = finish(BigInts::read_snapshot(&host, &mut copied, &mut input)).unwrap();
-    input.finish().unwrap();
     let checks = host.checks.load(Relaxed);
+    input.finish().unwrap();
     let (encoded, _) = save(&host, &copied, &restored);
     assert_eq!(encoded.0, original.0);
     for &resource in Resource::ALL {
@@ -593,6 +594,22 @@ fn restore_work(count: u32, indexed: bool) -> usize {
         assert_eq!(actual, expected);
         assert_eq!(copied.used(Resource::Fuel), budget.used(Resource::Fuel));
     }
+    // Interrupt the final uniqueness scan or bucket cleanup, after the last
+    // atom. Even a single cancelled poll must leave the decoder stopped.
+    let mut interrupted = original.clone();
+    let (mut input, mut partial) =
+        Decoder::new(&host, &mut interrupted, &checkpoint, &policy, 1).unwrap();
+    host.checks.store(0, Relaxed);
+    host.cancel_at
+        .store(checks - usize::try_from(count).unwrap(), Relaxed);
+    assert!(matches!(
+        finish(BigInts::read_snapshot(&host, &mut partial, &mut input)),
+        Err(SnapshotError::Fault(Fault::Cancelled))
+    ));
+    assert_eq!(input.check(), Err(SnapshotError::Fault(Fault::Cancelled)));
+    assert!(interrupted.0.is_empty());
+    assert_eq!(partial.used(Resource::MemoryBytes), 0);
+
     let mut corrupt = original;
     let limbs = if indexed { 2 } else { 1 };
     let last = corrupt.0.len() - limbs;

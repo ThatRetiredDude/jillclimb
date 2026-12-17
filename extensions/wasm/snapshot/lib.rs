@@ -9,7 +9,7 @@ use core::pin::pin;
 use jillclimb::{ExecutionError, ExtensionId, ObjectId, Realm, Runtime};
 use willclimb::{
     self as wasm, Buffer, Error, Host, Limit, Limits, Module, ParseError, Policy, Record, Resource,
-    SnapshotReader, SnapshotWriter, Store, Value, module,
+    SnapshotError, SnapshotReader, SnapshotWriter, Store, Value, module,
 };
 
 // Version 7 pairs the saved bridge with the new callback and wrapper protocol.
@@ -55,7 +55,7 @@ struct Output<'a, W> {
     bytes: usize,
 }
 impl<W: SnapshotWriter> SnapshotWriter for Output<'_, W> {
-    fn write(&mut self, record: Record<'_>) -> Result<(), Error> {
+    fn write(&mut self, record: Record<'_>) -> Result<(), SnapshotError> {
         self.bytes = self
             .bytes
             .checked_add(record.width()?)
@@ -77,7 +77,7 @@ pub fn save<H>(
     capacity: usize,
     limits: Limits,
     writer: &mut impl SnapshotWriter,
-) -> Result<Checkpoint, Error>
+) -> Result<Checkpoint, SnapshotError>
 where
     H: Modules,
 {
@@ -95,7 +95,7 @@ where
         let id = id.ok_or(Error::InvalidState)?;
         let image = modules.get(id).ok_or(Error::InvalidState)?;
         if !core::ptr::eq(bytes, image.view().bytes) {
-            return Err(Error::InvalidState);
+            return Err(Error::InvalidState.into());
         }
         out.write(Record::Count(id))?;
     }
@@ -117,12 +117,12 @@ pub async fn restore<'a, H>(
     mut limits: Limits,
     saved: &Checkpoint,
     reader: &mut impl SnapshotReader,
-) -> Result<Restored<'a, H>, Error>
+) -> Result<Restored<'a, H>, SnapshotError>
 where
     H: Modules,
 {
     if saved.version != SNAPSHOT_VERSION || saved.store.version != wasm::SNAPSHOT_VERSION {
-        return Err(Error::SnapshotVersion);
+        return Err(SnapshotError::Version);
     }
     for &r in Resource::ALL {
         policy.set(r, policy.limit(r).min(saved.store.policy.limit(r)));
@@ -133,7 +133,7 @@ where
         (Resource::MemoryBytes, saved.store.memory),
     ] {
         if policy.limit(r) < Limit::Finite(n) {
-            return Err(Error::Limit(r));
+            return Err(Error::Limit(r).into());
         }
     }
     limits.bytes = limits.bytes.min(saved.limits.bytes);
@@ -141,7 +141,7 @@ where
     let mut prefix = saved
         .bytes
         .checked_sub(saved.store.bytes)
-        .ok_or(Error::SnapshotIdentity)?;
+        .ok_or(SnapshotError::Identity)?;
     let records = saved
         .modules
         .checked_add(saved.instances)
@@ -150,18 +150,18 @@ where
         .checked_mul(8)
         .is_none_or(|n| n > prefix || n > saved.store.memory)
     {
-        return Err(Error::SnapshotIdentity);
+        return Err(SnapshotError::Identity);
     }
     let mut retained = saved
         .capacity
         .checked_mul(size_of::<Value>())
         .ok_or(Error::Overflow)?;
     let mut modules = host.buffer();
-    modules.reserve(saved.modules)?;
+    modules.reserve(saved.modules).map_err(Error::from)?;
     let mut work = allowance(&policy, Resource::VerifyWork);
     for id in 0..saved.modules {
         let Record::Bytes(bytes) = next(host, reader, &mut prefix)? else {
-            return Err(Error::SnapshotIdentity);
+            return Err(SnapshotError::Identity);
         };
         let budget = Limits {
             work: limits.work.min(work),
@@ -182,20 +182,24 @@ where
             .checked_add(module_size::<H>(budget, remaining)?)
             .ok_or(Error::Overflow)?;
         if retained > saved.store.memory {
-            return Err(Error::SnapshotIdentity);
+            return Err(SnapshotError::Identity);
         }
-        modules.push(host.retain(m.with_catalog_id(id))?)?;
+        modules
+            .push(host.retain(m.with_catalog_id(id))?)
+            .map_err(Error::from)?;
     }
     let mut ordered = host.buffer();
-    ordered.reserve(saved.instances)?;
+    ordered.reserve(saved.instances).map_err(Error::from)?;
     for _ in 0..saved.instances {
         let Record::Count(id) = next(host, reader, &mut prefix)? else {
-            return Err(Error::SnapshotIdentity);
+            return Err(SnapshotError::Identity);
         };
-        ordered.push(*modules.as_ref().get(id).ok_or(Error::SnapshotIdentity)?)?;
+        ordered
+            .push(*modules.as_ref().get(id).ok_or(SnapshotError::Identity)?)
+            .map_err(Error::from)?;
     }
     if prefix != 0 {
-        return Err(Error::SnapshotIdentity);
+        return Err(SnapshotError::Identity);
     }
     // Store host keys address only guest callbacks in the paired JS heap.
     // The JS service remains revoked until the embedder explicitly rebinds.
@@ -209,7 +213,7 @@ where
     ))
     .await?;
     if retained != store.retained() {
-        return Err(Error::SnapshotIdentity);
+        return Err(SnapshotError::Identity);
     }
     Ok(Restored {
         store,
@@ -241,24 +245,24 @@ fn next<'s>(
     host: &impl Host,
     reader: &'s mut impl SnapshotReader,
     left: &mut usize,
-) -> Result<Record<'s>, Error> {
+) -> Result<Record<'s>, SnapshotError> {
     if host.cancelled() {
-        return Err(Error::Cancelled);
+        return Err(Error::Cancelled.into());
     }
-    let record = reader.read()?.ok_or(Error::SnapshotIdentity)?;
+    let record = reader.read()?.ok_or(SnapshotError::Identity)?;
     *left = left
         .checked_sub(record.width()?)
-        .ok_or(Error::SnapshotIdentity)?;
+        .ok_or(SnapshotError::Identity)?;
     Ok(record)
 }
 
-const fn parse_error(e: ParseError) -> Error {
-    match e {
-        ParseError::Invalid | ParseError::Malformed => Error::SnapshotIdentity,
+const fn parse_error(e: ParseError) -> SnapshotError {
+    SnapshotError::Runtime(match e {
+        ParseError::Invalid | ParseError::Malformed => return SnapshotError::Identity,
         ParseError::Disallowed => Error::Limit(Resource::Modules),
         ParseError::Allocation => Error::Allocation,
         ParseError::Capacity => Error::Overflow,
         ParseError::Limit => Error::Limit(Resource::VerifyWork),
         ParseError::Cancelled => Error::Cancelled,
-    }
+    })
 }

@@ -16,8 +16,8 @@ use wast::core::{
 use wast::token::{F32, F64, Id};
 use wast::{QuoteWat, Wast, WastArg, WastDirective, WastExecute, WastInvoke, WastRet, parser};
 use willclimb::{
-    Error, Extern, Instance, Limit, Limits, Module, ParseError, Policy, Reference, Resource, Store,
-    Trap, Value, export_cache, import_cache, parse,
+    Error, Extern, Instance, Limit, Limits, Module, ParseError, Policy, Reference, Resource,
+    SnapshotError, Store, Trap, Value, export_cache, import_cache, parse,
 };
 
 // The signatures, initializers and limits are from interpreter/host/spectest.ml.
@@ -88,7 +88,7 @@ impl<'a> Script<'a> {
         linked
     }
 
-    fn round_trip(&mut self, host: &'a Local) -> Result<(), Error> {
+    fn round_trip(&mut self, host: &'a Local) -> Result<(), SnapshotError> {
         let mut stream = Stream::default();
         let checkpoint = self.store.snapshot(&mut stream)?;
         let restored = run(Store::restore(
@@ -101,7 +101,7 @@ impl<'a> Script<'a> {
         ))?;
         let mut expected = Reader(&stream.0);
         if restored.snapshot(&mut expected)? != checkpoint || !expected.0.is_empty() {
-            return Err(Error::SnapshotIdentity);
+            return Err(SnapshotError::Identity);
         }
         self.store = restored;
         Ok(())

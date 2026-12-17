@@ -13,7 +13,8 @@ use willclimb_memory::{Modified, PAGE, access, address, range, size, zero};
 use willclimb_module::{self as module, Error as ParseError, Layout, Limits, Module};
 use willclimb_numeric::numeric;
 use willclimb_snapshot::{
-    Checkpoint, Input, Output, Record, SNAPSHOT_VERSION, SnapshotReader, SnapshotWriter,
+    Checkpoint, Input, Output, Record, SNAPSHOT_VERSION, SnapshotError, SnapshotReader,
+    SnapshotWriter,
 };
 use willclimb_stack::{Handler, Stack};
 use willclimb_task::{Error, Host, List, Task, add, ix, mul, sub};
@@ -28,11 +29,11 @@ use willclimb_view::View;
 // Keep reusable capacity: losing it changes future grant requests.
 macro_rules! capacities {
     ($($($path:ident).+),+ $(,)?) => {
-        fn write_capacities(&self, out:&mut Output<'_,H,impl SnapshotWriter>) -> Result<(),Error> {
+        fn write_capacities(&self, out:&mut Output<'_,H,impl SnapshotWriter>) -> Result<(),SnapshotError> {
             $(out.count(self.$($path).+.capacity())?;)+
             Ok(())
         }
-        async fn read_capacities(&mut self, input:&mut Input<'_,H,impl SnapshotReader>)->Result<(),Error>{
+        async fn read_capacities(&mut self, input:&mut Input<'_,H,impl SnapshotReader>)->Result<(),SnapshotError>{
             $(self.$($path).+.reserve(&mut self.task,input.count()?).await?;)+
             Ok(())
         }
@@ -207,10 +208,10 @@ impl<'a, H: Host> Store<'a, H> {
 
     /// Capture one idle store. Authenticate the returned checkpoint and
     /// stream together. Code and host authority come from the restoring host.
-    pub fn snapshot(&self, writer: &mut impl SnapshotWriter) -> Result<Checkpoint, Error> {
+    pub fn snapshot(&self, writer: &mut impl SnapshotWriter) -> Result<Checkpoint, SnapshotError> {
         self.check()?;
         if self.suspended.count() != 0 {
-            return Err(Error::InvalidState);
+            return Err(Error::InvalidState.into());
         }
         let mut out = Output::new(&self.task, writer);
         out.count(ix(SNAPSHOT_VERSION)?)?;
@@ -225,7 +226,11 @@ impl<'a, H: Host> Store<'a, H> {
             out.count(obj.owner)?;
             out.count(ix(obj.ty)?)?;
             out.count(obj.fields.len)?;
-            out.values(obj.fields.slice(self.heap.cells.read())?)?;
+            out.values(
+                obj.fields
+                    .slice(self.heap.cells.read())
+                    .map_err(Error::from)?,
+            )?;
         }
         out.count(self.wrapped.count())?;
         for r in self.wrapped.read() {
@@ -234,7 +239,11 @@ impl<'a, H: Host> Store<'a, H> {
         out.count(self.exceptions.count())?;
         for ex in self.exceptions.read() {
             out.count(ex.tag)?;
-            out.values(ex.payload.slice(self.payloads.read())?)?;
+            out.values(
+                ex.payload
+                    .slice(self.payloads.read())
+                    .map_err(Error::from)?,
+            )?;
         }
         self.task.check()?;
         Ok(out.checkpoint)
@@ -244,7 +253,7 @@ impl<'a, H: Host> Store<'a, H> {
         &self,
         owner: usize,
         out: &mut Output<'_, H, impl SnapshotWriter>,
-    ) -> Result<(), Error> {
+    ) -> Result<(), SnapshotError> {
         let linked = self.modules.at(owner)?;
         let v = linked.view;
         if linked.source == owner {
@@ -306,7 +315,7 @@ impl<'a, H: Host> Store<'a, H> {
                 start: seg.start,
                 len: e.items.len,
             };
-            out.values(span.slice(self.items.read())?)?;
+            out.values(span.slice(self.items.read()).map_err(Error::from)?)?;
         }
         Ok(())
     }
@@ -322,9 +331,9 @@ impl<'a, H: Host> Store<'a, H> {
         modules: &[&'a Module<H>],
         reader: &mut impl SnapshotReader,
         mut authorize: impl FnMut(Instance, &str, &str, u32) -> Option<u32> + Send,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, SnapshotError> {
         if checkpoint.version != SNAPSHOT_VERSION {
-            return Err(Error::SnapshotVersion);
+            return Err(SnapshotError::Version);
         }
         for &resource in Resource::ALL {
             policy.set(
@@ -339,28 +348,45 @@ impl<'a, H: Host> Store<'a, H> {
             .task
             .begin_restore(checkpoint.fuel, checkpoint.memory)?;
         let mut input = Input::new(host, reader, checkpoint.bytes);
+        let result = pin!(store.read_snapshot(modules, &mut input, &mut authorize)).await;
+        if store.task.exceeded_saved_memory() {
+            return Err(SnapshotError::Identity);
+        }
+        result?;
+        store
+            .task
+            .end_restore(checkpoint.fuel)
+            .ok_or(SnapshotError::Identity)?;
+        store.task.check()?;
+        Ok(store)
+    }
+
+    async fn read_snapshot(
+        &mut self,
+        modules: &[&'a Module<H>],
+        input: &mut Input<'_, H, impl SnapshotReader>,
+        authorize: &mut (impl FnMut(Instance, &str, &str, u32) -> Option<u32> + Send),
+    ) -> Result<(), SnapshotError> {
         if input.count()? != ix(SNAPSHOT_VERSION)? {
-            return Err(Error::SnapshotVersion);
+            return Err(SnapshotError::Version);
         }
         if input.count()? != modules.len() {
-            return Err(Error::SnapshotIdentity);
+            return Err(SnapshotError::Identity);
         }
-        store.task.bound(Resource::Modules, modules.len())?;
-        pin!(store.read_capacities(&mut input)).await?;
-        store.retained = input.count()?;
-        store.task.reserve(store.retained).await?;
+        self.task.bound(Resource::Modules, modules.len())?;
+        pin!(self.read_capacities(input)).await?;
+        self.retained = input.count()?;
+        self.task.reserve(self.retained).await?;
         {
-            let mut names = List::new(host);
+            let mut names = List::new(self.task.host);
             for module in modules {
-                store.check_module(module)?;
-                pin!(store.read_instance(module, &mut input, &mut names, &mut authorize)).await?;
+                self.check_module(module)?;
+                pin!(self.read_instance(module, input, &mut names, authorize)).await?;
             }
         }
-        store.read_heap(&mut input)?;
+        self.read_heap(input)?;
         input.end()?;
-        pin!(store.check_values()).await?;
-        store.task.end_restore(checkpoint.fuel)?;
-        Ok(store)
+        pin!(self.check_values()).await
     }
     capacities!(
         modules,
@@ -391,10 +417,29 @@ impl<'a, H: Host> Store<'a, H> {
         input: &mut Input<'_, H, impl SnapshotReader>,
         names: &mut List<H, ImportName<'a>>,
         authorize: &mut (impl FnMut(Instance, &str, &str, u32) -> Option<u32> + Send),
-    ) -> Result<(), Error> {
+    ) -> Result<(), SnapshotError> {
         let v = module.view();
-        let registration = self.register(module, Some(input.take()?)).await?;
+        let saved = input.take()?;
+        let (registration, linked) = self.registration(module)?;
         let owner = registration.owner;
+        match saved {
+            Record::Bytes(bytes) if linked.source == owner => {
+                self.task.charge(v.bytes.len()).await?;
+                if bytes != v.bytes {
+                    return Err(SnapshotError::Identity);
+                }
+            }
+            Record::Count(first) if first == linked.source && first < owner => {
+                // Shared images only pay for per-instance state.
+                let segments = add(v.data.len(), v.elements.len())?;
+                let slots = sub(linked.end, linked.funcs)?;
+                self.task.charge(add(add(1, slots)?, segments)?).await?;
+            }
+            Record::Count(_) | Record::Bytes(_) | Record::Value(_) | Record::Binding(_) => {
+                return Err(SnapshotError::Identity);
+            }
+        }
+        self.install(&linked, true).await?;
         self.publish_source(registration)?;
         for imp in v.imports {
             let mut binding = input.binding()?;
@@ -410,7 +455,7 @@ impl<'a, H: Host> Store<'a, H> {
             let addr = self
                 .resolve(owner, imp.item, binding)
                 .await?
-                .ok_or(Error::SnapshotIdentity)?;
+                .ok_or(SnapshotError::Identity)?;
             self.bind(owner, imp.item, addr)?;
         }
         self.define_functions(owner).await?;
@@ -446,7 +491,7 @@ impl<'a, H: Host> Store<'a, H> {
         &mut self,
         owner: usize,
         input: &mut Input<'_, H, impl SnapshotReader>,
-    ) -> Result<(), Error> {
+    ) -> Result<(), SnapshotError> {
         let v = self.view(owner)?;
         for (i, bounds) in v.memories.iter().copied().enumerate() {
             let item = Item::Memory(index(i)?);
@@ -487,13 +532,16 @@ impl<'a, H: Host> Store<'a, H> {
         }
         Ok(())
     }
-    fn read_heap(&mut self, input: &mut Input<'_, H, impl SnapshotReader>) -> Result<(), Error> {
+    fn read_heap(
+        &mut self,
+        input: &mut Input<'_, H, impl SnapshotReader>,
+    ) -> Result<(), SnapshotError> {
         for _ in 0..input.count()? {
             let owner = input.count()?;
             let ty = index(input.count()?)?;
             let len = input.count()?;
             // Wasm array lengths and struct field counts must fit u32.
-            u32::try_from(len).map_err(|_| Error::SnapshotIdentity)?;
+            u32::try_from(len).map_err(|_| SnapshotError::Identity)?;
             let start = self.heap.cells.count();
             self.heap.objects.put(Object {
                 owner,
@@ -507,14 +555,19 @@ impl<'a, H: Host> Store<'a, H> {
             let Value::Ref(r @ (Reference::I31(_) | Reference::Array(_) | Reference::Struct(_))) =
                 value
             else {
-                return Err(Error::SnapshotIdentity);
+                return Err(SnapshotError::Identity);
             };
             self.wrapped.put(r)?;
         }
         for _ in 0..input.count()? {
             let tag = input.count()?;
             let t = self.tags.get(tag)?;
-            let len = self.view(t.owner)?.signature(t.ty)?.0.len();
+            let len = self
+                .view(t.owner)?
+                .signature(t.ty)
+                .map_err(Error::from)?
+                .0
+                .len();
             let start = self.payloads.count();
             self.exceptions.put(Exception {
                 tag,
@@ -524,16 +577,21 @@ impl<'a, H: Host> Store<'a, H> {
         }
         Ok(())
     }
-    async fn expect_value(&mut self, owner: usize, v: Value, ty: ValType) -> Result<(), Error> {
+    async fn expect_value(
+        &mut self,
+        owner: usize,
+        v: Value,
+        ty: ValType,
+    ) -> Result<(), SnapshotError> {
         self.task.charge(1).await?;
         if !self.accept(owner, v, ty).await? {
-            return Err(Error::SnapshotIdentity);
+            return Err(SnapshotError::Identity);
         }
         Ok(())
     }
     /// References may point forward, including across imported tables. Check
     /// them after reconstructing every object and before publishing the store.
-    async fn check_values(&mut self) -> Result<(), Error> {
+    async fn check_values(&mut self) -> Result<(), SnapshotError> {
         for i in 0..self.globals.count() {
             let g = self.globals.get(i)?;
             self.expect_value(g.owner, g.value, g.ty.ty).await?;
@@ -571,7 +629,7 @@ impl<'a, H: Host> Store<'a, H> {
         for i in 0..self.exceptions.count() {
             let e = self.exceptions.get(i)?;
             let t = self.tags.get(e.tag)?;
-            let params = self.view(t.owner)?.signature(t.ty)?.0;
+            let params = self.view(t.owner)?.signature(t.ty).map_err(Error::from)?.0;
             for (j, ty) in params.iter().copied().enumerate() {
                 self.expect_value(t.owner, self.payloads.get(add(e.payload.start, j)?)?, ty)
                     .await?;
@@ -579,30 +637,34 @@ impl<'a, H: Host> Store<'a, H> {
         }
         self.check_objects().await
     }
-    async fn check_objects(&mut self) -> Result<(), Error> {
+    async fn check_objects(&mut self) -> Result<(), SnapshotError> {
         for i in 0..self.heap.objects.count() {
             let obj = self.heap.objects.get(i)?;
             let v = self.view(obj.owner)?;
             let kind = get(v.types, obj.ty)?.kind;
             let fields = match kind {
-                Composite::Struct(fields) if fields.len == obj.fields.len => v.fields(fields)?,
+                Composite::Struct(fields) if fields.len == obj.fields.len => {
+                    v.fields(fields).map_err(Error::from)?
+                }
                 Composite::Array(_) => &[],
                 Composite::Struct(_) | Composite::Func { .. } => {
-                    return Err(Error::SnapshotIdentity);
+                    return Err(SnapshotError::Identity);
                 }
             };
             for j in 0..obj.fields.len {
                 let field = if let Composite::Array(f) = kind {
                     f
                 } else {
-                    *fields.get(j).ok_or(Error::SnapshotIdentity)?
+                    *fields.get(j).ok_or(SnapshotError::Identity)?
                 };
                 let val = self.heap.cells.get(add(obj.fields.start, j)?)?;
                 self.expect_value(obj.owner, val, field.ty.unpack()).await?;
-                if (field.ty == Packed::I8 && u8::try_from(val.i32()?).is_err())
-                    || (field.ty == Packed::I16 && u16::try_from(val.i32()?).is_err())
+                if (field.ty == Packed::I8
+                    && u8::try_from(val.i32().map_err(Error::from)?).is_err())
+                    || (field.ty == Packed::I16
+                        && u16::try_from(val.i32().map_err(Error::from)?).is_err())
                 {
-                    return Err(Error::SnapshotIdentity);
+                    return Err(SnapshotError::Identity);
                 }
             }
         }
@@ -745,7 +807,7 @@ impl<'a, H: Host> Store<'a, H> {
         module: &'a Module<H>,
         value: Value,
     ) -> Result<Extern, Error> {
-        let registration = self.register(module, None).await?;
+        let registration = self.register(module).await?;
         let owner = registration.owner;
         let ty = get(module.view().globals, 0)?;
         if !self.accept(owner, value, ty.ty).await? {
@@ -1080,9 +1142,7 @@ impl<'a, H: Host> Store<'a, H> {
                 | Error::Allocation
                 | Error::Overflow
                 | Error::InvalidState
-                | Error::Pump(_)
-                | Error::SnapshotIdentity
-                | Error::SnapshotVersion,
+                | Error::Pump(_),
             ) => false,
         };
         if result.is_err() {
@@ -1098,7 +1158,7 @@ impl<'a, H: Host> Store<'a, H> {
         let base = self.addresses.count();
         let types = self.identities.count();
         let funcs = self.functions.count();
-        let registration = self.register(module, None).await?;
+        let registration = self.register(module).await?;
         let owner = registration.owner;
         let v = self.view(owner)?;
         for import in v.imports {
@@ -1159,11 +1219,15 @@ impl<'a, H: Host> Store<'a, H> {
         Ok(())
     }
 
-    async fn register(
-        &mut self,
-        module: &'a Module<H>,
-        saved: Option<Record<'_>>,
-    ) -> Result<Registration, Error> {
+    async fn register(&mut self, module: &'a Module<H>) -> Result<Registration, Error> {
+        let (registration, linked) = self.registration(module)?;
+        self.task.charge(linked.view.bytes.len()).await?;
+        self.install(&linked, linked.view.imports.is_empty())
+            .await?;
+        Ok(registration)
+    }
+
+    fn registration(&self, module: &'a Module<H>) -> Result<(Registration, Linked<'a>), Error> {
         let v = module.view();
         let owner = self.modules.count();
         let (source, edge) = self.source(v.bytes)?;
@@ -1182,33 +1246,20 @@ impl<'a, H: Host> Store<'a, H> {
             self.elements.count(),
         )?;
         linked.catalog_id = module.catalog_id();
-        match saved {
-            None => self.task.charge(v.bytes.len()).await?,
-            Some(Record::Bytes(bytes)) if source == owner => {
-                self.task.charge(v.bytes.len()).await?;
-                if bytes != v.bytes {
-                    return Err(Error::SnapshotIdentity);
-                }
-            }
-            Some(Record::Count(first)) if first == source && first < owner => {
-                // Only per-instance state remains. No binary comparison,
-                // type canonicalization, or traversal of inert sections.
-                let segments = add(v.data.len(), v.elements.len())?;
-                self.task
-                    .charge(add(add(1, sub(linked.end, base)?)?, segments)?)
-                    .await?;
-            }
-            Some(_) => return Err(Error::SnapshotIdentity),
-        }
+        Ok((Registration { owner, edge }, linked))
+    }
+
+    async fn install(&mut self, linked: &Linked<'a>, publish: bool) -> Result<(), Error> {
+        let owner = self.modules.count();
+        let base = self.addresses.count();
         self.addresses
             .fill(&mut self.task, sub(linked.end, base)?, usize::MAX)
             .await?;
-        self.modules.push(&mut self.task, linked).await?;
-        if source == owner {
-            self.identify(owner, saved.is_some() || v.imports.is_empty())
-                .await?;
+        self.modules.push(&mut self.task, *linked).await?;
+        if linked.source == owner {
+            self.identify(owner, publish).await?;
         }
-        Ok(Registration { owner, edge })
+        Ok(())
     }
     async fn resolve(
         &mut self,
@@ -2903,9 +2954,9 @@ where
     }
 }
 
-const fn segment_length(len: usize, expected: usize) -> Result<usize, Error> {
+const fn segment_length(len: usize, expected: usize) -> Result<usize, SnapshotError> {
     if len != 0 && len != expected {
-        return Err(Error::SnapshotIdentity);
+        return Err(SnapshotError::Identity);
     }
     Ok(len)
 }
@@ -2918,8 +2969,13 @@ fn size_limit(host: &impl Host, unit: usize) -> usize {
         }
     })
 }
-fn check_length(host: &impl Host, bounds: Bounds, len: usize, unit: usize) -> Result<(), Error> {
-    let n = len.checked_div(unit).ok_or(Error::SnapshotIdentity)?;
+fn check_length(
+    host: &impl Host,
+    bounds: Bounds,
+    len: usize,
+    unit: usize,
+) -> Result<(), SnapshotError> {
+    let n = len.checked_div(unit).ok_or(SnapshotError::Identity)?;
     let max = if bounds.wide {
         u64::MAX
     } else if unit == PAGE {
@@ -2931,10 +2987,10 @@ fn check_length(host: &impl Host, bounds: Bounds, len: usize, unit: usize) -> Re
         || n < extent(bounds.min)?
         || n > extent(bounds.max.unwrap_or(max).min(max))?
     {
-        return Err(Error::SnapshotIdentity);
+        return Err(SnapshotError::Identity);
     }
     if n > size_limit(host, unit) {
-        return Err(Error::Limit(Resource::MemoryBytes));
+        return Err(Error::Limit(Resource::MemoryBytes).into());
     }
     Ok(())
 }

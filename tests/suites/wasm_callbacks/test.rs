@@ -6,7 +6,8 @@ use std::sync::atomic::Ordering::SeqCst;
 
 use jillclimb_wasm_host::{Local, Reader, Stream, run, wat};
 use willclimb::{
-    Error, Extern, Limits, Policy, Reference, Step, Store, Trap, Value, module::ValType, parse,
+    Error, Extern, Limits, Policy, Reference, SnapshotError, Step, Store, Trap, Value,
+    module::ValType, parse,
 };
 
 const MODULE: &str = r#"(module
@@ -41,7 +42,10 @@ fn reentry() {
     let function = s.pending_call().unwrap();
     assert_eq!(callback, Step::Call { key: 1, function });
     assert_eq!(s.values().unwrap(), [Value::I32(10)]);
-    assert_eq!(s.snapshot(&mut Stream::default()), Err(Error::InvalidState));
+    assert_eq!(
+        s.snapshot(&mut Stream::default()),
+        Err(SnapshotError::Runtime(Error::InvalidState))
+    );
 
     let Step::Instance(i) = run(s.resume(Ok(&[Value::I32(99)]))).unwrap() else {
         panic!("start did not finish")

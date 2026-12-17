@@ -118,7 +118,21 @@ fn cancelled_grant() {
     let mut policy = Policy::default();
     policy.set(Resource::Fuel, Limit::Finite(0));
     let mut task = Task::new(&host, policy);
-    assert_eq!(run(task.charge(1)), Err(Error::Cancelled));
+    // Schedulers must be able to handle all live errors without a snapshot codec.
+    match run(task.charge(1)).unwrap_err() {
+        Error::Cancelled => {}
+        error @ (Error::Unlinkable
+        | Error::Trap(_)
+        | Error::Exception(_)
+        | Error::Exhaustion
+        | Error::Allocation
+        | Error::Overflow
+        | Error::Limit(_)
+        | Error::Pump(_)
+        | Error::InvalidState
+        | Error::Argument
+        | Error::Host(_)) => panic!("expected cancellation, got {error:?}"),
+    }
     assert_eq!(task.spent(), 0);
     assert_eq!(task.policy.limit(Resource::Fuel), Limit::Finite(0));
 }

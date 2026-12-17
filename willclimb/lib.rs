@@ -11,7 +11,7 @@ pub use willclimb_engine::{Instance, Operand, Step, Store};
 pub use willclimb_module as module;
 pub use willclimb_module::{Error as ParseError, Limits, Module};
 pub use willclimb_snapshot::{
-    Checkpoint, Record, SNAPSHOT_VERSION, SnapshotReader, SnapshotWriter,
+    Checkpoint, Record, SNAPSHOT_VERSION, SnapshotError, SnapshotReader, SnapshotWriter,
 };
 pub use willclimb_storage::{Allocation, Buffer, EmbeddingLimits, Storage};
 pub use willclimb_task::{Error, Host, HostError};

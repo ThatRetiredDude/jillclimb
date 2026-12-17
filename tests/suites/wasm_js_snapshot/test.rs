@@ -3,7 +3,7 @@
 #![cfg(test)]
 
 use jillclimb::{CompileOptions, Realm, Value, compile};
-use jillclimb_extension_wasm::{Bridge, Checkpoint};
+use jillclimb_extension_wasm::{Bridge, Checkpoint, SnapshotError};
 use jillclimb_host::{Local, conformance_policy, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 use jillclimb_wasm_host::{Reader, Saved, Stream, wat};
@@ -134,16 +134,19 @@ fn invalid_pair() {
     let mut bad = saved.clone();
     for version in [saved.version - 1, saved.version + 1] {
         bad.version = version;
-        assert_eq!(check(&bad, &stream.0), Some(Error::SnapshotVersion));
+        assert_eq!(check(&bad, &stream.0), Some(SnapshotError::Version));
     }
     bad = saved.clone();
     bad.store.version += 1;
-    assert_eq!(check(&bad, &stream.0), Some(Error::SnapshotVersion));
-    let wrong = Some(Error::SnapshotIdentity);
+    assert_eq!(check(&bad, &stream.0), Some(SnapshotError::Version));
+    let wrong = Some(SnapshotError::Identity);
     wasm.local
         .cancelled
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(check(&saved, &stream.0), Some(Error::Cancelled));
+    assert_eq!(
+        check(&saved, &stream.0),
+        Some(SnapshotError::Runtime(Error::Cancelled))
+    );
     wasm.local
         .cancelled
         .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -187,7 +190,7 @@ fn invalid_pair() {
                 &mut Reader(&stream.0)
             ))
             .err(),
-            Some(Error::Limit(resource))
+            Some(SnapshotError::Runtime(Error::Limit(resource)))
         );
     }
 }
@@ -211,9 +214,14 @@ fn invalid_capture() {
             })
             .err()
     };
-    assert_eq!(check(), Some(Error::InvalidState));
+    assert_eq!(check(), Some(SnapshotError::Runtime(Error::InvalidState)));
     let _realm = run(jillclimb_extension_wasm::realm(&js, &policy, SERVICE)).unwrap();
-    assert_eq!(check(), Some(Error::Host(willclimb::HostError::Denied)));
+    assert_eq!(
+        check(),
+        Some(SnapshotError::Runtime(Error::Host(
+            willclimb::HostError::Denied
+        )))
+    );
 }
 
 /// Restore reapplies the receiving host's module and live size bounds,
@@ -279,7 +287,7 @@ fn receiving_host_controls_admission() {
                 &mut Reader(&stream.0)
             ))
             .err(),
-            error.map(Error::Limit)
+            error.map(|resource| SnapshotError::Runtime(Error::Limit(resource)))
         );
     }
 }

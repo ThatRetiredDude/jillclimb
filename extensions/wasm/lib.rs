@@ -20,7 +20,7 @@ use willclimb::{
 };
 
 pub use jillclimb_extension_snapshot::{Checkpoint, Modules, SNAPSHOT_VERSION};
-pub use willclimb::EmbeddingLimits;
+pub use willclimb::{EmbeddingLimits, SnapshotError};
 
 /// Opt-in [WebAssembly JavaScript interface limits](https://webassembly.github.io/spec/js-api/index.html#limits).
 pub const WEB_LIMITS: EmbeddingLimits = EmbeddingLimits {
@@ -96,7 +96,7 @@ impl<'a, H: Modules> Bridge<'a, H> {
     }
 
     /// Take this snapshot and the JS realm snapshot between executions.
-    pub fn snapshot(&self, writer: &mut impl SnapshotWriter) -> Result<Checkpoint, Error> {
+    pub fn snapshot(&self, writer: &mut impl SnapshotWriter) -> Result<Checkpoint, SnapshotError> {
         jillclimb_extension_snapshot::save(
             &self.store,
             self.modules.as_ref(),
@@ -115,13 +115,13 @@ impl<'a, H: Modules> Bridge<'a, H> {
         limits: Limits,
         saved: &Checkpoint,
         reader: &mut impl SnapshotReader,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, SnapshotError> {
         let state = pin!(jillclimb_extension_snapshot::restore(
             host, policy, limits, saved, reader
         ))
         .await?;
         let mut inputs = host.buffer();
-        inputs.reserve(saved.capacity)?;
+        inputs.reserve(saved.capacity).map_err(Error::from)?;
         Ok(Self {
             host,
             limits: state.limits,
@@ -216,9 +216,7 @@ impl<'a, H: Modules> Bridge<'a, H> {
                 | Error::Cancelled
                 | Error::Pump(_)
                 | Error::InvalidState
-                | Error::Host(_)
-                | Error::SnapshotVersion
-                | Error::SnapshotIdentity),
+                | Error::Host(_)),
             ) => return Err(e),
         };
         Ok(HostResult::Return(Js::Number(n)))
