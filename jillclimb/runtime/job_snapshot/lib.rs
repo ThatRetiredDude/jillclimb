@@ -511,8 +511,8 @@ where
             let result = promise.result().ok_or(SnapshotError::Invalid)?;
             let fulfilled = input.flag()?;
             let reactions = read_reactions(input, heap, id, fulfilled)?;
-            let (handler, _) = reactions.selected(result);
-            check_capture(input, heap, realm, id, handler)?;
+            let target = reactions.realm_target(id, result);
+            check_capture(input, heap, realm, target.owner, target.handler)?;
             return jobs.reaction(&mut promise, reactions, Some(realm));
         }
         Ready::Thenable => {

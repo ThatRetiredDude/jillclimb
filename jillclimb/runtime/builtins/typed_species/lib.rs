@@ -11,7 +11,7 @@ use jillclimb_call::BuiltinStep::{Error, Return, Throw};
 use jillclimb_call::CallStep::Complete;
 use jillclimb_call::{Arguments, Call, CallStep, ErrorKind, Source};
 use jillclimb_heap::{HeapHost, ObjectKind};
-use jillclimb_intrinsic::Role;
+use jillclimb_intrinsic::{Intrinsic, Role};
 use jillclimb_length::Length;
 use jillclimb_policy::{Fault, Resource};
 use jillclimb_value::{ObjectId, Value};
@@ -109,6 +109,7 @@ struct Plan {
     request: Request,
     buffer: ObjectId,
     element: ElementType,
+    default: Intrinsic,
 }
 
 impl Plan {
@@ -144,10 +145,9 @@ impl Plan {
                 (args, Destination::Subarray(self.element))
             }
         };
-        // The intrinsic's own prototype is fixed. Its arguments are
-        // already Numbers or an internal buffer, so no guest call is needed.
-        if matches!(views.heap.kind(callee)?, ObjectKind::Builtin(f) if f == jillclimb_typed_create::constructor(self.element))
-        {
+        // A foreign intrinsic shares the same dispatch token, but must
+        // enter its own realm to allocate the backing buffer or throw.
+        if callee == views.heap.intrinsic(self.default)? {
             let call = Call {
                 receiver: Value::Undefined,
                 new_target: Some(callee),
@@ -190,6 +190,7 @@ where
         request,
         buffer,
         element,
+        default: function,
     };
     let step = pin!(jillclimb_species_constructor::begin(
         views.host,

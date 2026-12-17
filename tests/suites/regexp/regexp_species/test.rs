@@ -8,7 +8,7 @@ use jillclimb_host::{Local, run};
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
 use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
 use jillclimb_property::Descriptor;
-use jillclimb_regexp_instance::{LastIndex, create};
+use jillclimb_regexp_instance::{LastIndex, Rejection, create};
 use jillclimb_regexp_species::{Constructed, Resume, Step, begin, construct, resume};
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
@@ -99,10 +99,7 @@ fn overrides() {
     define(&mut heap, &mut budget, id, flags, invalid);
     define(&mut heap, &mut budget, id, key, Value::Null);
     let result = run(construct(&Local, &mut budget, &mut heap, id, false)).unwrap();
-    assert!(matches!(
-        result,
-        Constructed::Abrupt(BuiltinStep::Error(ErrorKind::Type))
-    ));
+    assert!(matches!(result, Constructed::Abrupt(Rejection::Type)));
     run(heap.reserve(&Local, &mut budget, 1, 0)).unwrap();
     let ctor = heap
         .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
@@ -111,16 +108,10 @@ fn overrides() {
     let species = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Species).unwrap());
     define(&mut heap, &mut budget, ctor, species, Value::Object(ctor));
     let result = run(construct(&Local, &mut budget, &mut heap, id, false)).unwrap();
-    assert!(matches!(
-        result,
-        Constructed::Abrupt(BuiltinStep::Error(ErrorKind::Type))
-    ));
+    assert!(matches!(result, Constructed::Abrupt(Rejection::Type)));
     define(&mut heap, &mut budget, ctor, species, Value::Null);
     let result = run(construct(&Local, &mut budget, &mut heap, id, true)).unwrap();
-    assert!(matches!(
-        result,
-        Constructed::Abrupt(BuiltinStep::Error(ErrorKind::Syntax))
-    ));
+    assert!(matches!(result, Constructed::Abrupt(Rejection::Syntax)));
     let valid = Value::String(run(ascii_string(&Local, &mut budget, &mut heap, b"iy")).unwrap());
     define(&mut heap, &mut budget, id, flags, valid);
     let Constructed::Matcher(matcher, modes) =

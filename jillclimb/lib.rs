@@ -37,7 +37,7 @@ pub use jillclimb_dynamic::{DynamicHost, SourceAccess};
 pub use jillclimb_environment::{EnvironmentAccess, EnvironmentHost, EnvironmentSlot};
 pub use jillclimb_extension::{
     BigInt, ExtensionHost, ExtensionId, HostBinding, HostCall, HostResult, IsolatedShared,
-    OrdinaryProperty, OwnValue, RealmSetup, SharedArgument, SharedRequest,
+    OrdinaryProperty, OwnValue, RealmIntrinsic, RealmSetup, SharedArgument, SharedRequest,
 };
 pub use jillclimb_frames::{
     Frame, FrameHost, RegisterAccess, RegisterBuffer, RegisterHost, StackHost,

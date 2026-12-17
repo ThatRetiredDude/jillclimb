@@ -236,7 +236,7 @@ fn error_diagnostics() {
         (Error::NegativeExponent, "exponent"),
         (Error::InvalidRadix, "radix"),
         (Error::InvalidSyntax, "syntax"),
-        (Error::NonIntegral, "non-integral"),
+        (Error::NonIntegral, "non-integer"),
     ] {
         assert!(error.to_string().contains(detail));
         assert!(error.source().is_none());

@@ -191,6 +191,11 @@ impl<'a, W: Emitter, F: Slot<Task>> Pass<'a, W, F> {
         Ok(())
     }
 
+    /// The same explicit task stack is valid across a guest fuel wait.
+    pub async fn guest_step(&mut self) -> Result<(), Fault<Infallible>> {
+        self.budget.guest_step(self.host).await.map_err(Stop::fault)
+    }
+
     pub fn pop(&mut self) -> Result<Option<F>, Fault<Infallible>> {
         let index = if let Some(top) = self.depth.checked_sub(1) {
             self.depth = top;

@@ -12,7 +12,8 @@ use jillclimb_intrinsic::{IteratorMethod, ReflectMethod, WellKnownSymbol};
 use jillclimb_iterator_argument::Rejection;
 use jillclimb_iterator_record::{Checked, Progress, Protocol, Record};
 use jillclimb_key_list::Array;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_key_scope::KeyScope;
+use jillclimb_policy::{Budget, Fault, Stop};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 const NORMAL: BuiltinStep = BuiltinStep::Return(Value::Undefined);
@@ -50,6 +51,22 @@ impl Resume {
         // storage requests. This bounds the live native stack during polling.
         loop {
             action = match build.run(host, budget, heap, call, rows, action)? {
+                Request::Fuel(next) => {
+                    budget.enter(host).await?;
+                    next
+                }
+                Request::KeyList(keys) => {
+                    let n = match keys {
+                        Keys::Ordinary(source) => {
+                            pin!(heap.own_key_count_funded(host, budget, source)).await?
+                        }
+                        Keys::Captured(array) => size(array.length())?,
+                    };
+                    if n != 0 {
+                        return build.prepare(n, Prepared::Keys(keys));
+                    }
+                    Action::Finish
+                }
                 Request::Keys(keys) => {
                     pin!(keys.save(host, budget, heap, rows)).await?;
                     Action::Input
@@ -166,12 +183,12 @@ impl Build {
         }
     }
 
-    fn prepare<E>(self, n: usize, resume: Prepared) -> Result<Request, Fault<E>> {
+    fn prepare<E>(self, n: usize, resume: Prepared) -> Result<WorkStep<Resume>, Fault<E>> {
         let slots = n.checked_mul(WIDTH).ok_or(Fault::Overflow)?;
-        Ok(Request::Step(WorkStep::Prepare {
+        Ok(WorkStep::Prepare {
             slots,
             resume: Resume(Pending::Prepared(self, n, resume)),
-        }))
+        })
     }
 
     fn run<H>(
@@ -187,31 +204,24 @@ impl Build {
         H: HeapHost,
     {
         loop {
-            if let Err(stop) = budget.spend(host, Resource::Fuel, 1) {
-                return Err(stop.fault());
+            if !budget.try_fuel(host).map_err(Stop::fault)? {
+                return Ok(Request::Fuel(action));
             }
             // One result slot for transitions carrying a typed host error.
             action = match action {
                 Action::Collect => match self.shape {
                     Shape::Concat => {
                         if !call.args.is_empty() {
-                            return self.prepare(call.args.len(), Prepared::Concat);
+                            return self
+                                .prepare(call.args.len(), Prepared::Concat)
+                                .map(Request::Step);
                         }
                         Ok(Action::Finish)
                     }
                     Shape::Zip => Ok(Action::Open(Phase::Outer, call.arg(0))),
                     Shape::Keyed => Keys::collect(heap, call.arg(0)),
                 },
-                Action::KeyList(keys) => {
-                    let n = match keys {
-                        Keys::Ordinary(source) => heap.own_key_count(host, budget, source),
-                        Keys::Captured(array) => size(array.length()),
-                    }?;
-                    if n != 0 {
-                        return self.prepare(n, Prepared::Keys(keys));
-                    }
-                    Ok(Action::Finish)
-                }
+                Action::KeyList(keys) => return Ok(Request::KeyList(keys)),
                 Action::Keys(keys) => return Ok(Request::Keys(keys)),
                 Action::Input => self.input(host, budget, heap, call, rows),
                 Action::Read(field) => return Ok(Request::Read(field)),
@@ -231,7 +241,9 @@ impl Build {
                 Action::Progress(Phase::Inner, Progress::Opened(record)) => {
                     if self.shape == Shape::Zip {
                         let count = self.count.checked_add(1).ok_or(Fault::Overflow)?;
-                        return self.prepare(size(count)?, Prepared::Append(record));
+                        return self
+                            .prepare(size(count)?, Prepared::Append(record))
+                            .map(Request::Step);
                     }
                     Ok(Action::Append(record))
                 }
@@ -286,9 +298,12 @@ impl Build {
                 let slots = size(self.count)?.checked_add(1).ok_or(Fault::Overflow)?;
                 pin!(heap.reserve(host, budget, slots, 0)).await?;
                 let id =
-                    heap.create_joint_iterator(host, budget, self.kind(), self.count, |i| {
-                        captured(rows, i)
-                    })?;
+                    pin!(
+                        heap.create_joint_iterator(host, budget, self.kind(), self.count, |i| {
+                            captured(rows, i)
+                        })
+                    )
+                    .await?;
                 Ok(complete(BuiltinStep::Return(Value::Object(id))))
             }
         }
@@ -650,6 +665,8 @@ enum Action {
 }
 
 enum Request {
+    Fuel(Action),
+    KeyList(Keys),
     Keys(Keys),
     Read(Field),
     Open(Phase, Value),
@@ -698,11 +715,17 @@ impl Keys {
         match self {
             Self::Ordinary(source) => {
                 let mut keys = pin!(snapshot_keys(host, budget, heap, source, &[])).await?;
-                let saved = stage_keys(rows, || keys.next(host, budget, heap));
-                keys.release(budget, heap)?;
-                saved
+                let mut scope = KeyScope::new(keys, budget, heap)?;
+                let (budget, heap) = scope.parts();
+                pin!(stage_keys(host, budget, heap, rows, |budget, heap| keys
+                    .next(host, budget, heap)))
+                .await
             }
-            Self::Captured(mut array) => stage_keys(rows, || array.next(host, budget, heap)),
+            Self::Captured(mut array) => {
+                pin!(stage_keys(host, budget, heap, rows, |budget, heap| array
+                    .next(host, budget, heap)))
+                .await
+            }
         }
     }
 }
@@ -780,12 +803,19 @@ const fn protected(kind: ObjectKind) -> bool {
     )
 }
 
-fn stage_keys<E>(
+async fn stage_keys<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
     rows: &mut Rows,
-    mut next: impl FnMut() -> Result<Option<PropertyKey>, Fault<E>>,
-) -> Result<(), Fault<E>> {
+    mut next: impl FnMut(&mut Budget, &Heap<H>) -> Result<Option<PropertyKey>, Fault<H::Error>>,
+) -> Result<(), Fault<H::Error>>
+where
+    H: HeapHost,
+{
     for row in rows {
-        let key = next()?.ok_or(Fault::InvalidState)?;
+        budget.enter(host).await?;
+        let key = next(budget, heap)?.ok_or(Fault::InvalidState)?;
         *row = [
             Value::Undefined,
             Value::Undefined,
@@ -793,7 +823,7 @@ fn stage_keys<E>(
             Value::Undefined,
         ];
     }
-    if next()?.is_some() {
+    if next(budget, heap)?.is_some() {
         return Err(Fault::InvalidState);
     }
     Ok(())

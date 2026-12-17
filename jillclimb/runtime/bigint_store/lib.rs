@@ -20,6 +20,11 @@ const MAX_LIMBS: usize = 0x7fff_ffff;
 // the indexed layout; neither spare words nor hash buckets are serialized.
 const INDEXED: u32 = 1 << 31;
 
+// A power-of-two bucket array is the leaf level of a complete binary
+// tree. IDs occupy at most 31 bits, so each internal node can borrow the
+// high bit of one bucket until the index is complete.
+const FULL: u32 = 1 << 31;
+
 /// Storage for signed integer tables and temporary arithmetic limbs.
 pub trait BigIntHost: Host {
     /// Addressable 32-bit limbs in a single arithmetic result. Exceeding
@@ -325,8 +330,9 @@ impl<H: BigIntHost> BigInts<H> {
         Ok(())
     }
 
-    /// Restore into one isolated reservation. Validate lengths, canonical
-    /// magnitudes and uniqueness before publishing IDs for cross-references.
+    /// Validate lengths, canonical magnitudes and uniqueness before publishing
+    /// IDs for cross-references. Large compact tables need one temporary word
+    /// per entry since they have no buckets to lend to the uniqueness check.
     pub async fn read_snapshot<R>(
         host: &H,
         budget: &mut Budget,
@@ -384,8 +390,26 @@ impl<H: BigIntHost> BigInts<H> {
         if !remaining.is_empty() {
             return Err(SnapshotError::Invalid);
         }
-        if !parts.index::<H::Error, _>(&mut || input.check()).await? {
-            return Err(SnapshotError::Invalid);
+        if last <= u32::BITS {
+            // Small tables never grow an index and may have no spare credit.
+            if !pin!(parts.index::<H::Error, _>(&mut || input.check())).await? {
+                return Err(SnapshotError::Invalid);
+            }
+        } else {
+            let view = View {
+                ends: parts.ends,
+                limbs: parts.limbs,
+            };
+            if indexed {
+                let order = parts.slots.get_mut(..count).ok_or(Fault::Capacity)?;
+                view.unique(order, input)?;
+                pin!(view.rebuild(parts.slots, input)).await?;
+            } else {
+                let (scratch, _memory) =
+                    pin!(guard.storage(host, count, || host.bigint_buffer(count))).await?;
+                let mut scratch = scratch;
+                view.unique(writable(&mut scratch, count)?, input)?;
+            }
         }
         let store = Self {
             words: Some(Stored { buffer, location }),
@@ -643,15 +667,8 @@ impl<'a> View<'a> {
             }
             return Ok(Search::Vacant(0));
         }
-        // FNV multiplication modulo 2^32. Fold the high bits down for
-        // small tables and compare complete magnitudes on collisions.
-        let mut hash = 2_166_136_261_u32 ^ u32::from(value.negative());
-        for &limb in value.limbs() {
-            tick.step().await?;
-            hash = (hash ^ limb).wrapping_mul(16_777_619);
-        }
         let mask = slots.len().saturating_sub(1);
-        let mut slot = usize::try_from(hash ^ (hash >> 16)).map_err(|_| Fault::Overflow)? & mask;
+        let mut slot = pin!(bucket::<F, _>(value, mask, tick)).await?;
         for _ in slots {
             tick.step().await?;
             let &index = slots.get(slot).ok_or(Fault::Capacity)?;
@@ -665,6 +682,105 @@ impl<'a> View<'a> {
             slot = slot.checked_add(1).ok_or(Fault::Overflow)? & mask;
         }
         Err(Fault::InvalidState.into())
+    }
+
+    /// Sort IDs, not values. Group by width first so O(k log k) comparisons
+    /// in a group of k equally wide integers cost at most O(log k) passes
+    /// over that group's limbs, even when every high word is identical.
+    fn unique<H, R>(
+        &self,
+        mut order: &mut [u32],
+        input: &mut Decoder<'_, H, R>,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        H: Host,
+        R: Reader,
+    {
+        for (i, id) in order.iter_mut().enumerate() {
+            input.check()?;
+            *id = u32::try_from(i)
+                .map_err(|_| Fault::Overflow)?
+                .checked_add(1)
+                .ok_or(Fault::Overflow)?;
+        }
+        let value = |id| self.get::<H::Error>(BigIntId::new(id));
+        let width = |id| Ok::<_, Fault<H::Error>>(value(id)?.limbs().len());
+        jillclimb_index_sort::sort(
+            order,
+            |id| Some(id),
+            |a, b| {
+                input.check()?;
+                Ok::<_, SnapshotError<H::Error, R::Error>>(width(a)?.cmp(&width(b)?))
+            },
+        )?;
+        while let Some(&first) = order.first() {
+            let len = width(first)?;
+            let mut count = 0usize;
+            for &id in order.iter() {
+                input.check()?;
+                if width(id)? != len {
+                    break;
+                }
+                count = count.checked_add(1).ok_or(Fault::Overflow)?;
+            }
+            let (group, rest) = order.split_at_mut_checked(count).ok_or(Fault::Capacity)?;
+            let mut compare = |a, b| -> Result<_, SnapshotError<H::Error, R::Error>> {
+                input.check()?;
+                let (a, b) = (value(a)?, value(b)?);
+                let mut result = a.negative().cmp(&b.negative());
+                if result == Ordering::Equal {
+                    for (lhs, rhs) in a.limbs().iter().zip(b.limbs()).rev() {
+                        input.check()?;
+                        result = lhs.cmp(rhs);
+                        if result != Ordering::Equal {
+                            break;
+                        }
+                    }
+                }
+                Ok(result)
+            };
+            jillclimb_index_sort::sort(group, |id| Some(id), &mut compare)?;
+            for pair in group.windows(2) {
+                let &[a, b] = pair else {
+                    return Err(Fault::Capacity.into());
+                };
+                if compare(a, b)? == Ordering::Equal {
+                    return Err(SnapshotError::Invalid);
+                }
+            }
+            order = rest;
+        }
+        Ok(())
+    }
+
+    /// Reinsert in ID order so subsequent live probes pay exactly the same
+    /// fuel. Linear probing during reconstruction could revisit every earlier
+    /// integer; skip occupied ranges instead now that uniqueness is known.
+    async fn rebuild<H, R>(
+        &self,
+        slots: &mut [u32],
+        input: &mut Decoder<'_, H, R>,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        H: Host,
+        R: Reader,
+    {
+        for slot in slots.iter_mut() {
+            input.check()?;
+            *slot = 0;
+        }
+        let last = u32::try_from(self.ends.len()).map_err(|_| Fault::Overflow)?;
+        let mask = slots.len().checked_sub(1).ok_or(Fault::Capacity)?;
+        for index in 1..=last {
+            let value = self.get::<H::Error>(BigIntId::new(index))?;
+            let home = pin!(bucket::<H::Error, _>(value, mask, &mut || input.check())).await?;
+            place(slots, home, index, input)?;
+        }
+        for slot in slots {
+            input.check()?;
+            *slot &= !FULL;
+        }
+        Ok(())
     }
 }
 
@@ -824,6 +940,65 @@ impl<H: Host> Work<Fault<H::Error>> for Fuel<'_, H> {
         }
         Ok(())
     }
+}
+
+// FNV multiplication modulo 2^32. Fold the high bits down for small tables.
+async fn bucket<F, E>(value: BigInt<'_>, mask: usize, tick: &mut impl Work<E>) -> Result<usize, E>
+where
+    E: From<Fault<F>>,
+{
+    let mut hash = 2_166_136_261_u32 ^ u32::from(value.negative());
+    for &limb in value.limbs() {
+        tick.step().await?;
+        hash = (hash ^ limb).wrapping_mul(16_777_619);
+    }
+    Ok(usize::try_from(hash ^ (hash >> 16)).map_err(|_| Fault::Overflow)? & mask)
+}
+
+fn full<E>(slots: &[u32], node: usize) -> Result<bool, Fault<E>> {
+    if let Some(leaf) = node.checked_sub(slots.len()) {
+        Ok(*slots.get(leaf).ok_or(Fault::Capacity)? & !FULL != 0)
+    } else {
+        Ok(*slots.get(node).ok_or(Fault::Capacity)? & FULL != 0)
+    }
+}
+
+fn place<H, R>(
+    slots: &mut [u32],
+    home: usize,
+    id: u32,
+    input: &mut Decoder<'_, H, R>,
+) -> Result<(), SnapshotError<H::Error, R::Error>>
+where
+    H: Host,
+    R: Reader,
+{
+    let mut node = slots.len().checked_add(home).ok_or(Fault::Overflow)?;
+    // Climb past right children to the next sibling. Going past the
+    // rightmost leaf wraps to the root, which is at most half full.
+    while full::<H::Error>(slots, node)? {
+        input.check()?;
+        node = node
+            .checked_shr(node.trailing_ones())
+            .ok_or(Fault::Overflow)?;
+        node = node.checked_add(1).ok_or(Fault::Overflow)?;
+    }
+    // Choose the first free leaf in that range.
+    while node < slots.len() {
+        input.check()?;
+        node = node.checked_mul(2).ok_or(Fault::Overflow)?;
+        if full::<H::Error>(slots, node)? {
+            node = node.checked_add(1).ok_or(Fault::Overflow)?;
+        }
+    }
+    let leaf = node.checked_sub(slots.len()).ok_or(Fault::Overflow)?;
+    *slots.get_mut(leaf).ok_or(Fault::Capacity)? |= id;
+    while node > 1 && full::<H::Error>(slots, node ^ 1)? {
+        input.check()?;
+        node >>= 1;
+        *slots.get_mut(node).ok_or(Fault::Capacity)? |= FULL;
+    }
+    Ok(())
 }
 
 /// Check the slice being used even if admission saw the correct extent.

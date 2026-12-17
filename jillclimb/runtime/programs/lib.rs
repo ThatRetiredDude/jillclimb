@@ -4,6 +4,7 @@
 
 use core::future::Future;
 use core::mem;
+use core::num::NonZeroU32;
 use core::pin::pin;
 
 use jillclimb_bytecode::{CodeHost, Function, FunctionId, Goal, Program};
@@ -74,7 +75,7 @@ impl<H: ProgramHost> Programs<H> {
         let index = usize::try_from(id.0).map_err(|_| Fault::Overflow)?;
         let slot = slots.get(index).ok_or(Fault::InvalidState)?;
         let goal = slot.borrowed()?.options().goal;
-        slot.origin.resolve(id, goal, slots)
+        slot.record.origin().resolve(id, goal, slots)
     }
 
     /// A completed load belongs to a specific referrer and interned
@@ -127,7 +128,7 @@ impl<H: ProgramHost> Programs<H> {
         }
         let index = usize::try_from(code.0).map_err(|_| Fault::Overflow)?;
         let slot = self.slots.write()?.get_mut(index).ok_or(Fault::Capacity)?;
-        if slot.load.is_some() {
+        if !matches!(slot.record, Recorded::Bare(_)) {
             return Err(Fault::InvalidState);
         }
         let history = History {
@@ -135,16 +136,16 @@ impl<H: ProgramHost> Programs<H> {
             name,
             result,
         };
-        history.check_root(code, slot.origin, slot.borrowed()?.options().goal)?;
+        history.check_root(code, slot.record.origin(), slot.borrowed()?.options().goal)?;
         budget.charge(host, Resource::Fuel, 1)?;
-        slot.load = Some(Recorded::Local(history));
+        slot.record = Recorded::Local(history);
         Ok(())
     }
 
     pub fn shared(&self, code: CodeId) -> Result<Option<Shared>, Fault<H::Error>> {
-        Ok(match self.slot(code)?.load {
-            Some(Recorded::Shared(shared)) => Some(shared),
-            Some(Recorded::Local(_)) | None => None,
+        Ok(match self.slot(code)?.record {
+            Recorded::Shared(shared) => Some(shared),
+            Recorded::Local(_) | Recorded::Bare(_) => None,
         })
     }
 
@@ -193,14 +194,14 @@ impl<H: ProgramHost> Programs<H> {
         }
         let index = usize::try_from(code.0).map_err(|_| Fault::Overflow)?;
         let slot = self.slots.write()?.get_mut(index).ok_or(Fault::Capacity)?;
-        if slot.load.is_some() || !matches!(slot.origin, Origin::Source) {
+        if !matches!(slot.record, Recorded::Bare(Origin::Source)) {
             return Err(Fault::InvalidState);
         }
-        slot.load = Some(Recorded::Shared(Shared {
+        slot.record = Recorded::Shared(Shared {
             identity,
             namespace,
             completion: None,
-        }));
+        });
         Ok(())
     }
 
@@ -214,7 +215,7 @@ impl<H: ProgramHost> Programs<H> {
         }
         let index = usize::try_from(code.0).map_err(|_| Fault::Overflow)?;
         let slot = self.slots.write()?.get_mut(index).ok_or(Fault::Capacity)?;
-        if let Some(Recorded::Shared(shared)) = &mut slot.load {
+        if let Recorded::Shared(shared) = &mut slot.record {
             if shared.completion.is_some() {
                 return Err(Fault::InvalidState);
             }
@@ -387,19 +388,13 @@ impl<H: ProgramHost> Programs<H> {
         if input.expected(Resource::Modules) == 0 {
             return Ok(());
         }
-        let mut slots = self.occupied()?;
-        while let Some((last, prior)) = slots.split_last() {
+        // Uniqueness was checked while decoding the program table. The
+        // heap is now available to check the object each ID refers to.
+        for slot in self.occupied()?.iter().rev() {
             input.check()?;
-            if let Some(meta) = last.meta {
+            if let Some(meta) = slot.meta {
                 check(input, meta)?;
-                for earlier in prior {
-                    input.check()?;
-                    if earlier.meta == Some(meta) {
-                        return Err(SnapshotError::Invalid);
-                    }
-                }
             }
-            slots = prior;
         }
         Ok(())
     }
@@ -419,7 +414,7 @@ impl<H: ProgramHost> Programs<H> {
         let slots = self.occupied()?;
         for (index, slot) in slots.iter().enumerate() {
             input.check()?;
-            if let Some(Recorded::Shared(shared)) = slot.load {
+            if let Recorded::Shared(shared) = slot.record {
                 let code = CodeId(u32::try_from(index).map_err(|_| SnapshotError::Invalid)?);
                 SnapshotError::require_link(valid(
                     None,
@@ -438,7 +433,7 @@ impl<H: ProgramHost> Programs<H> {
                     ))?;
                 }
             }
-            if let Some(Recorded::Local(history)) = slot.load {
+            if let Recorded::Local(history) = slot.record {
                 let code = CodeId(u32::try_from(index).map_err(|_| SnapshotError::Invalid)?);
                 Origin::require_source(history.referrer, slots).map_err(SnapshotError::link)?;
                 let load = slot
@@ -467,7 +462,7 @@ impl<H: ProgramHost> Programs<H> {
         encoder.u32(u32::try_from(self.slots.capacity()).map_err(|_| Fault::Overflow)?)?;
         for slot in self.occupied()? {
             let program = slot.code.as_ref().ok_or(Fault::InvalidState)?;
-            match slot.origin {
+            match slot.record.origin() {
                 Origin::Source => encoder.u8(0)?,
                 Origin::Detached => encoder.u8(1)?,
                 Origin::Inherited(source) => {
@@ -481,13 +476,13 @@ impl<H: ProgramHost> Programs<H> {
                 if let Some(meta) = slot.meta {
                     encoder.u32(meta.index())?;
                 }
-                encoder.u8(match slot.load {
-                    None => 0,
-                    Some(Recorded::Local(history)) if history.name.module_type.is_some() => 2,
-                    Some(Recorded::Local(_)) => 1,
-                    Some(Recorded::Shared(_)) => 3,
+                encoder.u8(match slot.record {
+                    Recorded::Bare(_) => 0,
+                    Recorded::Local(history) if history.name.module_type.is_some() => 2,
+                    Recorded::Local(_) => 1,
+                    Recorded::Shared(_) => 3,
                 })?;
-                if let Some(Recorded::Shared(shared)) = slot.load {
+                if let Recorded::Shared(shared) = slot.record {
                     encoder.u64(shared.identity.0)?;
                     encoder.u32(shared.namespace.index())?;
                     match shared.completion {
@@ -499,7 +494,7 @@ impl<H: ProgramHost> Programs<H> {
                         }
                     }
                 }
-                if let Some(Recorded::Local(history)) = slot.load {
+                if let Recorded::Local(history) = slot.record {
                     encoder.u32(history.referrer.0)?;
                     encoder.u32(history.name.specifier.index())?;
                     if let Some(t) = history.name.module_type {
@@ -582,25 +577,18 @@ impl<H: ProgramHost> Programs<H> {
             } else {
                 None
             };
-            let mut load = None;
-            if module {
+            let record = if module {
                 expected = expected
                     .checked_sub(1)
                     .ok_or(SnapshotRecordError::Usage(Resource::Modules))?;
-                load = match decoder.u8()? {
-                    0 => None,
-                    tag @ (1 | 2) => Some(Recorded::Local(History::read(
-                        decoder,
-                        id,
-                        origin,
-                        prior,
-                        tag == 2,
-                    )?)),
+                match decoder.u8()? {
+                    0 => Recorded::Bare(origin),
+                    tag @ (1 | 2) => {
+                        Recorded::Local(History::read(decoder, id, origin, prior, tag == 2)?)
+                    }
                     3 => {
                         let identity = ModuleIdentity(decoder.u64()?);
-                        if !matches!(origin, Origin::Source)
-                            || Shared::find(prior, identity, || decoder.check())?.is_some()
-                        {
+                        if !matches!(origin, Origin::Source) {
                             return Err(SnapshotError::Invalid);
                         }
                         let namespace = ObjectId::new(decoder.u32()?);
@@ -610,26 +598,34 @@ impl<H: ProgramHost> Programs<H> {
                             2 => Some(Err(decoder.value()?)),
                             _ => return Err(SnapshotError::Invalid),
                         };
-                        Some(Recorded::Shared(Shared {
+                        Recorded::Shared(Shared {
                             identity,
                             namespace,
                             completion,
-                        }))
+                        })
                     }
                     _ => return Err(SnapshotRecordError::Flag.into()),
-                };
-            }
+                }
+            } else {
+                Recorded::Bare(origin)
+            };
             guard.keep();
             memory.reclaim_storage(code.byte_len())?;
             *slot = ProgramSlot {
-                origin,
                 code: Some(code),
                 meta,
-                load,
+                record,
+                children: [None; 2],
             };
         }
         if expected != 0 {
             return Err(SnapshotRecordError::Usage(Resource::Modules).into());
+        }
+        if decoder.expected(Resource::Modules) > 1 {
+            ProgramSlot::check_unique(occupied, decoder, |slot| {
+                slot.meta.map(|id| u128::from(id.index()))
+            })?;
+            ProgramSlot::check_unique(occupied, decoder, |slot| slot.record.load_key())?;
         }
         memory.check(host)?;
         memory.keep();
@@ -731,20 +727,70 @@ pub struct Module<'a> {
 /// The owned program is private so the host can initialize empty slots
 /// without being able to construct an executable from unverified data.
 pub struct ProgramSlot<B> {
-    origin: Origin,
     code: Option<Program<B>>,
     meta: Option<ObjectId>,
-    load: Option<Recorded>,
+    record: Recorded,
+    children: [Option<NonZeroU32>; 2],
 }
 
 impl<B: AsRef<[u8]>> ProgramSlot<B> {
     const fn new(code: Program<B>, origin: Origin) -> Self {
         Self {
-            origin,
             code: Some(code),
             meta: None,
-            load: None,
+            record: Recorded::Bare(origin),
+            children: [None; 2],
         }
+    }
+
+    /// A digital search tree visits at most one prior slot per key bit.
+    /// Its links are private to each pass; code IDs and wire order never move.
+    fn check_unique<H, R>(
+        slots: &mut [Self],
+        input: &mut Decoder<'_, H, R>,
+        key: impl Fn(&Self) -> Option<u128>,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        H: Host,
+        R: Reader,
+    {
+        let mut root = None;
+        'insert: for index in 0..slots.len() {
+            input.check()?;
+            let slot = slots.get_mut(index).ok_or(Fault::Capacity)?;
+            let Some(value) = key(slot) else { continue };
+            slot.children = [None; 2];
+            let Some(mut at) = root else {
+                root = Some(index);
+                continue;
+            };
+            let mut path = value;
+            for _ in 0..=u128::BITS {
+                input.check()?;
+                let node = slots.get_mut(at).ok_or(Fault::Capacity)?;
+                if key(node) == Some(value) {
+                    return Err(SnapshotError::Invalid);
+                }
+                let branch = node
+                    .children
+                    .get_mut(usize::from(path & 1 != 0))
+                    .ok_or(Fault::InvalidState)?;
+                let Some(child) = *branch else {
+                    // The root is the only node that can live at index zero.
+                    *branch = Some(
+                        u32::try_from(index)
+                            .ok()
+                            .and_then(NonZeroU32::new)
+                            .ok_or(SnapshotError::Invalid)?,
+                    );
+                    continue 'insert;
+                };
+                at = usize::try_from(child.get()).map_err(|_| Fault::Overflow)?;
+                path >>= 1;
+            }
+            return Err(SnapshotError::Invalid);
+        }
+        Ok(())
     }
 
     fn borrowed<E>(&self) -> Result<Program<&[u8]>, Fault<E>> {
@@ -756,12 +802,12 @@ impl<B: AsRef<[u8]>> ProgramSlot<B> {
     }
 
     fn outcome<E>(&self, code: CodeId) -> Result<Option<Load>, Fault<E>> {
-        let history = match self.load {
-            Some(Recorded::Local(history)) => history,
-            Some(Recorded::Shared(shared)) => return Ok(shared.outcome(code)),
-            None => return Ok(None),
+        let history = match self.record {
+            Recorded::Local(history) => history,
+            Recorded::Shared(shared) => return Ok(shared.outcome(code)),
+            Recorded::Bare(_) => return Ok(None),
         };
-        history.check_root(code, self.origin, self.borrowed()?.options().goal)?;
+        history.check_root(code, self.record.origin(), self.borrowed()?.options().goal)?;
         Ok(Some(Load {
             code,
             result: history.result,
@@ -772,10 +818,10 @@ impl<B: AsRef<[u8]>> ProgramSlot<B> {
 impl<B> Default for ProgramSlot<B> {
     fn default() -> Self {
         Self {
-            origin: Origin::Detached,
             code: None,
             meta: None,
-            load: None,
+            record: Recorded::Bare(Origin::Detached),
+            children: [None; 2],
         }
     }
 }
@@ -821,17 +867,49 @@ impl Origin {
     {
         let index = usize::try_from(id.0).map_err(|_| Fault::Overflow)?;
         let slot = slots.get(index).ok_or(Fault::InvalidState)?;
-        if !matches!(slot.origin, Self::Source) || slot.borrowed()?.options().goal == Goal::Eval {
+        if !matches!(slot.record.origin(), Self::Source)
+            || slot.borrowed()?.options().goal == Goal::Eval
+        {
             return Err(Fault::InvalidState);
         }
         Ok(())
     }
 }
 
+/// A recorded load implies source origin. Encoding that invariant leaves
+/// two words per slot for the restore indexes without allocating scratch.
 #[derive(Clone, Copy)]
 enum Recorded {
+    Bare(Origin),
     Local(History),
     Shared(Shared),
+}
+
+impl Recorded {
+    const fn origin(&self) -> Origin {
+        match self {
+            Self::Bare(origin) => *origin,
+            Self::Local(_) | Self::Shared(_) => Origin::Source,
+        }
+    }
+
+    // The low bit separates shared identities and local requests. Pack
+    // all three local IDs, including a presence bit for the optional type.
+    fn load_key(&self) -> Option<u128> {
+        match self {
+            Self::Bare(_) => None,
+            Self::Shared(shared) => Some((u128::from(shared.identity.0) << 1) | 1),
+            Self::Local(history) => {
+                let kind = history
+                    .name
+                    .module_type
+                    .map_or(0, |id| (u128::from(id.index()) << 1) | 1);
+                let request = (kind << 32) | u128::from(history.referrer.0);
+                let name = (request << 32) | u128::from(history.name.specifier.index());
+                Some(name << 1)
+            }
+        }
+    }
 }
 
 /// A linked module can still be unevaluated when an earlier dependency
@@ -858,7 +936,7 @@ impl Shared {
     ) -> Result<Option<(usize, Self)>, E> {
         for (index, slot) in slots.iter().enumerate() {
             work()?;
-            if let Some(Recorded::Shared(shared)) = slot.load
+            if let Recorded::Shared(shared) = slot.record
                 && shared.identity == identity
             {
                 return Ok(Some((index, shared)));
@@ -891,7 +969,7 @@ impl History {
     ) -> Result<Option<usize>, E> {
         for (index, slot) in slots.iter().enumerate() {
             work()?;
-            if let Some(Recorded::Local(history)) = slot.load
+            if let Recorded::Local(history) = slot.record
                 && history.referrer == referrer
                 && history.name == name
             {
@@ -931,9 +1009,6 @@ impl History {
             .check_root(id, origin, Goal::Module)
             .map_err(SnapshotError::link)?;
         Origin::require_source(referrer, prior).map_err(SnapshotError::link)?;
-        if Self::find(prior, referrer, name, || input.check())?.is_some() {
-            return Err(SnapshotError::Invalid);
-        }
         Ok(history)
     }
 }

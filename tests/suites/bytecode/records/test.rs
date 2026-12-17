@@ -40,7 +40,7 @@ fn all_instruction_encodings() {
 /// Every function kind preserves its name, strictness, entry and source range.
 #[test]
 fn functions() {
-    for tag in 0..=12 {
+    for tag in 0..=13 {
         let mut bytes = [0; FUNCTION_BYTES];
         bytes[..2].copy_from_slice(&[tag, 3]);
         for (word, value) in bytes[2..]

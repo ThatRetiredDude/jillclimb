@@ -12,8 +12,8 @@ use willclimb::{
     SnapshotReader, SnapshotWriter, Store, Value, module,
 };
 
-// The nested store uses references to shared module images.
-pub const SNAPSHOT_VERSION: u32 = 6;
+// Version 7 pairs the saved bridge with the new callback and wrapper protocol.
+pub const SNAPSHOT_VERSION: u32 = 7;
 
 /// Fallible, in-memory storage for immutable modules. References must
 /// remain stable until the store is dropped. No I/O.

@@ -30,6 +30,7 @@ type Environments = jillclimb_environment::Environments<TestHost>;
 #[derive(Default)]
 struct TestHost {
     cancelled: AtomicBool,
+    checks: AtomicUsize,
     secondary: AtomicBool,
     response: Mutex<Response>,
     views: Arc<Mutex<Option<usize>>>,
@@ -60,6 +61,7 @@ impl Host for TestHost {
     type Error = fmt::Error;
 
     fn cancelled(&self) -> bool {
+        self.checks.fetch_add(1, Relaxed);
         self.cancelled.load(Relaxed) || *self.views.lock().unwrap() == Some(0)
     }
 }
@@ -301,8 +303,12 @@ fn scope_snapshot_preserves_each_prefix_on_refusal() {
             .unwrap();
         env.initialize(&host, &mut budget, parameter, Value::Null)
             .unwrap();
-        env.map_arguments(&host, &mut budget, call, |_, _| Ok(ParameterId::new(10)))
-            .unwrap();
+        done(
+            env.map_arguments(&host, &mut budget, call, |_: &mut Budget, _| {
+                Ok(ParameterId::new(10))
+            }),
+        )
+        .unwrap();
         let derived = env
             .nest_derived(&host, &mut budget, call, callee, target)
             .unwrap();
@@ -1453,7 +1459,7 @@ fn indexed_declarations() {
             let name = StringId::new(2000 + index);
             let value = Value::Number(f64::from(index));
             if index >= 64 {
-                // Distances just below, exactly at and beyond the short-link limit.
+                // Leave large gaps in the arena between adjacent names.
                 for _ in 0..(index + 189) {
                     env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
                 }
@@ -1516,6 +1522,177 @@ fn indexed_declarations() {
             assert_eq!(restored.used(resource), budget.used(resource));
         }
     }
+}
+
+/// Even reverse-ordered names in one former hash bucket must have bounded
+/// insertion and restore costs. Preserve IDs, encodings and fuel exactly.
+#[test]
+fn colliding_lexicals() {
+    let measure = |n: u32| {
+        let host = TestHost::default();
+        let policy = Policy::permissive();
+        let mut budget = Budget::new(&policy);
+        let mut env = Environments::new();
+        done(env.reserve(&host, &mut budget, 1 + n as usize)).unwrap();
+        let scope = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+        // Interning other strings first can produce this adversarial order.
+        let mut names = (0..u32::MAX)
+            .filter(|id| id.wrapping_mul(0x9e37_79b9) >> 30 == 0)
+            .take(n as usize)
+            .map(StringId::new)
+            .collect::<Vec<_>>();
+        names.reverse();
+        let mut batch = env.declarations(scope).unwrap();
+        let mut cells = Vec::new();
+        for name in names {
+            let id = batch
+                .create(&host, &mut budget, name, BindingKind::Mutable, None)
+                .unwrap()
+                .unwrap();
+            cells.push((name, id));
+        }
+        batch.commit(&host, &mut budget).unwrap();
+        let live = budget.used(Resource::Fuel);
+        let mut data = Tape::default();
+        let mut out = Encoder::new(&host, &mut data, &budget, 1).unwrap();
+        env.write_snapshot(&mut out).unwrap();
+        let checkpoint = out.finish().unwrap();
+        let mut tape = data.clone();
+        host.checks.store(0, Relaxed);
+        let (mut input, mut staged) =
+            Decoder::new(&host, &mut tape, &checkpoint, &policy, 1).unwrap();
+        let restored = done(Environments::read_snapshot(
+            &host,
+            &mut staged,
+            &mut input,
+            |_| true,
+            |_| false,
+        ))
+        .unwrap();
+        input.reconcile(&staged).unwrap();
+        input.finish().unwrap();
+        let restore = host.checks.load(Relaxed);
+        let mut replay = Tape::default();
+        let mut out = Encoder::new(&host, &mut replay, &staged, 1).unwrap();
+        restored.write_snapshot(&mut out).unwrap();
+        out.finish().unwrap();
+        assert_eq!(data.0, replay.0);
+        assert_eq!(staged.used(Resource::Fuel), live);
+        for (name, id) in cells {
+            assert_eq!(env.own(&host, &mut budget, scope, name), Ok(Some(id)));
+            assert_eq!(restored.own(&host, &mut staged, scope, name), Ok(Some(id)));
+        }
+        assert_eq!(staged.used(Resource::Fuel), budget.used(Resource::Fuel));
+        (live, restore)
+    };
+    let [small, large] = [256, 512].map(measure);
+    assert!(
+        4 * large.0 <= 11 * small.0 && 4 * large.1 <= 11 * small.1,
+        "small: {small:?}, large: {large:?}"
+    );
+}
+
+/// A name differing from every ancestor at the next bit needs all 32
+/// edges. The last node must still participate in duplicate checks.
+#[test]
+fn deepest_name() {
+    let host = TestHost::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut env = Environments::new();
+    done(env.reserve(&host, &mut budget, 34)).unwrap();
+    let scope = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+    let mut batch = env.declarations(scope).unwrap();
+    for bit in 0..u32::BITS {
+        batch
+            .create(
+                &host,
+                &mut budget,
+                StringId::new(1 << bit),
+                BindingKind::Mutable,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+    }
+    let last = batch
+        .create(&host, &mut budget, X, BindingKind::Mutable, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        batch.create(&host, &mut budget, X, BindingKind::Mutable, None),
+        Ok(None)
+    );
+    batch.commit(&host, &mut budget).unwrap();
+    assert_eq!(env.own(&host, &mut budget, scope, X), Ok(Some(last)));
+}
+
+/// A rolled-back spelling must stay absent after its ID is reused for a
+/// different branch or a different scope, including after an eval deletion.
+#[test]
+fn discarded_name_links() {
+    let host = TestHost::default();
+    let mut budget = Budget::new(&Policy::permissive());
+    let mut env = Environments::new();
+    done(env.reserve(&host, &mut budget, 10)).unwrap();
+    let outer = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+    let child = env.nest_checked(&host, &mut budget, outer).unwrap();
+    let eval = {
+        let mut batch = env
+            .eval_declarations(&host, &mut budget, child, outer)
+            .unwrap();
+        let id = batch
+            .create(
+                &host,
+                &mut budget,
+                X,
+                BindingKind::EvalVar,
+                Some(Value::Null),
+            )
+            .unwrap()
+            .unwrap();
+        batch.commit(&host, &mut budget).unwrap();
+        id
+    };
+    assert!(env.delete(&host, &mut budget, eval).unwrap());
+    {
+        let mut batch = env.declarations(outer).unwrap();
+        for name in [X, Y, StringId::new(2)] {
+            batch
+                .create(&host, &mut budget, name, BindingKind::Mutable, None)
+                .unwrap()
+                .unwrap();
+        }
+    }
+    env.create(&host, &mut budget, child, X, BindingKind::Mutable)
+        .unwrap();
+    let live = env
+        .create(
+            &host,
+            &mut budget,
+            outer,
+            StringId::new(2),
+            BindingKind::Mutable,
+        )
+        .unwrap();
+    env.create(
+        &host,
+        &mut budget,
+        child,
+        StringId::new(2),
+        BindingKind::Mutable,
+    )
+    .unwrap();
+    for name in [X, Y] {
+        assert_eq!(env.own(&host, &mut budget, outer, name), Ok(None));
+        let id = env
+            .create(&host, &mut budget, outer, name, BindingKind::Mutable)
+            .unwrap();
+        assert_eq!(env.own(&host, &mut budget, outer, name), Ok(Some(id)));
+    }
+    assert_eq!(
+        env.own(&host, &mut budget, outer, StringId::new(2)),
+        Ok(Some(live))
+    );
 }
 
 /// Neither a lookup nor a staged declaration may use another scope's chain
@@ -2371,22 +2548,30 @@ fn parameter_mapping_is_atomic() {
         }
         let param = ParameterId::new(8).unwrap();
         assert_eq!(
-            env.map_arguments(&host, &mut budget, base, |_, name| {
-                if name == X {
-                    Ok(Some(param))
-                } else {
-                    Err(Fault::Host(fmt::Error))
+            done(env.map_arguments(
+                &host,
+                &mut budget,
+                base,
+                |_: &mut Budget, name: StringId| {
+                    if name == X {
+                        Ok(Some(param))
+                    } else {
+                        Err(Fault::Host(fmt::Error))
+                    }
                 }
-            }),
+            )),
             Err(Fault::Host(fmt::Error))
         );
         for id in [x, y, nested] {
             assert_eq!(env.get(id).unwrap(), Some(Value::Null));
             assert_eq!(env.parameter(id).unwrap(), None);
         }
-        env.map_arguments(&host, &mut budget, base, |_, name| {
-            Ok((name == X).then_some(param))
-        })
+        done(env.map_arguments(
+            &host,
+            &mut budget,
+            base,
+            |_: &mut Budget, name: StringId| Ok((name == X).then_some(param)),
+        ))
         .unwrap();
         assert_eq!(env.parameter(x).unwrap(), Some(param));
         assert_eq!(env.parameter(y).unwrap(), None);
@@ -2401,7 +2586,7 @@ fn parameter_mapping_is_atomic() {
             Err(Fault::InvalidState)
         );
         assert_eq!(
-            env.map_arguments(&host, &mut budget, base, |_, _| Ok(None)),
+            done(env.map_arguments(&host, &mut budget, base, |_: &mut Budget, _| Ok(None))),
             Err(Fault::InvalidState)
         );
     }
@@ -2423,12 +2608,14 @@ fn reject_unmappable_parameter() {
             let base = env
                 .nest_callee(&host, &mut budget, GLOBAL, callee, Value::Null, None)
                 .unwrap();
-            let empty = |_: &mut Budget, _| panic!("empty scope called linker");
+            let empty = |_: &mut Budget, _| -> Result<Option<ParameterId>, Fault<fmt::Error>> {
+                panic!("empty scope called linker")
+            };
             assert_eq!(
-                env.map_arguments(&host, &mut budget, GLOBAL, empty),
+                done(env.map_arguments(&host, &mut budget, GLOBAL, empty)),
                 Err(Fault::InvalidState)
             );
-            env.map_arguments(&host, &mut budget, base, empty).unwrap();
+            done(env.map_arguments(&host, &mut budget, base, empty)).unwrap();
             let x = env
                 .create(&host, &mut budget, base, X, BindingKind::Mutable)
                 .unwrap();
@@ -2443,18 +2630,26 @@ fn reject_unmappable_parameter() {
             let first = ParameterId::new(1).unwrap();
             let second = ParameterId::new(2).unwrap();
             let mut visited = Vec::new();
-            let result = env.map_arguments(&host, &mut budget, base, |_, name| {
-                visited.push(name);
-                Ok(Some(if name == X { first } else { second }))
-            });
+            let result = done(env.map_arguments(
+                &host,
+                &mut budget,
+                base,
+                |_: &mut Budget, name: StringId| {
+                    visited.push(name);
+                    Ok(Some(if name == X { first } else { second }))
+                },
+            ));
             assert_eq!(visited, [X, Y]);
             assert_eq!(result, Err(Fault::InvalidState));
             assert_eq!(env.parameter_count(), 0);
             assert_eq!(env.get(x), Ok(Some(Value::Null)));
             assert_eq!(env.get(y), Ok(original));
-            env.map_arguments(&host, &mut budget, base, |_, name| {
-                Ok((name == X).then_some(first))
-            })
+            done(env.map_arguments(
+                &host,
+                &mut budget,
+                base,
+                |_: &mut Budget, name: StringId| Ok((name == X).then_some(first)),
+            ))
             .unwrap();
             assert_eq!(env.parameter_count(), 1);
             assert_eq!(env.parameter(x), Ok(Some(first)));
@@ -2505,16 +2700,44 @@ fn interrupted_parameter_mapping() {
             .unwrap()
             .unwrap();
         batch.commit(&host, &mut budget).unwrap();
-        let result = env.map_arguments(&host, &mut budget, base, |meter, name| {
-            if name == Y {
-                if cancel {
-                    host.cancelled.store(true, Relaxed);
-                } else {
-                    meter.charge(&host, Resource::Fuel, 10_000_000)?;
+        {
+            let mut policy = Policy::default();
+            policy.set(Resource::Fuel, Limit::Finite(1));
+            let mut limited = Budget::new(&policy);
+            limited.start_execution();
+            let mut parked = pin!(env.map_arguments(
+                &host,
+                &mut limited,
+                base,
+                |_: &mut Budget, name: StringId| {
+                    assert_eq!(name, X);
+                    Ok(jillclimb_value::ParameterId::new(1))
                 }
-            }
-            Ok(jillclimb_value::ParameterId::new(1 + name.index()))
-        });
+            ));
+            assert!(
+                parked
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        }
+        assert_eq!(env.get(x), Ok(Some(Value::Null)));
+        assert_eq!(env.parameter_count(), 0);
+        let result = done(env.map_arguments(
+            &host,
+            &mut budget,
+            base,
+            |meter: &mut Budget, name: StringId| {
+                if name == Y {
+                    if cancel {
+                        host.cancelled.store(true, Relaxed);
+                    } else {
+                        meter.charge(&host, Resource::Fuel, 10_000_000)?;
+                    }
+                }
+                Ok(jillclimb_value::ParameterId::new(1 + name.index()))
+            },
+        ));
         assert_eq!(
             result,
             Err(if cancel {
@@ -2713,7 +2936,7 @@ fn eval_variable_destinations() {
     }
 }
 
-/// Ordered declaration runs support logarithmic lookup across gaps,
+/// Ordered declaration runs support bounded lookup across gaps,
 /// scope changes and out-of-order additions, without reviving deleted names.
 #[test]
 fn ordered_names() {
@@ -2806,6 +3029,16 @@ fn snapshot_of_deleted_eval_bindings() {
     );
     assert!(env.delete(&host, &mut budget, deleted).unwrap());
     assert_eq!(env.own(&host, &mut budget, outer, X), Ok(None));
+    // The replacement reuses an abandoned child's ID and bit prefix.
+    // A failed transaction must not change lookup costs across a restore.
+    let missing = StringId::new(2);
+    {
+        let mut batch = env.declarations(outer).unwrap();
+        batch
+            .create(&host, &mut budget, missing, BindingKind::Mutable, None)
+            .unwrap()
+            .unwrap();
+    }
     let active = create(&mut env, &mut budget);
     assert_ne!(active, deleted);
     let mut tape = Tape::default();
@@ -2827,6 +3060,12 @@ fn snapshot_of_deleted_eval_bindings() {
         copy.resolve(&host, &mut restored, child, X),
         Ok(Some(active))
     );
+    let cost = |arena: &Environments, meter: &mut Budget| {
+        let before = meter.used(Resource::Fuel);
+        assert_eq!(arena.own(&host, meter, outer, missing), Ok(None));
+        meter.used(Resource::Fuel) - before
+    };
+    assert_eq!(cost(&env, &mut budget), cost(&copy, &mut restored));
     assert_eq!(copy.get(active), Ok(Some(Value::Null)));
     assert!(copy.delete(&host, &mut restored, active).unwrap());
     assert_eq!(copy.resolve(&host, &mut restored, child, X), Ok(None));
@@ -2876,9 +3115,11 @@ fn mapped_scope_snapshot() {
                 .unwrap();
         }
         group.commit(&host, &mut budget).unwrap();
-        env.map_arguments(&host, &mut budget, base, |_, key| {
-            Ok(ParameterId::new(if key == X { 20 } else { 10 }))
-        })
+        done(
+            env.map_arguments(&host, &mut budget, base, |_: &mut Budget, key| {
+                Ok(ParameterId::new(if key == X { 20 } else { 10 }))
+            }),
+        )
         .unwrap();
         assert_eq!(env.parameter_count(), 2);
         let with = env.nest_with(&host, &mut budget, base, object).unwrap();
@@ -2970,9 +3211,12 @@ fn mapped_owners_are_per_invocation() {
             env.initialize(&host, &mut budget, cell, Value::Null)
                 .unwrap();
         }
-        env.map_arguments(&host, &mut budget, scope, |_, name| {
-            Ok(ParameterId::new(first + name.index()))
-        })
+        done(env.map_arguments(
+            &host,
+            &mut budget,
+            scope,
+            |_: &mut Budget, name: StringId| Ok(ParameterId::new(first + name.index())),
+        ))
         .unwrap();
         let arguments = ObjectId::new(first + 1);
         expected.push((scope, Y, first + 1, None, arguments));
@@ -3156,6 +3400,54 @@ fn reject_impossible_module_scope() {
             let receiver = restored.this(&host, &mut staged, module).unwrap().unwrap();
             assert_eq!(receiver.callee, None);
             assert_eq!(receiver.receiver(), Some(Value::Undefined));
+        }
+    }
+}
+
+/// Sparse programs with long matching low bits must find the same module
+/// in bounded work before and after rebuilding the environment from a snapshot.
+#[test]
+fn indexed_module_scopes() {
+    let host = TestHost::default();
+    let policy = Policy::permissive();
+    let mut budget = Budget::new(&policy);
+    let mut env = Environments::new();
+    done(env.reserve(&host, &mut budget, 512)).unwrap();
+    let mut modules = Vec::new();
+    for i in 0..256 {
+        env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+        let code = i << 24;
+        let scope = env.nest_module(&host, &mut budget, code).unwrap();
+        modules.push((code, scope));
+    }
+    let mut tape = Tape::default();
+    let mut out = Encoder::new(&host, &mut tape, &budget, 1).unwrap();
+    env.write_snapshot(&mut out).unwrap();
+    let checkpoint = out.finish().unwrap();
+    let (mut input, mut staged) = Decoder::new(&host, &mut tape, &checkpoint, &policy, 1).unwrap();
+    let restored = done(Environments::read_linked_snapshot(
+        &host,
+        &mut staged,
+        &mut input,
+        |_| Ok(false),
+        |_, _| Ok(false),
+        |_| Ok(true),
+        |_, _, _| Ok(false),
+    ))
+    .unwrap();
+    input.finish().unwrap();
+    for arena in [&restored, &env] {
+        for &(code, expected) in &modules {
+            let mut visits = 0;
+            let (scope, binding) = arena
+                .module_scope(code, || {
+                    visits += 1;
+                    Ok::<_, Fault<fmt::Error>>(())
+                })
+                .unwrap();
+            assert_eq!(scope, expected);
+            assert_eq!(binding.program(), code);
+            assert!(visits <= u32::BITS + 1, "code: {code}, visits: {visits}");
         }
     }
 }

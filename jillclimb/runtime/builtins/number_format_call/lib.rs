@@ -228,14 +228,15 @@ where
             } else {
                 Access::ResolvedOptions
             };
-            let step = jillclimb_intl_legacy::begin(
+            let step = pin!(jillclimb_intl_legacy::begin(
                 host,
                 budget,
                 heap,
                 Formatter::Number,
                 call,
                 Legacy::Unwrap(access),
-            )?;
+            ))
+            .await?;
             return pin!(legacy(host, budget, heap, step)).await;
         }
         NumberFormatMethod::FormatToParts => (Endpoint::Single, Output::Parts),
@@ -397,7 +398,10 @@ where
     };
     match state.0 {
         Next::Legacy(next) => {
-            let step = jillclimb_intl_legacy::resume(host, budget, heap, next, value)?;
+            let step = pin!(jillclimb_intl_legacy::resume(
+                host, budget, heap, next, value
+            ))
+            .await?;
             pin!(legacy(host, budget, heap, step)).await
         }
         Next::Prototype(service, target) => {
@@ -565,14 +569,15 @@ where
             let BuiltinStep::Return(Value::Object(id)) = outcome else {
                 return Ok(CallStep::Complete(outcome));
             };
-            let step = jillclimb_intl_legacy::begin(
+            let step = pin!(jillclimb_intl_legacy::begin(
                 host,
                 budget,
                 heap,
                 Formatter::Number,
                 call,
                 Legacy::Chain(id),
-            )?;
+            ))
+            .await?;
             return pin!(legacy(host, budget, heap, step)).await;
         }
         Purpose::LocaleString(value) => {

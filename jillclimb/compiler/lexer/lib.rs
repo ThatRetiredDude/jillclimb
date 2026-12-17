@@ -268,7 +268,8 @@ fn identifier(input: &str) -> Option<(&str, bool)> {
     }
 }
 
-fn identifier_char(chars: &mut Chars<'_>) -> Option<char> {
+/// Consume one character of a previously scanned identifier, including escapes.
+pub fn identifier_char(chars: &mut Chars<'_>) -> Option<char> {
     let ch = chars.next()?;
     if ch != '\\' {
         return Some(ch);

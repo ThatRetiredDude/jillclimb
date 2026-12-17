@@ -299,6 +299,26 @@ impl<H: Host, T: Send + Sync> List<H, T> {
         self.room(task, 1).await?;
         self.put(item)
     }
+
+    /// The sole restore scratch list is discarded before the store is
+    /// published. Bound both buffers during growth in addition to all
+    /// saved live bytes, including any sections not yet read.
+    pub async fn push_restore_scratch(
+        &mut self,
+        task: &mut Task<'_, H>,
+        item: T,
+    ) -> Result<(), Error> {
+        let saved = task.restoring.ok_or(Error::InvalidState)?;
+        if self.count() == self.capacity {
+            let next = mul(self.capacity, 2)?.max(1);
+            let peak = mul(add(self.capacity, next)?, size_of::<T>())?;
+            task.bound(Resource::MemoryBytes, add(saved, peak)?)?;
+            task.charge(self.capacity).await?;
+            self.buffer.reserve(next)?;
+            self.capacity = next;
+        }
+        self.put(item)
+    }
 }
 impl<H: Host, T: Copy + Send + Sync> List<H, T> {
     pub fn get(&self, i: usize) -> Result<T, Error> {

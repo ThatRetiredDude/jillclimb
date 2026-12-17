@@ -7,7 +7,8 @@ use core::pin::pin;
 use jillclimb_heap::{Batch, Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_jobs::{
-    Callbacks, Capture, Function, JobHost, Jobs, Promise, Reactions, Resolver, Settlement,
+    Callbacks, Capture, Function, JobHost, Jobs, Promise, Reactions, RealmTarget, Resolver,
+    Settlement,
 };
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_promise_elements::{Element, Link};
@@ -20,14 +21,13 @@ struct Selector<'a, H: HeapHost> {
     host: &'a H,
     budget: &'a mut Budget,
     heap: &'a Heap<H>,
-    source: ObjectId,
-    last: Option<(Option<ObjectId>, RealmId)>,
+    last: Option<(RealmTarget, RealmId)>,
 }
 
 impl<H: HeapHost> jillclimb_jobs::RealmSelector<H::Error> for Selector<'_, H> {
-    async fn select(&mut self, handler: Option<ObjectId>) -> Result<RealmId, Fault<H::Error>> {
+    async fn select(&mut self, target: RealmTarget) -> Result<RealmId, Fault<H::Error>> {
         if let Some((prior, realm)) = self.last
-            && prior == handler
+            && prior == target
         {
             self.budget.charge_fuel(self.host, 1).await?;
             return Ok(realm);
@@ -36,11 +36,11 @@ impl<H: HeapHost> jillclimb_jobs::RealmSelector<H::Error> for Selector<'_, H> {
             self.host,
             self.budget,
             self.heap,
-            self.source,
-            handler
+            target.owner,
+            target.handler
         ))
         .await?;
-        self.last = Some((handler, realm));
+        self.last = Some((target, realm));
         Ok(realm)
     }
 }
@@ -321,7 +321,6 @@ where
         host,
         budget,
         heap,
-        source,
         last: None,
     };
     let plan = pin!(jobs.prepare_settlement_async(promise, pair, result, selector)).await?;
@@ -353,8 +352,15 @@ where
     }
     let realm = if let Some(result) = promise.result() {
         budget.check_charge(host, Resource::Jobs, 1)?;
-        let (handler, _) = reactions.selected(result);
-        pin!(job_funded(host, budget, &batch, source, handler)).await?
+        let target = reactions.realm_target(source, result);
+        pin!(job_funded(
+            host,
+            budget,
+            &batch,
+            target.owner,
+            target.handler
+        ))
+        .await?
     } else {
         RealmId::PRIMARY
     };

@@ -2134,7 +2134,7 @@ impl<H: Runtime> State<H> {
                 |input, heap, id| jillclimb_constructors::is_constructor_with(
                     heap,
                     &self.programs,
-                    id,
+                    heap.constructor_target(id)?,
                     || { input.check() }
                 ),
             ))
@@ -2176,7 +2176,12 @@ impl<H: Runtime> State<H> {
             valid_value,
             |input, id| {
                 let heap = heap.ok_or(SnapshotError::Invalid)?;
-                jillclimb_constructors::is_constructor_with(heap, programs, id, || input.check())
+                jillclimb_constructors::is_constructor_with(
+                    heap,
+                    programs,
+                    heap.constructor_target(id)?,
+                    || input.check(),
+                )
             },
             |link| match link {
                 SnapshotLink::Global { realm, scope } => {
@@ -2280,8 +2285,10 @@ impl<H: Runtime> State<H> {
                 valid_value,
                 |id| Ok(heap.symbol_key(id)?.is_none()),
             )?;
-            jillclimb_arguments::check_snapshot(input, heap, &self.environments, programs)?;
             jillclimb_template::check_snapshot(input, heap, programs)?;
+        }
+        if let Some(heap) = &mut self.heap {
+            jillclimb_arguments::check_snapshot(input, heap, &self.environments, programs)?;
         }
         Ok(())
     }
@@ -2441,8 +2448,9 @@ impl<H: Runtime> State<H> {
             slots: Some(slots),
         } = kind
         {
+            let target = heap.constructor_target(slots.target)?;
             let constructor =
-                jillclimb_constructors::is_constructor_with(heap, programs, slots.target, || {
+                jillclimb_constructors::is_constructor_with(heap, programs, target, || {
                     input.check()
                 })?;
             if constructor != (kind == ProxyKind::Constructor) {

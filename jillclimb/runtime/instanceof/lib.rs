@@ -1,11 +1,13 @@
 //! `InstanceofOperator` and `Function.prototype[Symbol.hasInstance]`.
 #![no_std]
 
+use core::pin::pin;
+
 use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
-use jillclimb_intrinsic::{Builtin, FunctionMethod, ReflectMethod, WellKnownSymbol};
+use jillclimb_heap::{Heap, HeapHost, InstanceKey, ObjectKind};
+use jillclimb_intrinsic::{Builtin, FunctionMethod, ReflectMethod};
 use jillclimb_policy::{Budget, Fault, Resource};
-use jillclimb_value::{ObjectId, PropertyKey, Value};
+use jillclimb_value::{ObjectId, Value};
 
 const TYPE_ERROR: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(ErrorKind::Type));
 
@@ -31,7 +33,7 @@ enum Check {
 
 /// ECMA-262 `InstanceofOperator`. A custom method also works on a
 /// non-callable object and receives the original left-hand operand.
-pub fn operator<H>(
+pub async fn operator<H>(
     host: &H,
     budget: &mut Budget,
     heap: &Heap<H>,
@@ -41,16 +43,16 @@ pub fn operator<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let Value::Object(target) = constructor else {
         return Ok(TYPE_ERROR);
     };
-    check(host, budget, heap, target, value, Check::Operator)
+    pin!(check(host, budget, heap, target, value, Check::Operator)).await
 }
 
 /// ECMA-262 `OrdinaryHasInstance`, including its false result for
 /// non-callable receivers. Do not consult the receiver's custom handler.
-pub fn ordinary<H>(
+pub async fn ordinary<H>(
     host: &H,
     budget: &mut Budget,
     heap: &Heap<H>,
@@ -60,14 +62,14 @@ pub fn ordinary<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let Value::Object(target) = constructor else {
         return Ok(boolean(false));
     };
-    check(host, budget, heap, target, value, Check::Ordinary)
+    pin!(check(host, budget, heap, target, value, Check::Ordinary)).await
 }
 
-pub fn resume<H>(
+pub async fn resume<H>(
     host: &H,
     budget: &mut Budget,
     heap: &Heap<H>,
@@ -77,7 +79,7 @@ pub fn resume<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let (Ok(value) | Err(value)) = result;
     heap.check_value(value)?;
     let input = match result {
@@ -86,15 +88,23 @@ where
     };
     match resume.0 {
         Phase::Method { target, value } => {
-            check(host, budget, heap, target, value, Check::Method(input))
+            pin!(check(
+                host,
+                budget,
+                heap,
+                target,
+                value,
+                Check::Method(input)
+            ))
+            .await
         }
-        Phase::Prototype(object) => contains(host, budget, heap, object, input),
+        Phase::Prototype(object) => pin!(contains(host, budget, heap, object, input)).await,
         Phase::Parent(prototype) => {
             if let Value::Object(next) = input {
                 if next == prototype {
                     Ok(boolean(true))
                 } else {
-                    contains(host, budget, heap, next, Value::Object(prototype))
+                    pin!(contains(host, budget, heap, next, Value::Object(prototype))).await
                 }
             } else if matches!(input, Value::Null) {
                 Ok(boolean(false))
@@ -106,7 +116,7 @@ where
     }
 }
 
-fn check<H>(
+async fn check<H>(
     host: &H,
     budget: &mut Budget,
     heap: &Heap<H>,
@@ -117,24 +127,29 @@ fn check<H>(
 where
     H: HeapHost,
 {
+    let mut memory = budget.reserve(host, Resource::MemoryBytes, 0)?;
+    let mut paths = heap.instance_path();
     // OrdinaryHasInstance on a bound function delegates to the full
     // operator on its target, even when the instance is a primitive.
     loop {
         let handler = match operation {
             Check::Operator => {
-                let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::HasInstance)?);
-                let step = jillclimb_proxy_trap::read_key(
-                    host,
-                    budget,
-                    heap,
-                    target,
-                    key,
-                    Value::Object(target),
-                )?;
-                let CallStep::Complete(BuiltinStep::Return(method)) = step else {
-                    return Ok(step.map_resume(|()| Resume(Phase::Method { target, value })));
-                };
-                Some(method)
+                if let Some((key, selection)) =
+                    pin!(paths.select(host, &mut memory, target, InstanceKey::Method)).await?
+                {
+                    let step = jillclimb_proxy_trap::read_selected(
+                        heap,
+                        selection,
+                        key,
+                        Value::Object(target),
+                    )?;
+                    let CallStep::Complete(BuiltinStep::Return(method)) = step else {
+                        return Ok(step.map_resume(|()| Resume(Phase::Method { target, value })));
+                    };
+                    Some(method)
+                } else {
+                    None
+                }
             }
             Check::Method(method) => Some(method),
             Check::Ordinary => None,
@@ -178,7 +193,7 @@ where
         let ObjectKind::BoundFunction { target: inner, .. } = kind else {
             break;
         };
-        budget.charge(host, Resource::Fuel, 1)?;
+        memory.charge_fuel(host, 1).await?;
         if inner.index() >= target.index() {
             return Err(Fault::InvalidState);
         }
@@ -188,25 +203,22 @@ where
     let Value::Object(object) = value else {
         return Ok(boolean(false));
     };
-    let Some(prototype) = heap.find(host, budget, &b"prototype".map(u16::from))? else {
+    let Some((key, selection)) =
+        pin!(paths.select(host, &mut memory, target, InstanceKey::Prototype)).await?
+    else {
         return Ok(TYPE_ERROR);
     };
-    let step = jillclimb_proxy_trap::read_key(
-        host,
-        budget,
-        heap,
-        target,
-        PropertyKey::String(prototype),
-        Value::Object(target),
-    )?;
+    drop(paths);
+    drop(memory);
+    let step = jillclimb_proxy_trap::read_selected(heap, selection, key, Value::Object(target))?;
     if let CallStep::Complete(BuiltinStep::Return(prototype)) = step {
-        contains(host, budget, heap, object, prototype)
+        pin!(contains(host, budget, heap, object, prototype)).await
     } else {
         Ok(step.map_resume(|()| Resume(Phase::Prototype(object))))
     }
 }
 
-fn contains<H>(
+async fn contains<H>(
     host: &H,
     budget: &mut Budget,
     heap: &Heap<H>,
@@ -222,7 +234,7 @@ where
     // Ordinary prototypes form an acyclic chain. Reset the structural
     // bound after each callback because guest code may mutate the chain.
     for _ in 0..heap.slot_count()? {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         if matches!(heap.kind(object)?, ObjectKind::Proxy { .. }) {
             return jillclimb_proxy_trap::reflect(
                 heap,

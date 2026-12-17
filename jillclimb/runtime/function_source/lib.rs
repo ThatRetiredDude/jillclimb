@@ -5,12 +5,54 @@ use core::pin::pin;
 
 use jillclimb_bytecode::{FunctionId, FunctionKind, SourceEncoding};
 use jillclimb_call::{BuiltinStep, ErrorKind};
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, Render, Strings};
+use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_programs::{CodeId, ProgramHost, Programs};
 use jillclimb_value::Value;
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
+
+struct Source<'a> {
+    encoding: SourceEncoding,
+    parts: [&'a [u8]; 3],
+}
+
+// Both passes read the same immutable bytecode or builtin name. A decoded
+// surrogate marker takes one UTF-16 unit, not the two its scalar suggests.
+impl<H: Host> Render<H> for &Source<'_> {
+    async fn render(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        _: Strings<'_>,
+        mut output: Option<&mut [u16]>,
+    ) -> Result<usize, Fault<H::Error>> {
+        let mut written = 0usize;
+        for mut bytes in self.parts {
+            while !bytes.is_empty() {
+                // Leave a scalar straddling the boundary for the next grant.
+                let mut end = bytes.len().min(256);
+                while matches!(bytes.get(end), Some(0x80..=0xbf)) {
+                    end = end.checked_sub(1).ok_or(Fault::InvalidState)?;
+                }
+                if end == 0 {
+                    return Err(Fault::InvalidState);
+                }
+                budget.charge_fuel(host, end).await?;
+                let (prefix, rest) = bytes.split_at_checked(end).ok_or(Fault::InvalidState)?;
+                let chunk = str::from_utf8(prefix).map_err(|_| Fault::InvalidState)?;
+                for unit in self.encoding.text(chunk).units() {
+                    if let Some(dest) = output.as_deref_mut() {
+                        *dest.get_mut(written).ok_or(Fault::Capacity)? = unit;
+                    }
+                    written = written.checked_add(1).ok_or(Fault::Overflow)?;
+                }
+                bytes = rest;
+            }
+        }
+        Ok(written)
+    }
+}
 
 /// Guest functions preserve spelling, whitespace and comments. Native
 /// functions use their immutable initial name regardless of property edits.
@@ -77,35 +119,9 @@ where
     } else {
         return Ok(TYPE_ERROR);
     };
-    // UTF-8 byte length is an upper bound on UTF-16 units.
-    let mut capacity = 0usize;
-    for part in parts {
-        capacity = capacity.checked_add(part.len()).ok_or(Fault::Overflow)?;
-    }
-    pin!(heap.reserve(host, budget, 1, capacity)).await?;
-    let text = heap.create_string(host, budget, capacity, |_, dest, budget| {
-        let mut output = dest.iter_mut();
-        for mut bytes in parts {
-            while !bytes.is_empty() {
-                // Split on scalar boundaries to poll cancellation during
-                // both UTF-8 validation and conversion of long source spans.
-                let mut end = bytes.len().min(1024);
-                while matches!(bytes.get(end), Some(0x80..=0xbf)) {
-                    end = end.checked_sub(1).ok_or(Fault::InvalidState)?;
-                }
-                if end == 0 {
-                    return Err(Fault::InvalidState);
-                }
-                budget.charge(host, Resource::Fuel, end)?;
-                let (prefix, rest) = bytes.split_at_checked(end).ok_or(Fault::InvalidState)?;
-                let chunk = str::from_utf8(prefix).map_err(|_| Fault::InvalidState)?;
-                for unit in encoding.text(chunk).units() {
-                    *output.next().ok_or(Fault::Capacity)? = unit;
-                }
-                bytes = rest;
-            }
-        }
-        capacity.checked_sub(output.len()).ok_or(Fault::Capacity)
-    })?;
+    let source = Source { encoding, parts };
+    let len = pin!(source.render(host, budget, heap.strings()?, None)).await?;
+    pin!(heap.reserve(host, budget, 1, len)).await?;
+    let text = pin!(heap.create_string_async(host, budget, len, &source)).await?;
     Ok(BuiltinStep::Return(Value::String(text)))
 }

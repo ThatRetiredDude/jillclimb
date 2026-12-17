@@ -1348,6 +1348,44 @@ fn namespace_descriptors() {
     );
 }
 
+/// A bound arrow can inherit "prototype" from a namespace. The lookup
+/// must observe both the temporal dead zone and subsequent live updates.
+#[test]
+fn namespace_instanceof() {
+    check_self_import(
+        "const target = () => {}, outer = target.bind(null), item = {};
+         Object.setPrototypeOf(target, ns);
+         export const first = 0;
+         fails(() => item instanceof outer, ReferenceError);
+         export let prototype = Object.prototype;
+         if (!(item instanceof outer)) throw 2;
+         prototype = {};
+         if (item instanceof outer) throw 3;",
+    );
+}
+
+/// A namespace in the global prototype chain rejects sloppy block
+/// function writes, even for names it does not export.
+#[test]
+fn namespace_rejects_block_function_writes() {
+    let modules = registry(&["import * as ns from '0';
+         export const alias = 42;
+         globalThis.alias = globalThis.extra = 0;
+         Object.setPrototypeOf(globalThis, ns);"]);
+    let realm = Realm::new(&Local, &Policy::default());
+    run(realm.execute_module(ModuleKey(0), &modules, &Loader::default())).unwrap();
+    assert_eq!(
+        script(
+            &realm,
+            "if (!delete globalThis.alias || !delete globalThis.extra) throw 1;
+             { function alias(){} function extra(){} }
+             !Object.hasOwn(globalThis, 'alias') && !Object.hasOwn(globalThis, 'extra')
+                 && globalThis.alias === 42",
+        ),
+        Value::Boolean(true)
+    );
+}
+
 /// Membership and key-only iteration do not read uninitialized exports.
 /// Function and var bindings are available before their statements execute.
 #[test]

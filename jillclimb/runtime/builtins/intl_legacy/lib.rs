@@ -121,7 +121,7 @@ impl Fallback {
 
 /// Consult the original constructor after initialization. Its public
 /// `Symbol.hasInstance` method is irrelevant to `OrdinaryHasInstance`.
-pub fn begin<H>(
+pub async fn begin<H>(
     host: &H,
     budget: &mut Budget,
     heap: &Heap<H>,
@@ -155,12 +155,19 @@ where
         Formatter::Number => Intrinsic::NumberFormat,
     };
     let ctor = Value::Object(heap.intrinsic(constructor)?);
-    let step = jillclimb_instanceof::ordinary(host, budget, heap, ctor, call.receiver)?;
+    let step = pin!(jillclimb_instanceof::ordinary(
+        host,
+        budget,
+        heap,
+        ctor,
+        call.receiver
+    ))
+    .await?;
     checked(host, budget, heap, id, request, step)
 }
 
 /// The caller propagates throws before resuming these normal completions.
-pub fn resume<H>(
+pub async fn resume<H>(
     host: &H,
     budget: &mut Budget,
     heap: &Heap<H>,
@@ -174,7 +181,14 @@ where
     heap.check_value(value)?;
     match next.0 {
         Next::Instance(request, id, next) => {
-            let step = jillclimb_instanceof::resume(host, budget, heap, next, Ok(value))?;
+            let step = pin!(jillclimb_instanceof::resume(
+                host,
+                budget,
+                heap,
+                next,
+                Ok(value)
+            ))
+            .await?;
             checked(host, budget, heap, id, request, step)
         }
         Next::Read(access) => Ok(Step::receiver(access, value)),

@@ -240,14 +240,15 @@ where
             } else {
                 Access::ResolvedOptions
             };
-            let step = jillclimb_intl_legacy::begin(
+            let step = pin!(jillclimb_intl_legacy::begin(
                 host,
                 budget,
                 heap,
                 Formatter::DateTime,
                 call,
                 Legacy::Unwrap(access),
-            )?;
+            ))
+            .await?;
             return pin!(legacy(host, budget, heap, step)).await;
         }
         DateTimeFormatMethod::FormatToParts => (Endpoint::Single, Output::Parts),
@@ -357,7 +358,10 @@ where
     };
     match resume.0 {
         Next::Legacy(next) => {
-            let step = jillclimb_intl_legacy::resume(host, budget, heap, next, value)?;
+            let step = pin!(jillclimb_intl_legacy::resume(
+                host, budget, heap, next, value
+            ))
+            .await?;
             pin!(legacy(host, budget, heap, step)).await
         }
         Next::Prototype(target) => {
@@ -491,14 +495,15 @@ where
                 host, budget, heap, prototype, resolved
             ))
             .await?;
-            let step = jillclimb_intl_legacy::begin(
+            let step = pin!(jillclimb_intl_legacy::begin(
                 host,
                 budget,
                 heap,
                 Formatter::DateTime,
                 call,
                 Legacy::Chain(id),
-            )?;
+            ))
+            .await?;
             pin!(legacy(host, budget, heap, step)).await
         }
         Target::Locale(id) => {

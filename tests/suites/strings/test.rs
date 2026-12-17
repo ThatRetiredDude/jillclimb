@@ -3,6 +3,7 @@
 
 use std::convert::Infallible;
 
+use jillclimb_heap_test_host::ready;
 use jillclimb_strings::{Search, Text, Trim};
 
 const STEP: fn() -> Result<(), Infallible> = || Ok(());
@@ -22,9 +23,9 @@ fn code_units_and_code_points() {
     assert_eq!(text.code_point_at(0), Some(0x1_0001));
     assert_eq!(text.code_point_at(1), Some(0xdc01));
     assert_eq!(text.code_point_at(2), None);
-    assert_eq!(text.is_well_formed(STEP), Ok(true));
-    assert_eq!(Text::new(&[]).is_well_formed(STEP), Ok(true));
-    assert_eq!(Text::new(&[0xd800]).is_well_formed(STEP), Ok(false));
+    assert_eq!(ready(text.is_well_formed(STEP)), Ok(true));
+    assert_eq!(ready(Text::new(&[]).is_well_formed(STEP)), Ok(true));
+    assert_eq!(ready(Text::new(&[0xd800]).is_well_formed(STEP)), Ok(false));
 }
 
 /// A negative relative offset, a clamped endpoint and a length have
@@ -84,13 +85,12 @@ fn trimming() {
     for middle in [0xd800, 0xdc00, 0x85, 0x180e, 0x200b] {
         let units = [0xfeff, 0x2028, middle, 0xa0, 0x2029];
         let text = Text::new(&units);
-        assert_eq!(text.trim(Trim::Both, STEP), Ok(2..3));
-        assert_eq!(text.trim(Trim::Start, STEP), Ok(2..5));
-        assert_eq!(text.trim(Trim::End, STEP), Ok(0..3));
+        assert_eq!(ready(text.trim(Trim::Both, STEP)), Ok(2..3));
+        assert_eq!(ready(text.trim(Trim::Start, STEP)), Ok(2..5));
+        assert_eq!(ready(text.trim(Trim::End, STEP)), Ok(0..3));
     }
     assert!(
-        Text::new(&[13, 10])
-            .trim(Trim::Both, STEP)
+        ready(Text::new(&[13, 10]).trim(Trim::Both, STEP))
             .unwrap()
             .is_empty()
     );
@@ -108,23 +108,22 @@ fn retry_interrupted_trim() {
     // Both scans stop at the surrogate, so they visit three and two units.
     for refuse_at in 1..=5 {
         let mut steps = 0;
-        let result = text.trim(Trim::Both, || {
+        let result = ready(text.trim(Trim::Both, || {
             steps += 1;
             if steps == refuse_at {
                 return Err(RefusedAt(steps));
             }
             Ok(())
-        });
+        }));
         assert_eq!(result, Err(RefusedAt(refuse_at)));
         assert_eq!(steps, refuse_at);
     }
     let mut steps = 0;
-    let range = text
-        .trim(Trim::Both, || {
-            steps += 1;
-            Ok::<_, Infallible>(())
-        })
-        .unwrap();
+    let range = ready(text.trim(Trim::Both, || {
+        steps += 1;
+        Ok::<_, Infallible>(())
+    }))
+    .unwrap();
     assert_eq!(steps, 5);
     assert_eq!(range, 2..3);
     assert_eq!(&units[range], &[0xd800]);
@@ -149,8 +148,11 @@ fn interruptible_work() {
         );
         assert_eq!(count, 1001);
     }
-    assert_eq!(text.trim(Trim::End, || Err("cancelled")), Err("cancelled"));
-    assert_eq!(text.is_well_formed(|| Err("fuel")), Err("fuel"));
+    assert_eq!(
+        ready(text.trim(Trim::End, || Err("cancelled"))),
+        Err("cancelled")
+    );
+    assert_eq!(ready(text.is_well_formed(|| Err("fuel"))), Err("fuel"));
 }
 
 /// Each code-unit comparison costs one step, including failed candidates.

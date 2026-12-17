@@ -30,6 +30,10 @@ pub const SERVICE: ExtensionId = ExtensionId::new(1);
 
 pub const ASSET: ExtensionId = ExtensionId::new(2);
 
+/// Install this service explicitly to expose a new global without the bridge.
+pub const CHILD: ExtensionId = ExtensionId::new(3);
+const EMPTY: jillclimb::RealmSetup = jillclimb::RealmSetup::new(None, &[]);
+
 #[derive(Default)]
 pub struct Wasm {
     pub local: Local,
@@ -110,6 +114,7 @@ impl Modules for Wasm {
 
 pub struct Javascript<'a> {
     services: Services<'static, 'static>,
+    children: bool,
     assets: Option<&'a [Vec<u8>]>,
     pub bridge: Mutex<Option<Bridge<'a, Wasm>>>,
 }
@@ -118,10 +123,16 @@ impl<'a> Javascript<'a> {
     pub fn new(host: &'a Wasm, policy: Policy, limits: Limits) -> Self {
         Self {
             services: Services::default(),
+            children: false,
             assets: None,
             bridge: Mutex::new(Some(Bridge::new(host, policy, limits))),
         }
     }
+    pub fn with_children(mut self) -> Self {
+        self.children = true;
+        self
+    }
+
     pub fn benchmark(
         host: &'a Wasm,
         services: Services<'static, 'static>,
@@ -182,7 +193,15 @@ impl Entropy for Javascript<'_> {
     }
 }
 
-jillclimb_host::conformance_host!(Javascript<'_> => js_storage; clock, entropy);
+impl jillclimb::SecondaryRealmHost for Javascript<'_> {
+    type Realms = jillclimb_host::ChildGrant;
+
+    fn secondary_realms(&self) -> &Self::Realms {
+        Self::Realms::select(self.children)
+    }
+}
+
+jillclimb_host::conformance_host!(Javascript<'_> => js_storage; clock, entropy, realms);
 
 impl ExtensionHost for Javascript<'_> {
     async fn extension(
@@ -190,6 +209,9 @@ impl ExtensionHost for Javascript<'_> {
         service: ExtensionId,
         mut call: HostCall<'_, Self>,
     ) -> Result<Option<HostResult>, Self::Error> {
+        if service == CHILD && self.children {
+            return Ok(Some(HostResult::CreateRealm(&EMPTY)));
+        }
         if service == ASSET
             && let Some(assets) = self.assets
         {

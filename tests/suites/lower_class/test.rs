@@ -32,7 +32,7 @@ fn default_constructor() {
     ] {
         let program = program(source);
         let meta = program.function(FunctionId(0)).unwrap();
-        assert_eq!(meta.kind, FunctionKind::Class);
+        assert_eq!(meta.kind, FunctionKind::DefaultBase);
         assert!(meta.strict);
         assert_eq!(meta.length, 0);
         let Constant::String(text) = program.constant(meta.name.unwrap()).unwrap() else {

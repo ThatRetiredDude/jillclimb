@@ -134,10 +134,12 @@ where
     }
 
     let strict = options.strict || options.goal == Goal::Module;
-    let (layout, sections) = match run(
+    let (layout, sections) = match pin!(run(
         Pass::<Builder<H>, _>::new(host, &mut memory, source, strict, children, frames, None),
         root,
-    ) {
+    ))
+    .await
+    {
         Ok(plan) => plan,
         Err(error) => return Err(error.widen()),
     };
@@ -150,7 +152,7 @@ where
         sections
     ))
     .await?;
-    if let Err(error) = run(
+    if let Err(error) = pin!(run(
         Pass::new(
             host,
             &mut code,
@@ -161,7 +163,9 @@ where
             Some(&mut builder),
         ),
         root,
-    ) {
+    ))
+    .await
+    {
         return Err(error.widen());
     }
     let program = pin!(builder.finish(host, &mut code)).await?;
@@ -171,7 +175,7 @@ where
 
 /// Both passes operate on reserved storage. Widen their faults at the
 /// boundary where a storage request can return a host error.
-fn run<W>(
+async fn run<W>(
     mut pass: Pass<'_, W, LowerFrame>,
     root: &Node,
 ) -> Result<(Layout, Sections), Fault<Infallible>>
@@ -185,7 +189,11 @@ where
         Scope::Script
     };
     scope.start(&mut pass, COMPLETION, *root)?;
-    while let Some(LowerFrame(step)) = pass.pop()? {
+    loop {
+        pass.guest_step().await?;
+        let Some(LowerFrame(step)) = pass.pop()? else {
+            break;
+        };
         match step {
             Step::Class(dst, step) => jillclimb_lower_class::resume(&mut pass, dst, step)?,
             Step::Member(dst, step) => jillclimb_lower_member::resume(&mut pass, dst, step)?,

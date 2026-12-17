@@ -11,12 +11,18 @@
   const { create, defineProperty, getPrototypeOf, setPrototypeOf, freeze, is } = Object;
   const { apply, construct } = Reflect;
   const { asIntN } = BigInt;
+  const iterator = Symbol.iterator;
+  const local = {__proto__: null, TypeError, apply, asIntN, Array};
   const { Int32Array } = globalThis;
   const notify = Atomics.notify;
   const { fround, trunc } = Math;
   const { fromCodePoint } = String;
   const arrayPrototype = Array.prototype, join = arrayPrototype.join;
   const toPrimitive = Symbol.toPrimitive;
+  const objectPrototype = Object.prototype, tagSymbol = Symbol.toStringTag;
+  const fallbacks = new WeakMap();
+  const getFallback = WeakMap.prototype.get.bind(fallbacks);
+  const setFallback = WeakMap.prototype.set.bind(fallbacks);
   const slots = new WeakMap();
   const getSlot = WeakMap.prototype.get.bind(slots);
   const setSlot = WeakMap.prototype.set.bind(slots);
@@ -43,12 +49,16 @@
   const LAST_EXN = 35, EXN_TAG = 36, EXN_READ = 37, EXN_NEW = 38;
   const GLOBAL_NEW = 39, MEMORY_GENERATION = 40, ALIAS_SHARED = 42;
 
+  const CHECK_OPERAND = 100, CALLBACK_INTRINSIC = 130;
+  const REALM_OBJECT = 120, REALM_ERROR = 121, BUFFER_SOURCE = 122;
+  const DEPTH = 140, ABANDON = 141;
+
   const FUNC = 0, TABLE = 1, MEMORY = 2, GLOBAL = 3, TAG = 4;
   const MODULE = 5, INSTANCE = 6, EXCEPTION = 7;
   const I32 = 127, I64 = 126, F32 = 125, F64 = 124, V128 = 123;
   const NULL = 113, FUNCREF = 112, EXTERN = 111, ANY = 110, EQ = 109;
   const I31 = 108, STRUCT = 107, ARRAY = 106, EXN = 105, NOEXN = 116;
-  const NON_NULL = 128, MUTABLE = 256, WIDE = 256;
+  const NON_NULL = 128, MUTABLE = 256, WIDE = 256, CONCRETE = 512;
   const kinds = ["function", "table", "memory", "global", "tag"];
   const types = {__proto__: null, i32: I32, i64: I64, f32: F32, f64: F64,
                  v128: V128, anyfunc: FUNCREF, externref: EXTERN};
@@ -66,36 +76,70 @@
     if (!value || value.kind !== kind) throw new TypeError("incompatible WebAssembly object");
     return value;
   }
-  function object(value) {
-    if (value === null || (typeof value !== "object" && typeof value !== "function")) {
-      throw new TypeError("expected an object");
-    }
+  function object(value, Type = TypeError) {
+    if (primitive(value)) throw new Type("expected an object");
     return value;
   }
   function property(target, name, value, writable) {
     defineProperty(target, name, {__proto__: null, value, writable, configurable: true});
   }
-  function nativeError(name) {
-    function WasmError(message, options = undefined) {
-      return construct(Error, [message, options], new.target || WasmError);
+  // Web IDL, internally creating a new object implementing an interface:
+  // read newTarget.prototype once, after argument conversion and in the
+  // constructor's realm. Derived classes avoid an earlier implicit read.
+  function prototype(target, ctor, name, error = false) {
+    const proto = target.prototype;
+    if (!primitive(proto)) return proto;
+    const base = bridge(error ? REALM_ERROR : REALM_OBJECT, target);
+    if (base === (error ? Error.prototype : objectPrototype)) return ctor.prototype;
+    return fallback(base, name, error);
+  }
+  function fallback(base, name, error) {
+    // Only the initial global has the Wasm grant. For other realms keep a
+    // stable interface prototype without installing constructors or handing
+    // out methods (and thus functions) from the privileged realm.
+    let table = getFallback(base);
+    if (table === undefined) {
+      table = create(null);
+      setFallback(base, table);
     }
-    setPrototypeOf(WasmError, Error);
-    setPrototypeOf(WasmError.prototype, Error.prototype);
+    let result = table[name];
+    if (result === undefined) {
+      result = create(base);
+      if (error) {
+        property(result, "name", name, true);
+        property(result, "message", "", true);
+      } else property(result, tagSymbol, "WebAssembly." + name, false);
+      table[name] = result;
+    }
+    return result;
+  }
+
+  function nativeError(name) {
+    class WasmError extends Error {
+      constructor(message, options = undefined) {
+        const proto = prototype(new.target, WasmError, name, true);
+        return setPrototypeOf(new Error(message, options), proto);
+      }
+    }
+    // Unlike an IDL interface, a native error also accepts calls without new.
+    const callable = new Proxy(WasmError, {
+      __proto__: null, apply(target, receiver, args) { return construct(target, args); }
+    });
     property(WasmError, "name", name, false);
+    property(WasmError.prototype, "constructor", callable, true);
     property(WasmError.prototype, "name", name, true);
     property(WasmError.prototype, "message", "", true);
-    defineProperty(WasmError, "prototype", {writable: false});
-    return WasmError;
+    return callable;
   }
   const CompileError = nativeError("CompileError");
   const LinkError = nativeError("LinkError");
   const RuntimeError = nativeError("RuntimeError");
 
-  function check(status) {
+  function check(status, Type = TypeError) {
     if (status >= 0) return status;
     if (status === -1) throw new CompileError("invalid WebAssembly module");
     if (status === -2) throw new LinkError("incompatible WebAssembly import");
-    if (status === -4) throw new TypeError("invalid WebAssembly argument");
+    if (status === -4) throw new Type("invalid WebAssembly argument");
     if (status === -5) throw new RangeError("WebAssembly bounds exceeded");
     if (status === -6) throw exception(bridge(LAST_EXN));
     if (status === -8) throw new CompileError("incompatible WebAssembly built-in");
@@ -262,12 +306,15 @@
     compare: (a, b) => string(a) < string(b) ? -1 : a === b ? 0 : 1
   };
 
-  class Module {
+  class Module extends null {
     constructor(bytes, compileOptions = undefined) {
+      check(bridge(BUFFER_SOURCE, bytes));
       const flags = options(compileOptions);
+      const receiver = create(prototype(new.target, Module, "Module"));
       const id = check(parse(PARSE, bytes, flags));
       const hidden = builtins(id, flags);
-      record(this, MODULE, id).hidden = hidden;
+      record(receiver, MODULE, id).hidden = hidden;
+      return receiver;
     }
     static imports(module) { return entries(module, true); }
     static exports(module) { return entries(module, false); }
@@ -295,6 +342,25 @@
       result[j] = type;
     }
   }
+  // WebAssembly JS API §5.6 uses the callback's associated realm, not its
+  // target's. Importing a revoked callable proxy must not invoke or unwrap it.
+  // Resolve original intrinsics directly, never through guest properties.
+  function callbackRealm(fn) {
+    const Type = bridge(CALLBACK_INTRINSIC, fn, 0);
+    if (Type === TypeError) return local;
+    return {
+      __proto__: null, TypeError: Type,
+      apply: bridge(CALLBACK_INTRINSIC, fn, 1),
+      asIntN: bridge(CALLBACK_INTRINSIC, fn, 2),
+      toNumber: bridge(CALLBACK_INTRINSIC, fn, 3),
+      get: bridge(CALLBACK_INTRINSIC, fn, 4),
+      Object: bridge(CALLBACK_INTRINSIC, fn, 5),
+      functionPrototype: bridge(CALLBACK_INTRINSIC, fn, 6),
+      Proxy: bridge(CALLBACK_INTRINSIC, fn, 7),
+      Array: bridge(CALLBACK_INTRINSIC, fn, 8),
+      Error: bridge(CALLBACK_INTRINSIC, fn, 9)
+    };
+  }
   function importAddress(id, i, value, builtin) {
     const kind = bridge(IMPORT_KIND, id, i);
     const r = getSlot(value);
@@ -302,7 +368,8 @@
     if (kind === FUNC && typeof value === "function") {
       const callback = callbacks.length;
       callbacks[callback] = {
-        builtin, fn: value, params: signature(IMPORT_SIGNATURE, id, i, 0),
+        __proto__: null, builtin, fn: value, realm: callbackRealm(value),
+        params: signature(IMPORT_SIGNATURE, id, i, 0),
         results: signature(IMPORT_SIGNATURE, id, i, 1)
       };
       return -callback;
@@ -316,7 +383,7 @@
         throw new LinkError("incompatible imported WebAssembly global");
       }
       try {
-        return newGlobal(type, false, value);
+        return newGlobal(type & ~CONCRETE, false, value);
       } catch (error) {
         if (getPrototypeOf(error) === TypeError.prototype) {
           throw new LinkError("incompatible imported WebAssembly global");
@@ -326,10 +393,11 @@
     }
     throw new LinkError("incompatible WebAssembly import");
   }
-  class Instance {
+  class Instance extends null {
     constructor(module, imports = undefined) {
       const m = slot(module, MODULE), id = m.id;
       if (imports !== undefined) object(imports);
+      const receiver = create(prototype(new.target, Instance, "Instance"));
       const args = list(INSTANTIATE, id);
       const count = bridge(IMPORT_COUNT, id);
       if (count && imports === undefined) {
@@ -344,15 +412,15 @@
         }
         args[args.length] = importAddress(id, i, value, hidden !== undefined);
       }
-      run(args);
-      const instance = bridge(LAST_INSTANCE);
+      const instance = run(args);
       const exports = create(null);
       const length = bridge(EXPORT_COUNT, id);
       for (let i = 0; i < length; i++) {
         const kind = bridge(EXPORT_KIND, id, i);
         exports[name(id, 2, i)] = wrap(kind, bridge(EXPORT_ADDRESS, instance, i));
       }
-      record(this, INSTANCE, instance).exports = freeze(exports);
+      record(receiver, INSTANCE, instance).exports = freeze(exports);
+      return receiver;
     }
     get exports() { return slot(this, INSTANCE).exports; }
   }
@@ -372,6 +440,9 @@
       return {module, instance: new Instance(module, imports)};
     }
   };
+  // Keep async scheduling without exposing AsyncFunction.prototype on the API.
+  setPrototypeOf(api.compile, Function.prototype);
+  setPrototypeOf(api.instantiate, Function.prototype);
 
   function externId(value) {
     // Map uses SameValueZero. Preserve the sign of JS -0 across the boundary.
@@ -384,10 +455,10 @@
     }
     return id;
   }
-  function exposed(type) {
+  function exposed(type, Type = TypeError) {
     const base = type & 127;
     if (base === V128 || base === EXN || base === NOEXN) {
-      throw new TypeError("JavaScript cannot represent this WebAssembly type");
+      throw new Type("JavaScript cannot represent this WebAssembly type");
     }
     return base;
   }
@@ -398,11 +469,16 @@
     if (base >= F64) return 0;
     return base === EXTERN ? undefined : null;
   }
-  function encode(args, type, value) {
-    let tag = exposed(type), lo = 0, hi = 0;
+  function encode(args, type, value, index, realm = local) {
+    let tag = exposed(type, realm.TypeError), lo = 0, hi = 0;
+    // With one argument Math.max performs ToNumber and preserves -0. Unlike
+    // Number(), it also rejects BigInt, and runs conversion in its own realm.
+    if (realm !== local && (tag === I32 || tag === F32 || tag === F64)) {
+      value = realm.toNumber(value);
+    }
     if (tag === I32) lo = (+value) | 0;
     else if (tag === I64) {
-      const signed = asIntN(64, value);
+      const signed = realm.asIntN(64, value);
       lo = Number(signed & 0xffffffffn);
       hi = Number((signed >> 32n) & 0xffffffffn);
     } else if (tag === F32) lo = fround(+value);
@@ -410,7 +486,7 @@
     else if (value === null && !(type & NON_NULL)) tag = NULL;
     else {
       const r = getSlot(value);
-      if (value === null) throw new TypeError("WebAssembly reference cannot be null");
+      if (value === null) throw new realm.TypeError("WebAssembly reference cannot be null");
       if (tag === FUNCREF && r && r.kind === FUNC) lo = r.id;
       else if ((tag === ANY || tag === EQ || tag === I31 || tag === EXTERN) &&
                typeof value === "number" && is(value, (value << 1) >> 1)) {
@@ -423,80 +499,141 @@
         tag = r.kind;
         lo = r.id;
       } else if (tag === ANY || tag === EXTERN) lo = externId(value);
-      else throw new TypeError("incompatible WebAssembly reference");
+      else throw new realm.TypeError("incompatible WebAssembly reference");
+    }
+    // A broad kind check cannot distinguish two function signatures or GC
+    // types. Reject a mismatch before converting the next value or checking
+    // a table bound. The store owns the signature of a suspended callback.
+    if (index !== undefined && (type & CONCRETE) && tag !== NULL) {
+      const op = args[0];
+      check(bridge(CHECK_OPERAND, op, op === RESUME ? 0 : args[1], index, tag, lo, hi), realm.TypeError);
     }
     args[args.length] = tag;
     args[args.length] = lo;
     args[args.length] = hi;
   }
-  function read(i) {
-    const tag = exposed(bridge(SLOT, i, 0)), lo = bridge(SLOT, i, 1);
+  function read(i, realm = local) {
+    const tag = exposed(bridge(SLOT, i, 0), realm.TypeError), lo = bridge(SLOT, i, 1);
     if (tag === I64) return (BigInt(bridge(SLOT, i, 2) | 0) << 32n) | BigInt(lo);
     if (tag >= F64) return lo;
     if (tag === NULL) return null;
     if (tag === I31) return (lo << 1) >> 1;
     if (tag === EXTERN || tag === ANY) return externValues[lo];
-    return wrap(tag === FUNCREF ? FUNC : tag, lo);
+    return wrap(tag === FUNCREF ? FUNC : tag, lo, realm);
   }
-  function values(count) {
-    const result = list();
-    for (let i = 0; i < count; i++) result[i] = read(i);
+  function values(count, realm) {
+    const result = realm === local ? list() : setPrototypeOf(new realm.Array(count), null);
+    for (let i = 0; i < count; i++) result[i] = read(i, realm);
     return result;
   }
-  function sequence(types, input, args) {
-    const items = list();
-    for (const value of input) items[items.length] = value;
-    if (items.length !== types.length) throw new TypeError("wrong value count for this signature");
-    for (let i = 0; i < types.length; i++) encode(args, types[i], items[i]);
+  function items(input, realm = local) {
+    const result = list();
+    if (realm === local) {
+      for (const value of input) result[result.length] = value;
+      return result;
+    }
+    // The iterator lookup, calls (including proxy argument arrays) and
+    // protocol errors must all use the callback's realm. Read @@iterator
+    // once and finish iteration before converting any individual result.
+    const empty = list();
+    if (input === null || input === undefined) throw new realm.TypeError("expected iterable");
+    const method = realm.get(realm.Object(input), iterator, input);
+    const iter = object(realm.apply(method, input, empty), realm.TypeError);
+    const next = realm.get(iter, "next");
+    while (true) {
+      const step = object(realm.apply(next, iter, empty), realm.TypeError);
+      if (realm.get(step, "done")) break;
+      result[result.length] = realm.get(step, "value");
+    }
+    return result;
   }
-  function checkSignature(params, results) {
-    for (let i = 0; i < params.length; i++) exposed(params[i]);
-    for (let i = 0; i < results.length; i++) exposed(results[i]);
+  function sequence(types, items, args, realm = local) {
+    if (items.length !== types.length) throw new realm.TypeError("wrong value count for this signature");
+    for (let i = 0; i < types.length; i++) encode(args, types[i], items[i], i, realm);
   }
-  function callback(entry) {
+  function checkSignature(params, results, Type = TypeError) {
+    for (let i = 0; i < params.length; i++) exposed(params[i], Type);
+    for (let i = 0; i < results.length; i++) exposed(results[i], Type);
+  }
+  function callback(entry, input) {
     const types = entry.results;
-    checkSignature(entry.params, types);
-    // Copy all arguments before entering guest code, which may reenter Wasm.
-    const result = apply(entry.fn, undefined, values(entry.params.length));
+    const result = entry.realm.apply(entry.fn, undefined, input);
     const args = list(RESUME);
-    if (types.length === 1) encode(args, types[0], result);
-    else if (types.length > 1) sequence(types, result, args);
+    if (types.length === 1) encode(args, types[0], result, 0, entry.realm);
+    else if (types.length > 1) sequence(types, items(result, entry.realm), args, entry.realm);
     return args;
   }
-  function run(args) {
-    while (true) {
-      syncMemories(true);
-      const status = apply(bridge, undefined, args);
-      syncMemories(false);
-      if (status === -7) {
-        // Only an exposed shared buffer can have local waitAsync registrations.
-        const memory = cached[MEMORY + ":" + bridge(SLOT, 0, 0)];
-        const buffer = memory && getSlot(memory).buffer;
-        let count = 0;
-        if (buffer) {
-          const view = new Int32Array(buffer, bridge(SLOT, 0, 1), 1);
-          count = notify(view, 0, bridge(SLOT, 0, 2));
+  function run(args, results, simple, realm = local) {
+    const base = bridge(DEPTH);
+    try {
+      while (true) {
+        syncMemories(true);
+        const status = apply(bridge, undefined, args);
+        // The next native entry can overwrite all visible slots. Capture
+        // this step's result before refreshing any JS memory mirrors.
+        let memory, offset, limit, entry, input, failure;
+        try {
+          if (status === 0) {
+            if (!results) return bridge(LAST_INSTANCE);
+            if (simple) return bridge(SLOT, 0, 1);
+            if (results.length === 1) return read(0, realm);
+            if (results.length > 1) return setPrototypeOf(values(results.length, realm), realm.Array.prototype);
+            return;
+          }
+          if (status === -7) {
+            memory = bridge(SLOT, 0, 0);
+            offset = bridge(SLOT, 0, 1);
+            limit = bridge(SLOT, 0, 2);
+          } else if (status === -6) {
+            failure = bridge(LAST_EXN);
+          } else if (status > 0) {
+            entry = callbacks[status];
+            try {
+              checkSignature(entry.params, entry.results, entry.realm.TypeError);
+              input = values(entry.params.length, entry.realm);
+            } catch (error) { failure = error; }
+          }
+        } finally {
+          syncMemories(false);
         }
-        args = list(RESUME);
-        encode(args, I32, count);
-        continue;
-      }
-      if (status <= 0) return check(status);
-      try {
-        args = callback(callbacks[status]);
-      } catch (error) {
-        const r = getSlot(error);
-        if (callbacks[status].builtin) args = list(THROW, -1);
-        else if (r && r.kind === EXCEPTION) args = list(THROW, r.id);
-        else {
-          const payload = list(EXN_NEW, slot(jsTag, TAG).id);
-          encode(payload, EXTERN, error);
-          args = list(THROW, check(apply(bridge, undefined, payload)));
+        if (status === -7) {
+          // Only the exposed prefix can have local waitAsync registrations.
+          const wrapper = cached[MEMORY + ":" + memory];
+          const r = wrapper && getSlot(wrapper);
+          const count = r && offset < r.size ? notify(new Int32Array(r.buffer, offset, 1), 0, limit) : 0;
+          args = list(RESUME);
+          encode(args, I32, count);
+        } else {
+          if (status === -6) throw exception(failure, realm);
+          if (status === -3 && realm !== local) {
+            const proto = fallback(realm.Error.prototype, "RuntimeError", true);
+            throw setPrototypeOf(new realm.Error("WebAssembly trap"), proto);
+          }
+          if (status < 0) return check(status, realm.TypeError);
+          try {
+            if (!input) throw failure;
+            args = callback(entry, input);
+          } catch (error) {
+            const r = getSlot(error);
+            if (entry.builtin) args = list(THROW, -1);
+            else if (r && r.kind === EXCEPTION) args = list(THROW, r.id);
+            else {
+              const payload = list(EXN_NEW, slot(jsTag, TAG).id);
+              encode(payload, EXTERN, error);
+              args = list(THROW, check(apply(bridge, undefined, payload)));
+            }
+          }
         }
+        args[args.length] = base;
       }
+    } catch (error) {
+      // A call-depth error can interrupt preparation of a reply.
+      // Unwind directly, without another JS helper frame.
+      bridge(ABANDON, base);
+      throw error;
     }
   }
-  function exportedFunction(id) {
+  function exportedFunction(id, realm) {
     const params = signature(SIGNATURE, FUNC, id, 0);
     const results = signature(SIGNATURE, FUNC, id, 1);
     // Zero-argument calls can share their immutable request even on reentry.
@@ -504,27 +641,24 @@
     const simple = params.length === 0 && results.length === 1 &&
                    (results[0] === I32 || results[0] === F32 || results[0] === F64);
     const request = simple ? list(CALL, id) : null;
-    const fn = simple ? () => {
-      run(request);
-      return bridge(SLOT, 0, 1);
-    } : (...input) => {
-      checkSignature(params, results);
+    const fn = simple ? () => run(request, results, true, realm) : (...input) => {
+      checkSignature(params, results, realm.TypeError);
       const args = list(CALL, id);
       for (let i = 0; i < params.length; i++) {
-        encode(args, params[i], i < input.length ? input[i] : undefined);
+        encode(args, params[i], i < input.length ? input[i] : undefined, i, realm);
       }
-      run(args);
-      if (results.length === 1) return read(0);
-      if (results.length > 1) return setPrototypeOf(values(results.length), arrayPrototype);
+      return run(args, results, false, realm);
     };
     property(fn, "name", "" + bridge(FUNCTION_INDEX, id), false);
     property(fn, "length", params.length, false);
-    return fn;
+    if (realm === local) return fn;
+    // Give the public callable its own associated realm while keeping
+    // the store and native binding in this private closure.
+    return new realm.Proxy(setPrototypeOf(fn, realm.functionPrototype), create(null));
   }
 
   // Aliased exports, imported objects, and e.g. table.get must return the same wrapper.
   function bind(object, kind, id) {
-    cached[kind + ":" + id] = object;
     const r = record(object, kind, id);
     if (kind === GLOBAL) r.type = bridge(GLOBAL_TYPE, id);
     if (kind === TABLE) r.type = bridge(TABLE_TYPE, id);
@@ -534,17 +668,28 @@
       r.shared = (flags & 2) !== 0;
     }
     if (kind === TAG) r.params = signature(SIGNATURE, TAG, id, 0);
+    // A call-depth error can interrupt any of the calls above. Only a
+    // fully initialized wrapper may be returned by a subsequent lookup.
+    cached[kind + ":" + id] = object;
     return r;
   }
-  function opaque() { throw new TypeError("cannot modify an opaque WebAssembly object"); }
-  function wrap(kind, id) {
+  // Exported GC objects throw on writes and deletes, even in sloppy code.
+  // Non-callable traps make GetMethod throw in the caller's realm instead
+  // of exposing this bridge's TypeError. The other two operations return
+  // false, including a request to keep the existing null prototype.
+  const opaque = freeze({
+    __proto__: null, set: false, deleteProperty: false,
+    setPrototypeOf: () => false, preventExtensions: () => false
+  });
+  function wrap(kind, id, realm = local) {
     let object = cached[kind + ":" + id];
     if (object === undefined) {
-      if (kind === FUNC) object = exportedFunction(id);
-      else if (kind === ARRAY || kind === STRUCT) {
-        object = new Proxy(freeze(create(null)), {
-          __proto__: null, set: opaque, deleteProperty: opaque, preventExtensions: opaque
-        });
+      if (kind === FUNC) object = exportedFunction(id, realm);
+      else if (kind === EXCEPTION && realm !== local) {
+        const proto = fallback(realm.Object.prototype, "Exception", false);
+        object = setPrototypeOf(new realm.Object(), proto);
+      } else if (kind === ARRAY || kind === STRUCT) {
+        object = new Proxy(freeze(create(null)), opaque);
       } else object = create(prototypes[kind]);
       bind(object, kind, id);
     }
@@ -621,12 +766,14 @@
     check(bridge(GLOBAL_GET, r.id));
     return read(0);
   }
-  class Global {
+  class Global extends null {
     constructor(descriptor, value = undefined) {
       const mutable = !!object(descriptor).mutable;
       const type = valueType(descriptor.value);
+      const receiver = create(prototype(new.target, Global, "Global"));
       if (value === undefined) value = defaultValue(type);
-      bind(this, GLOBAL, newGlobal(type, mutable, value));
+      bind(receiver, GLOBAL, newGlobal(type, mutable, value));
+      return receiver;
     }
     get value() { return globalValue(this); }
     set value(value) {
@@ -639,8 +786,12 @@
     valueOf() { return globalValue(this); }
   }
 
+  function isCallable(value) {
+    // An Annex B HTMLDDA host callable reports "undefined" but is an object.
+    return typeof value === "function" || (typeof value === "undefined" && value !== undefined);
+  }
   function primitive(value) {
-    return value === null || (typeof value !== "object" && typeof value !== "function");
+    return value === null || (typeof value !== "object" && !isCallable(value));
   }
   // Web IDL's ToBigInt rejects Numbers, unlike the BigInt function, and
   // does not truncate before the unsigned range check.
@@ -650,7 +801,7 @@
       if (method !== undefined && method !== null) value = apply(method, value, ["number"]);
       else {
         const obj = value, fn = obj.valueOf;
-        if (typeof fn === "function") value = apply(fn, obj, []);
+        if (isCallable(fn)) value = apply(fn, obj, []);
         if (!primitive(value)) value = apply(obj.toString, obj, []);
       }
     }
@@ -671,8 +822,7 @@
     }
     return n;
   }
-  function bounds(descriptor, kind, element) {
-    let shared = false;
+  function bounds(descriptor, kind) {
     const address = descriptor.address;
     const type = address === undefined ? "i32" : `${address}`;
     if (type !== "i32" && type !== "i64") throw new TypeError("address must be 'i32' or 'i64'");
@@ -680,11 +830,12 @@
     const min = index(descriptor.initial, wide);
     const maximum = descriptor.maximum;
     const max = maximum === undefined ? undefined : index(maximum, wide);
+    const shared = kind === MEMORY && !!descriptor.shared;
+    return {min, max, shared, wide};
+  }
+  function boundedModule(kind, element, {min, max, shared, wide}) {
     if (max !== undefined && min > max) throw new RangeError("initial size exceeds maximum");
-    if (kind === MEMORY) {
-      shared = !!descriptor.shared;
-      if (shared && max === undefined) throw new TypeError("shared memory requires a maximum size");
-    }
+    if (shared && max === undefined) throw new TypeError("shared memory requires a maximum size");
     const body = kind === TABLE ? list(1, element) : list(1);
     const flags = (wide ? 4 : 0) | (shared ? 2 : 0) | (max === undefined ? 0 : 1);
     body[body.length] = flags;
@@ -695,19 +846,21 @@
   function tableWrite(op, r, x, value) {
     const n = index(x, r.type & WIDE);
     const args = list(op, r.id, Number(n));
-    encode(args, r.type, value === undefined ? defaultValue(r.type) : value);
+    encode(args, r.type, value === undefined ? defaultValue(r.type) : value, 0);
     if (n > Number.MAX_SAFE_INTEGER) {
       throw new RangeError("table index or size exceeds the safe integer range");
     }
     return check(apply(bridge, undefined, args));
   }
-  class Table {
+  class Table extends null {
     constructor(descriptor, value = undefined) {
       const type = valueType(object(descriptor).element);
       if (type !== FUNCREF && type !== EXTERN) {
         throw new TypeError("WebAssembly.Table: element must be 'anyfunc' or 'externref'");
       }
-      const module = bounds(descriptor, TABLE, type);
+      const limits = bounds(descriptor, TABLE);
+      const receiver = create(prototype(new.target, Table, "Table"));
+      const module = boundedModule(TABLE, type, limits);
       const args = list(TABLE_SET, 0, 0);
       encode(args, type, value === undefined ? defaultValue(type) : value);
       const id = allocate(module);
@@ -719,7 +872,8 @@
           check(apply(bridge, undefined, args));
         }
       }
-      bind(this, TABLE, id);
+      bind(receiver, TABLE, id);
+      return receiver;
     }
     get length() {
       const r = slot(this, TABLE);
@@ -743,36 +897,46 @@
     }
   }
 
-  // Separate heaps are observable only at language transitions. Refresh
-  // exposed buffers at every transition, including traps and JS callbacks.
-  function refresh(r) {
-    const generation = bridge(MEMORY_GENERATION, r.id);
-    if (generation !== r.generation) {
-      const size = bridge(MEMORY_PAGES, r.id) * 65536;
-      const buffer = r.shared ? freeze(new SharedArrayBuffer(size)) : new ArrayBuffer(size);
-      if (r.shared) bridge(ALIAS_SHARED, r.buffer, buffer);
-      else if (r.buffer) bridge(DETACH, r.buffer);
-      r.buffer = buffer;
-      r.generation = generation;
-    }
-    check(bridge(MEMORY_OUT, r.id, r.buffer));
-  }
-  function syncMemories(input) {
-    for (let i = 0; i < memories.length; i++) {
-      const r = memories[i];
-      if (input) check(bridge(MEMORY_IN, r.id, r.buffer));
-      else refresh(r);
+  // After entering Wasm we must be able to invalidate every stale view,
+  // even at the JS call limit. Use the same call depth in both directions
+  // and leave replacement allocation (which can throw) to the getter.
+  function syncMemories(input, single) {
+    const count = single ? 1 : memories.length;
+    for (let i = 0; i < count; i++) {
+      const r = single || memories[i];
+      if (!r.buffer) continue;
+      if (!input && !r.shared && bridge(MEMORY_GENERATION, r.id) !== r.generation) {
+        bridge(DETACH, r.buffer);
+        r.buffer = undefined;
+      } else {
+        check(bridge(input ? MEMORY_IN : MEMORY_OUT, r.id, r.buffer, r.size));
+      }
     }
   }
-  class Memory {
+  class Memory extends null {
     constructor(descriptor) {
-      bind(this, MEMORY, allocate(bounds(object(descriptor), MEMORY, 0)));
+      const limits = bounds(object(descriptor), MEMORY);
+      const receiver = create(prototype(new.target, Memory, "Memory"));
+      bind(receiver, MEMORY, allocate(boundedModule(MEMORY, 0, limits)));
+      return receiver;
     }
     get buffer() {
       const r = slot(this, MEMORY);
-      if (!r.buffer) {
-        refresh(r);
-        memories[memories.length] = r;
+      if (r.buffer && !r.shared) return r.buffer;
+      const generation = bridge(MEMORY_GENERATION, r.id);
+      if (generation !== r.generation) {
+        const size = bridge(MEMORY_PAGES, r.id) * 65536;
+        const buffer = r.shared ? freeze(new SharedArrayBuffer(size)) : new ArrayBuffer(size);
+        if (r.shared) {
+          // Older aliases may have received writes since growth.
+          syncMemories(true, r);
+          bridge(ALIAS_SHARED, r.buffer, buffer);
+        }
+        check(bridge(MEMORY_OUT, r.id, buffer, size));
+        if (r.generation === undefined) memories[memories.length] = r;
+        r.buffer = buffer;
+        r.size = size;
+        r.generation = generation;
       }
       return r.buffer;
     }
@@ -782,14 +946,14 @@
       if (amount > Number.MAX_SAFE_INTEGER) {
         throw new RangeError("Memory.grow: page count exceeds the safe integer range");
       }
-      if (r.buffer) check(bridge(MEMORY_IN, r.id, r.buffer));
+      syncMemories(true, r);
       const previous = check(bridge(MEMORY_GROW, r.id, amount));
-      if (r.buffer) refresh(r);
+      syncMemories(false, r);
       return r.wide ? BigInt(previous) : previous;
     }
   }
 
-  class Tag {
+  class Tag extends null {
     constructor(descriptor) {
       const params = list();
       let key = "";
@@ -798,29 +962,34 @@
         params[params.length] = type;
         key += ":" + type;
       }
+      const receiver = create(prototype(new.target, Tag, "Tag"));
       const body = list(1, 96);
       unsigned(body, params.length);
       append(body, params);
       body[body.length] = 0;
-      bind(this, TAG, allocate(definition(TAG, key, body)));
+      bind(receiver, TAG, allocate(definition(TAG, key, body)));
+      return receiver;
     }
   }
-  function exception(id) {
+  function exception(id, realm = local) {
     const tag = bridge(EXN_TAG, id);
     if (tag === slot(jsTag, TAG).id) {
       check(bridge(EXN_READ, id));
-      return read(0);
+      return read(0, realm);
     }
-    return wrap(EXCEPTION, id);
+    return wrap(EXCEPTION, id, realm);
   }
-  class Exception {
+  class Exception extends null {
     constructor(tag, payload, options = undefined) {
       const r = slot(tag, TAG);
+      const payloadValues = items(object(payload));
+      if (options !== undefined && options !== null) object(options).traceStack;
+      const receiver = create(prototype(new.target, Exception, "Exception"));
       if (tag === jsTag) throw new TypeError("WebAssembly.Exception: cannot use WebAssembly.JSTag");
       const args = list(EXN_NEW, r.id);
-      sequence(r.params, object(payload), args);
-      if (options !== undefined && options !== null) object(options).traceStack;
-      bind(this, EXCEPTION, check(apply(bridge, undefined, args)));
+      sequence(r.params, payloadValues, args);
+      bind(receiver, EXCEPTION, check(apply(bridge, undefined, args)));
+      return receiver;
     }
     get stack() {
       slot(this, EXCEPTION);
@@ -850,6 +1019,7 @@
   }
   for (const ctor of [Module, Instance, Global, Table, Memory, Tag, Exception]) {
     property(api, ctor.name, ctor, true);
+    setPrototypeOf(ctor.prototype, objectPrototype);
     property(ctor.prototype, Symbol.toStringTag, "WebAssembly." + ctor.name, false);
     for (const key of Object.getOwnPropertyNames(ctor.prototype)) {
       if (key !== "constructor") defineProperty(ctor.prototype, key, {enumerable: true});

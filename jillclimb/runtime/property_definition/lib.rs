@@ -284,24 +284,22 @@ where
             resume: Resume(Phase::Attributes(object, name, resume)),
         }),
         Read::Complete(update) => {
-            // A descriptor getter may have created the property or revoked
-            // the proxy. Resolve both the spelling and the target now.
+            // A descriptor getter can revoke the proxy. Report that before
+            // looking up the spelling: neither the error nor its cost should
+            // reveal whether the key was already interned.
+            let target = heap.kind(object)?;
+            if let ObjectKind::Proxy { slots: None, .. } = target {
+                return pin!(jillclimb_proxy_trap::revoked(host, budget, heap)).await;
+            }
             let mut text = None;
             let name = PropertyName::new(host, budget, heap, name, &mut text)?;
-            let key = match name {
-                PropertyName::Existing(key) => key,
-                PropertyName::Unstored(units) => {
-                    let ObjectKind::Proxy { slots, .. } = heap.kind(object)? else {
-                        let done =
-                            pin!(install_new(host, budget, heap, object, units, update)).await?;
-                        return Ok(Complete(Return(Value::Boolean(done))));
-                    };
-                    if slots.is_none() {
-                        return Ok(TYPE_ERROR);
-                    }
-                    pin!(name.retain(host, budget, heap)).await?
-                }
-            };
+            if let PropertyName::Unstored(units) = name
+                && !matches!(target, ObjectKind::Proxy { .. })
+            {
+                let done = pin!(install_new(host, budget, heap, object, units, update)).await?;
+                return Ok(Complete(Return(Value::Boolean(done))));
+            }
+            let key = pin!(name.retain(host, budget, heap)).await?;
             pin!(partial(host, budget, heap, object, key, update)).await
         }
     }

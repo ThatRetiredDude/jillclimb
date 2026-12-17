@@ -186,7 +186,7 @@ where
                     pass.charge(1)?;
                     pass.emit(Instruction::RunField { index })?;
                 }
-                FunctionKind::Class
+                FunctionKind::DefaultBase
             };
             (kind, entry, definition.source, definition.name.fixed())
         }
@@ -326,6 +326,11 @@ where
         statics: None,
     };
     if let Some(first) = body.first_child {
+        // Computed keys can suspend. Handler depths and generator returns
+        // must see the private scope as well as any class name scope.
+        if private_scope {
+            pass.push(class, Task::Emit(Instruction::LeaveScope))?;
+        }
         let prototype = pass.after(class)?;
         let key = pass.after(prototype)?;
         let constant = pass.string("prototype".encode_utf16())?;
@@ -513,7 +518,11 @@ where
             private_methods(pass, class, first)?;
         }
         if cursor.private_scope {
-            pass.emit(Instruction::LeaveScope)?;
+            let slot = pass.pop()?.ok_or(Fault::InvalidState)?;
+            let Some((_, Task::Emit(exit @ Instruction::LeaveScope))) = slot.extract() else {
+                return Err(Fault::InvalidState);
+            };
+            pass.emit(exit)?;
         }
         cursor.completion.start(pass, class, cursor.key)?;
     }

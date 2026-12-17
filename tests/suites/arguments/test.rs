@@ -15,7 +15,7 @@ use jillclimb_heap::{Heap, ObjectKind};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
 use jillclimb_lexical::{Access, Bindings};
-use jillclimb_policy::{Budget, Fault, Host, Policy};
+use jillclimb_policy::{Budget, Fault, Host, Policy, Resource};
 use jillclimb_programs::CodeId;
 use jillclimb_property::{Descriptor, Kind, Partial};
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
@@ -352,4 +352,37 @@ fn last_duplicate_only() {
             Access::Value(Value::Number(7.0))
         );
     }
+}
+
+/// Count only linking and constructing the object, not the call or declarations.
+/// Doubling distinct names must not quadruple the number of charged visits.
+#[test]
+fn mapped_arguments_growth() {
+    let [small, large] = [128, 256].map(|size| {
+        let names: Vec<_> = (0..size).map(|i| format!("arg{i:03}")).collect();
+        let code = program(&names.iter().map(String::as_str).collect::<Vec<_>>(), true);
+        let mut realm = Realm::new(&code);
+        let callee = realm.callee;
+        // Do not charge a copy of the entire intrinsic graph if only one
+        // of these calls crosses a heap capacity boundary.
+        ready(
+            realm
+                .heap
+                .reserve(&Local, &mut realm.budget, 3 * size + 6, 10 * size + 12),
+        )
+        .unwrap();
+        let before = realm.budget.used(Resource::Fuel);
+        ready(create(
+            &mut realm.bindings(),
+            &code,
+            FUNCTION,
+            callee,
+            &vec![Value::Null; size],
+            true,
+        ))
+        .unwrap();
+        assert_eq!(usize::try_from(realm.env.parameter_count()).unwrap(), size);
+        realm.budget.used(Resource::Fuel) - before
+    });
+    assert!(2 * large <= 5 * small, "small: {small}, large: {large}");
 }

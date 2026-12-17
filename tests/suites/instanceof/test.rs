@@ -1,8 +1,11 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use std::pin::pin;
+use std::task::{Context, Waker};
+
 use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{Heap, HeapSlot, ObjectKind};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_instanceof::Resume;
 use jillclimb_intrinsic::{Builtin, FunctionMethod, Intrinsic, WellKnownSymbol};
@@ -49,17 +52,36 @@ impl Realm {
     }
 
     fn op(&mut self, value: Value, constructor: Value) -> CallStep<Resume> {
-        jillclimb_instanceof::operator(&Local, &mut self.budget, &self.heap, value, constructor)
-            .unwrap()
+        ready(jillclimb_instanceof::operator(
+            &Local,
+            &mut self.budget,
+            &self.heap,
+            value,
+            constructor,
+        ))
+        .unwrap()
     }
 
     fn ordinary(&mut self, constructor: Value, value: Value) -> CallStep<Resume> {
-        jillclimb_instanceof::ordinary(&Local, &mut self.budget, &self.heap, constructor, value)
-            .unwrap()
+        ready(jillclimb_instanceof::ordinary(
+            &Local,
+            &mut self.budget,
+            &self.heap,
+            constructor,
+            value,
+        ))
+        .unwrap()
     }
 
     fn resume(&mut self, state: Resume, result: Result<Value, Value>) -> CallStep<Resume> {
-        jillclimb_instanceof::resume(&Local, &mut self.budget, &self.heap, state, result).unwrap()
+        ready(jillclimb_instanceof::resume(
+            &Local,
+            &mut self.budget,
+            &self.heap,
+            state,
+            result,
+        ))
+        .unwrap()
     }
 }
 
@@ -233,7 +255,13 @@ fn bounded_chain() {
     for limit in [0, needed - 1, needed] {
         policy.set(Resource::Fuel, Limit::Finite(limit));
         let mut meter = Budget::new(&policy);
-        let result = jillclimb_instanceof::operator(&Local, &mut meter, &realm.heap, value, ctor);
+        let result = ready(jillclimb_instanceof::operator(
+            &Local,
+            &mut meter,
+            &realm.heap,
+            value,
+            ctor,
+        ));
         if limit < needed {
             assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
         } else {
@@ -289,6 +317,49 @@ fn bound_delegation() {
     assert_eq!(receiver, Value::Object(inner));
     assert_eq!(args.as_ref(), [value]);
     assert_eq!(done(realm.resume(resume, Ok(value))), returned(true));
+}
+
+/// Scratch for a shared prototype walk belongs to the current call, even
+/// when a host drops it while waiting for the next allocation.
+#[test]
+fn bound_scratch() {
+    let mut realm = Realm::new();
+    let inner = realm.intrinsic(Intrinsic::Object);
+    let mut proto = realm.intrinsic(Intrinsic::FunctionPrototype);
+    ready(realm.heap.reserve(&Local, &mut realm.budget, 1028, 0)).unwrap();
+    for _ in 0..1024 {
+        proto = realm.obj(ObjectKind::Ordinary, Some(proto));
+    }
+    let outer = Value::Object(
+        realm
+            .heap
+            .create_bound_function(
+                &Local,
+                &mut realm.budget,
+                inner,
+                Some(proto),
+                Value::Undefined,
+                &[],
+            )
+            .unwrap(),
+    );
+    let mut policy = Policy::permissive();
+    policy.set(Resource::MemoryBytes, Limit::Finite(size_of::<HeapSlot>()));
+    let mut meter = Budget::new(&policy);
+    meter.start_execution();
+    let value = Value::Boolean(true);
+    {
+        let task = jillclimb_instanceof::operator(&Local, &mut meter, &realm.heap, value, outer);
+        assert!(
+            pin!(task)
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+    }
+    assert_eq!(meter.used(Resource::MemoryBytes), 0);
+    let before = realm.budget.used(Resource::MemoryBytes);
+    assert_eq!(done(realm.op(value, outer)), returned(false));
+    assert_eq!(realm.budget.used(Resource::MemoryBytes), before);
 }
 
 /// A proxy may supply both the instance method and constructor prototype.

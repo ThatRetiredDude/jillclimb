@@ -3,7 +3,7 @@
 
 use core::convert::Infallible;
 
-use jillclimb_lexer::{Kind as TokenKind, Token, identifier_chars};
+use jillclimb_lexer::{Kind as TokenKind, Token, identifier_char};
 use jillclimb_parse_core::{
     Action, Error, Form, FunctionKind, GrammarSyntax, Mark, ParseError, Reader, Rule, reserved,
 };
@@ -609,14 +609,15 @@ struct Binding {
     simple: bool,
 }
 
-/// Labels and jumps are checked after their enclosing statements have been
-/// linked. Each ancestor step and name comparison counts toward parse work.
+/// The grammar emits statements in postorder. A label's subtree is a
+/// contiguous interval ending at its own ID, so visiting IDs in reverse
+/// puts an enclosing label before any jump that could refer to it.
 struct Control<'a> {
-    nodes: &'a [Node],
+    nodes: &'a mut [Node],
     source: &'a str,
 }
 
-impl<'a> Control<'a> {
+impl Control<'_> {
     fn node(&self, id: Id) -> Result<Node, Error> {
         self.nodes
             .get(id.index())
@@ -624,108 +625,265 @@ impl<'a> Control<'a> {
             .ok_or(Error::InvalidState)
     }
 
-    fn name(&self, child: Id) -> Result<&'a str, Error> {
-        self.node(child)?
-            .token
-            .text(self.source)
-            .ok_or(Error::InvalidState)
+    fn slot(&mut self, id: Id) -> Result<&mut Node, Error> {
+        self.nodes.get_mut(id.index()).ok_or(Error::InvalidState)
     }
 
-    fn target<H>(
-        &self,
-        host: &H,
+    fn name(&mut self, id: Id) -> Result<&mut Node, Error> {
+        self.slot(self.node(id)?.first_child.ok_or(Error::InvalidState)?)
+    }
+
+    /// Each body visits its immediate statements, skipping nested bodies
+    /// by their subtree boundaries. In descending order a loop or switch
+    /// covers every later visit down to its left endpoint. An outer range
+    /// always outlasts a nested one.
+    async fn body(
+        &mut self,
+        host: &impl Cancellation,
         budget: &mut Budget,
-        mut index: usize,
-        statement: Node,
-    ) -> Result<(), ParseError<Infallible>>
-    where
-        H: Cancellation,
-    {
-        let name = statement.first_child.map(|id| self.name(id)).transpose()?;
-        let defines_label = statement.kind == Kind::Label;
-        let mut labelled_function = false;
-        if defines_label {
-            let first = self.node(statement.first_child.ok_or(Error::InvalidState)?)?;
-            labelled_function = self.node(first.next.ok_or(Error::InvalidState)?)?.kind
-                == Kind::FunctionDeclaration;
-        }
-        let offset = usize::try_from(statement.span.start).map_err(|_| Error::Overflow)?;
-        let mut ancestor = statement.parent;
-        let mut iteration = false;
-        while let Some(id) = ancestor {
+        mut end: usize,
+        start: u32,
+    ) -> Result<(), ParseError<Infallible>> {
+        let mut names = Group::default();
+        let mut loop_start = end;
+        let mut break_start = end;
+        let start = usize::try_from(start).map_err(|_| Error::Overflow)?;
+        while end > start {
+            budget.guest_step(host).await?;
             budget.spend(host, Resource::ParseWork, 1)?;
-            if id.index() <= index {
+            end = end.checked_sub(1).ok_or(Error::Overflow)?;
+            let id = Id::new(end).ok_or(Error::Overflow)?;
+            let node = self.node(id)?;
+            let left = usize::try_from(node.subtree_start).map_err(|_| Error::Overflow)?;
+            if left > end || left < start {
                 return Err(Error::InvalidState.into());
             }
-            index = id.index();
-            let node = self.node(id)?;
-            ancestor = node.parent;
-            if node.kind.is_function() || node.kind == Kind::StaticBlock {
-                break;
+            if boundary(node.kind) {
+                end = left;
+            } else if iteration(node.kind) {
+                loop_start = loop_start.min(left);
+                break_start = break_start.min(left);
+            } else if node.kind == Kind::Switch {
+                break_start = break_start.min(left);
+            } else if matches!(node.kind, Kind::Label | Kind::Break | Kind::Continue) {
+                if let Some(name) = node.first_child {
+                    // These statements carry no operator token. Use that
+                    // span as a cursor; never edit the identifier itself.
+                    self.slot(id)?.token = self.node(name)?.token;
+                    names.push(self, id)?;
+                } else if node.kind == Kind::Label {
+                    return Err(Error::InvalidState.into());
+                } else if (node.kind == Kind::Break && end < break_start)
+                    || (node.kind == Kind::Continue && end < loop_start)
+                {
+                    return Err(syntax(node));
+                }
             }
-            if node.kind == Kind::Label {
-                if let Some(name) = name {
-                    let other = self.name(node.first_child.ok_or(Error::InvalidState)?)?;
-                    let bytes = name.len().checked_add(other.len()).ok_or(Error::Overflow)?;
-                    budget.spend(host, Resource::ParseWork, bytes)?;
-                    if identifier_chars(name).eq(identifier_chars(other)) {
-                        if defines_label || (statement.kind == Kind::Continue && !iteration) {
-                            return Err(ParseError::Syntax(offset));
-                        }
-                        return Ok(());
+        }
+        let mut pending = names.first;
+        while let Some(first) = pending {
+            pending = self.name(first)?.scratch.take();
+            self.split(host, budget, first, &mut pending).await?;
+        }
+        Ok(())
+    }
+
+    /// Partition equal prefixes on one differing bit of the next scalar.
+    /// Whenever all scalars match, consume them. Thus each scalar, even a
+    /// Unicode escape, is visited at most 21 splits plus one advance. The
+    /// stable partitions keep enclosing labels before their jumps.
+    async fn split(
+        &mut self,
+        host: &impl Cancellation,
+        budget: &mut Budget,
+        first: Id,
+        pending: &mut Option<Id>,
+    ) -> Result<(), ParseError<Infallible>> {
+        // A singleton already has a unique spelling among these statements.
+        let mut next = self.node(first)?.scratch.map(|_| first);
+        let mut sample = 0;
+        let mut difference = 0;
+        while let Some(id) = next {
+            budget.guest_step(host).await?;
+            budget.spend(host, Resource::ParseWork, 1)?;
+            let node = self.node(id)?;
+            let (point, _) = self.symbol(host, budget, node)?;
+            if id != first {
+                difference |= point ^ sample;
+            }
+            sample = point;
+            next = node.scratch;
+        }
+        let mask = 1_u32.checked_shl(difference.trailing_zeros()).unwrap_or(0);
+        let complete = difference == 0 && sample == 0;
+        let mut zero = Group::default();
+        let mut one = Group::default();
+        let mut label = None;
+        let mut next = Some(first);
+        while let Some(id) = next {
+            budget.guest_step(host).await?;
+            budget.spend(host, Resource::ParseWork, 1)?;
+            let node = self.node(id)?;
+            next = self.slot(id)?.scratch.take();
+            if complete {
+                self.slot(id)?.token = Span::default();
+                if node.kind == Kind::Label {
+                    if label.is_some_and(|(start, _)| id.index() >= start) {
+                        return Err(syntax(node));
+                    }
+                    label = Some((
+                        usize::try_from(node.subtree_start).map_err(|_| Error::Overflow)?,
+                        id,
+                    ));
+                } else {
+                    let Some((_, target)) = label.filter(|(start, _)| id.index() >= *start) else {
+                        return Err(syntax(node));
+                    };
+                    if node.kind == Kind::Continue {
+                        // Check the entire chain of labels once in postorder.
+                        self.name(target)?.scratch = Some(id);
                     }
                 }
-                continue;
+            } else {
+                let (point, start) = self.symbol(host, budget, node)?;
+                if difference == 0 {
+                    self.slot(id)?.token.start = start;
+                }
+                if point & mask == 0 {
+                    zero.push(self, id)?;
+                } else {
+                    one.push(self, id)?;
+                }
             }
-            // Consecutive labels share the same iteration target. Any other
-            // intervening statement, including a block, breaks the chain.
-            iteration = matches!(
-                node.kind,
-                Kind::For
-                    | Kind::ForIn
-                    | Kind::ForOf
-                    | Kind::ForAwaitOf
-                    | Kind::DoWhile
-                    | Kind::While
-            );
-            if name.is_none()
-                && (iteration || (statement.kind == Kind::Break && node.kind == Kind::Switch))
-            {
-                return Ok(());
-            }
-            if labelled_function && (iteration || matches!(node.kind, Kind::If | Kind::With)) {
-                return Err(ParseError::Syntax(offset));
-            }
-            labelled_function = false;
         }
-        if defines_label {
-            Ok(())
-        } else {
-            Err(ParseError::Syntax(offset))
+        for group in [zero, one] {
+            if let Some(head) = group.first {
+                self.name(head)?.scratch = pending.replace(head);
+            }
         }
+        Ok(())
+    }
+
+    fn symbol(
+        &self,
+        host: &impl Cancellation,
+        budget: &mut Budget,
+        node: Node,
+    ) -> Result<(u32, u32), ParseError<Infallible>> {
+        let raw = node.token.text(self.source).ok_or(Error::InvalidState)?;
+        if raw.is_empty() {
+            // U+0000 cannot occur in an identifier.
+            return Ok((0, node.token.end));
+        }
+        let mut chars = raw.chars();
+        let point = identifier_char(&mut chars).ok_or(Error::InvalidState)?;
+        let size = raw
+            .len()
+            .checked_sub(chars.as_str().len())
+            .ok_or(Error::Overflow)?;
+        budget.spend(host, Resource::ParseWork, size)?;
+        let start = node
+            .token
+            .start
+            .checked_add(u32::try_from(size).map_err(|_| Error::Overflow)?)
+            .ok_or(Error::Overflow)?;
+        Ok((u32::from(point), start))
     }
 }
 
-pub fn check<H>(
+/// Statement scratch links entries of a single group. Its first
+/// identifier's scratch links the pending groups, avoiding recursion.
+#[derive(Default)]
+struct Group {
+    first: Option<Id>,
+    last: Option<Id>,
+}
+
+impl Group {
+    fn push(&mut self, control: &mut Control<'_>, id: Id) -> Result<(), Error> {
+        if let Some(last) = self.last {
+            if last <= id {
+                return Err(Error::InvalidState);
+            }
+            control.slot(last)?.scratch = Some(id);
+        } else {
+            self.first = Some(id);
+        }
+        self.last = Some(id);
+        Ok(())
+    }
+}
+
+const fn iteration(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::For | Kind::ForIn | Kind::ForOf | Kind::ForAwaitOf | Kind::DoWhile | Kind::While
+    )
+}
+
+const fn boundary(kind: Kind) -> bool {
+    kind.is_function() || matches!(kind, Kind::StaticBlock | Kind::Module | Kind::Script)
+}
+
+fn syntax(node: Node) -> ParseError<Infallible> {
+    match usize::try_from(node.span.start) {
+        Ok(offset) => ParseError::Syntax(offset),
+        Err(_) => Error::Overflow.into(),
+    }
+}
+
+pub async fn check<H>(
     host: &H,
     budget: &mut Budget,
     source: &str,
-    nodes: &[Node],
+    nodes: &mut [Node],
 ) -> Result<(), ParseError<Infallible>>
 where
     H: Cancellation,
 {
-    let control = Control { nodes, source };
-    for (index, node) in nodes.iter().enumerate() {
+    let mut control = Control { nodes, source };
+    let mut labelled = false;
+    let mut has_control = false;
+    for index in 0..control.nodes.len() {
+        budget.guest_step(host).await?;
         budget.spend(host, Resource::ParseWork, 1)?;
-        if matches!(node.kind, Kind::Break | Kind::Continue | Kind::Label) {
-            control.target(host, budget, index, *node)?;
+        let node = control.node(Id::new(index).ok_or(Error::Overflow)?)?;
+        has_control |= matches!(node.kind, Kind::Break | Kind::Continue | Kind::Label);
+        if has_control && boundary(node.kind) {
+            control
+                .body(host, budget, index, node.subtree_start)
+                .await?;
         } else if matches!(node.kind, Kind::Using | Kind::AwaitUsing) {
             let parent = control.node(node.parent.ok_or(Error::InvalidState)?)?;
             if matches!(parent.kind, Kind::Script | Kind::Case | Kind::Default) {
-                return Err(ParseError::Syntax(
-                    usize::try_from(node.span.start).map_err(|_| Error::Overflow)?,
-                ));
+                return Err(syntax(node));
+            }
+        }
+        labelled |= node.kind == Kind::Label;
+    }
+    if labelled {
+        // Consecutive labels immediately follow their shared statement.
+        // Intervening blocks, including those containing a loop, break the chain.
+        let mut body = Kind::Empty;
+        for index in 0..control.nodes.len() {
+            budget.guest_step(host).await?;
+            budget.spend(host, Resource::ParseWork, 1)?;
+            let id = Id::new(index).ok_or(Error::Overflow)?;
+            let node = control.node(id)?;
+            if node.kind != Kind::Label {
+                body = node.kind;
+                continue;
+            }
+            if let Some(jump) = control.name(id)?.scratch.take()
+                && !iteration(body)
+            {
+                return Err(syntax(control.node(jump)?));
+            }
+            if body == Kind::FunctionDeclaration {
+                let parent = control.node(node.parent.ok_or(Error::InvalidState)?)?;
+                if iteration(parent.kind) || matches!(parent.kind, Kind::If | Kind::With) {
+                    return Err(syntax(node));
+                }
             }
         }
     }

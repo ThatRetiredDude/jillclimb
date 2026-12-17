@@ -813,8 +813,8 @@ fn interrupted_realm_selection() {
         }
         assert!(promise.claim(pair));
         let fulfilled = Settlement::Fulfilled(Value::Null);
-        let failed = jobs.prepare_settlement(promise, pair, fulfilled, |handler| {
-            if handler == Some(ObjectId::new(2)) {
+        let failed = jobs.prepare_settlement(promise, pair, fulfilled, |target| {
+            if target.handler == Some(ObjectId::new(2)) {
                 return Err(Fault::Capacity);
             }
             Ok(RealmId::new(77))
@@ -837,8 +837,8 @@ fn interrupted_realm_selection() {
         assert_eq!(dormant.next(&jobs).unwrap(), None);
         let result = Settlement::Rejected(Value::Null);
         let captured = jobs
-            .prepare_settlement(promise, pair, result, |handler| {
-                assert_eq!(handler, None);
+            .prepare_settlement(promise, pair, result, |target| {
+                assert_eq!(target.handler, None);
                 Ok(RealmId::new(44))
             })
             .unwrap();
@@ -1177,8 +1177,12 @@ fn retry_mixed_import_reactions() {
         assert!(!pair.issued(import));
 
         evaluation = jobs
-            .prepare_settlement(evaluation, producer, result, |handler| {
-                Ok(if handler.is_some() { foreign } else { primary })
+            .prepare_settlement(evaluation, producer, result, |target| {
+                Ok(if target.handler.is_some() {
+                    foreign
+                } else {
+                    primary
+                })
             })
             .unwrap()
             .commit(&host, &mut budget)

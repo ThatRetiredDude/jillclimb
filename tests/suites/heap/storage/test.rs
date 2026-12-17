@@ -220,9 +220,9 @@ fn copied_prefix_checks_the_new_view_and_final_cancellation() {
 }
 
 fn check_string_publication(shared: bool) {
-    // Different prefixes with the same FNV state and an unpaired suffix.
-    let old = [0x5d19, 0x40b3, 0xd801];
-    let new = [0x8018, 0xd800, 0xd801];
+    // Different prefixes with the same polynomial state and an unpaired suffix.
+    let old = [41727, 16531, 0xd801];
+    let new = [0, 0xd800, 0xd801];
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Provider::default();
         let mut budget = Budget::new(&policy);

@@ -157,7 +157,11 @@ where
                 return Ok(TYPE_ERROR);
             }
             let action = if adopt {
-                Action::Adopt { method, value }
+                Action::Adopt {
+                    realm: heap.realm(),
+                    method,
+                    value,
+                }
             } else {
                 Action::Defer(method)
             };
@@ -275,30 +279,45 @@ where
     }
 }
 
-pub const fn invoke<R>(action: Action, resume: R) -> Option<CallStep<R>>
+pub fn invoke<H, R>(
+    heap: &mut Heap<H>,
+    action: Action,
+    resume: R,
+) -> Result<Option<CallStep<R>>, Fault<H::Error>>
 where
+    H: HeapHost,
     R: Copy,
 {
     let (callee, receiver, args) = match action {
         Action::Use {
             method, receiver, ..
         } => (method, Value::Object(receiver), Arguments::None),
-        Action::Adopt { method, value } => (method, Value::Undefined, Arguments::One(value)),
+        Action::Adopt {
+            realm,
+            method,
+            value,
+        } => {
+            // Both adopt methods create a built-in closure. Its realm owns
+            // proxy argument arrays, not the method disposing the stack.
+            // The VM re-enters the disposing frame when the callback returns.
+            heap.enter_realm(realm)?;
+            (method, Value::Undefined, Arguments::One(value))
+        }
         Action::Defer(method) => (method, Value::Undefined, Arguments::None),
-        Action::Empty => return None,
+        Action::Empty => return Ok(None),
     };
-    Some(CallStep::Call {
+    Ok(Some(CallStep::Call {
         callee,
         receiver,
         args,
         resume,
-    })
+    }))
 }
 
 fn next<H>(
     host: &H,
     budget: &mut Budget,
-    heap: &Heap<H>,
+    heap: &mut Heap<H>,
     root: ObjectId,
     cursor: Option<ResourceId>,
     error: Option<Value>,
@@ -315,7 +334,7 @@ where
     };
     budget.charge(host, Resource::Fuel, 1)?;
     let (action, next) = heap.resource(root, id)?;
-    invoke(action, Resume(Phase::Dispose { root, next, error })).ok_or(Fault::InvalidState)
+    invoke(heap, action, Resume(Phase::Dispose { root, next, error }))?.ok_or(Fault::InvalidState)
 }
 
 const fn prototype(mode: Mode) -> Intrinsic {

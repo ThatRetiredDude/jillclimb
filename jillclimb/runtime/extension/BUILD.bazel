@@ -12,6 +12,7 @@ interpreter_library(
         "//jillclimb/runtime/buffers",
         "//jillclimb/runtime/builtins/bigint",
         "//jillclimb/runtime/call",
+        "//jillclimb/runtime/function_realm",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/object_kind",

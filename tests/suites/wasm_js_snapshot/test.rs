@@ -132,8 +132,10 @@ fn invalid_pair() {
         .err()
     };
     let mut bad = saved.clone();
-    bad.version += 1;
-    assert_eq!(check(&bad, &stream.0), Some(Error::SnapshotVersion));
+    for version in [saved.version - 1, saved.version + 1] {
+        bad.version = version;
+        assert_eq!(check(&bad, &stream.0), Some(Error::SnapshotVersion));
+    }
     bad = saved.clone();
     bad.store.version += 1;
     assert_eq!(check(&bad, &stream.0), Some(Error::SnapshotVersion));

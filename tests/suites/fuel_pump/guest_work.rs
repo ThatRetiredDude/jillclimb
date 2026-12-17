@@ -243,6 +243,42 @@ fn numeric_typed_sort() {
     );
 }
 
+/// Key capture and publication must not replay a getter across fuel waits.
+#[test]
+fn zip_keyed_publication() {
+    resume(
+        "let reads = 0;
+         const source = {}, input = {get next() { ++reads; return null; }};
+         for (let i = 0; i < 256; ++i) source['k' + i] = input;",
+        "const helper = Iterator.zipKeyed(source); reads === 256",
+    );
+}
+
+/// Doubling the number of inputs must not quadruple the work to capture
+/// the keys and publish the helper. Don't count construction of the input.
+#[test]
+fn zip_keyed_growth() {
+    let host = Metered::default();
+    let policy = Policy::permissive();
+    let compile = |s: &str| run(compile(&host, s, CompileOptions::default(), &policy)).unwrap();
+    let code = compile("Iterator.zipKeyed(source)");
+    let [small, large] = [384, 768].map(|n| {
+        let setup = compile(&format!(
+            "const source = {{}}, input = {{next() {{}}}};
+             for (let i = 0; i < {n}; ++i) source['k' + i] = input;"
+        ));
+        let realm = Realm::new(&host, &policy);
+        run(realm.execute(&setup)).unwrap();
+        host.checks.store(0, Relaxed);
+        assert!(matches!(
+            run(realm.execute(&code)).unwrap(),
+            Value::Object(_)
+        ));
+        host.checks.load(Relaxed)
+    });
+    assert!(2 * large <= 5 * small, "small: {small}, large: {large}");
+}
+
 /// A pause during duplicate or membership checks must not rerun the
 /// trap, even if a duplicate or extra key invalidates the result.
 #[test]
@@ -284,6 +320,20 @@ fn guest_compilation() {
            const body = comment + "return '💡\uD800' + x;";"#,
         r#"eval(text) === 42 && Function("x", body)(7) === "💡\uD8007""#,
     );
+}
+
+/// A second rendering fits the existing heap, but must still park inside
+/// source conversion and interning. Preserve raw surrogate code units.
+#[test]
+fn function_source() {
+    let largest = resume(
+        r#"const body = "/*" + ("x".repeat(229) + "💡\uD800").repeat(1408) + "*/";
+           const f = Function(body);
+           const expected = "function anonymous(\n) {\n" + body + "\n}";
+           f.toString();"#,
+        "f.toString() === expected",
+    );
+    assert!(largest < 4096, "largest refill: {largest}");
 }
 
 /// Distinct proxy heads may share a long tail. Restoring the ready queue
@@ -393,7 +443,7 @@ fn locale_variants() {
 
 // A single prepayment for the whole input can keep the check count low but
 // still force the host to grant the entire scan before it can make progress.
-fn resume_json(setup: &str, exercise: &str) {
+fn resume_bounded(setup: &str, exercise: &str) {
     let largest = resume(setup, exercise);
     assert!(largest < 4096, "largest refill: {largest}");
 }
@@ -402,7 +452,7 @@ fn resume_json(setup: &str, exercise: &str) {
 /// span many refills. Duplicate keys must still use the last source.
 #[test]
 fn json_strings() {
-    resume_json(
+    resume_bounded(
         r#"const name = 'k'.repeat(8192), token = '"' + '💡\\n'.repeat(2048) + '\\ud800"';
            const json = '{"' + name + '":1,"' + name + '":' + token + '}';
            let reads = 0, visits = 0;"#,
@@ -420,7 +470,7 @@ fn json_strings() {
 /// first property's original spelling can cross the entire duplicate chain.
 #[test]
 fn json_reviver_records() {
-    resume_json(
+    resume_bounded(
         r#"const text = '{"first":1e+0,' + '"other":0,'.repeat(4096) + '"other":-0}';
            let visits = '';"#,
         r#"const value = JSON.parse(text, (k, v, ctx) => {
@@ -435,7 +485,7 @@ fn json_reviver_records() {
 /// Rounding and the sign of underflow survive a pause in the token.
 #[test]
 fn json_numbers() {
-    resume_json(
+    resume_bounded(
         r#"const zeros = '0'.repeat(8192), n = '-12345.' + zeros + 'e-' + zeros + '2';
            const tiny = '-1e-' + '9'.repeat(8192);"#,
         "JSON.parse(n) === -123.45 && Object.is(JSON.parse(tiny), -0)",
@@ -446,7 +496,7 @@ fn json_numbers() {
 /// refills even when every individual token is short.
 #[test]
 fn json_containers() {
-    resume_json(
+    resume_bounded(
         r#"const rows = '['.repeat(1536) + '0' + ']'.repeat(1536);
            const list = '[0,' + 'null,'.repeat(1536) + 'true]';"#,
         r#"const a = JSON.parse(list);
@@ -459,7 +509,7 @@ fn json_containers() {
 /// cannot leak a partial value or invoke a reviver.
 #[test]
 fn json_syntax() {
-    resume_json(
+    resume_bounded(
         r#"const bad = ' '.repeat(8192) + '"💡\ud800"x';
            let visits = 0, rejected = false;"#,
         r#"try { JSON.parse(bad, () => { ++visits; }); }
@@ -471,7 +521,7 @@ fn json_syntax() {
 /// The raw primitive grammar shares token scanning but excludes padding.
 #[test]
 fn json_raw_primitive() {
-    resume_json(
+    resume_bounded(
         r#"const text = '"' + '\\u0041'.repeat(2048) + '"';"#,
         "JSON.rawJSON(text).rawJSON === text",
     );
@@ -535,4 +585,219 @@ fn json_truncated_utf8() {
     let mut input = vec![b' '; 8192];
     input.extend([0xf0, 0x9f, 0x92]);
     decode_bytes(&input, false);
+}
+
+/// Park even when trimming consumes the entire input or retains a long shared slice.
+#[test]
+fn string_trim() {
+    resume_bounded(
+        r#"const spaces = "\uFEFF ".repeat(4096), middle = "z".repeat(8192);
+           const text = spaces + middle + spaces;"#,
+        r#"spaces.trim() === "" && text.trimStart().length === 16384 &&
+           text.trimEnd().length === 16384 && text.trim() === middle"#,
+    );
+}
+
+/// Unchanged strings still pay for the scan; lookahead and expansions survive waits.
+#[test]
+fn string_case() {
+    resume_bounded(
+        r#"const unchanged = "a".repeat(8192), accents = "\u0301".repeat(8192);
+           const word = "AΣ" + accents, expected = "aς" + accents;
+           const sharp = "ß".repeat(4096);"#,
+        r#"unchanged.toLowerCase() === unchanged && word.toLowerCase() === expected &&
+           sharp.toUpperCase().length === 8192"#,
+    );
+}
+
+/// Contextual casing must not repeat user code while peeking ahead or writing.
+#[test]
+fn string_locale_case() {
+    resume_bounded(
+        r#"let calls = 0;
+           const locales = {length: 1, get 0(){ ++calls; return "tr"; }};
+           const marks = "\u0323".repeat(8192);
+           const input = "I" + marks + "\u0307", expected = "i" + marks;"#,
+        r#"input.toLocaleLowerCase(locales) === expected && calls === 1 &&
+           expected.toLocaleUpperCase("tr").charAt(0) === "İ""#,
+    );
+}
+
+/// A late lone surrogate must fail validation even after many valid pairs.
+#[test]
+fn string_is_well_formed() {
+    resume_bounded(
+        r#"const pairs = "💡".repeat(8192), broken = pairs + "\ud800";"#,
+        "pairs.isWellFormed() && !broken.isWellFormed()",
+    );
+}
+
+/// Repair only unmatched surrogates, including adjacent to chunk boundaries.
+#[test]
+fn string_to_well_formed() {
+    resume_bounded(
+        r#"const part = "x".repeat(255) + "💡";
+           const broken = (part + "\ud800").repeat(64);
+           const fixed = (part + "\ufffd").repeat(64);"#,
+        "broken.toWellFormed() === fixed && fixed.toWellFormed() === fixed",
+    );
+}
+
+/// A tiny operand must not fund an arbitrarily long output in a single poll.
+#[test]
+fn string_repeat() {
+    resume_bounded(
+        r#"const word = "💡!";"#,
+        r#"const result = word.repeat(8192);
+           result.length === 24576 && result.endsWith(word) && result === word.repeat(8192)"#,
+    );
+}
+
+/// Padding may truncate a surrogate pair. A refill cannot repeat filler conversion.
+#[test]
+fn string_pad() {
+    resume_bounded(
+        r#"let calls = 0;
+           const filler = { toString(){ ++calls; return "💡"; } };"#,
+        r#"const left = "x".padStart(16384, filler), right = "x".padEnd(16384, filler);
+           calls === 2 && left.endsWith("\ud83dx") && right.endsWith("\ud83d")"#,
+    );
+}
+
+fn label_chain(count: usize) -> String {
+    use std::fmt::Write;
+
+    let mut text = String::new();
+    for i in 0..count {
+        write!(text, "l{i:04}:").unwrap();
+    }
+    text.push_str("42");
+    format!("const labels = '{text}';")
+}
+
+/// Doubling distinct, nested labels must not quadruple the work of checking
+/// enclosing statements for duplicates during guest compilation.
+#[test]
+fn eval_label_growth() {
+    let host = Metered::default();
+    let policy = Policy::default();
+    let script = |s: &str| run(compile(&host, s, CompileOptions::default(), &policy)).unwrap();
+    let code = script("eval(labels) === 42");
+    let [small, large] = [256, 512].map(|n| {
+        let realm = Realm::new(&host, &policy);
+        run(realm.execute(&script(&label_chain(n)))).unwrap();
+        let before = realm.used(Resource::ParseWork).unwrap();
+        assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
+        realm.used(Resource::ParseWork).unwrap() - before
+    });
+    assert!(2 * large <= 5 * small, "small: {small}, large: {large}");
+}
+
+/// Dynamic label resolution must park without restarting the parse or
+/// changing the completion value, budget or snapshot.
+#[test]
+fn eval_label_refills() {
+    resume(&label_chain(256), "eval(labels) === 42");
+}
+
+fn bound_chain(wrappers: usize, depth: usize) -> String {
+    format!(
+        "function Base() {{}}
+         const item = new Base();
+         let chain = Function.prototype, outer = Base;
+         for (let i = 0; i < {depth}; ++i) chain = Object.create(chain);
+         for (let i = 0; i < {wrappers}; ++i) {{
+             outer = Function.prototype.bind.call(outer, null);
+             Object.setPrototypeOf(outer, Object.create(chain));
+         }}"
+    )
+}
+
+/// Each bound function has its own prototype. The shared tail must not be
+/// traversed again for every wrapper, even when adjacent prototypes differ.
+#[test]
+fn bound_instanceof_growth() {
+    let host = Metered::default();
+    let policy = Policy::default();
+    let script = |s: &str| run(compile(&host, s, CompileOptions::default(), &policy)).unwrap();
+    let code = script("item instanceof outer");
+    let [small, large] = [96, 192].map(|n| {
+        let setup = script(&bound_chain(n, n));
+        let realm = Realm::new(&host, &policy);
+        run(realm.execute(&setup)).unwrap();
+        host.checks.store(0, Relaxed);
+        assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
+        host.checks.load(Relaxed)
+    });
+    assert!(2 * large <= 5 * small, "small: {small}, large: {large}");
+}
+
+/// Both entry points must yield within the first long prototype walk, not
+/// just between wrappers or after the full operation has been charged.
+#[test]
+fn bound_instanceof_refill() {
+    let largest = resume(
+        &bound_chain(4, 4224),
+        "item instanceof outer && Function.prototype[Symbol.hasInstance].call(outer, item)",
+    );
+    assert!(largest < 4096, "largest refill: {largest}");
+}
+
+/// A getter or proxy in a shared chain sees each receiver and can change the
+/// next lookup. No cached answer may cross a call, even when resuming.
+#[test]
+fn bound_instanceof_effects() {
+    resume(
+        r#"const base = function(){}, inner = base.bind(null);
+           const middle = inner.bind(null), outer = middle.bind(null);
+           const reads = [];
+           const proxy = new Proxy({}, {get(t, k, r) {
+             reads.push(r);
+             return undefined;
+           }});
+           const shared = {};
+           Object.defineProperty(middle, Symbol.hasInstance, {get() {
+             reads.push(this);
+             Object.setPrototypeOf(shared, proxy);
+             return undefined;
+           }});
+           Object.setPrototypeOf(inner, shared);
+           Object.setPrototypeOf(outer, shared);
+           Object.defineProperty(base, Symbol.hasInstance, {value(x) {
+             reads.push(this);
+             return x === 42;
+           }});"#,
+        "42 instanceof outer && reads.length === 3 &&
+         reads[0] === middle && reads[1] === inner && reads[2] === base",
+    );
+}
+
+/// An arrow can inherit "prototype". A funded @@hasInstance walk must
+/// not be followed by a synchronous walk down the same chain.
+#[test]
+fn bound_instanceof_inherited_prototype() {
+    resume(
+        r#"const target = () => {}, outer = target.bind(null);
+           const proto = {}, item = Object.create(proto);
+           let chain = {prototype: proto};
+           for (let i = 0; i < 4224; ++i) chain = Object.create(chain);
+           Object.setPrototypeOf(target, chain);"#,
+        "item instanceof outer",
+    );
+}
+
+/// A wide mapped invocation must pause within object publication without
+/// linking the earlier occurrence of a duplicate or rerunning the actuals.
+#[test]
+fn mapped_arguments() {
+    let names: String = (0..128).map(|i| format!("arg{i:03},")).collect();
+    resume(
+        &format!(
+            "let calls = 0; function f(x,{names}x) {{
+            arguments[0] = 1; arguments[1] = 2; arguments[129] = 3;
+            return x === 3 && arg000 === 2 && arg127 === 7;
+        }}"
+        ),
+        &format!("f(++calls,{}7) && calls === 1", "7,".repeat(128)),
+    );
 }

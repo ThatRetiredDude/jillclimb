@@ -317,7 +317,7 @@ impl EvalCaller {
             Ok(EvalScope::DerivedConstructor)
         } else if meta.kind == FunctionKind::Initializer {
             Ok(EvalScope::Initializer)
-        } else if meta.kind.is_method() || meta.kind == FunctionKind::Class {
+        } else if meta.kind.is_method() || meta.kind.is_base_class() {
             Ok(EvalScope::Method)
         } else {
             Ok(EvalScope::Function)

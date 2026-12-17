@@ -15,8 +15,8 @@ use jillclimb_extension_operands::{
 };
 use willclimb::module::ValType;
 use willclimb::{
-    Buffer, Error, Extern, Limits, Module, ParseError, Policy, Reference, Resource, SnapshotReader,
-    SnapshotWriter, Step, Store, Value,
+    Buffer, Error, Extern, Limits, Module, Operand, ParseError, Policy, Reference, Resource,
+    SnapshotReader, SnapshotWriter, Step, Store, Value,
 };
 
 pub use jillclimb_extension_snapshot::{Checkpoint, Modules, SNAPSHOT_VERSION};
@@ -152,6 +152,40 @@ impl<'a, H: Modules> Bridge<'a, H> {
             return Err(Error::InvalidState);
         }
         self.store.charge(1, 0).await?;
+        if op == 130 {
+            let intrinsic = match at(call.arguments(), 2)? {
+                0 => js::RealmIntrinsic::TypeError,
+                1 => js::RealmIntrinsic::ReflectApply,
+                2 => js::RealmIntrinsic::BigIntAsIntN,
+                3 => js::RealmIntrinsic::MathMax,
+                4 => js::RealmIntrinsic::ReflectGet,
+                5 => js::RealmIntrinsic::Object,
+                6 => js::RealmIntrinsic::FunctionPrototype,
+                7 => js::RealmIntrinsic::Proxy,
+                8 => js::RealmIntrinsic::Array,
+                9 => js::RealmIntrinsic::Error,
+                _ => return Err(Error::InvalidState),
+            };
+            let id = call
+                .associated_intrinsic(1, intrinsic)
+                .map_err(|_| Error::InvalidState)?
+                .ok_or(Error::InvalidState)?;
+            return Ok(HostResult::Return(Js::Object(id)));
+        }
+        if matches!(op, 120 | 121) {
+            let Some(&Js::Object(function)) = call.arguments().get(1) else {
+                return Err(Error::Argument);
+            };
+            let intrinsic = if op == 120 {
+                js::RealmIntrinsic::ObjectPrototype
+            } else {
+                js::RealmIntrinsic::ErrorPrototype
+            };
+            return Ok(HostResult::FunctionIntrinsic {
+                function,
+                intrinsic,
+            });
+        }
         if op == 42 {
             let previous = matches!(call.arguments().get(1), Some(Js::Object(_))).then_some(1);
             return Ok(HostResult::AliasLocalShared { previous, next: 2 });
@@ -250,6 +284,15 @@ impl<'a, H: Modules> Bridge<'a, H> {
             return Ok(-5.0);
         }
         match op {
+            // IDL conversion checks the brand. Options and prototype getters
+            // can resize the backing buffer before we need the actual bytes.
+            122 => {
+                if call.is_buffer_source(1).map_err(|_| Error::InvalidState)? {
+                    Ok(0.0)
+                } else {
+                    Err(Error::Argument)
+                }
+            }
             0 | 1 => {
                 let bytes = call
                     .bytes(1)
@@ -279,6 +322,11 @@ impl<'a, H: Modules> Bridge<'a, H> {
                 }
             }
             12 | 17..=19 => pin!(self.execute(op, args)).await,
+            140 => number(self.store.suspension_depth()),
+            141 => {
+                self.store.abandon_to(at(args, 1)?)?;
+                Ok(0.0)
+            }
             13 => number(self.instance.ok_or(Error::InvalidState)?),
             14 => {
                 let instance = self.store.instance(at(args, 1)?)?;
@@ -304,6 +352,22 @@ impl<'a, H: Modules> Bridge<'a, H> {
                     at(args, 3)?,
                     at(args, 4)?,
                 )
+            }
+            100 => {
+                let id = at(args, 2)?;
+                let index = at(args, 3)?;
+                let target = match at(args, 1)? {
+                    17 => Operand::Parameter(Extern::Func(id), index),
+                    18 => Operand::CallbackResult(index),
+                    26 | 28 => Operand::TableElement(Extern::Table(id)),
+                    38 => Operand::Parameter(Extern::Tag(id), index),
+                    _ => return Err(Error::Argument),
+                };
+                let (value, false) = unpack(args.get(4..).ok_or(Error::Argument)?)? else {
+                    return Err(Error::Argument);
+                };
+                self.store.check_operand(target, value).await?;
+                Ok(0.0)
             }
             20 => self.read_slot(at(args, 1)?, at(args, 2)?),
             21..=28 | 39 => pin!(self.variable(op, args)).await,
@@ -358,6 +422,18 @@ impl<'a, H: Modules> Bridge<'a, H> {
     }
 
     async fn execute(&mut self, op: usize, args: &[Js]) -> Result<f64, Error> {
+        // A nested adapter may itself have been interrupted. A reply must
+        // never pop its suspension in place of the one we are answering.
+        let args = if matches!(op, 18 | 19) {
+            let (last, operands) = args.split_last().ok_or(Error::Argument)?;
+            let base = usize::try_from(integer(last)?).map_err(|_| Error::Argument)?;
+            if self.store.suspension_depth().checked_sub(1) != Some(base) {
+                return Err(Error::Argument);
+            }
+            operands
+        } else {
+            args
+        };
         self.slot = Slot::Stack;
         let step = match op {
             12 => {
@@ -491,12 +567,20 @@ impl<'a, H: Modules> Bridge<'a, H> {
             30 => number(self.store.memory(m)?.len() >> 16),
             31 => grown(self.store.memory_grow(m, at(call.arguments(), 2)?).await?),
             32 | 33 => {
-                let len = self.store.memory(m)?.len();
+                // Shared buffers stay live after growth. Only their prefix
+                // is exposed until JS asks for a larger alias.
+                let shared = self.store.memory_type(m)?.shared;
+                let len = if shared {
+                    at(call.arguments(), 3)?
+                } else {
+                    self.store.memory(m)?.len()
+                };
                 // Charge the logical transfer. A snapshot can discard the
                 // cached ranges without changing observable fuel usage.
                 self.store.charge(work_units(len)?, 0).await?;
-                let shared = self.store.memory_type(m)?.shared;
                 self.store.sync_memory(m, |bytes, modified| {
+                    let bytes = bytes.get_mut(..len).ok_or(Error::InvalidState)?;
+                    let modified = modified.start.min(len)..modified.end.min(len);
                     call.sync_buffer(2, shared, bytes, (op == 33).then_some(modified))
                         .map_err(|_| Error::InvalidState)
                 })?;

@@ -22,18 +22,18 @@ fn expect(source: &str) {
 /// a strict initializer in a separate region even without an expression.
 #[test]
 fn minimal_class() {
-    for source in [
-        "class C {a}",
-        "class C {a=0}",
-        "class C {0}",
-        "class C {[0]}",
-        "class C { constructor(){} a }",
+    for (source, kind) in [
+        ("class C {a}", FunctionKind::DefaultBase),
+        ("class C {a=0}", FunctionKind::DefaultBase),
+        ("class C {0}", FunctionKind::DefaultBase),
+        ("class C {[0]}", FunctionKind::DefaultBase),
+        ("class C { constructor(){} a }", FunctionKind::Class),
     ] {
         let policy = Policy::default();
         let p = run(compile(&Local, source, CompileOptions::default(), &policy))
             .unwrap_or_else(|e| panic!("{source}: {e}"));
         let class = p.function(FunctionId(0)).unwrap();
-        assert_eq!(class.kind, FunctionKind::Class);
+        assert_eq!(class.kind, kind);
         assert!(matches!(
             p.instruction(class.entry),
             Some(Instruction::RunField { index: 0 })

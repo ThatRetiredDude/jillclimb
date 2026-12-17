@@ -18,8 +18,8 @@ use willclimb_snapshot::{
 use willclimb_stack::{Handler, Stack};
 use willclimb_task::{Error, Host, List, Task, add, ix, mul, sub};
 use willclimb_types::{
-    Bounds, Composite, Global, HeapType, Immediate, Init, Instruction, Item, Mode, Packed, RefType,
-    Span, ValType,
+    Bounds, Composite, Global, HeapType, Immediate, Import, Init, Instruction, Item, Mode, Packed,
+    RefType, Span, ValType,
 };
 use willclimb_value::{Extern, Reference, Trap, Value};
 use willclimb_view::View;
@@ -71,6 +71,15 @@ pub enum Step {
         address: usize,
         count: u32,
     },
+}
+
+/// The destination of a value being converted by an adapter. The store
+/// owns the concrete type indices; the adapter only needs the position.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Operand {
+    Parameter(Extern, usize),
+    TableElement(Extern),
+    CallbackResult(usize),
 }
 
 pub struct Store<'a, H: Host> {
@@ -304,7 +313,8 @@ impl<'a, H: Host> Store<'a, H> {
 
     /// Supply the validated modules in allocation order, preserving sharing
     /// (one module per distinct saved image). Authorize each host binding
-    /// explicitly. Start functions and initializers never run.
+    /// explicitly. Start functions and initializers never run. The memory
+    /// limit must also cover temporary names for distinct host imports.
     pub async fn restore(
         host: &'a H,
         mut policy: Policy,
@@ -339,9 +349,12 @@ impl<'a, H: Host> Store<'a, H> {
         pin!(store.read_capacities(&mut input)).await?;
         store.retained = input.count()?;
         store.task.reserve(store.retained).await?;
-        for module in modules {
-            store.check_module(module)?;
-            pin!(store.read_instance(module, &mut input, &mut authorize)).await?;
+        {
+            let mut names = List::new(host);
+            for module in modules {
+                store.check_module(module)?;
+                pin!(store.read_instance(module, &mut input, &mut names, &mut authorize)).await?;
+            }
         }
         store.read_heap(&mut input)?;
         input.end()?;
@@ -376,6 +389,7 @@ impl<'a, H: Host> Store<'a, H> {
         &mut self,
         module: &'a Module<H>,
         input: &mut Input<'_, H, impl SnapshotReader>,
+        names: &mut List<H, ImportName<'a>>,
         authorize: &mut (impl FnMut(Instance, &str, &str, u32) -> Option<u32> + Send),
     ) -> Result<(), Error> {
         let v = module.view();
@@ -385,8 +399,12 @@ impl<'a, H: Host> Store<'a, H> {
         for imp in v.imports {
             let mut binding = input.binding()?;
             if let Extern::Host(key) = binding {
-                let key = authorize(Instance(owner), v.name(imp.module)?, v.name(imp.name)?, key)
-                    .ok_or(Error::Unlinkable)?;
+                let source = self.modules.at(owner)?.source;
+                let (namespace, name) =
+                    ImportName::get(names, &mut self.task, self.modules.at(source)?, imp).await?;
+                self.task.check()?;
+                let key =
+                    authorize(Instance(owner), namespace, name, key).ok_or(Error::Unlinkable)?;
                 binding = Extern::Host(key);
             }
             let addr = self
@@ -630,15 +648,17 @@ impl<'a, H: Host> Store<'a, H> {
     }
     /// The defining module supplies the type index space of an external.
     pub fn owner(&self, export: Extern) -> Result<View<'a>, Error> {
+        self.view(self.owner_index(export)?)
+    }
+    fn owner_index(&self, export: Extern) -> Result<usize, Error> {
         self.check()?;
-        let owner = match export {
+        Ok(match export {
             Extern::Func(i) => self.functions.get(i)?.owner,
             Extern::Global(i) => self.globals.get(i)?.owner,
             Extern::Table(i) => self.tables.at(i)?.owner,
             Extern::Tag(i) => self.tags.get(i)?.owner,
             Extern::Host(_) | Extern::Memory(_) => return Err(Error::Argument),
-        };
-        self.view(owner)
+        })
     }
     pub fn function_index(&self, export: Extern) -> Result<u32, Error> {
         self.check()?;
@@ -657,6 +677,29 @@ impl<'a, H: Host> Store<'a, H> {
             }
         };
         Ok(view.signature(ty)?)
+    }
+    /// Validate a conversion before the adapter performs the next observable
+    /// operation. Never consume the pending call or publish the converted value.
+    /// The actual call or write must still check all its operands.
+    pub async fn check_operand(&mut self, operand: Operand, value: Value) -> Result<(), Error> {
+        let (target, ty) = match operand {
+            Operand::Parameter(target, index) => {
+                let (params, _) = self.signature(target)?;
+                (target, *params.get(index).ok_or(Error::Argument)?)
+            }
+            Operand::TableElement(table) => (table, ValType::Ref(self.table_type(table)?.0)),
+            Operand::CallbackResult(index) => {
+                let target = self.pending_call()?;
+                let (_, results) = self.signature(target)?;
+                (target, *results.get(index).ok_or(Error::Argument)?)
+            }
+        };
+        let owner = self.owner_index(target)?;
+        self.task.charge(1).await?;
+        if !self.accept(owner, value, ty).await? {
+            return Err(Error::Argument);
+        }
+        Ok(())
     }
     pub fn pending_call(&self) -> Result<Extern, Error> {
         self.check()?;
@@ -1093,48 +1136,25 @@ impl<'a, H: Host> Store<'a, H> {
         self.task.check()?;
         Ok(Step::Instance(Instance(owner)))
     }
-    // A module owns a nonempty, immutable binary. Use its address only
-    // to navigate this store-local digital tree. Neither the address nor
-    // the search path affects the record order, identities or fuel.
+    // A module owns a nonempty, immutable binary. Its address only
+    // determines the search path, never record order, identity or fuel.
     fn source(&self, bytes: &[u8]) -> Result<(usize, Option<Edge>), Error> {
-        let owner = self.modules.count();
-        if owner == 0 {
-            return Ok((owner, None));
-        }
-        let mut current = 0;
-        let mut bits = bytes.as_ptr().addr();
-        for _ in 0..=usize::BITS {
-            let node = self.modules.at(current)?;
-            if core::ptr::eq(bytes, node.view.bytes) {
-                return Ok((current, None));
-            }
-            let branch = bits & 1;
-            bits >>= 1;
-            let next = *node.children.get(branch).ok_or(Error::InvalidState)?;
-            if next == 0 {
-                return Ok((
-                    owner,
-                    Some(Edge {
-                        parent: current,
-                        branch,
-                    }),
-                ));
-            }
-            current = next;
-        }
-        Err(Error::InvalidState)
+        Edge::find(
+            self.modules.read(),
+            bytes.as_ptr().addr(),
+            |row| core::ptr::eq(bytes, row.view.bytes),
+            |row| row.children,
+        )
     }
 
     // Do not leave links into a suffix rolled back by a rejected import
     // or an incompatible global initializer.
     fn publish_source(&mut self, registration: Registration) -> Result<(), Error> {
-        if let Some(Edge { parent, branch }) = registration.edge {
-            *self
-                .modules
-                .edit(parent)?
-                .children
-                .get_mut(branch)
-                .ok_or(Error::InvalidState)? = registration.owner;
+        if let Some(edge) = registration.edge {
+            edge.attach(
+                &mut self.modules.edit(edge.parent)?.children,
+                registration.owner,
+            )?;
         }
         Ok(())
     }
@@ -1517,6 +1537,24 @@ impl<'a, H: Host> Store<'a, H> {
             self.stack.values.put(*arg)?;
         }
         pin!(self.run(Some(addr), None, stepping)).await
+    }
+
+    /// Number of suspended calls and notifications. A reentrant adapter
+    /// must only answer its own suspension, one above its entry depth.
+    pub fn suspension_depth(&self) -> usize {
+        self.suspended.count()
+    }
+
+    /// Abandon entries interrupted in adapter code. Keep the caller's
+    /// suspended frames and all completed effects, not the callee's stack.
+    pub fn abandon_to(&mut self, depth: usize) -> Result<(), Error> {
+        self.check()?;
+        if depth > self.suspended.count() {
+            return Err(Error::Argument);
+        }
+        self.suspended.truncate(depth);
+        self.reset();
+        Ok(())
     }
 
     /// Supply the most recent suspended call's results or throw into its
@@ -2478,6 +2516,97 @@ struct Registration {
 struct Edge {
     parent: usize,
     branch: usize,
+}
+
+impl Edge {
+    // One bit per level plus a final identity check. Zero is the root
+    // and cannot be a child. A miss gives the edge for the next row.
+    fn find<T>(
+        rows: &[T],
+        mut bits: usize,
+        matches: impl Fn(&T) -> bool,
+        children: impl Fn(&T) -> [usize; 2],
+    ) -> Result<(usize, Option<Self>), Error> {
+        if rows.is_empty() {
+            return Ok((0, None));
+        }
+        let mut current = 0;
+        for _ in 0..=usize::BITS {
+            let node = rows.get(current).ok_or(Error::InvalidState)?;
+            if matches(node) {
+                return Ok((current, None));
+            }
+            let branch = bits & 1;
+            bits >>= 1;
+            let next = *children(node).get(branch).ok_or(Error::InvalidState)?;
+            if next == 0 {
+                return Ok((
+                    rows.len(),
+                    Some(Self {
+                        parent: current,
+                        branch,
+                    }),
+                ));
+            }
+            current = next;
+        }
+        Err(Error::InvalidState)
+    }
+
+    fn attach(self, children: &mut [usize; 2], index: usize) -> Result<(), Error> {
+        *children.get_mut(self.branch).ok_or(Error::InvalidState)? = index;
+        Ok(())
+    }
+}
+
+struct ImportName<'a> {
+    slot: usize,
+    names: (&'a str, &'a str),
+    children: [usize; 2],
+}
+
+impl<'a> ImportName<'a> {
+    // The first instance's address slot identifies the import across all
+    // aliases of the image, even if that instance used a non-host binding.
+    // Only UTF-8 validation is shared, never the host's authorization.
+    async fn get<H>(
+        rows: &mut List<H, Self>,
+        task: &mut Task<'_, H>,
+        source: &Linked<'a>,
+        import: &Import,
+    ) -> Result<(&'a str, &'a str), Error>
+    where
+        H: Host,
+    {
+        let slot = source.slot(import.item)?;
+        let (at, edge) = Edge::find(
+            rows.read(),
+            slot,
+            |row| row.slot == slot,
+            |row| row.children,
+        )?;
+        if at == rows.count() {
+            task.charge(add(import.module.len, import.name.len)?)
+                .await?;
+            let names = (
+                source.view.name(import.module)?,
+                source.view.name(import.name)?,
+            );
+            rows.push_restore_scratch(
+                task,
+                Self {
+                    slot,
+                    names,
+                    children: [0; 2],
+                },
+            )
+            .await?;
+            if let Some(edge) = edge {
+                edge.attach(&mut rows.edit(edge.parent)?.children, at)?;
+            }
+        }
+        Ok(rows.at(at)?.names)
+    }
 }
 
 #[derive(Clone, Copy)]

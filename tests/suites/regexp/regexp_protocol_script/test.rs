@@ -75,6 +75,21 @@ fn search_effects() {
     );
 }
 
+/// String.prototype.matchAll forwards the failed clone's diagnostic even
+/// for a named escape that was a literal in the original matcher.
+#[test]
+fn string_match_all_clone_syntax_error() {
+    check(
+        r#"
+        const rx = /\k<missing>/g;
+        Object.defineProperty(rx, "flags", { value: "gu" });
+        let error;
+        try { "".matchAll(rx); } catch (e) { error = e; }
+        error !== {} && error instanceof SyntaxError && error.message === "invalid backreference"
+        "#,
+    );
+}
+
 /// Nested matchAll copies a changed index after subject conversion. The
 /// outer search resumes conversion only once, even when valueOf throws.
 #[test]

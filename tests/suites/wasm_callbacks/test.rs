@@ -97,6 +97,29 @@ fn reentry() {
     assert_eq!(host.calls.load(SeqCst), 0);
 }
 
+/// Discard only an interrupted nested entry. An impossible depth must
+/// not alter the pending call, and the outer frame can still resume.
+#[test]
+fn abandon_nested_entry() {
+    let host = Local::default();
+    let module = parse(&host, &wat(MODULE), Limits::default()).unwrap();
+    let mut store = Store::new(&host, Policy::default());
+    let i = run(store.instantiate(&module, |_, _, _| Some(Extern::Host(1)))).unwrap();
+    let outer = store.export(i, "outer").unwrap();
+    let inner = store.export(i, "tail").unwrap();
+    let call = run(store.begin_invoke(outer, &[])).unwrap();
+    let base = store.suspension_depth();
+    assert_eq!(base, 1);
+    assert_eq!(run(store.begin_invoke(inner, &[])), Ok(call));
+    assert_eq!(store.abandon_to(3), Err(Error::Argument));
+    assert_eq!(store.suspension_depth(), 2);
+    store.abandon_to(base).unwrap();
+    assert_eq!(store.suspension_depth(), base);
+    assert_eq!(run(store.resume(Ok(&[Value::I32(40)]))), Ok(Step::Return));
+    assert_eq!(store.values().unwrap(), [Value::I32(42)]);
+    assert_eq!(store.suspension_depth(), 0);
+}
+
 /// External mutations observe types, bounds and invalidation on grow(0).
 /// Snapshots retain adapter credit, typed handles and memory generations.
 #[test]

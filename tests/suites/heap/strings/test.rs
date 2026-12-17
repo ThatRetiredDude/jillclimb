@@ -37,11 +37,11 @@ impl Render<Local> for Fill<'_> {
 }
 
 fn colliding_strings() -> (Vec<u16>, Vec<u16>) {
-    // Both hashes are 0x178bab1c.
+    // Both hashes are 0xf4b0f96e.
     let mut first = vec![0xd800; 300];
     let mut second = first.clone();
-    first.extend([15457, 54522, 12614]);
-    second.extend([37575, 49770, 10080]);
+    first.extend([0, 46843, 48060]);
+    second.extend([1, 4822, 42898]);
     (first, second)
 }
 
@@ -398,9 +398,9 @@ fn prefix_hash_collision() {
 /// prefix. No partial comparison may publish or replace the original ID.
 #[test]
 fn colliding_prefixes_preserve_identity_at_every_fuel_cut() {
-    // The first two units of either key give the FNV state 0x65d199a5.
-    let left = [0x5d19, 0x40b3, 0xd801];
-    let right = [0x8018, 0xd800, 0xd801];
+    // The first two units of either key give the polynomial state 0x12ca9fcd.
+    let left = [41727, 16531, 0xd801];
+    let right = [0, 0xd800, 0xd801];
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Local;
         let mut heap = Heap::new();

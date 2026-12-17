@@ -784,9 +784,7 @@ fn create_pair(
         padding: Value::Undefined,
         done: false,
     };
-    let id = heap
-        .create_joint_iterator(&Local, budget, kind, 2, |_| Ok(item))
-        .unwrap();
+    let id = run(heap.create_joint_iterator(&Local, budget, kind, 2, |_| Ok(item))).unwrap();
 
     (id, item)
 }

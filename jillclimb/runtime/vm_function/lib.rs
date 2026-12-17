@@ -40,7 +40,7 @@ impl FunctionAction {
     ) -> Result<Step<Infallible>, Fault<H::Error>>
     where
         H: HeapHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error> + ProgramHost,
-        B: AsRef<[u8]>,
+        B: AsRef<[u8]> + Sync,
     {
         let host = bindings.host;
         let heap = &mut *bindings.heap;

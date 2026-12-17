@@ -1131,6 +1131,53 @@ fn compare(live: &Realm<'_, Services>, restored: &Realm<'_, Services>, encoding:
     }
 }
 
+/// Deliveries sharing a namespace must not each revisit the lexical scopes
+/// before its module. Restore keeps the original FIFO, snapshot and fuel.
+#[test]
+fn shared_delivery_restore_work() {
+    let programs = [program(Goal::Module, "export const n = 42")];
+    let measure = |scopes, deliveries| {
+        let host = Services::new();
+        let loader = Loader::default();
+        let policy = Policy::permissive();
+        let realm = Realm::new(&host, &policy);
+        script(
+            &realm,
+            &format!(
+                "let capture, next = 0;
+                 for (let i = 0; i < {scopes}; i++) capture = () => i;
+                 for (let i = 0; i < {deliveries}; i++) {{
+                     import('dep').then(m => {{ if (i === next && m.n === 42) ++next; }});
+                 }}"
+            ),
+        );
+        for _ in 0..deliveries {
+            assert!(run_load(&realm, &programs, &loader).unwrap());
+        }
+        let mut data = Output::new(Encoding::Fixed);
+        let saved = realm.snapshot(&mut data).unwrap();
+        host.checks.store(0, Relaxed);
+        let copy = run(pin!(Realm::restore(
+            &host,
+            &policy,
+            &saved,
+            &mut data.input()
+        )))
+        .unwrap();
+        let checks = host.checks.load(Relaxed);
+        compare(&realm, &copy, Encoding::Fixed);
+        for _ in 0..2 * deliveries {
+            assert!(run_job(&copy).unwrap());
+        }
+        assert!(!run_job(&copy).unwrap());
+        assert_eq!(script(&copy, "next"), Value::Number(f64::from(deliveries)));
+        checks
+    };
+    // Subtract the cost of the same queue without the unrelated prefix.
+    let [one, many] = [1, 64].map(|n| measure(256, n) - measure(0, n));
+    assert!(many <= 2 * one, "one: {one}, many: {many}");
+}
+
 /// A pending load, a parked module and an atomic waiter share one restored
 /// FIFO. Notification cannot skip a denied load or duplicate evaluation.
 #[test]
@@ -2284,4 +2331,54 @@ fn funded_referrer_search() {
     }
     assert_eq!(loader.calls.load(Relaxed), 1);
     assert!(peak < 128, "peak: {peak}");
+}
+
+/// Every instance creates a distinct `import.meta` even for identical source.
+#[test]
+fn metadata_restore_work() {
+    module_growth(Goal::Module, "import.meta; effects++");
+}
+
+/// Loading the same specifier from different scripts records separate outcomes.
+#[test]
+fn history_restore_work() {
+    module_growth(Goal::Script, "import('dep')");
+}
+
+fn module_growth(goal: Goal, source: &str) {
+    let entry = program(goal, source);
+    let registry = [program(Goal::Module, "effects++")];
+    let loader = Loader::default();
+    let policy = Policy::permissive();
+    let [base, small, large] = [0, 512, 1024].map(|n| {
+        let host = Services::new();
+        let realm = Realm::new(&host, &policy);
+        script(&realm, "let effects=0");
+        for _ in 0..n {
+            run(pin!(realm.execute(&entry))).unwrap();
+            if goal == Goal::Script {
+                drain(&realm, &registry, &loader);
+            }
+        }
+        let mut image = Output::new(Encoding::Fixed);
+        let saved = realm.snapshot(&mut image).unwrap();
+        host.checks.store(0, Relaxed);
+        let restored = run(pin!(Realm::restore(
+            &host,
+            &policy,
+            &saved,
+            &mut image.input()
+        )))
+        .unwrap();
+        let checks = host.checks.load(Relaxed);
+        compare(&realm, &restored, Encoding::Fixed);
+        assert_eq!(script(&restored, "effects"), Value::Number(f64::from(n)));
+        checks
+    });
+    // Exclude the cost of the intrinsics. Doubling the number of records
+    // allows for index growth, but not a scan of each preceding program.
+    assert!(
+        2 * (large - base) <= 5 * (small - base),
+        "base: {base}, small: {small}, large: {large}"
+    );
 }

@@ -279,10 +279,13 @@ where
         }
         Start::Dispatch(builtin) => builtin,
     };
-    if let Builtin::Function(
-        method @ (FunctionMethod::Call | FunctionMethod::Apply | FunctionMethod::HasInstance),
-    ) = builtin
-    {
+    if let Builtin::Function(FunctionMethod::HasInstance) = builtin {
+        return invoke!(
+            HasInstance,
+            jillclimb_instanceof::ordinary(host, budget, heap, call.receiver, call.arg(0))
+        );
+    }
+    if let Builtin::Function(method @ (FunctionMethod::Call | FunctionMethod::Apply)) = builtin {
         return function_step(host, budget, heap, method, call);
     }
     if builtin == Builtin::Function(FunctionMethod::Bind) {
@@ -451,11 +454,11 @@ where
             Iterator,
             jillclimb_iterator_builtin::resume(host, budget, heap, next, result)
         ),
-        Next::HasInstance(next) => {
-            return has_instance(jillclimb_instanceof::resume(
-                host, budget, heap, next, result,
-            ));
-        }
+        Next::HasInstance(next) => invoke!(
+            output,
+            HasInstance,
+            jillclimb_instanceof::resume(host, budget, heap, next, result)
+        ),
         Next::Date(next) => invoke!(
             output,
             Date,
@@ -587,24 +590,8 @@ fn function_step<H>(
 where
     H: BuiltinHost,
 {
-    if method == FunctionMethod::HasInstance {
-        return has_instance(jillclimb_instanceof::ordinary(
-            host,
-            budget,
-            heap,
-            call.receiver,
-            call.arg(0),
-        ));
-    }
     let step = jillclimb_forward::begin(host, budget, heap, method, call)?;
     Ok(step.map_resume(|()| Resume(Next::Forward)))
-}
-
-fn has_instance<E>(
-    step: Result<CallStep<jillclimb_instanceof::Resume>, Fault<E>>,
-) -> Result<CallStep<Resume>, Fault<E>> {
-    let step = step?;
-    Ok(step.map_resume(|next| Resume(Next::HasInstance(next))))
 }
 
 async fn direct<H>(

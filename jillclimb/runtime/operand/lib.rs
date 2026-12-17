@@ -105,7 +105,10 @@ where
         ))));
     }
     if op == BinaryOp::InstanceOf {
-        let step = jillclimb_instanceof::operator(host, budget, heap, left, right)?;
+        let step = pin!(jillclimb_instanceof::operator(
+            host, budget, heap, left, right
+        ))
+        .await?;
         return Ok(step.map_resume(|resume| Resume(Continuation::Instance(resume))));
     }
     let target = if op == BinaryOp::In {
@@ -132,7 +135,10 @@ where
 {
     match resume.0 {
         Continuation::Instance(resume) => {
-            let step = jillclimb_instanceof::resume(host, budget, heap, resume, result)?;
+            let step = pin!(jillclimb_instanceof::resume(
+                host, budget, heap, resume, result
+            ))
+            .await?;
             Ok(step.map_resume(|next| Resume(Continuation::Instance(next))))
         }
         Continuation::Has => {

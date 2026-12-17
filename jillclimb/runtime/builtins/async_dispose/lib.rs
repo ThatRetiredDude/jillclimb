@@ -39,7 +39,7 @@ impl Resume {
         mut self,
         host: &H,
         budget: &mut Budget,
-        heap: &Heap<H>,
+        heap: &mut Heap<H>,
         mut next: Option<ResourceId>,
         mut wait: Wait,
     ) -> Result<Step, Fault<H::Error>>
@@ -61,7 +61,7 @@ impl Resume {
                 wait,
                 fallback,
             };
-            if let Some(call) = jillclimb_disposable_builtin::invoke(action, self) {
+            if let Some(call) = jillclimb_disposable_builtin::invoke(heap, action, self)? {
                 return Ok(Step::Run(call));
             }
             if matches!(wait, Wait::None) {

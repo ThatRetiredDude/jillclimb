@@ -1394,12 +1394,14 @@ fn mapped_parameters_and_capture() {
             )
             .unwrap()
     );
-    env.map_arguments(&READY, &mut budget, params, |meter, id| {
-        assert_eq!(id, name);
-        batch
-            .map_parameter(&READY, meter, args, index, params.index())
-            .map(Some)
-    })
+    run(
+        env.map_arguments(&READY, &mut budget, params, |meter: &mut Budget, id| {
+            assert_eq!(id, name);
+            batch
+                .map_parameter(&READY, meter, args, index, params.index())
+                .map(Some)
+        }),
+    )
     .unwrap();
     batch.commit();
     let mut b = Bindings {
@@ -1523,10 +1525,11 @@ fn direct_eval_in_a_function() {
         b.load(z, false).unwrap(),
         Access::Error(ErrorKind::Reference)
     );
-    run(b.store_block_function(base, x, Value::Null)).unwrap();
+    assert_eq!(b.block_function_target(base, x), Ok(None));
     assert_eq!(b.env.own(b.host, b.budget, caller, x), Ok(None));
     assert!(b.delete(y).unwrap());
-    run(b.store_block_function(base, y, Value::Null)).unwrap();
+    let target = b.block_function_target(base, y).unwrap().unwrap();
+    run(b.put_resolved(target, Value::Null, false)).unwrap();
     assert!(b.delete(y).unwrap());
     b.scope = base;
     assert_eq!(b.load(x, false).unwrap(), Access::Value(Value::Number(4.0)));
@@ -1618,7 +1621,7 @@ fn restricted_global_functions() {
     let blocked = prologue(Goal::Script, &[(b'y', D::LegacyVar)]);
     run(b.instantiate(&blocked, Target(0))).unwrap().unwrap();
     for name in [x, y] {
-        run(b.store_block_function(global, name, Value::Null)).unwrap();
+        assert_eq!(b.block_function_target(global, name), Ok(None));
     }
     assert_eq!(
         b.load(x, false).unwrap(),
@@ -1737,7 +1740,8 @@ fn block_function_arguments_in_separate_body() {
         scope: body,
     };
     let updated = Value::Boolean(true);
-    run(b.store_block_function(outer, name, updated)).unwrap();
+    let target = b.block_function_target(outer, name).unwrap().unwrap();
+    run(b.put_resolved(target, updated, false)).unwrap();
     assert_eq!(b.load(name, false).unwrap(), Access::Value(updated));
     assert!(b.delete(name).unwrap());
     assert_eq!(b.load(name, false).unwrap(), Access::Value(Value::Null));
@@ -2153,8 +2157,9 @@ fn lexical_accessors_keep_the_original_receiver() {
         })
     };
     assert_eq!(b.load(name, false), get(object));
+    let target = b.block_function_target(root, name).unwrap().unwrap();
     assert_eq!(
-        run(b.store_block_function(root, name, Value::Object(getter))),
+        run(b.put_resolved(target, Value::Object(getter), false)),
         set(object)
     );
 

@@ -1212,14 +1212,22 @@ fn validate_disposable_slots() {
             fallback: false,
         },
         Action::Adopt {
+            realm: jillclimb_value::RealmId::new(1),
+            method,
+            value: Value::Null,
+        },
+        Action::Adopt {
+            realm: jillclimb_value::RealmId::PRIMARY,
             method,
             value: Value::Object(future),
         },
         Action::Adopt {
+            realm: jillclimb_value::RealmId::PRIMARY,
             method,
             value: Value::String(StringId::new(1)),
         },
         Action::Adopt {
+            realm: jillclimb_value::RealmId::PRIMARY,
             method,
             value: Value::BigInt(BigIntId::new(1)),
         },
@@ -1271,6 +1279,7 @@ fn restore_disposable_aliases() {
             fallback: true,
         },
         Action::Adopt {
+            realm: jillclimb_value::RealmId::PRIMARY,
             method,
             value: Value::Object(root),
         },
@@ -1474,6 +1483,46 @@ fn validate_segment_iterator() {
     image("sentenceenΑ;α", 1, 0, 3, 2, false);
     image("sentenceELΑ;α", 1, 0, 3, 0, false);
     image("sentencezzΑ;α", 1, 0, 3, 0, false);
+
+    // Interleaved profiles on the same input must not share boundaries.
+    let sentence = |locale| {
+        object(ObjectKind::Segmenter {
+            locale: StringId::new(locale),
+            granularity: StringId::new(0),
+        })
+    };
+    let parts = |segmenter| {
+        object(ObjectKind::Segments {
+            segmenter: ObjectId::new(segmenter),
+            input: StringId::new(3),
+        })
+    };
+    let cursor = |segments, index| {
+        object(ObjectKind::SegmentIterator {
+            segments: ObjectId::new(segments),
+            index,
+        })
+    };
+    let units: Vec<_> = "sentenceelenΑ;α".encode_utf16().collect();
+    for (english, valid) in [(3, true), (2, false)] {
+        check_image(
+            &[
+                Record::String { end: 8 },
+                Record::String { end: 10 },
+                Record::String { end: 12 },
+                Record::String { end: 15 },
+                sentence(1),
+                sentence(2),
+                parts(4),
+                parts(5),
+                cursor(6, 3),
+                cursor(7, english),
+                cursor(6, 2),
+            ],
+            &units,
+            valid,
+        );
+    }
 }
 
 /// Nested bindings preserve object aliases, the exact receiver and private
@@ -3109,20 +3158,21 @@ fn joint_iterator_publication() {
             done: false,
         };
         let kind = JointKind::Zip(ZipMode::Shortest);
-        let failed = heap.create_joint_iterator(&host, &mut budget, kind, 2, |i| {
-            Ok(if i == 0 {
-                source
-            } else {
-                JointItem {
-                    object: ObjectId::new(cursor),
-                    ..source
-                }
-            })
-        });
+        let failed = finish(
+            heap.create_joint_iterator(&host, &mut budget, kind, 2, |i| {
+                Ok(if i == 0 {
+                    source
+                } else {
+                    JointItem {
+                        object: ObjectId::new(cursor),
+                        ..source
+                    }
+                })
+            }),
+        );
         assert_eq!(failed, Err(Fault::InvalidState));
         assert_eq!(heap.slot_count().unwrap(), cursor);
-        let id = heap
-            .create_joint_iterator(&host, &mut budget, kind, 2, |_| Ok(source))
+        let id = finish(heap.create_joint_iterator(&host, &mut budget, kind, 2, |_| Ok(source)))
             .unwrap();
         assert_eq!(id.index(), cursor);
         assert_eq!(heap.joint_item(id, 1).unwrap().object, source.object);
@@ -3786,6 +3836,49 @@ fn exact_memory() {
         Err(Fault::Exhausted(Resource::MemoryBytes))
     );
     assert_eq!(host.live.load(Relaxed), 1);
+}
+
+/// Neither a dropped producer nor one reporting success too soon can
+/// publish a partial string or consume the reservation needed on retry.
+#[test]
+fn incomplete_string_producers() {
+    enum Incomplete {
+        Suspend,
+        Short,
+    }
+
+    impl jillclimb_heap::Generate<Provider> for Incomplete {
+        async fn generate(
+            self,
+            _: &Provider,
+            _: &mut Budget,
+            _: jillclimb_heap::Strings<'_>,
+            output: &mut jillclimb_heap::UnitWriter<'_>,
+        ) -> Result<(), Fault<ParseBoolError>> {
+            output.push(1).unwrap();
+            match self {
+                Self::Suspend => pending().await,
+                Self::Short => Ok(()),
+            }
+        }
+    }
+
+    let host = Provider::default();
+    let mut heap = Heap::new();
+    let mut budget = Budget::new(&Policy::default());
+    finish(heap.reserve(&host, &mut budget, 1, 2)).unwrap();
+    {
+        let task = heap.generate_string_funded(&host, &mut budget, 2, Incomplete::Suspend);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(pin!(task).poll(&mut cx).is_pending());
+    }
+    assert_eq!(
+        finish(heap.generate_string_funded(&host, &mut budget, 2, Incomplete::Short)),
+        Err(Fault::InvalidState)
+    );
+    assert_eq!(heap.slot_count(), Ok(0));
+    let id = heap.intern(&host, &mut budget, &[3, 4]).unwrap();
+    assert_eq!(heap.string(id).unwrap(), [3, 4]);
 }
 
 /// A failed batch can neither expose a new reference through an old object
@@ -5447,6 +5540,57 @@ fn restore_string_views() {
     check_image(&[string(4), view(0, 2), view(2, 4)], &[1, 2, 1, 2], false);
 }
 
+/// After the first view, the deferred index must enforce the same spelling
+/// and prefix rules as immediate interning, including on a digest collision.
+#[test]
+fn deferred_string_index() {
+    let string = |end| Record::String { end };
+    let view = |start, end| Record::StringView { start, end };
+    let append = |end| Record::StringAppend { end };
+    let units = [41727, 16531, 0, 0xd800];
+    check_image(&[string(4), view(0, 2), view(2, 4)], &units, true);
+    check_image(&[string(4), view(0, 2), string(4)], &units, true);
+    check_image(&[string(3), view(1, 3), string(4)], &units, false);
+    check_image(
+        &[string(3), view(1, 3), string(3), append(4)],
+        &units,
+        false,
+    );
+    check_image(&[string(4), view(2, 4), append(4)], &units, false);
+    check_image(&[string(4), view(0, 2), string(2)], &units, false);
+    check_image(&[string(4), view(0, 2), string(5)], &units, false);
+    let repeated = [1, 2, 3, 1, 2, 3];
+    check_image(&[string(3), view(0, 2), string(6)], &repeated, false);
+    check_image(
+        &[string(3), string(6), view(4, 6), append(7)],
+        &[1, 2, 3, 4, 1, 2, 3],
+        false,
+    );
+}
+
+/// A collision chain can exhaust the cheap comparison allowance. The
+/// fallback must still reject a duplicate at a different physical offset
+/// and refund scratch on success and failure.
+#[test]
+fn restore_colliding_views() {
+    let a = [41727, 16531];
+    let b = [0, 0xd800];
+    let mut units = a.repeat(63);
+    units.extend(b);
+    units.extend(a.repeat(63));
+    let mut records = vec![Record::String { end: 254 }];
+    for i in 0..64 {
+        records.push(Record::StringView {
+            start: 2 * i,
+            end: 2 * i + 128,
+        });
+    }
+    records.push(Record::StringView { start: 0, end: 5 });
+    check_image(&records, &units, true);
+    records.push(Record::StringView { start: 2, end: 7 });
+    check_image(&records, &units, false);
+}
+
 /// Nested slices share storage, preserve UTF-16 boundaries and intern by
 /// content. An interrupted slice cannot publish an index entry.
 #[test]
@@ -5459,22 +5603,22 @@ fn intern_string_views() {
         finish(heap.reserve(&host, &mut budget, 4, units.len())).unwrap();
         let source = heap.intern(&host, &mut budget, &units).unwrap();
         assert_eq!(
-            heap.intern_slice(&host, &mut budget, source, 3..5),
+            finish(heap.intern_slice(&host, &mut budget, source, 3..5)),
             Err(Fault::InvalidState)
         );
         let mut attempt = Budget::new(&policy);
         host.cancel_on_write.store(true, Relaxed);
         assert_eq!(
-            heap.intern_slice(&host, &mut attempt, source, 1..4),
+            finish(heap.intern_slice(&host, &mut attempt, source, 1..4)),
             Err(Fault::Cancelled)
         );
         host.cancelled.store(false, Relaxed);
         assert_eq!(heap.slot_count(), Ok(1));
         assert_eq!(heap.find(&host, &mut budget, &units[1..]), Ok(None));
-        let view = heap.intern_slice(&host, &mut budget, source, 1..4).unwrap();
-        let nested = heap.intern_slice(&host, &mut budget, view, 1..3).unwrap();
-        let single = heap.intern_slice(&host, &mut budget, view, 0..1).unwrap();
-        let empty = heap.intern_slice(&host, &mut budget, single, 1..1).unwrap();
+        let view = finish(heap.intern_slice(&host, &mut budget, source, 1..4)).unwrap();
+        let nested = finish(heap.intern_slice(&host, &mut budget, view, 1..3)).unwrap();
+        let single = finish(heap.intern_slice(&host, &mut budget, view, 0..1)).unwrap();
+        let empty = finish(heap.intern_slice(&host, &mut budget, single, 1..1)).unwrap();
         assert_eq!(heap.slot_count(), Ok(4));
         let (mut data, checkpoint) = Packet::capture(&host, &budget, &heap);
         let (mut input, mut resumed) =
@@ -5490,7 +5634,7 @@ fn intern_string_views() {
         ] {
             assert_eq!(restored.string(id).unwrap(), &units[range.clone()]);
             assert_eq!(
-                restored.intern_slice(&host, &mut resumed, source, range),
+                finish(restored.intern_slice(&host, &mut resumed, source, range)),
                 Ok(id)
             );
         }

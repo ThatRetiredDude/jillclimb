@@ -4,7 +4,7 @@
 
 use core::convert::Infallible;
 use core::error::Error;
-use core::future::Future;
+use core::future::{Future, ready};
 use core::marker::PhantomData;
 use core::num::{NonZeroU8, NonZeroU32};
 use core::ops::ControlFlow;
@@ -42,6 +42,30 @@ pub trait EnvironmentAccess: Sync {
     fn environment_provider(&self) -> &Self::EnvironmentStorage;
 }
 
+/// A parameter may need fuel to reach its declaration. Make the parked
+/// link explicitly Send so the entire invocation can migrate while waiting.
+pub trait ParameterLink<E>: Send {
+    fn link(
+        &mut self,
+        budget: &mut Budget,
+        name: StringId,
+    ) -> impl Future<Output = Result<Option<ParameterId>, Fault<E>>> + Send;
+}
+
+impl<F, E> ParameterLink<E> for F
+where
+    E: Send,
+    F: FnMut(&mut Budget, StringId) -> Result<Option<ParameterId>, Fault<E>> + Send,
+{
+    fn link(
+        &mut self,
+        budget: &mut Budget,
+        name: StringId,
+    ) -> impl Future<Output = Result<Option<ParameterId>, Fault<E>>> + Send {
+        ready(self(budget, name))
+    }
+}
+
 /// Scopes owned by the selected buffer and application error types.
 /// The arena retains no reference to the provider or its authorities.
 pub type Environments<H> = EnvironmentArena<
@@ -57,6 +81,7 @@ pub struct EnvironmentArena<B, E> {
     error: PhantomData<fn() -> E>,
     len: usize,
     parameters: u32,
+    module_root: Option<NonZeroU32>,
     private_call: Option<PrivateCall>,
     retained: usize,
 }
@@ -71,12 +96,14 @@ where
                 realm: RealmId::PRIMARY,
                 outer: None,
                 head: None,
+                root: None,
                 kind: ScopeKind::Lexical,
             },
             slots: Storage::empty(),
             error: PhantomData,
             len: 0,
             parameters: 0,
+            module_root: None,
             private_call: None,
             retained: 0,
         }
@@ -202,7 +229,7 @@ where
             if !binding.belongs_to(EnvironmentId::GLOBAL, id) || binding.shared.is_some() {
                 return Err(Fault::InvalidState);
             }
-            if visit(binding.name, binding.kind, binding.value)?.is_break() {
+            if visit(binding.name, binding.kind, binding.value())?.is_break() {
                 return Ok(ControlFlow::Break(()));
             }
             next = binding.previous;
@@ -245,6 +272,7 @@ where
             kind: ScopeKind::Lexical,
             outer: Some(_),
             head: None,
+            root: None,
             ..
         } = self.scope(scope)?
         else {
@@ -361,10 +389,10 @@ where
             return Err(Fault::InvalidState);
         };
         budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)?;
-        let parent = callee.outer.ok_or(Fault::InvalidState)?;
+        let parent = callee.outer().ok_or(Fault::InvalidState)?;
         if !caller.plain_call()
             || caller
-                .outer
+                .outer()
                 .is_none_or(|outer| outer.index() >= old.index())
             || !callee.plain_call()
             || callee.head.is_some()
@@ -422,15 +450,49 @@ where
         budget: &mut Budget,
         program: u32,
     ) -> Result<EnvironmentId, Fault<E>> {
-        self.push_scope(
-            host,
-            budget,
-            EnvironmentId::GLOBAL,
-            ScopeKind::Module(ModuleBinding {
-                program,
-                evaluation: None,
-            }),
-        )
+        budget.poll(host).map_err(Stop::fault)?;
+        self.push_module(ModuleBinding::new(program, None), || {
+            budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)
+        })
+    }
+
+    /// Module scopes never belong to a reclaimable call suffix. Keep
+    /// the search links in those scopes and rebuild them in wire order,
+    /// so a queued delivery need not scan unrelated lexical records.
+    fn push_module<P>(
+        &mut self,
+        binding: ModuleBinding,
+        mut work: impl FnMut() -> Result<(), P>,
+    ) -> Result<EnvironmentId, P>
+    where
+        P: From<Fault<E>>,
+    {
+        let position = self.module_position(binding.program, &mut work)?;
+        let (id, len) = self.stage(Record::Scope(Scope {
+            realm: RealmId::PRIMARY,
+            outer: Some(NonZeroU32::MIN),
+            kind: ScopeKind::Module(binding),
+            head: None,
+            root: None,
+        }))?;
+        let link = match position {
+            ModulePosition::Root => &mut self.module_root,
+            ModulePosition::Vacant(parent, side) => self
+                .module_mut(parent.get())?
+                .children
+                .get_mut(side)
+                .ok_or(Fault::InvalidState)?,
+            ModulePosition::Present(..) => return Err(Fault::InvalidState.into()),
+        };
+        if link.is_some() {
+            return Err(Fault::InvalidState.into());
+        }
+        // No host call can intervene between publishing the link and
+        // advancing the visible extent of the arena.
+        work()?;
+        *link = Some(id);
+        self.len = len;
+        Ok(EnvironmentId(id.get()))
     }
 
     /// Bind a fresh top-level promise once. The scope owns the guest
@@ -443,19 +505,24 @@ where
         program: u32,
         promise: ObjectId,
     ) -> Result<(), Fault<E>> {
-        let Record::Scope(Scope {
-            kind: ScopeKind::Module(binding),
-            ..
-        }) = self.record_mut(scope.index())?
-        else {
-            return Err(Fault::InvalidState);
-        };
+        let binding = self.module_mut(scope.index())?;
         if binding.program != program || binding.evaluation.is_some() {
             return Err(Fault::InvalidState);
         }
         budget.poll(host).map_err(Stop::fault)?;
         binding.evaluation = Some(promise);
         Ok(())
+    }
+
+    fn module_mut(&mut self, index: u32) -> Result<&mut ModuleBinding, Fault<E>> {
+        let Record::Scope(Scope {
+            kind: ScopeKind::Module(binding),
+            ..
+        }) = self.record_mut(index)?
+        else {
+            return Err(Fault::InvalidState);
+        };
+        Ok(binding)
     }
 
     /// Cached imports and restored jobs consult the same module identity.
@@ -474,30 +541,48 @@ where
     pub fn module_scope<P>(
         &self,
         program: u32,
-        mut work: impl FnMut() -> Result<(), P>,
+        work: impl FnMut() -> Result<(), P>,
     ) -> Result<(EnvironmentId, ModuleBinding), P>
     where
         P: From<Fault<E>>,
     {
+        let ModulePosition::Present(scope, binding) = self.module_position(program, work)? else {
+            return Err(Fault::InvalidState.into());
+        };
+        Ok((scope, binding))
+    }
+
+    /// Each link consumes one bit of the exact program ID. Even adversarial
+    /// gaps between module IDs cannot make a path longer than 32 links.
+    fn module_position<P>(
+        &self,
+        program: u32,
+        mut work: impl FnMut() -> Result<(), P>,
+    ) -> Result<ModulePosition, P>
+    where
+        P: From<Fault<E>>,
+    {
+        let Some(mut current) = self.module_root else {
+            return Ok(ModulePosition::Root);
+        };
         let slots = self.slots.read()?;
-        for (index, slot) in slots
-            .get(..self.len)
-            .ok_or(Fault::Capacity)?
-            .iter()
-            .enumerate()
-        {
+        let mut bits = program;
+        for _ in 0..=u32::BITS {
             work()?;
-            if let Some(binding) = slot.module()
-                && binding.program == program
-            {
-                let id = EnvironmentId(
-                    u32::try_from(index)
-                        .map_err(|_| Fault::Overflow)?
-                        .checked_add(1)
-                        .ok_or(Fault::Overflow)?,
-                );
-                return Ok((id, binding));
+            let binding = slots
+                .get(self.position(current.get())?)
+                .and_then(EnvironmentSlot::module)
+                .ok_or(Fault::InvalidState)?;
+            if binding.program == program {
+                let scope = EnvironmentId(current.get());
+                return Ok(ModulePosition::Present(scope, binding));
             }
+            let side = usize::from(bits & 1 != 0);
+            let Some(child) = *binding.children.get(side).ok_or(Fault::InvalidState)? else {
+                return Ok(ModulePosition::Vacant(current, side));
+            };
+            current = child;
+            bits >>= 1;
         }
         Err(Fault::InvalidState.into())
     }
@@ -576,9 +661,18 @@ where
         budget.poll(host).map_err(Stop::fault)?;
         let (index, len) = self.stage(Record::Scope(Scope {
             realm,
-            outer,
+            outer: match outer {
+                None => None,
+                Some(id) => Some(
+                    id.index()
+                        .checked_add(1)
+                        .and_then(NonZeroU32::new)
+                        .ok_or(Fault::Overflow)?,
+                ),
+            },
             kind,
             head: None,
+            root: None,
         }))?;
         Ok((EnvironmentId(index.get()), len))
     }
@@ -664,7 +758,7 @@ where
                 };
                 return Ok(Some((id, binding)));
             }
-            next = scope.outer;
+            next = scope.outer();
         }
         Ok(None)
     }
@@ -685,7 +779,7 @@ where
             >,
     {
         let scope = *self.scope(id)?;
-        let outer = scope.outer.ok_or(Fault::InvalidState)?;
+        let outer = scope.outer().ok_or(Fault::InvalidState)?;
         if !matches!(scope.kind, ScopeKind::Lexical) {
             return Err(Fault::InvalidState);
         }
@@ -698,7 +792,9 @@ where
         while let Some(id) = next {
             budget.fuel(host, 1).await.map_err(Stop::fault)?;
             let b = *batch.env.binding(id)?;
-            batch.append(b.name, b.kind, b.value)?;
+            batch
+                .create(host, budget, b.name, b.kind, b.value())?
+                .ok_or(Fault::InvalidState)?;
             next = b.previous;
         }
         batch.commit(host, budget)?;
@@ -715,7 +811,7 @@ where
         while let Some(id) = next {
             budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)?;
             let b = self.binding(id)?;
-            if b.kind != BindingKind::Mutable || b.value.is_none() {
+            if b.kind != BindingKind::Mutable || b.value().is_none() {
                 return Err(Fault::InvalidState);
             }
             next = b.previous;
@@ -725,7 +821,7 @@ where
     }
 
     pub fn outer(&self, id: EnvironmentId) -> Result<Option<EnvironmentId>, Fault<E>> {
-        Ok(self.scope(id)?.outer)
+        Ok(self.scope(id)?.outer())
     }
 
     pub fn own(
@@ -757,9 +853,11 @@ where
     }
 
     fn chain(&self, scope: EnvironmentId) -> Result<Chain, Fault<E>> {
+        let record = self.scope(scope)?;
         Ok(Chain {
             scope,
-            head: self.scope(scope)?.head,
+            head: record.head,
+            root: record.root,
         })
     }
 
@@ -768,69 +866,78 @@ where
         chain: Chain,
         name: StringId,
         include_deleted: bool,
-        mut work: impl FnMut() -> Result<(), P>,
+        work: impl FnMut() -> Result<(), P>,
     ) -> Result<Option<BindingId>, P>
     where
         P: From<Fault<E>>,
     {
+        let position = self.name_position(chain, name, work)?;
+        Ok(match position {
+            NamePosition::Present(id) => Some(id),
+            NamePosition::Deleted(id) if include_deleted => Some(id),
+            NamePosition::First | NamePosition::Deleted(_) | NamePosition::Vacant(_, _) => None,
+        })
+    }
+
+    /// The first declaration of each spelling owns a node. Each edge
+    /// consumes one low bit of the exact interned ID, giving at most 32
+    /// edges even when the guest controls declaration and interning order.
+    fn name_position<P>(
+        &self,
+        chain: Chain,
+        name: StringId,
+        mut work: impl FnMut() -> Result<(), P>,
+    ) -> Result<NamePosition, P>
+    where
+        P: From<Fault<E>>,
+    {
         work()?;
-        let bucket = Binding::bucket(name).map_err(Fault::widen)?;
-        let mut next = chain.head;
-        while let Some(index) = next {
+        let Some(mut current) = chain.root else {
+            return Ok(NamePosition::First);
+        };
+        let slots = self.slots.read()?;
+        let head = chain.head.ok_or(Fault::InvalidState)?;
+        let prefix = slots
+            .get(..usize::try_from(head.index()).map_err(|_| Fault::Overflow)?)
+            .ok_or(Fault::Capacity)?;
+        let mut mask = 0u32;
+        let mut bits = name.index();
+        for _ in 0..=u32::BITS {
             work()?;
-            let binding = self.binding(index)?;
-            if !binding.belongs_to(chain.scope, index) {
+            let binding = Record::at::<E>(prefix, self.position(current.index())?)?.binding()?;
+            if !binding.belongs_to(chain.scope, current) {
                 return Err(Fault::InvalidState.into());
             }
-            if binding.name == name && (include_deleted || !binding.deleted()) {
-                return Ok(Some(index));
-            }
-            next = binding.previous;
-            let Some(first) = binding.ordered_from else {
-                next = match binding.predecessor(index, bucket) {
-                    Ok(prior) => prior,
-                    Err(error) => return Err(error.widen().into()),
+            if binding.name == name {
+                let BindingValue::Deleted(replacement) = binding.value else {
+                    return Ok(NamePosition::Present(current));
                 };
-                continue;
-            };
-            if Some(first) == next {
-                continue;
-            }
-            work()?;
-            let initial = self.binding(first)?;
-            next = initial.previous;
-            if name.index() <= initial.name.index() {
-                if initial.name == name && (include_deleted || !initial.deleted()) {
-                    return Ok(Some(first));
+                // Retain the tombstone for old references. Recreating
+                // the spelling updates the same node, never a longer chain.
+                if let Some(id) = replacement
+                    && let Some(cell) = chain.candidate(prefix, id)
+                    && cell.is_replacement
+                    && cell.name == name
+                    && !cell.deleted()
+                {
+                    return Ok(NamePosition::Present(id));
                 }
-                continue;
+                return Ok(NamePosition::Deleted(current));
             }
-            if name.index() >= binding.name.index() {
-                continue;
-            }
-            let mut low = first.index();
-            let mut high = index.index();
-            loop {
-                let mid = low.midpoint(high);
-                if mid == low {
-                    break;
-                }
-                work()?;
-                let candidate = BindingId(NonZeroU32::new(mid).ok_or(Fault::InvalidState)?);
-                let binding = self.binding(candidate)?;
-                match binding.name.index().cmp(&name.index()) {
-                    core::cmp::Ordering::Less => low = mid,
-                    core::cmp::Ordering::Greater => high = mid,
-                    core::cmp::Ordering::Equal => {
-                        if include_deleted || !binding.deleted() {
-                            return Ok(Some(candidate));
-                        }
-                        break;
-                    }
-                }
+            let side = usize::from(bits & 1 != 0);
+            bits >>= 1;
+            mask = (mask << 1) | 1;
+            if let Some(id) = *binding.children.get(side).ok_or(Fault::InvalidState)?
+                && let Some(child) = chain.candidate(prefix, id)
+                && !child.is_replacement
+                && (child.name.index() ^ name.index()) & mask == 0
+            {
+                current = id;
+            } else {
+                return Ok(NamePosition::Vacant(current, side));
             }
         }
-        Ok(None)
+        Err(Fault::InvalidState.into())
     }
 
     pub fn resolve(
@@ -924,7 +1031,7 @@ where
                     fallback,
                 });
             }
-            next = scope.outer;
+            next = scope.outer();
         }
         Ok(NameSource::Unknown)
     }
@@ -966,7 +1073,7 @@ where
             {
                 return Ok(Some(key));
             }
-            next = scope.outer;
+            next = scope.outer();
         }
         Ok(None)
     }
@@ -1043,6 +1150,7 @@ where
             lexical: Chain {
                 scope: id,
                 head: None,
+                root: None,
             },
             private: None,
             variables: None,
@@ -1051,6 +1159,7 @@ where
         };
         let scope = batch.env.scope(id)?;
         batch.lexical.head = scope.head;
+        batch.lexical.root = scope.root;
         batch.private = match scope.kind {
             ScopeKind::Class(id) => Some(id),
             ScopeKind::With(_) => return Err(Fault::InvalidState),
@@ -1086,14 +1195,11 @@ where
             if current.kind.is_activation() {
                 return Err(Fault::InvalidState);
             }
-            id = current.outer.ok_or(Fault::InvalidState)?;
+            id = current.outer().ok_or(Fault::InvalidState)?;
         }
         let mut batch = self.declarations(lexical)?;
         if variable != lexical {
-            batch.variables = Some(Chain {
-                scope: variable,
-                head: batch.env.scope(variable)?.head,
-            });
+            batch.variables = Some(batch.env.chain(variable)?);
         }
         Ok(batch)
     }
@@ -1120,7 +1226,7 @@ where
             } else if self.own(host, budget, from, name)?.is_some() {
                 return Ok(true);
             }
-            from = current.outer.ok_or(Fault::InvalidState)?;
+            from = current.outer().ok_or(Fault::InvalidState)?;
         }
         Ok(self.is_global(variable)? && self.own(host, budget, variable, name)?.is_some())
     }
@@ -1128,12 +1234,12 @@ where
     /// Link the initialized parameters of a sloppy function to freshly
     /// allocated arguments cells. The caller commits its heap batch only
     /// on success. No links escape on failure or cancellation.
-    pub fn map_arguments(
+    pub async fn map_arguments(
         &mut self,
         host: &impl Cancellation,
         budget: &mut Budget,
         scope: EnvironmentId,
-        mut link: impl FnMut(&mut Budget, StringId) -> Result<Option<ParameterId>, Fault<E>>,
+        mut linker: impl ParameterLink<E>,
     ) -> Result<(), Fault<E>> {
         let record = self.scope(scope)?;
         if !record.accepts_parameters() {
@@ -1142,8 +1248,8 @@ where
         let Some(last) = record.head else {
             return budget.poll(host).map_err(Stop::fault);
         };
-        // Every owned binding follows its scope. Keep one slice view for
-        // validation, mutation and rollback so rollback cannot fail.
+        // Every owned binding follows its scope. Keep one slice view so
+        // cancellation, including dropping a parked future, can roll back.
         let start = usize::try_from(scope.index()).map_err(|_| Fault::Overflow)?;
         let end = usize::try_from(last.index()).map_err(|_| Fault::Overflow)?;
         let slots = self
@@ -1151,47 +1257,36 @@ where
             .write()?
             .get_mut(start..end)
             .ok_or(Fault::Capacity)?;
-        for slot in slots.iter() {
-            // Prepay the final pass even if fuel subsequently runs out.
-            budget.spend(host, Resource::Fuel, 2).map_err(Stop::fault)?;
-            if let Record::Binding(b) = slot.0
-                && b.owner == scope
-                && b.shared.is_some()
-            {
-                return Err(Fault::InvalidState);
-            }
-        }
+        let mut batch = ParameterLinks {
+            slots,
+            scope,
+            linked: 0,
+        };
         let mut parameters = self.parameters;
-        let result = (|| {
-            for slot in slots.iter_mut() {
-                budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)?;
-                if let Record::Binding(b) = &mut slot.0
-                    && b.owner == scope
-                    && let Some(id) = link(budget, b.name)?
-                {
-                    if b.kind != BindingKind::Mutable || b.value.is_none() {
+        for (at, slot) in (0..batch.slots.len()).zip(batch.slots.iter_mut()) {
+            budget.fuel(host, 1).await.map_err(Stop::fault)?;
+            if let Record::Binding(b) = &mut slot.0
+                && b.owner == scope
+            {
+                if b.shared.is_some() {
+                    return Err(Fault::InvalidState);
+                }
+                if let Some(id) = linker.link(budget, b.name).await? {
+                    if b.kind != BindingKind::Mutable || b.value().is_none() {
                         return Err(Fault::InvalidState);
                     }
                     parameters = parameters.checked_add(1).ok_or(Fault::Overflow)?;
+                    // A shared binding never reads or serializes its local
+                    // value. Keeping it avoids a second, uninterruptible
+                    // commit pass and lets rollback just remove the link.
+                    batch.linked = at.checked_add(1).ok_or(Fault::Overflow)?;
                     b.shared = Some(Shared::Parameter(id));
                 }
             }
-            budget.poll(host).map_err(Stop::fault)
-        })();
-        for slot in slots {
-            if let Record::Binding(b) = &mut slot.0
-                && b.owner == scope
-                && b.shared.is_some()
-            {
-                if result.is_ok() {
-                    b.value = None;
-                } else {
-                    b.shared = None;
-                }
-            }
         }
-        result?;
+        budget.poll(host).map_err(Stop::fault)?;
         self.parameters = parameters;
+        batch.linked = 0;
         Ok(())
     }
 
@@ -1250,7 +1345,7 @@ where
             return Err(Fault::InvalidState);
         }
         binding.shared = Some(Shared::Export(export));
-        binding.value = None;
+        binding.value = BindingValue::Live(None);
         Ok(())
     }
 
@@ -1263,13 +1358,13 @@ where
     ) -> Result<(), Fault<E>> {
         let binding = self.binding_mut(id)?;
         budget.poll(host).map_err(Stop::fault)?;
-        if binding.value.is_some()
+        if binding.value().is_some()
             || binding.shared.is_some()
             || matches!(binding.kind, BindingKind::Import(_) | BindingKind::EvalVar)
         {
             return Err(Fault::InvalidState);
         }
-        binding.value = Some(value);
+        binding.value = BindingValue::Live(Some(value));
         Ok(())
     }
 
@@ -1283,7 +1378,7 @@ where
         if binding.shared.is_some() || binding.deleted() {
             return Err(Fault::InvalidState);
         }
-        Ok(binding.value)
+        Ok(binding.value())
     }
 
     pub fn set(
@@ -1301,12 +1396,12 @@ where
         }
         // The indirect binding itself is initialized even when its target
         // still belongs to the temporal dead zone.
-        if binding.value.is_none() && !matches!(binding.kind, BindingKind::Import(_)) {
+        if binding.value().is_none() && !matches!(binding.kind, BindingKind::Import(_)) {
             return Ok(Assignment::Uninitialized);
         }
         Ok(match binding.kind {
             BindingKind::Mutable | BindingKind::EvalVar => {
-                binding.value = Some(value);
+                binding.value = BindingValue::Live(Some(value));
                 Assignment::Done
             }
             BindingKind::FunctionName if !strict => Assignment::Done,
@@ -1329,7 +1424,9 @@ where
         if binding.kind != BindingKind::EvalVar {
             return Ok(false);
         }
-        binding.value = None;
+        if !binding.deleted() {
+            binding.value = BindingValue::Deleted(None);
+        }
         Ok(true)
     }
 
@@ -1344,15 +1441,10 @@ where
             .map_err(|_| Fault::InvalidState)
     }
 
-    fn stage(&mut self, mut record: Record) -> Result<(NonZeroU32, usize), Fault<E>> {
+    fn stage(&mut self, record: Record) -> Result<(NonZeroU32, usize), Fault<E>> {
         let index = self.next_index()?;
         let len = usize::try_from(index.get()).map_err(|_| Fault::Overflow)?;
         let slots = self.slots.write()?;
-        if let Record::Binding(binding) = &mut record
-            && let Err(error) = binding.link(index.get(), slots)
-        {
-            return Err(error.widen());
-        }
         slots.get_mut(self.len).ok_or(Fault::Capacity)?.0 = record;
         Ok((index, len))
     }
@@ -1652,7 +1744,11 @@ where
                         &is_constructor,
                         &valid_callee,
                     )?;
-                    env.push_scope(host, &mut guard, parent, kind)?;
+                    if let ScopeKind::Module(binding) = kind {
+                        env.push_module(binding, || input.check())?;
+                    } else {
+                        env.push_scope(host, &mut guard, parent, kind)?;
+                    }
                 }
                 Header::Binding(record) => {
                     env.read_binding(host, &mut guard, input, record, &mut links)?;
@@ -2057,7 +2153,8 @@ where
         if kind == BindingKind::EvalVar && self.env.is_global(chain.scope)? {
             return Err(Fault::InvalidState.into());
         }
-        if self.env.find(chain, name, false, work)?.is_some() {
+        let position = self.env.name_position(chain, name, work)?;
+        if matches!(position, NamePosition::Present(_)) {
             return Ok(None);
         }
         if let BindingKind::Import(target) = kind
@@ -2070,7 +2167,7 @@ where
         {
             return Err(Fault::InvalidState.into());
         }
-        Ok(Some(self.append(name, kind, value)?))
+        Ok(Some(self.append(name, kind, value, position)?))
     }
 
     fn chain(&self, kind: BindingKind) -> Chain {
@@ -2088,33 +2185,57 @@ where
         name: StringId,
         kind: BindingKind,
         value: Option<Value>,
+        position: NamePosition,
     ) -> Result<BindingId, Fault<E>> {
         let mut chain = self.chain(kind);
-        // New names are interned in encounter order. Consecutive records
-        // with increasing name IDs form a searchable range. Derive this
-        // hint on append (including restore) without editing older records,
-        // so discarded declarations cannot affect lookup or rollback.
-        let mut ordered_from = None;
-        if let Some(last) = chain.head
-            && usize::try_from(last.index()).ok() == Some(self.env.len)
-        {
-            let latest = self.env.binding(last)?;
-            if latest.name.index() < name.index() {
-                ordered_from = Some(latest.ordered_from.unwrap_or(last));
+        let id = BindingId(self.env.next_index()?);
+        let len = usize::try_from(id.index()).map_err(|_| Fault::Overflow)?;
+        let slots = self.env.slots.write()?;
+        let (prior, next) = slots
+            .split_at_mut_checked(self.env.len)
+            .ok_or(Fault::Capacity)?;
+        let cell = next.first_mut().ok_or(Fault::Capacity)?;
+        match position {
+            NamePosition::First => chain.root = Some(id),
+            NamePosition::Present(_) => return Err(Fault::InvalidState),
+            NamePosition::Vacant(parent, _) | NamePosition::Deleted(parent) => {
+                let offset = usize::try_from(parent.index())
+                    .map_err(|_| Fault::Overflow)?
+                    .checked_sub(1)
+                    .ok_or(Fault::InvalidState)?;
+                let Record::Binding(owner) = &mut prior.get_mut(offset).ok_or(Fault::Capacity)?.0
+                else {
+                    return Err(Fault::InvalidState);
+                };
+                if !owner.belongs_to(chain.scope, parent) {
+                    return Err(Fault::InvalidState);
+                }
+                let link = if let NamePosition::Vacant(_, side) = position {
+                    owner.children.get_mut(side).ok_or(Fault::InvalidState)?
+                } else {
+                    let BindingValue::Deleted(link) = &mut owner.value else {
+                        return Err(Fault::InvalidState);
+                    };
+                    link
+                };
+                *link = Some(id);
             }
         }
-        let (index, len) = self.env.stage(Record::Binding(Binding {
-            earlier: [None; 4],
+        cell.0 = Record::Binding(Binding {
+            children: [None; 2],
+            is_replacement: matches!(position, NamePosition::Deleted(_)),
             owner: chain.scope,
             shared: None,
             previous: chain.head,
-            ordered_from,
             name,
             kind,
-            value,
-        }))?;
+            value: if kind == BindingKind::EvalVar && value.is_none() {
+                BindingValue::Deleted(None)
+            } else {
+                BindingValue::Live(value)
+            },
+        });
         self.env.len = len;
-        let id = BindingId(index);
         chain.head = Some(id);
         if chain.scope == self.lexical.scope {
             self.lexical = chain;
@@ -2232,7 +2353,9 @@ where
             };
             publish()?;
             lexical.head = self.lexical.head;
+            lexical.root = self.lexical.root;
             variable.head = vars.head;
+            variable.root = vars.root;
             self.saved = self.env.len;
             return Ok(());
         } else {
@@ -2243,6 +2366,7 @@ where
         };
         publish()?;
         scope.head = self.lexical.head;
+        scope.root = self.lexical.root;
         if let Some(key) = self.private {
             scope.kind = ScopeKind::Class(key);
         }
@@ -2335,6 +2459,24 @@ impl FunctionBinding {
     }
 }
 
+struct ParameterLinks<'a> {
+    slots: &'a mut [EnvironmentSlot],
+    scope: EnvironmentId,
+    linked: usize,
+}
+
+impl Drop for ParameterLinks<'_> {
+    fn drop(&mut self) {
+        for slot in self.slots.iter_mut().take(self.linked) {
+            if let Record::Binding(b) = &mut slot.0
+                && b.owner == self.scope
+            {
+                b.shared = None;
+            }
+        }
+    }
+}
+
 /// One validated function binding whose storage lives in the heap.
 pub struct ParameterBinding {
     pub id: ParameterId,
@@ -2409,9 +2551,18 @@ enum PendingDeclaration {
 pub struct ModuleBinding {
     program: u32,
     evaluation: Option<ObjectId>,
+    children: [Option<NonZeroU32>; 2],
 }
 
 impl ModuleBinding {
+    const fn new(program: u32, evaluation: Option<ObjectId>) -> Self {
+        Self {
+            program,
+            evaluation,
+            children: [None; 2],
+        }
+    }
+
     pub const fn program(self) -> u32 {
         self.program
     }
@@ -2419,6 +2570,12 @@ impl ModuleBinding {
     pub const fn evaluation(self) -> Option<ObjectId> {
         self.evaluation
     }
+}
+
+enum ModulePosition {
+    Root,
+    Vacant(NonZeroU32, usize),
+    Present(EnvironmentId, ModuleBinding),
 }
 
 /// External links for which the realm must check the target's kind.
@@ -2473,7 +2630,7 @@ impl TailScopes {
             match &slot.0 {
                 Record::Scope(scope) => {
                     if !matches!(scope.kind, ScopeKind::Lexical | ScopeKind::Catch)
-                        || scope.outer != Some(owner)
+                        || scope.outer() != Some(owner)
                         || scope.realm != caller.realm
                         || head != previous
                     {
@@ -2632,11 +2789,21 @@ enum PrivateSearch {
 struct Scope {
     realm: RealmId,
     kind: ScopeKind,
-    outer: Option<EnvironmentId>,
+    // Store parent + 1 so the global scope (ID zero) and no parent
+    // both fit alongside the index root without growing arena slots.
+    outer: Option<NonZeroU32>,
     head: Option<BindingId>,
+    root: Option<BindingId>,
 }
 
 impl Scope {
+    const fn outer(self) -> Option<EnvironmentId> {
+        match self.outer {
+            Some(parent) => Some(EnvironmentId(parent.get().saturating_sub(1))),
+            None => None,
+        }
+    }
+
     const fn plain_call(&self) -> bool {
         matches!(
             self.kind,
@@ -2671,7 +2838,7 @@ impl Scope {
         H: Host,
         W: Writer,
     {
-        let Some(outer) = self.outer else {
+        let Some(outer) = self.outer() else {
             if self.realm == RealmId::PRIMARY || !matches!(self.kind, ScopeKind::Lexical) {
                 return Err(Fault::InvalidState.into());
             }
@@ -2693,6 +2860,7 @@ impl Scope {
             ScopeKind::Module(ModuleBinding {
                 program,
                 evaluation,
+                ..
             }) => {
                 out.u8(0)?;
                 out.u32(parent)?;
@@ -2754,10 +2922,7 @@ impl ScopeKind {
                 } else {
                     None
                 };
-                return Ok(Self::Module(ModuleBinding {
-                    program,
-                    evaluation,
-                }));
+                return Ok(Self::Module(ModuleBinding::new(program, evaluation)));
             }
             7 | 8 | 10 => {
                 let id = ObjectId::new(input.u32()?);
@@ -2783,16 +2948,29 @@ impl ScopeKind {
 struct Binding {
     owner: EnvironmentId,
     // Derived on insertion, including when cloning or reading a snapshot.
-    earlier: [Option<NonZeroU8>; 4],
+    children: [Option<BindingId>; 2],
+    is_replacement: bool,
     shared: Option<Shared>,
     previous: Option<BindingId>,
-    ordered_from: Option<BindingId>,
     name: StringId,
     kind: BindingKind,
-    value: Option<Value>,
+    value: BindingValue,
+}
+
+#[derive(Clone, Copy)]
+enum BindingValue {
+    Live(Option<Value>),
+    Deleted(Option<BindingId>),
 }
 
 impl Binding {
+    const fn value(&self) -> Option<Value> {
+        match self.value {
+            BindingValue::Live(value) => value,
+            BindingValue::Deleted(_) => None,
+        }
+    }
+
     /// Mapped parameters, live exports and imports read another cell.
     /// An uninitialized declaration has no direct value to return.
     const fn direct_value(&self) -> Option<Value> {
@@ -2804,7 +2982,7 @@ impl Binding {
             BindingKind::Mutable
             | BindingKind::Immutable
             | BindingKind::FunctionName
-            | BindingKind::EvalVar => self.value,
+            | BindingKind::EvalVar => self.value(),
         }
     }
 
@@ -2816,70 +2994,8 @@ impl Binding {
                 .is_none_or(|prior| scope.index() < prior.index() && prior.index() < id.index())
     }
 
-    /// Multiplicative hashing modulo 2^32 separates consecutive IDs.
-    fn bucket(name: StringId) -> Result<usize, Fault<Infallible>> {
-        let high = name.index().wrapping_mul(0x9e37_79b9) >> 30;
-        usize::try_from(high).map_err(|_| Fault::Overflow)
-    }
-
-    /// Each bucket links to its newest older declaration, including deleted
-    /// variables. A saturated distance falls back to the ordinary predecessor,
-    /// which can resume the search across large gaps.
-    fn link(&mut self, index: u32, slots: &[EnvironmentSlot]) -> Result<(), Fault<Infallible>> {
-        let Some(previous) = self.previous else {
-            return Ok(());
-        };
-        let distance = index
-            .checked_sub(previous.index())
-            .and_then(NonZeroU32::new)
-            .ok_or(Fault::InvalidState)?;
-        let offset = usize::try_from(previous.index())
-            .map_err(|_| Fault::Overflow)?
-            .checked_sub(1)
-            .ok_or(Fault::InvalidState)?;
-        let Record::Binding(prior) = &slots.get(offset).ok_or(Fault::Capacity)?.0 else {
-            return Err(Fault::InvalidState);
-        };
-        if !prior.belongs_to(self.owner, previous) {
-            return Err(Fault::InvalidState);
-        }
-        let gap = NonZeroU8::try_from(distance).unwrap_or(NonZeroU8::MAX);
-        self.earlier = prior.earlier;
-        for hop in self.earlier.iter_mut().flatten() {
-            *hop = hop.saturating_add(gap.get());
-        }
-        *self
-            .earlier
-            .get_mut(Self::bucket(prior.name)?)
-            .ok_or(Fault::InvalidState)? = Some(gap);
-        Ok(())
-    }
-
-    fn predecessor(
-        &self,
-        id: BindingId,
-        bucket: usize,
-    ) -> Result<Option<BindingId>, Fault<Infallible>> {
-        let Some(distance) = *self.earlier.get(bucket).ok_or(Fault::InvalidState)? else {
-            return Ok(None);
-        };
-        let previous = self.previous.ok_or(Fault::InvalidState)?;
-        if distance == NonZeroU8::MAX {
-            return Ok(Some(previous));
-        }
-        let index = id
-            .index()
-            .checked_sub(u32::from(distance.get()))
-            .and_then(NonZeroU32::new)
-            .ok_or(Fault::InvalidState)?;
-        if index.get() > previous.index() {
-            return Err(Fault::InvalidState);
-        }
-        Ok(Some(BindingId(index)))
-    }
-
-    fn deleted(&self) -> bool {
-        self.kind == BindingKind::EvalVar && self.value.is_none()
+    const fn deleted(&self) -> bool {
+        matches!(self.value, BindingValue::Deleted(_))
     }
 
     fn write<H, W>(
@@ -2919,8 +3035,8 @@ impl Binding {
         if let BindingKind::Import(id) = self.kind {
             out.u32(id.index())?;
         }
-        out.flag(self.value.is_some())?;
-        if let Some(value) = self.value {
+        out.flag(self.value().is_some())?;
+        if let Some(value) = self.value() {
             return out.value(value);
         }
         Ok(())
@@ -2937,4 +3053,28 @@ enum Shared {
 struct Chain {
     scope: EnvironmentId,
     head: Option<BindingId>,
+    root: Option<BindingId>,
+}
+
+impl Chain {
+    /// A failed batch rolls back its extent without a host call. A forward
+    /// link only becomes visible under a published head. If a later batch
+    /// reuses that ID, a new node with the same owner and bit prefix
+    /// necessarily installs the same link. Replacements are not nodes:
+    /// only a tombstone with the exact same name may point at one.
+    fn candidate(self, slots: &[EnvironmentSlot], id: BindingId) -> Option<&Binding> {
+        let offset = usize::try_from(id.index()).ok()?.checked_sub(1)?;
+        let Record::Binding(binding) = &slots.get(offset)?.0 else {
+            return None;
+        };
+        (binding.owner == self.scope).then_some(binding)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum NamePosition {
+    First,
+    Present(BindingId),
+    Vacant(BindingId, usize),
+    Deleted(BindingId),
 }

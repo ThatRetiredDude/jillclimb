@@ -1148,10 +1148,7 @@ const fn forward<E>(
 }
 
 const fn settlement_call(pair: Callbacks, outcome: Settlement, next: Next) -> Action {
-    let (callee, arg) = match outcome {
-        Settlement::Fulfilled(value) => (pair.resolve, value),
-        Settlement::Rejected(value) => (pair.reject, value),
-    };
+    let (callee, arg) = pair.selected(outcome);
     Action::call(callee, Value::Undefined, Arguments::One(arg), next)
 }
 

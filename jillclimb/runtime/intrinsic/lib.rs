@@ -123,6 +123,12 @@ macro_rules! builtins {
                     Role::Method if matches!(self, Self::Promise(PromiseMethod::Resolve)) => {
                         Some(Intrinsic::PromiseResolve)
                     }
+                    Role::Method if matches!(self, Self::BigInt(BigIntMethod::AsIntN)) => {
+                        Some(Intrinsic::BigIntAsIntN)
+                    }
+                    Role::Method if matches!(self, Self::Math(MathMethod::Max)) => {
+                        Some(Intrinsic::MathMax)
+                    }
                     Role::Method | Role::Getter | Role::Setter => None,
                 }
             }
@@ -410,6 +416,9 @@ intrinsics! {
     171 RelativeTimeFormatPrototype => ObjectPrototype;
     172 LegacyCaller => FunctionPrototype;
     173 LegacyArguments => FunctionPrototype;
+    174 ReflectApply => FunctionPrototype;
+    175 BigIntAsIntN => FunctionPrototype;
+    176 MathMax => FunctionPrototype;
 }
 
 symbols! {
@@ -1722,7 +1731,8 @@ impl ReflectMethod {
     /// Their dispatch must survive changes to the global Reflect object.
     const fn original(self) -> Option<Intrinsic> {
         Some(match self {
-            Self::Apply | Self::Construct => return None,
+            Self::Construct => return None,
+            Self::Apply => Intrinsic::ReflectApply,
             Self::DefineProperty => Intrinsic::ReflectDefineProperty,
             Self::DeleteProperty => Intrinsic::ReflectDeleteProperty,
             Self::Get => Intrinsic::ReflectGet,

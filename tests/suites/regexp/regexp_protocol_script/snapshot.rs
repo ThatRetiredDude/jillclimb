@@ -41,6 +41,36 @@ impl ExtensionHost for Metered {}
 
 jillclimb_host::implement_storage!(Metered);
 
+/// A failed clone must not let the next allocation reuse the exception's
+/// identity. The caught diagnostic stays live across calls and checkpoints.
+#[test]
+fn failed_match_all_clone() {
+    restore_before_each_call(String::from(
+        r#"
+        (function() {
+            const rx = /\1/;
+            Object.defineProperty(rx, "flags", { value: "u" });
+            rx.lastIndex = 5;
+            let saved;
+            return function() {
+                try { rx[Symbol.matchAll](""); } catch (e) {
+                    const other = {};
+                    e.marker = 1;
+                    if (other === e || other.marker !== undefined || rx.lastIndex !== 5 ||
+                        Object.getPrototypeOf(e) !== SyntaxError.prototype ||
+                        e.message !== "invalid backreference") return false;
+                    if (saved && (saved === e || saved.marker !== 1 || saved.message !== e.message))
+                        return false;
+                    saved = e;
+                    return true;
+                }
+                return false;
+            };
+        })()
+        "#,
+    ));
+}
+
 /// A custom matcher, getter and closure share aliases across restore.
 /// The saved iterator retains its modes even after the flags change.
 #[test]

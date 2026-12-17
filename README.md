@@ -142,8 +142,11 @@ See [one module in two stores](tests/suites/willclimb/example.rs) and the
   in-memory codec. Authenticate the stream and checkpoint together and
   guard against rollback. Each distinct module contributes its binary once.
   Supply validated modules in allocation order, reusing the same module
-  for all its instances, and reauthorize host functions on restore. The format preserves
-  aliases, spent fuel and storage capacity. Restore checks the tighter
+  for all its instances, and reauthorize host functions on restore.
+  Budget for temporary name validation under both saved and receiving
+  memory limits. Allow up to 21 machine words above the saved live bytes
+  per distinct host import slot, counting each image once. Restore
+  preserves aliases, spent fuel and storage capacity. It checks the tighter
   policy and does not repeat initializers or start functions.
 
 ## Compile once, run in separate realms
@@ -383,7 +386,14 @@ still save their bytes.
   may use the service. Never let a guest choose the slot to authorize.
   Save and restore use the same format version. Other versions are refused.
   Snapshot processing checks cancellation, framing, sizes and links without
-  charging execution fuel.
+  charging execution fuel. Compact BigInt tables with more than 32 entries
+  require four temporary bytes per entry to check for duplicate values.
+  Indexed tables reuse their buckets for that check.
+  If many stored strings collide in the intern
+  index, restore checks their exact spellings with temporary memory: 12
+  bytes per string record plus 12 bytes per UTF-16 unit in the physical
+  span covering the possible duplicates.
+  This space counts against the memory limit only during validation.
 
 Cache and snapshot readers accept only their current formats. Any future
 migration must be generated from declarations beside the persisted types.

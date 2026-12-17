@@ -100,6 +100,31 @@ fn block_function_setter() {
     }
 }
 
+/// A block function's global binding is already selected. Only the
+/// assignment checks presence and calls the inherited setter trap.
+#[test]
+fn block_function_proxy() {
+    let policy = Policy::default();
+    let realm = Realm::new(&Local, &policy);
+    for source in [
+        "globalThis.alias = 0; true",
+        "if (!delete globalThis.alias) throw 1;
+         let log = '';
+         Object.setPrototypeOf(globalThis, new Proxy({}, {
+             has(t, key) { if (key === 'alias') log += 'h'; return false; },
+             set(t, key, value, receiver) {
+                 if (receiver === globalThis && key === 'alias') log += 's' + value();
+                 return false;
+             }
+         }));
+         { function alias() { return 7; } }
+         log === 'hs7' && !Object.hasOwn(globalThis, 'alias')",
+    ] {
+        let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    }
+}
+
 /// Delete is an own-property operation. Key hooks run once and can
 /// change the property before deletion. Accessors are never invoked.
 #[test]

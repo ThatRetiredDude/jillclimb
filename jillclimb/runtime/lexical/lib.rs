@@ -82,7 +82,7 @@ impl<H: HeapHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error>> Bin
         {
             return Err(Fault::InvalidState);
         }
-        let size = match Prologue::measure(self.host, self.budget, program, start, global) {
+        let size = match Prologue::measure(self.host, self.budget, program, start, global).await {
             Ok(size) => size,
             Err(stop) => return Err(stop.fault()),
         };
@@ -122,6 +122,7 @@ impl<H: HeapHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error>> Bin
             origin,
         }
         .publish(program, start, size.end, destination != self.scope)
+        .await
     }
 
     pub fn initialize(&mut self, name: StringId, value: Value) -> Result<(), Fault<H::Error>> {
@@ -572,21 +573,20 @@ impl<H: HeapHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error>> Bin
         })
     }
 
-    /// Project a sloppy block function onto the variable environment.
+    /// A sloppy block function targets the variable environment directly.
     /// Eval also checks for shadowing between its base and destination.
-    pub async fn store_block_function(
+    pub fn block_function_target(
         &mut self,
         base: EnvironmentId,
         name: StringId,
-        value: Value,
-    ) -> Result<Access, Fault<H::Error>> {
+    ) -> Result<Option<Reference>, Fault<H::Error>> {
         let nested_eval = base.index() > self.scope.index();
         let from = if nested_eval { base } else { self.scope };
         if self
             .env
             .eval_conflict(self.host, self.budget, from, self.scope, name)?
         {
-            return Ok(Access::Value(value));
+            return Ok(None);
         }
         if self.env.is_global(self.scope)? {
             let global = self.global_object(self.scope)?;
@@ -598,14 +598,13 @@ impl<H: HeapHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error>> Bin
                     .own(self.host, self.budget, global, PropertyKey::String(name))?
                     .is_none()
             {
-                return Ok(Access::Value(value));
+                return Ok(None);
             }
         }
-        let r = Reference {
+        Ok(Some(Reference {
             name,
             target: Some(self.scope),
-        };
-        pin!(self.put_resolved(r, value, false)).await
+        }))
     }
 
     /// Sloppy identifier deletion. Lexical bindings are non-deletable.
@@ -637,7 +636,7 @@ struct Prologue {
 }
 
 impl Prologue {
-    fn measure<B>(
+    async fn measure<B>(
         cancel: &impl Cancellation,
         budget: &mut Budget,
         program: &Program<B>,
@@ -654,7 +653,7 @@ impl Prologue {
         while let Instruction::Declare { name, kind } =
             program.instruction(end).ok_or(Stop::InvalidState)?
         {
-            budget.spend(cancel, Resource::Fuel, 1)?;
+            budget.fuel(cancel, 1).await?;
             let Some(Constant::String(text)) = program.constant(name) else {
                 return Err(Stop::InvalidState);
             };
@@ -689,7 +688,7 @@ struct DeclarationBatch<'a, H: HeapHost, S> {
 }
 
 impl<H: HeapHost, S: ScopeBuffer> DeclarationBatch<'_, H, S> {
-    fn publish<B>(
+    async fn publish<B>(
         mut self,
         program: &Program<B>,
         start: Target,
@@ -705,7 +704,7 @@ impl<H: HeapHost, S: ScopeBuffer> DeclarationBatch<'_, H, S> {
         let split = self.global || outer;
         for vars in [!split, split] {
             for pc in start.0..end.0 {
-                self.budget.charge(self.host, Resource::Fuel, 1)?;
+                self.budget.charge_fuel(self.host, 1).await?;
                 let Some(Instruction::Declare { name, kind }) = program.instruction(Target(pc))
                 else {
                     return Err(Fault::InvalidState);

@@ -14,6 +14,68 @@ const FOLDED_BITS: usize = 10;
 const HIGH_BITS: usize = 4;
 const DEPTH: usize = FOLDED_BITS + HIGH_BITS;
 const OFFSET_BASIS: u32 = 2_166_136_261;
+const FACTOR: u32 = 16_777_619;
+
+/// A prefix of the physical UTF-16 store. The same polynomial is used by
+/// live interning so a restored index retains its exact lookup paths.
+#[derive(Clone, Copy)]
+pub struct Digest(u32);
+
+impl Digest {
+    pub const EMPTY: Self = Self(OFFSET_BASIS);
+
+    pub fn extend(&mut self, units: &[u16]) {
+        self.0 = units.iter().copied().fold(self.0, extend_hash);
+    }
+
+    /// H(a ++ b) = H(b) + (H(a) - seed) * factor^len(b), modulo 2^32.
+    /// Both endpoints are computed locally, never trusted from the image.
+    pub const fn suffix(self, prefix: Self, len: u32) -> Self {
+        let prior = prefix.0.wrapping_sub(OFFSET_BASIS);
+        Self(
+            self.0
+                .wrapping_sub(prior.wrapping_mul(FACTOR.wrapping_pow(len))),
+        )
+    }
+
+    /// Build the live links in insertion order. A full bucket only needs
+    /// its newest predecessor. Older entries matter for uniqueness, not
+    /// linkage: if comparisons exhaust the linear allowance, the caller
+    /// must prove uniqueness separately before publishing the heap.
+    pub fn rebuild<'a, E, F>(
+        self,
+        text: &[u16],
+        mut next: Option<StringId>,
+        read: impl Fn(StringId) -> Option<(&'a Index, &'a [u16])>,
+        remaining: &mut usize,
+        mut check: impl FnMut() -> Result<(), F>,
+    ) -> Result<Option<Index>, F>
+    where
+        F: From<Fault<E>>,
+    {
+        let mut root = Index {
+            hash: self.0,
+            links: [None; DEPTH + 1],
+        };
+        let mut shared = 0;
+        while let Some(id) = next {
+            check()?;
+            let (older, candidate) = read(id).ok_or(Fault::InvalidState)?;
+            *remaining = remaining.saturating_sub(1);
+            if self.0 == older.hash && text.len() == candidate.len() {
+                *remaining = remaining.saturating_sub(text.len().div_ceil(256));
+                if *remaining != 0 && equal(text, candidate, &mut |_| check())? {
+                    return Ok(None);
+                }
+            }
+            next = root.inherit(id, older, &mut shared)?;
+            if *remaining == 0 && root.links.last().is_some_and(Option::is_some) {
+                break;
+            }
+        }
+        Ok(Some(root))
+    }
+}
 
 /// For each bucket bit, retain the newest older string whose bucket first
 /// differs at that bit, starting with the low bit. The final link is the
@@ -25,6 +87,11 @@ pub struct Index {
 }
 
 impl Index {
+    /// Different hashes rule out a duplicate, but equal hashes do not prove one.
+    pub const fn fingerprint(&self) -> u32 {
+        self.hash
+    }
+
     /// Follow a single path and construct the new root if absent. Links
     /// leading away from the path are inherited from the previous root
     /// of each subtree. Only an exact comparison establishes identity.
@@ -38,7 +105,7 @@ impl Index {
     where
         F: From<Fault<E>>,
     {
-        // A prefix is an existing immutable string. Its unfinalized FNV
+        // A prefix is an existing immutable string. Its polynomial
         // state is the starting state for the suffix. Wrapping is intentional.
         let (mut hash, head) = if let Some((prefix, units)) = prefix {
             (prefix.hash, units)
@@ -286,7 +353,7 @@ impl Spelling<'_> {
 }
 
 fn extend_hash(hash: u32, unit: u16) -> u32 {
-    (hash ^ u32::from(unit)).wrapping_mul(16_777_619)
+    hash.wrapping_add(u32::from(unit)).wrapping_mul(FACTOR)
 }
 
 fn equal<F>(

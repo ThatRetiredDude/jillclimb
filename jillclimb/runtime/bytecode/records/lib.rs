@@ -424,6 +424,7 @@ operators!(FunctionKind {
     Normal = 0, Method = 1, Arrow = 2, Async = 3, AsyncMethod = 4,
     AsyncArrow = 5, Generator = 6, GeneratorMethod = 7, AsyncGenerator = 8,
     AsyncGeneratorMethod = 9, Class = 10, Initializer = 11, DerivedClass = 12,
+    DefaultBase = 13,
 });
 
 /// Function object shape derived from a decoded kind, independent of the
@@ -440,7 +441,9 @@ pub enum FunctionShape {
 impl FunctionKind {
     pub const fn shape(self) -> FunctionShape {
         match self {
-            Self::Normal | Self::Class | Self::DerivedClass => FunctionShape::Constructor,
+            Self::Normal | Self::Class | Self::DefaultBase | Self::DerivedClass => {
+                FunctionShape::Constructor
+            }
             Self::Method | Self::Arrow | Self::Initializer => FunctionShape::Plain,
             Self::Async | Self::AsyncMethod | Self::AsyncArrow => FunctionShape::Async,
             Self::Generator | Self::GeneratorMethod => FunctionShape::Generator,
@@ -452,8 +455,12 @@ impl FunctionKind {
         matches!(self.shape(), FunctionShape::Constructor)
     }
 
+    pub const fn is_base_class(self) -> bool {
+        matches!(self, Self::Class | Self::DefaultBase)
+    }
+
     pub const fn is_class(self) -> bool {
-        matches!(self, Self::Class | Self::DerivedClass)
+        self.is_base_class() || matches!(self, Self::DerivedClass)
     }
 
     pub const fn is_generator(self) -> bool {

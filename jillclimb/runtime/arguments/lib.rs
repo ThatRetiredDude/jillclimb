@@ -4,17 +4,129 @@
 use core::pin::pin;
 
 use jillclimb_bytecode::{
-    Constant, Declaration, Function, FunctionId, FunctionKind, Instruction, Program, Target,
+    Constant, Declaration, Function, FunctionId, FunctionKind, Instruction, Program, Target, Text,
 };
-use jillclimb_environment::{EnvironmentAccess, EnvironmentArena, ScopeBuffer};
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_environment::{EnvironmentAccess, EnvironmentArena, ParameterLink, ScopeBuffer};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, ParameterIndex};
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
 use jillclimb_lexical::Bindings;
-use jillclimb_policy::{Budget, Fault, Host, Resource};
+use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_programs::{CodeId, ProgramHost, Programs};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_snapshot::{Decoder, Reader, SnapshotError};
-use jillclimb_value::{ObjectId, PropertyKey, Value};
+use jillclimb_value::{ObjectId, ParameterId, PropertyKey, StringId, Value};
+
+/// The verified Var prefix declares simple formals right to left. Its
+/// first occurrence creates the binding; later duplicates reuse it. The
+/// environment visits bindings in creation order, so a single cursor skips
+/// duplicates even if the caller omitted the last occurrence's argument.
+struct Formals {
+    pc: Target,
+    remaining: u32,
+}
+
+impl Formals {
+    const fn new(function: Function) -> Self {
+        Self {
+            pc: function.entry,
+            remaining: function.length,
+        }
+    }
+
+    fn read<B, E>(&mut self, program: &Program<B>) -> Result<Option<(u32, Text)>, Fault<E>>
+    where
+        B: AsRef<[u8]>,
+    {
+        let Some(index) = self.remaining.checked_sub(1) else {
+            return Ok(None);
+        };
+        let Some(Instruction::Declare {
+            name: key,
+            kind: Declaration::Var,
+        }) = program.instruction(self.pc)
+        else {
+            return Err(Fault::InvalidState);
+        };
+        self.pc.0 = self.pc.0.checked_add(1).ok_or(Fault::Overflow)?;
+        self.remaining = index;
+        let Some(Constant::String(text)) = program.constant(key) else {
+            return Err(Fault::InvalidState);
+        };
+        Ok(Some((index, text)))
+    }
+
+    async fn next<H, B>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        program: &Program<B>,
+        name: &[u16],
+    ) -> Result<Option<u32>, Fault<H::Error>>
+    where
+        H: Host,
+        B: AsRef<[u8]>,
+    {
+        'formal: while let Some((index, text)) = self.read(program)? {
+            budget.charge_fuel(host, 1).await?;
+            let mut units = program.text(text).ok_or(Fault::InvalidState)?;
+            if units.len() != name.len() {
+                continue;
+            }
+            for chunk in name.chunks(256) {
+                budget.charge_fuel(host, chunk.len()).await?;
+                if !units.by_ref().take(chunk.len()).eq(chunk.iter().copied()) {
+                    continue 'formal;
+                }
+            }
+            return Ok(Some(index));
+        }
+        Ok(None)
+    }
+}
+
+struct Linker<'a, H: HeapHost, B> {
+    host: &'a H,
+    heap: &'a mut Heap<H>,
+    program: &'a Program<B>,
+    formals: Formals,
+    object: ObjectId,
+    scope: u32,
+    count: u32,
+}
+
+impl<H, B> ParameterLink<H::Error> for Linker<'_, H, B>
+where
+    H: HeapHost,
+    B: AsRef<[u8]> + Sync,
+{
+    async fn link(
+        &mut self,
+        budget: &mut Budget,
+        name: StringId,
+    ) -> Result<Option<ParameterId>, Fault<H::Error>> {
+        let Some(index) = self
+            .formals
+            .next(self.host, budget, self.program, self.heap.string(name)?)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if index >= self.count {
+            return Ok(None);
+        }
+        let key = self
+            .heap
+            .find_index(self.host, budget, index)?
+            .ok_or(Fault::InvalidState)?;
+        Ok(Some(self.heap.map_parameter(
+            self.host,
+            budget,
+            self.object,
+            key,
+            self.scope,
+        )?))
+    }
+}
 
 /// Create arguments in the function's own parameter environment. A mapped
 /// prologue declares all simple formal names in reverse order, duplicates
@@ -29,7 +141,7 @@ pub async fn create<H, B>(
 ) -> Result<ObjectId, Fault<H::Error>>
 where
     H: HeapHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error>,
-    B: AsRef<[u8]>,
+    B: AsRef<[u8]> + Sync,
 {
     let host = bindings.host;
     bindings.budget.check(host)?;
@@ -68,6 +180,7 @@ where
         Some(prototype),
     )?;
     for (index, &value) in (0..count).zip(values) {
+        bindings.budget.enter(host).await?;
         let key = PropertyKey::String(batch.intern_index(host, bindings.budget, index)?);
         if !batch.define(
             host,
@@ -86,29 +199,19 @@ where
         // Link one mutable binding per distinct name. Both stores roll back
         // together. After the environment commits there are no host calls.
         let scope = bindings.scope;
+        let linker = Linker {
+            host,
+            heap: &mut batch,
+            program,
+            formals: Formals::new(meta),
+            object,
+            scope: scope.index(),
+            count,
+        };
         bindings
             .env
-            .map_arguments(host, bindings.budget, scope, |budget, name| {
-                let Some(index) = formal(program, meta, batch.string(name)?, || {
-                    budget.charge(host, Resource::Fuel, 1)
-                })?
-                else {
-                    return Ok(None);
-                };
-                if index >= count {
-                    return Ok(None);
-                }
-                let key = batch
-                    .find_index(host, budget, index)?
-                    .ok_or(Fault::InvalidState)?;
-                Ok(Some(batch.map_parameter(
-                    host,
-                    budget,
-                    object,
-                    key,
-                    scope.index(),
-                )?))
-            })?;
+            .map_arguments(host, bindings.budget, scope, linker)
+            .await?;
     } else {
         bindings.budget.check(host)?;
     }
@@ -120,7 +223,7 @@ where
 /// All links already name distinct cells, so equal counts also exclude orphans.
 pub fn check_snapshot<H, R>(
     input: &mut Decoder<'_, H, R>,
-    heap: &Heap<H>,
+    heap: &mut Heap<H>,
     environments: &EnvironmentArena<impl ScopeBuffer, H::Error>,
     programs: &Programs<H>,
 ) -> Result<(), SnapshotError<H::Error, R::Error>>
@@ -131,6 +234,10 @@ where
     if environments.parameter_count() != heap.parameter_count() {
         return Err(SnapshotError::Invalid);
     }
+    if heap.parameter_count() == 0 {
+        return Ok(());
+    }
+    let mut aliases = ParameterIndex::default();
     environments.check_parameters(input, |input, binding, owner| {
         let site = heap
             .parameter_site(binding.id)
@@ -149,35 +256,58 @@ where
         else {
             return Err(SnapshotError::Invalid);
         };
+        aliases.record(
+            heap,
+            input,
+            [binding.name.index(), program, function],
+            site.index,
+            Some(binding.id),
+        )?;
+        Ok(site.owner)
+    })?;
+
+    // Check a function's prefix once even if many closures or invocations
+    // share it. A missing claim must fail here, not retrigger another scan.
+    for slot in 0..heap.slot_count()? {
+        input.check()?;
+        let Some((program, function)) = heap.pending_parameter(slot)? else {
+            continue;
+        };
         let code = programs
             .borrowed(CodeId(program))
             .map_err(SnapshotError::link)?;
-        let function = FunctionId(function);
-        let meta = code.function(function).ok_or(SnapshotError::Invalid)?;
-        if owner.is_none() {
-            // Verifying bytecode guarantees at most one arguments instruction
-            // in a function and the required declarations before a mapped one.
-            let bounds = code.bounds(Some(function)).ok_or(SnapshotError::Invalid)?;
-            let mut mapped = false;
-            for pc in bounds.start.0..bounds.end.0 {
-                input.check()?;
-                if let Some(Instruction::Arguments { mapped: active, .. }) =
-                    code.instruction(Target(pc))
-                {
-                    mapped = active;
-                    break;
-                }
-            }
-            if !mapped {
-                return Err(SnapshotError::Invalid);
+        let bounds = code
+            .bounds(Some(FunctionId(function)))
+            .ok_or(SnapshotError::Invalid)?;
+        let meta = code
+            .function(FunctionId(function))
+            .ok_or(SnapshotError::Invalid)?;
+        let mut formals = Formals::new(meta);
+        while let Some((index, text)) = formals.read(&code).map_err(SnapshotError::link)? {
+            input.check()?;
+            let units = code.text(text).ok_or(SnapshotError::Invalid)?;
+            let name = heap
+                .strings()?
+                .find_restored(units, &mut input.traversal())
+                .map_err(Fault::widen)?
+                .ok_or(SnapshotError::Invalid)?;
+            aliases.record(heap, input, [name.index(), program, function], index, None)?;
+        }
+        let mut mapped = false;
+        for pc in formals.pc.0..bounds.end.0 {
+            input.check()?;
+            if let Some(Instruction::Arguments { mapped: active, .. }) =
+                code.instruction(Target(pc))
+            {
+                mapped = active;
+                break;
             }
         }
-        let name = heap.string(binding.name).map_err(SnapshotError::link)?;
-        if formal(&code, meta, name, || input.check())? != Some(site.index) {
+        if !mapped || heap.pending_parameter(slot)?.is_some() {
             return Err(SnapshotError::Invalid);
         }
-        Ok(site.owner)
-    })
+    }
+    Ok(())
 }
 
 fn attributes<H>(
@@ -225,49 +355,4 @@ where
         }
     }
     Ok(())
-}
-
-/// The last occurrence shadows earlier occurrences even if the caller
-/// omitted the corresponding argument. Compare decoded names across pool IDs.
-fn formal<B, E, F>(
-    program: &Program<B>,
-    function: Function,
-    name: &[u16],
-    mut work: impl FnMut() -> Result<(), F>,
-) -> Result<Option<u32>, F>
-where
-    B: AsRef<[u8]>,
-    F: From<Fault<E>>,
-{
-    let mut pc = function.entry;
-    for index in (0..function.length).rev() {
-        work()?;
-        let Some(Instruction::Declare {
-            name: key,
-            kind: Declaration::Var,
-        }) = program.instruction(pc)
-        else {
-            return Err(Fault::InvalidState.into());
-        };
-        pc.0 = pc.0.checked_add(1).ok_or(Fault::Overflow)?;
-        let Some(Constant::String(text)) = program.constant(key) else {
-            return Err(Fault::InvalidState.into());
-        };
-        let units = program.text(text).ok_or(Fault::InvalidState)?;
-        if units.len() != name.len() {
-            continue;
-        }
-        let mut equal = true;
-        for (a, &b) in units.zip(name) {
-            work()?;
-            if a != b {
-                equal = false;
-                break;
-            }
-        }
-        if equal {
-            return Ok(Some(index));
-        }
-    }
-    Ok(None)
 }

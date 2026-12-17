@@ -821,3 +821,95 @@ fn recursive_group_identity() {
     run(store.instantiate(&consumer, link)).unwrap();
     assert_eq!(copy.spent(), store.spent());
 }
+
+/// Recheck the names once per image, but reauthorize every host binding.
+/// Alternating images defeats a one-entry cache; the first two instances
+/// alias their second import without granting it any host authority.
+#[test]
+fn shared_import_names() {
+    const N: usize = 64;
+    let host = Local::default();
+    let namespace = "λ".repeat(2_048);
+    let field = "ω".repeat(2_048);
+    let sources = ['a', 'b'].map(|tag| {
+        wat(&format!(
+            r#"(module
+                (import "{tag}{namespace}" "x" (func))
+                (import "y" "{tag}{field}" (func)))"#
+        ))
+    });
+    let [a, b] = sources
+        .each_ref()
+        .map(|bytes| parse(&host, bytes, Limits::default()).unwrap());
+    let modules: Vec<_> = [&a, &b].into_iter().cycle().take(N).collect();
+    let mut store = Store::new(&host, Policy::permissive());
+    for (i, module) in modules.iter().enumerate() {
+        run(store.instantiate(module, |_, ns, _| {
+            Some(if ns == "y" && i < 2 {
+                Extern::Func(0)
+            } else {
+                Extern::Host(7)
+            })
+        }))
+        .unwrap();
+    }
+    let (saved, stream) = snapshot(&store);
+    let bytes = sources.iter().map(Vec::len).sum::<usize>();
+    let restore = |work: usize, scratch: usize, deny: Option<usize>| {
+        let mut policy = Policy::permissive();
+        policy.set(Resource::VerifyWork, Limit::Finite(work));
+        policy.set(Resource::MemoryBytes, Limit::Finite(saved.memory + scratch));
+        let mut calls = 0;
+        let result = run(Store::restore(
+            &host,
+            policy,
+            &saved,
+            &modules,
+            &mut Reader(&stream.0),
+            |owner, ns, name, key| {
+                let i = owner.index();
+                assert_eq!(i, if calls < 2 { calls } else { 1 + calls / 2 });
+                let tag = b"ab"[i % 2];
+                assert_eq!(key, 7);
+                // Keep host work constant even for arbitrarily long names.
+                if i < 2 || calls % 2 == 0 {
+                    assert_eq!(
+                        (ns.len(), ns.as_bytes()[0], name),
+                        (namespace.len() + 1, tag, "x")
+                    );
+                } else {
+                    assert_eq!(
+                        (ns, name.len(), name.as_bytes()[0]),
+                        ("y", field.len() + 1, tag)
+                    );
+                }
+                calls += 1;
+                (deny != Some(calls)).then_some(key)
+            },
+        ));
+        (result, calls)
+    };
+    // The image comparison and UTF-8 checks are separate passes. Alias
+    // verification must cost only a fixed amount per binding.
+    let budget = 2 * bytes + 32 * N;
+    // Allow space for four name pairs and their index even during growth.
+    let scratch = 512;
+    let (result, calls) = restore(budget, scratch, None);
+    let copy = result.unwrap();
+    assert_eq!(calls, 2 * N - 2);
+    assert_eq!(copy.spent(), saved.fuel);
+    assert_eq!(copy.live(), saved.memory);
+    assert_eq!(
+        copy.snapshot(&mut Reader(&stream.0)).unwrap().bytes,
+        saved.bytes
+    );
+    let (denied, attempted) = restore(budget, scratch, Some(calls));
+    assert_eq!(denied.err(), Some(Error::Unlinkable));
+    assert_eq!(attempted, calls);
+    let (limited, _) = restore(bytes + 32 * N, scratch, None);
+    assert_eq!(limited.err(), Some(Error::Limit(Resource::VerifyWork)));
+    // The four cached name pairs are scratch, not part of live guest state.
+    let (no_scratch, attempted) = restore(budget, 0, None);
+    assert_eq!(no_scratch.err(), Some(Error::Limit(Resource::MemoryBytes)));
+    assert_eq!(attempted, 0);
+}

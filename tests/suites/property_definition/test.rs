@@ -579,9 +579,7 @@ fn irreversible_change() {
             };
             assert_eq!(
                 r.heap.string(message).unwrap(),
-                b"Proxy handler's defineProperty trap violates invariant: \
-                  cannot report a non-configurable writable data property as non-writable"
-                    .map(u16::from)
+                b"Proxy defineProperty: non-configurable property is still writable".map(u16::from)
             );
             if let Some((first, text)) = previous {
                 assert_ne!(error, first);

@@ -75,6 +75,196 @@ fn explicit_grant() {
     assert!(run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).is_err());
 }
 
+fn construct_in_realms(source: &str) -> Value {
+    let policy = conformance_policy();
+    let wasm = Wasm::default();
+    let host = Javascript::new(&wasm, policy.clone(), Limits::default()).with_children();
+    let realm = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+    let create = jillclimb::HostBinding::Function {
+        arity: 0,
+        service: jillclimb_wasm_js_host::CHILD,
+    };
+    run(realm.install(None, "child", create)).unwrap();
+    run(realm.execute(&program(source))).unwrap()
+}
+
+/// Web IDL selects the interface prototype, not Object.prototype,
+/// when the new target has no object-valued prototype.
+#[test]
+fn interface_prototype() {
+    let result = with_legacy_callable(
+        r#"
+        const W = WebAssembly, bytes = new Uint8Array([0,97,115,109,1,0,0,0]);
+        const tag = new W.Tag({parameters: []});
+        function target() {}
+        const cases = [
+            [W.Module, [bytes]],
+            [W.Instance, [new W.Module(bytes)]],
+            [W.Tag, [{parameters: []}]],
+            [W.Memory, [{initial: 0}]],
+            [W.Table, [{element: "externref", initial: 0}]],
+            [W.Global, [{value: "i32"}]],
+            [W.Exception, [tag, []]],
+        ];
+        cases.every(([ctor, args]) => {
+            target.prototype = 123;
+            const a = Reflect.construct(ctor, args, target);
+            const b = Reflect.construct(ctor, args, target.bind(null));
+            target.prototype = Object.prototype;
+            const c = Reflect.construct(ctor, args, target);
+            class Derived extends ctor {}
+            const d = new Derived(...args);
+            target.prototype = legacy; // typeof reports "undefined" for this host object.
+            const e = Reflect.construct(ctor, args, target);
+            return Object.getPrototypeOf(e) === legacy &&
+                   Object.getPrototypeOf(ctor) === Function.prototype &&
+                   d instanceof Derived && d instanceof ctor &&
+                   Object.getPrototypeOf(a) === ctor.prototype &&
+                   Object.getPrototypeOf(b) === ctor.prototype &&
+                   Object.getPrototypeOf(c) === Object.prototype &&
+                   Object.getPrototypeOf(ctor.prototype) === Object.prototype;
+        })
+        "#,
+    );
+    assert_eq!(result.unwrap(), Value::Boolean(true));
+}
+
+/// A host object with `[[IsHTMLDDA]]` is still an options dictionary, not a
+/// missing argument or a primitive. Read its members on each conversion.
+#[test]
+fn legacy_options_dictionary() {
+    let result = with_legacy_callable(
+        r#"
+        const W = WebAssembly, bytes = new Uint8Array([0,97,115,109,1,0,0,0]);
+        let log = "";
+        Object.defineProperty(legacy, "builtins", {get() { log += "b"; return []; }});
+        Object.defineProperty(legacy, "traceStack", {get() { log += "t"; return false; }});
+        const valid = W.validate(bytes, legacy);
+        const module = new W.Module(bytes, legacy);
+        const tag = new W.Tag({parameters: []});
+        const ex = new W.Exception(tag, [], legacy);
+        valid && module instanceof W.Module && ex.is(tag) && log === "bbt"
+        "#,
+    );
+    assert_eq!(result.unwrap(), Value::Boolean(true));
+}
+
+/// Error construction reads the new target's prototype once before message
+/// conversion, with or without an object-valued result. Calls remain valid.
+#[test]
+fn wasm_error_prototype() {
+    let result = construct_in_realms(
+        r#"
+        const W = WebAssembly;
+        [W.CompileError, W.LinkError, W.RuntimeError].every(ctor => {
+            let log = "";
+            const NT = new Proxy(function() {}, { get() { log += "p"; return null; } });
+            const message = { toString() { log += "m"; return "why"; } };
+            const err = Reflect.construct(ctor, [message, {cause: 42}], NT);
+            class Derived extends ctor {}
+            return log === "pm" && Object.getPrototypeOf(ctor) === Error &&
+                   Object.getPrototypeOf(err) === ctor.prototype &&
+                   err.cause === 42 && err.message === "why" && err instanceof Error &&
+                   new Derived() instanceof Derived && ctor("x") instanceof ctor &&
+                   ctor.prototype.constructor === ctor;
+        })
+        "#,
+    );
+    assert_eq!(result, Value::Boolean(true));
+}
+
+/// A prototype trap runs in the constructor's global, not in the realm of
+/// Reflect.construct. Web IDL argument conversion precedes this single read.
+#[test]
+fn wasm_prototype_lookup() {
+    let result = construct_in_realms(
+        r#"
+        const w = WebAssembly, g = child();
+        const tag = new w.Tag({parameters: ["i32"]});
+        let log = "";
+        const proto = Object.create(null);
+        const get = new Proxy(function() {}, {apply(_, receiver, args) {
+            log += Object.getPrototypeOf(args) === Array.prototype ? "p" : "f";
+            return proto;
+        }});
+        const NT = new Proxy(function() {}, {get});
+        const params = {get parameters() { log += "a"; return []; }};
+        const options = {get traceStack() { log += "o"; return false; }};
+        const a = g.Reflect.construct(w.Tag, [params], NT);
+        const values = [{valueOf() { log += "v"; return 0; }}];
+        const b = g.Reflect.construct(w.Exception, [tag, values, options], NT);
+        const c = g.Reflect.construct(w.RuntimeError, [], NT);
+        try { g.Reflect.construct(w.Tag, [null], NT); } catch (e) {
+            log += e instanceof TypeError ? "t" : "x";
+        }
+        try { g.Reflect.construct(w.Module, [{}, options], NT); } catch (e) {
+            log += e instanceof TypeError ? "t" : "x";
+        }
+        const rev = Proxy.revocable(function () {}, {get() {rev.revoke(); return 0;}});
+        try { g.Reflect.construct(w.Tag, [params], rev.proxy); } catch (e) {
+            log += e instanceof TypeError ? "t" : "x";
+        }
+        if (![a, b, c].every(value => Object.getPrototypeOf(value) === proto)) throw 1;
+        log === "apopvpttat"
+        "#,
+    );
+    assert_eq!(result, Value::Boolean(true));
+}
+
+/// Conversion checks the buffer-source brand, not its current byte range.
+/// Both options and prototype getters may bring an out-of-bounds view back
+/// into range. A detached view still supplies an empty byte sequence.
+#[test]
+fn module_view_after_getters() {
+    let result = construct_in_realms(
+        r#"
+        const W = WebAssembly, b = new ArrayBuffer(10, {maxByteLength: 10});
+        const v = new Uint8Array(b, 2, 8), data = new DataView(b, 2, 8);
+        function restore() {
+            b.resize(10);
+            v.set([0,97,115,109,1,0,0,0]);
+        }
+        b.resize(0);
+        const a = new W.Module(v, {get builtins() { restore(); return []; }});
+        b.resize(0);
+        const target = new Proxy(function () {}, {get() {restore(); return W.Module.prototype;}});
+        const c = Reflect.construct(W.Module, [data], target);
+        b.transfer();
+        let count = 0;
+        const options = {get builtins() { count++; return []; }};
+        const detached = [v, data].every(view => {
+            try { new W.Module(view, options); }
+            catch (e) { return e instanceof W.CompileError; }
+        });
+        detached && count === 2 && a instanceof W.Module && c instanceof W.Module
+        "#,
+    );
+    assert_eq!(result, Value::Boolean(true));
+}
+
+/// Even without a second Wasm grant, primitive prototype fallbacks must
+/// be realm-local, distinct between interfaces and stable across wrappers.
+#[test]
+fn wasm_foreign_fallback() {
+    let result = construct_in_realms(
+        r#"
+        const g = child(), W = WebAssembly, proto = Object.getPrototypeOf;
+        const target = g.Function();
+        target.prototype = 0;
+        const proxy = new Proxy(target.bind(null), {get() {return 0;}});
+        const tag = proto(Reflect.construct(W.Tag, [{parameters: []}], target));
+        const other = proto(Reflect.construct(W.Tag, [{parameters: []}], proxy));
+        const error = proto(Reflect.construct(W.LinkError, [], proxy));
+        const runtime = proto(Reflect.construct(W.RuntimeError, [], proxy));
+        tag === other && tag !== W.Tag.prototype && proto(tag) === g.Object.prototype &&
+            error !== runtime && proto(error) === g.Error.prototype &&
+            error.name === "LinkError" && runtime.name === "RuntimeError" &&
+            !("WebAssembly" in g)
+        "#,
+    );
+    assert_eq!(result, Value::Boolean(true));
+}
+
 /// Every refill can suspend while a guest callback or nested invocation is
 /// active. A minimum grant resumes the same operation and preserves writes.
 #[test]
@@ -347,6 +537,48 @@ fn shared_memory() {
     assert_eq!(run(realm.execute(&test)).unwrap(), Value::Boolean(true));
 }
 
+/// If the language call limit interrupts creation, the next read must not
+/// reuse a wrapper without the native identity needed for the reverse trip.
+#[test]
+fn interrupted_wrapper() {
+    let bytes = wat(r#"(module
+            (type $item (struct))
+            (table (export "items") 1 (ref null $item))
+            (func $init i32.const 0 struct.new $item table.set)
+            (start $init))"#);
+    let policy = conformance_policy();
+    let wasm = Wasm::default();
+    let host = Javascript::new(&wasm, policy.clone(), Limits::default());
+    let realm = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+    let source = format!(
+        "const bytes = new Uint8Array({bytes:?});\n{}",
+        r"
+        const {items} = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
+        let attempts = 0, item;
+        function read() {
+            try { read(); } catch (e) { if (!(e instanceof RangeError)) throw e; }
+            if (item === undefined) {
+                ++attempts;
+                item = items.get(0);
+            }
+        }
+        read();
+        if (attempts < 2 || item === null || items.get(0) !== item) throw 1;
+        let valid = true;
+        try { items.set(0, item); }
+        catch (e) {
+            if (!(e instanceof TypeError)) throw e;
+            valid = false;
+        }
+        valid
+        ",
+    );
+    assert_eq!(
+        run(realm.execute(&program(&source))).unwrap(),
+        Value::Boolean(true)
+    );
+}
+
 /// Each exposed memory accumulates its own writes. Bulk operations, unaligned
 /// scalar and lane stores before a trap must survive the next transition.
 #[test]
@@ -435,6 +667,99 @@ fn integer_atomics() {
         "new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array({bytes:?}))).exports.check()"
     ));
     run(realm.execute(&check)).unwrap();
+}
+
+/// Promise-returning methods inherit from `Function.prototype`, not
+/// `AsyncFunction.prototype`.
+#[test]
+fn promise_method_prototypes() {
+    let policy = conformance_policy();
+    let wasm = Wasm::default();
+    let host = Javascript::new(&wasm, policy.clone(), Limits::default());
+    let realm = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+    let bytes = wat("(module)");
+    let test = program(&format!(
+        r#"const bytes = new Uint8Array({bytes:?});
+           [WebAssembly.compile, WebAssembly.instantiate].filter(method =>
+               method(bytes) instanceof Promise &&
+               Object.getPrototypeOf(method) === Function.prototype
+           ).length"#
+    ));
+    assert_eq!(run(realm.execute(&test)).unwrap(), Value::Number(2.0));
+}
+
+fn check_gc_objects(body: &str) {
+    let bytes = wat(r#"(module
+        (type $s (struct))
+        (type $a (array i32))
+        (func (export "object") (result (ref $s)) struct.new_default $s)
+        (func (export "array") (result (ref $a)) i32.const 1 array.new_default $a))"#);
+    let policy = conformance_policy();
+    let wasm = Wasm::default();
+    let host = Javascript::new(&wasm, policy.clone(), Limits::default()).with_children();
+    let realm = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+    let child = jillclimb::HostBinding::Function {
+        arity: 0,
+        service: jillclimb_wasm_js_host::CHILD,
+    };
+    run(realm.install(None, "child", child)).unwrap();
+    let code = program(&format!(
+        r#"
+        const module = new WebAssembly.Module(new Uint8Array({bytes:?}));
+        const exports = new WebAssembly.Instance(module).exports;
+        const other = child();
+        const check = other.Function("value", `
+            function rejected(operation) {{
+                try {{ operation(); }}
+                catch (error) {{ return Object.getPrototypeOf(error) === TypeError.prototype; }}
+                return false;
+            }}
+            {body}
+        `);
+        other.TypeError !== TypeError && check(exports.object()) && check(exports.array())
+        "#
+    ));
+    assert_eq!(
+        run(realm.execute(&code)).unwrap(),
+        Value::Boolean(true),
+        "{body}"
+    );
+}
+
+/// Sloppy assignment and deletion throw the executing realm's intrinsic error.
+#[test]
+fn gc_mutation_errors() {
+    check_gc_objects(r#"return rejected(() => value.x = 1) && rejected(() => delete value.x);"#);
+}
+
+/// Bound calls must not expose the bridge's private error prototype either.
+#[test]
+fn gc_bound_mutation_errors() {
+    check_gc_objects(
+        r#"return rejected(Reflect.deleteProperty.bind(null, value, 0)) &&
+                  rejected(Reflect.set.bind(null, value, 0, 1));"#,
+    );
+}
+
+/// Even a no-op prototype update fails on an exported GC object.
+#[test]
+fn gc_prototype() {
+    check_gc_objects(
+        r#"return Object.getPrototypeOf(value) === null &&
+                  Reflect.setPrototypeOf(value, null) === false &&
+                  Reflect.setPrototypeOf(value, {}) === false &&
+                  rejected(() => Object.setPrototypeOf(value, null));"#,
+    );
+}
+
+/// `Reflect.preventExtensions` returns false; `Object.preventExtensions` throws.
+#[test]
+fn gc_prevent_extensions() {
+    check_gc_objects(
+        r#"return !Reflect.isExtensible(value) &&
+                  Reflect.preventExtensions(value) === false &&
+                  rejected(() => Object.preventExtensions(value));"#,
+    );
 }
 
 /// Without an embedding policy, JS validation and descriptor construction
@@ -620,4 +945,365 @@ fn callback_admission() {
             assert_eq!(result.unwrap(), Value::Number(42.0));
         }
     }
+}
+
+/// A reference of the right general kind but the wrong signature fails
+/// inside the import adapter, before later results and Wasm cleanup run.
+#[test]
+fn callback_result_validation() {
+    let policy = conformance_policy();
+    let wasm = Wasm::default();
+    let host = Javascript::new(&wasm, policy.clone(), Limits::default());
+    let realm = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+    let bytes = wat(r#"(module
+        (type $expected (func))
+        (import "app" "call" (func $callback (result (ref null $expected) i32)))
+        (func (export "good") (type $expected))
+        (func (export "bad") (param i32))
+        (func (export "test") (result i32)
+            (block $caught
+                (try_table (catch_all $caught)
+                    call $callback drop drop i32.const 0 return))
+            i32.const 1))"#);
+    let code = program(&format!(
+        r#"
+        let calls = 0, conversions = 0, answer;
+        const later = {{ valueOf() {{ conversions++; return 0; }} }};
+        const mod = new WebAssembly.Module(new Uint8Array({bytes:?}));
+        const e = new WebAssembly.Instance(mod, {{app: {{
+            call() {{ calls++; return [answer, later]; }}
+        }}}}).exports;
+        answer = e.good;
+        const ok = e.test();
+        answer = e.bad;
+        let caught;
+        try {{ caught = e.test(); }} catch (e) {{ caught = -1; }}
+        answer = null;
+        ok === 0 && caught === 1 && e.test() === 0 && calls === 3 && conversions === 2
+        "#
+    ));
+    assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
+}
+
+fn concrete_refs(script: &str) {
+    let bytes = wat(r#"(module
+        (type $unit (func))
+        (type $base (sub (struct (field i32))))
+        (type $child (sub $base (struct (field i32) (field i32))))
+        (type $other (struct (field i64)))
+        (func (export "child") (result (ref $child)) struct.new_default $child)
+        (func (export "other") (result (ref $other)) struct.new_default $other)
+        (func (export "accept") (param (ref $base) i32))
+        (func (export "good") (type $unit))
+        (func (export "bad") (param i32))
+        (func (export "take") (param (ref null $unit) i32))
+        (tag (export "tag") (param (ref null $unit) i32))
+        (table (export "tab") i64 1 (ref null $unit)))"#);
+    let code = program(&format!(
+        r#"
+        const mod = new WebAssembly.Module(new Uint8Array({bytes:?}));
+        const {{good, bad, take, tag, tab}} = new WebAssembly.Instance(mod).exports;
+        let count = 0;
+        const later = {{ valueOf() {{ count++; return 42; }} }};
+        function rejects(f, error) {{
+            try {{ f(); }} catch (e) {{ return e instanceof error; }}
+            return false;
+        }}
+        {script}
+        "#
+    ));
+    let policy = conformance_policy();
+    let wasm = Wasm::default();
+    let js = Javascript::new(&wasm, policy.clone(), Limits::default());
+    let realm = run(jillclimb_extension_wasm::realm(&js, &policy, SERVICE)).unwrap();
+    assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
+}
+
+/// A mismatched function signature blocks subsequent argument conversions.
+#[test]
+fn concrete_argument() {
+    concrete_refs(
+        r#"
+        take(good, later);
+        take(null, later);
+        count === 2 && rejects(() => take({}, later), TypeError)
+            && rejects(() => take(bad, later), TypeError) && count === 2
+        "#,
+    );
+}
+
+/// Exported objects match their declared supertypes across instances, not just their kind.
+#[test]
+fn concrete_subtype() {
+    concrete_refs(
+        r#"
+        const {accept} = new WebAssembly.Instance(mod).exports;
+        const {child, other} = new WebAssembly.Instance(mod).exports;
+        accept(child(), later);
+        count === 1 && rejects(() => accept(other(), later), TypeError) && count === 1
+        "#,
+    );
+}
+
+/// A bad payload reference stops before coercing a later payload element.
+#[test]
+fn concrete_payload() {
+    concrete_refs(
+        r#"
+        const ex = new WebAssembly.Exception(tag, [good, later]);
+        ex.getArg(tag, 0) === good && ex.getArg(tag, 1) === 42 && count === 1
+            && rejects(() => new WebAssembly.Exception(tag, [bad, later]), TypeError)
+            && count === 1
+        "#,
+    );
+}
+
+/// An invalid element is rejected even when the table64 size is unrepresentable.
+#[test]
+fn concrete_table() {
+    concrete_refs(
+        r#"
+        const large = 2n ** 53n;
+        tab.set(0n, good);
+        const bounds = rejects(() => tab.grow(large, good), RangeError);
+        const grow = rejects(() => tab.grow(large, bad), TypeError);
+        const set = rejects(() => tab.set(large, bad), TypeError);
+        bounds && grow && set && tab.length === 1n && tab.get(0n) === good
+        "#,
+    );
+}
+
+/// Imported callbacks use the callable's realm for argument lists, implicit
+/// coercions and adapter errors, without trusting the guest's global bindings.
+#[test]
+fn callback_realm() {
+    let policy = conformance_policy();
+    let wasm = Wasm::default();
+    let host = Javascript::new(&wasm, policy.clone(), Limits::default()).with_children();
+    let realm = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+    run(realm.install(
+        None,
+        "child",
+        jillclimb::HostBinding::Function {
+            arity: 0,
+            service: jillclimb_wasm_js_host::CHILD,
+        },
+    ))
+    .unwrap();
+    let bytes = wat(r#"(module
+        (type $expected (func))
+        (import "app" "num" (func $num (param i32) (result f64)))
+        (import "app" "big" (func $big (result i64)))
+        (import "app" "pair" (func $pair (result i32 i32)))
+        (import "app" "ref" (func $ref (result (ref null $expected))))
+        (import "app" "simd" (func $simd (result v128)))
+        (func (export "number") (result f64) i32.const 42 call $num)
+        (func (export "big") call $big drop)
+        (func (export "pair") call $pair drop drop)
+        (func (export "ref") call $ref drop)
+        (func (export "simd") call $simd drop))"#);
+    let code = program(&format!(
+        r#"
+        const mod = new WebAssembly.Module(new Uint8Array({bytes:?}));
+        {}
+        "#,
+        include_str!("callbacks.js")
+    ));
+    assert_eq!(run(realm.execute(&code)).unwrap(), Value::Number(0.0));
+}
+
+/// A callback interrupted between native suspension and dispatch must
+/// never receive a reply intended for an earlier invocation.
+#[test]
+fn interrupted_callback() {
+    interrupted_entry("call $nested", "return 40");
+}
+
+/// A thrown reply must unwind the caller's handlers, not those of the
+/// deepest interrupted callback.
+#[test]
+fn interrupted_throw() {
+    interrupted_entry("call $nested", "throw 40");
+}
+
+/// A shared notification also suspends the current native invocation.
+#[test]
+fn interrupted_notification() {
+    interrupted_entry("i32.const 0 i32.const 50 memory.atomic.notify", "return 40");
+}
+
+fn interrupted_entry(step: &str, reply: &str) {
+    let bytes = wat(&format!(
+        r#"(module
+          (import "" "outer" (func $outer (result i32)))
+          (import "" "nested" (func $nested (result i32)))
+          (memory (export "mem") 1 1 shared)
+          (func (export "outer") (result i32)
+            try (result i32) call $outer catch_all i32.const 40 end
+            i32.const 2 i32.add)
+          (func (export "inner") (result i32)
+            try (result i32) {step} catch_all i32.const 40 end
+            i32.const 10 i32.add))"#
+    ));
+    // Probe both sides of the catchable call limit without assuming how
+    // many frames the bridge or an exposed memory refresh will consume.
+    let code = program(&format!(
+        r#"
+        const mod = new WebAssembly.Module(new Uint8Array({bytes:?}));
+        let attempts = 0, failures = 0, successes = 0;
+        function probe() {{
+            try {{ probe(); }} catch (e) {{ if (!(e instanceof RangeError)) throw e; }}
+            if (attempts++ < 24) {{
+                try {{ x.inner(); successes++; }}
+                catch (e) {{ if (!(e instanceof RangeError)) throw e; failures++; }}
+            }}
+        }}
+        const x = new WebAssembly.Instance(mod, {{"": {{
+            outer() {{ probe(); {reply}; }},
+            nested() {{ return 0; }}
+        }}}}).exports;
+        // An exposed memory adds stack checks before native entry. Probe
+        // both paths so an interrupted reply cannot hide behind those checks.
+        const first = x.outer() === 42 && failures && successes;
+        x.mem.buffer;
+        attempts = failures = successes = 0;
+        const result = x.outer();
+        first && failures && successes && result
+        "#
+    ));
+    let policy = conformance_policy();
+    let wasm = Wasm::default();
+    let host = Javascript::new(&wasm, policy.clone(), Limits::default());
+    let realm = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+    assert_eq!(run(realm.execute(&code)).unwrap(), Value::Number(42.0));
+    host.bridge
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .snapshot(&mut Stream::default())
+        .unwrap();
+}
+
+fn with_legacy_callable(
+    source: &str,
+) -> Result<Value, jillclimb::ExecutionError<jillclimb_wasm_js_host::Error>> {
+    let policy = conformance_policy();
+    let wasm = Wasm::default();
+    let host = Javascript::new(&wasm, policy.clone(), Limits::default());
+    let realm = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+    let binding = jillclimb::HostBinding::HtmlDda {
+        service: jillclimb::ExtensionId::new(0),
+    };
+    run(realm.install(None, "legacy", binding)).unwrap();
+    run(realm.execute(&program(source)))
+}
+
+/// `ToBigInt` must reject a Number returned by an HTMLDDA object's `valueOf`.
+#[test]
+fn wide_size_rejects_number() {
+    let result = with_legacy_callable(
+        r#"
+        let calls = 0, rejected = false;
+        const m = new WebAssembly.Memory({address: "i64", initial: 0n});
+        legacy.valueOf = () => { calls++; return 0; };
+        try { m.grow(legacy); } catch (e) { rejected = e instanceof TypeError; }
+        rejected && calls === 1
+        "#,
+    );
+    assert_eq!(result.unwrap(), Value::Boolean(true));
+}
+
+/// An HTMLDDA result from `@@toPrimitive` is an object, not a second
+/// conversion target. Ordinary `valueOf` instead falls through to `toString`.
+#[test]
+fn wide_index_rejects_object_result() {
+    let result = with_legacy_callable(
+        r#"
+        const t = new WebAssembly.Table({address: "i64", element: "externref", initial: 1n});
+        let calls = 0, rejected = false;
+        legacy.valueOf = () => { calls++; return 0n; };
+        try { t.set({[Symbol.toPrimitive]() { return legacy; }}, 1); }
+        catch (e) { rejected = e instanceof TypeError; }
+        t.set({valueOf() { return legacy; }, toString() { return "0"; }}, 2);
+        rejected && calls === 0 && t.get(0n) === 2
+        "#,
+    );
+    assert_eq!(result.unwrap(), Value::Boolean(true));
+}
+
+/// A callable HTMLDDA `valueOf` must reach the host even if its service is
+/// unavailable. Falling through to `toString` would mask the missing grant.
+#[test]
+fn wide_index_calls_legacy_method() {
+    use jillclimb::{Capability, ExecutionError, Fault};
+
+    let result = with_legacy_callable(
+        r#"
+        const t = new WebAssembly.Table({address: "i64", element: "externref", initial: 1n});
+        t.get({valueOf: legacy, toString() { return "0"; }});
+        "#,
+    );
+    assert!(matches!(
+        result,
+        Err(ExecutionError::Fault(Fault::MissingCapability(
+            Capability::Extension
+        )))
+    ));
+}
+
+/// A function reference first exposed to a callback acquires its realm.
+/// Later exposures reuse that function, even when they cross back.
+#[test]
+fn callback_function_realm() {
+    let bytes = wat(r#"(module
+        (import "app" "cb" (func $cb (param funcref funcref funcref funcref)))
+        (tag $tag)
+        (func $trap unreachable)
+        (func $exception throw $tag)
+        (func $outer (export "outer") (result i32) i32.const 17)
+        (func $inner (param f64) (result f64 funcref) local.get 0 ref.func $nested)
+        (func $nested (param i64) (result i64) local.get 0)
+        (elem declare func $inner $nested $trap $exception)
+        (func (export "go")
+            ref.func $inner ref.func $outer ref.func $trap ref.func $exception call $cb)
+        (func (export "get") (result funcref) ref.func $inner))"#);
+    let result = construct_in_realms(&format!(
+        r#"
+        const c = child();
+        const cb = c.eval("(...args) => {{ globalThis.refs = args; }}");
+        const fnProto = c.Function.prototype, arrProto = c.Array.prototype;
+        const errorProto = c.TypeError.prototype;
+        const poison = () => {{ throw "poisoned"; }};
+        const error = c.Error.prototype, object = c.Object.prototype;
+        c.Function = c.Array = c.TypeError = c.Proxy = c.Error = poison;
+        const module = new WebAssembly.Module(new Uint8Array({bytes:?}));
+        const e = new WebAssembly.Instance(module, {{app: {{cb}}}}).exports;
+        e.go();
+        const [first, existing, trap, exception] = c.refs;
+        const pair = first(3), next = pair[1];
+        function throwsHere(fn, arg) {{
+          try {{ fn(arg); }} catch (e) {{ return Object.getPrototypeOf(e) === errorProto; }}
+          return false;
+        }}
+        let failures = 0;
+        if (Object.getPrototypeOf(first) !== fnProto) failures |= 1;
+        if (existing !== e.outer || Object.getPrototypeOf(e.outer) !== Function.prototype) failures |= 2;
+        if (pair[0] !== 3 || Object.getPrototypeOf(pair) !== arrProto) failures |= 4;
+        if (Object.getPrototypeOf(next) !== fnProto || next(12n) !== 12n) failures |= 8;
+        if (!throwsHere(first, Symbol()) || !throwsHere(next, 2)) failures |= 16;
+        if (first.constructor("return globalThis")() !== c) failures |= 32;
+        e.go();
+        if (first !== c.refs[0] || first !== e.get() || first(0)[1] !== next) failures |= 64;
+        try {{ trap(); failures |= 128; }} catch (e) {{
+          if (e.name !== "RuntimeError" ||
+              Object.getPrototypeOf(Object.getPrototypeOf(e)) !== error) failures |= 256;
+        }}
+        try {{ exception(); failures |= 512; }} catch (e) {{
+          if (Object.getPrototypeOf(Object.getPrototypeOf(e)) !== object) failures |= 1024;
+        }}
+        failures
+        "#
+    ));
+    assert_eq!(result, Value::Number(0.0));
 }

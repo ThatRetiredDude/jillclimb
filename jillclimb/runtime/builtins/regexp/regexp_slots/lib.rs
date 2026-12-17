@@ -16,8 +16,6 @@ use jillclimb_regexp::{Error, Flags, Pattern, Syntax, Work};
 use jillclimb_regexp_host::{PatternAccess, PatternBuffer, PatternExtent, PatternSlot, fault};
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
-const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
-const SYNTAX_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Syntax);
 const LAST_INDEX: &[u8; 9] = b"lastIndex";
 
 /// Pattern text and validated flags. A parsed pattern borrows the scratch
@@ -262,11 +260,29 @@ impl Target {
     where
         H: HeapHost + PatternAccess<PatternError = <H as Host>::Error>,
     {
+        let result = pin!(self.stage(host, budget, heap, source, flags)).await?;
+        match result {
+            Ok(id) => Ok(BuiltinStep::Return(Value::Object(id))),
+            Err(reason) => pin!(reason.raise(host, budget, heap)).await,
+        }
+    }
+
+    pub async fn stage<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        source: Option<Value>,
+        flags: Option<Value>,
+    ) -> Result<Result<ObjectId, Rejection>, Fault<H::Error>>
+    where
+        H: HeapHost + PatternAccess<PatternError = <H as Host>::Error>,
+    {
         let Some(source) = Argument::new(source)? else {
-            return Ok(TYPE_ERROR);
+            return Ok(Err(Rejection::Type));
         };
         let Some(flags) = Argument::new(flags)? else {
-            return Ok(TYPE_ERROR);
+            return Ok(Err(Rejection::Type));
         };
         let syntax = if let Some(text) = PatternSource::new(source.units(heap)?, flags.units(heap)?)
         {
@@ -282,13 +298,9 @@ impl Target {
         budget.check(host)?;
         match syntax {
             Some(Syntax::Pattern | Syntax::AtomCharacter | Syntax::Quantifier) => {
-                return Ok(SYNTAX_ERROR);
+                return Ok(Err(Rejection::Syntax));
             }
-            Some(Syntax::Backreference) => {
-                let issue = Diagnostic::Syntax(Syntax::Backreference.message());
-                let id = pin!(issue.create(host, budget, heap)).await?;
-                return Ok(BuiltinStep::Throw(Value::Object(id)));
-            }
+            Some(Syntax::Backreference) => return Ok(Err(Rejection::Backreference)),
             None => {}
         }
         let (slots, units) = self.capacity(heap, &source, &flags)?;
@@ -333,7 +345,7 @@ impl Target {
         heap: &mut Heap<H>,
         source: &Argument,
         flags: &Argument,
-    ) -> Result<BuiltinStep, Fault<H::Error>>
+    ) -> Result<Result<ObjectId, Rejection>, Fault<H::Error>>
     where
         H: HeapHost,
     {
@@ -363,7 +375,7 @@ impl Target {
                 }
                 budget.check(host)?;
                 batch.commit();
-                Ok(BuiltinStep::Return(Value::Object(id)))
+                Ok(Ok(id))
             }
             Self::Recompile(id) => {
                 let ObjectKind::RegExp { legacy, .. } = batch.kind(id)? else {
@@ -378,13 +390,44 @@ impl Target {
                 if last.writable {
                     let reset = (id, last.key, Value::Number(0.0));
                     batch.commit_set_kind(host, budget, reset, id, kind)?;
-                    Ok(BuiltinStep::Return(Value::Object(id)))
+                    Ok(Ok(id))
                 } else {
                     // Annex B replaces the matcher before setting lastIndex,
                     // even if strict assignment to that property throws.
                     batch.commit_kind(host, budget, id, kind)?;
-                    Ok(TYPE_ERROR)
+                    Ok(Err(Rejection::Type))
                 }
+            }
+        }
+    }
+}
+
+/// A clone can run inside an unpublished heap batch. Only a reason, never
+/// an exception allocated in that batch, may survive a rollback.
+#[derive(Debug)]
+pub enum Rejection {
+    Type,
+    Syntax,
+    Backreference,
+}
+
+impl Rejection {
+    pub async fn raise<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+    ) -> Result<BuiltinStep, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        match self {
+            Self::Type => Ok(BuiltinStep::Error(ErrorKind::Type)),
+            Self::Syntax => Ok(BuiltinStep::Error(ErrorKind::Syntax)),
+            Self::Backreference => {
+                let issue = Diagnostic::Syntax(Syntax::Backreference.message());
+                let id = pin!(issue.create(host, budget, heap)).await?;
+                Ok(BuiltinStep::Throw(Value::Object(id)))
             }
         }
     }

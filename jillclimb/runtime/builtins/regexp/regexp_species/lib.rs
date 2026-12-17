@@ -11,7 +11,7 @@ use jillclimb_intrinsic::{Builtin, Intrinsic, RegExpMethod, WellKnownSymbol};
 use jillclimb_policy::{Budget, Fault, Host, Resource};
 use jillclimb_regexp_host::PatternAccess;
 use jillclimb_regexp_index::Modes;
-use jillclimb_regexp_instance::IntrinsicClone;
+use jillclimb_regexp_instance::{IntrinsicClone, Rejection};
 use jillclimb_regexp_steps::Op;
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
@@ -22,7 +22,7 @@ const CONSTRUCTOR: &[u8; 11] = b"constructor";
 pub enum Constructed {
     /// A new matcher and the iteration modes of the original flags string.
     Matcher(ObjectId, Modes),
-    Abrupt(BuiltinStep),
+    Abrupt(Rejection),
 }
 
 /// Species and flags have been read. Nothing can observe a second lookup
@@ -328,10 +328,10 @@ where
     // Nested resumable flag getters add an entire guest lookup path
     // to the native stack. Interceptions exit to the guest frame stack.
     let Some(target) = species(host, budget, heap, receiver)? else {
-        return Ok(Constructed::Abrupt(TYPE_ERROR));
+        return Ok(Constructed::Abrupt(Rejection::Type));
     };
     let Some(text) = jillclimb_regexp_get::native_flags(host, budget, heap, receiver)? else {
-        return Ok(Constructed::Abrupt(TYPE_ERROR));
+        return Ok(Constructed::Abrupt(Rejection::Type));
     };
     let modes = Modes::scan(host, budget, text.units(heap)?)?;
     let clone = IntrinsicClone::read(host, budget, heap, receiver, target)?;
@@ -340,9 +340,8 @@ where
         flags = pin!(with_sticky(host, budget, heap, flags)).await?;
     }
     match pin!(clone.initialize(host, budget, heap, flags)).await? {
-        BuiltinStep::Return(Value::Object(matcher)) => Ok(Constructed::Matcher(matcher, modes)),
-        BuiltinStep::Return(_) => Err(Fault::InvalidState),
-        abrupt @ (BuiltinStep::Error(_) | BuiltinStep::Throw(_)) => Ok(Constructed::Abrupt(abrupt)),
+        Ok(matcher) => Ok(Constructed::Matcher(matcher, modes)),
+        Err(reason) => Ok(Constructed::Abrupt(reason)),
     }
 }
 

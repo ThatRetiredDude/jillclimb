@@ -107,6 +107,7 @@ impl Name {
     {
         let operand = pin!(bindings.operand(program, id)).await?;
         let name = operand.name();
+        let mut selected = None;
         let (dst, operation) = match self {
             Self::Resolve(cursor) => (None, Operation::Resolve(cursor)),
             Self::Read(dst, site) | Self::Typeof(dst, site) => {
@@ -134,17 +135,26 @@ impl Name {
             }
             Self::Store(value, strict) => (None, Operation::Store { value, strict }),
             Self::StoreBlockFunction(base, value) => {
-                let result = pin!(bindings.store_block_function(base, name, value)).await;
-                return result.map(|access| {
-                    name_step(
-                        None,
-                        &jillclimb_vm_name::Step::projection(bindings.scope, value, access),
-                    )
-                });
+                // Skip name resolution, not the object environment's
+                // HasProperty and Set operations on the selected global.
+                let Some(target) = bindings.block_function_target(base, name)? else {
+                    return Ok(Step::Next);
+                };
+                selected = Some(target);
+                (
+                    None,
+                    Operation::Store {
+                        value,
+                        strict: false,
+                    },
+                )
             }
             Self::Delete(dst) => (Some(dst), Operation::Delete),
         };
-        let candidate = bindings.resolve_from(bindings.scope, name)?;
+        let candidate = match selected {
+            Some(target) => Candidate::Done(target),
+            None => bindings.resolve_from(bindings.scope, name)?,
+        };
         pin!(operation.begin(bindings, candidate))
             .await
             .map(|next| name_step(dst, &next))

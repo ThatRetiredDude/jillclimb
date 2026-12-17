@@ -295,6 +295,35 @@ impl<H: ExtensionHost> HostCall<'_, H> {
         self.args
     }
 
+    /// Resolve an original intrinsic in an argument object's associated
+    /// realm. Unlike `GetFunctionRealm`, this does not inspect proxy targets.
+    /// Keep these handles private: intrinsics carry their realm's authority.
+    pub fn associated_intrinsic(
+        &self,
+        index: usize,
+        intrinsic: RealmIntrinsic,
+    ) -> Result<Option<ObjectId>, Fault<H::Error>> {
+        let Some(&Value::Object(object)) = self.args.get(index) else {
+            return Ok(None);
+        };
+        let realm = self.heap.realm_of(object)?;
+        self.heap.intrinsic_in(realm, intrinsic.into()).map(Some)
+    }
+
+    /// Check the buffer or view brand without reading its storage. A
+    /// resizable view can change bounds between conversion and `bytes`.
+    pub fn is_buffer_source(&self, index: usize) -> Result<bool, Fault<H::Error>> {
+        let Some(&Value::Object(object)) = self.args.get(index) else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            self.heap.kind(object)?,
+            ObjectKind::ArrayBuffer(_)
+                | ObjectKind::TypedArray { .. }
+                | ObjectKind::DataView { .. }
+        ))
+    }
+
     /// Borrow exactly the bytes of a direct, realm-local `BufferSource`.
     /// Never follow proxies, consult properties or expose external storage.
     pub fn bytes(&self, index: usize) -> Result<Option<&[u8]>, Fault<H::Error>> {
@@ -402,12 +431,56 @@ impl<H: ExtensionHost> HostCall<'_, H> {
     }
 }
 
+/// The subset of original intrinsics an extension may use for realm-sensitive
+/// operations. Looking them up must not consult a mutable global property.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RealmIntrinsic {
+    ObjectPrototype,
+    ErrorPrototype,
+    TypeError,
+    ReflectApply,
+    BigIntAsIntN,
+    MathMax,
+    ReflectGet,
+    Object,
+    FunctionPrototype,
+    Proxy,
+    Array,
+    Error,
+}
+
+impl From<RealmIntrinsic> for Intrinsic {
+    fn from(value: RealmIntrinsic) -> Self {
+        match value {
+            RealmIntrinsic::ObjectPrototype => Self::ObjectPrototype,
+            RealmIntrinsic::ErrorPrototype => Self::ErrorPrototype,
+            RealmIntrinsic::TypeError => Self::TypeError,
+            RealmIntrinsic::ReflectApply => Self::ReflectApply,
+            RealmIntrinsic::BigIntAsIntN => Self::BigIntAsIntN,
+            RealmIntrinsic::MathMax => Self::MathMax,
+            RealmIntrinsic::ReflectGet => Self::ReflectGet,
+            RealmIntrinsic::Object => Self::Object,
+            RealmIntrinsic::FunctionPrototype => Self::FunctionPrototype,
+            RealmIntrinsic::Proxy => Self::Proxy,
+            RealmIntrinsic::Array => Self::Array,
+            RealmIntrinsic::Error => Self::Error,
+        }
+    }
+}
+
 /// Explicit completion or a request for an operation in the active
 /// realm. All handles must belong to this running instance.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum HostResult {
     Return(Value),
     Throw(Value),
+    /// Resolve the original intrinsic in the function's realm, following
+    /// bound and proxy targets without invoking guest code. Only expose
+    /// this through a private, trusted binding: intrinsics carry authority.
+    FunctionIntrinsic {
+        function: ObjectId,
+        intrinsic: RealmIntrinsic,
+    },
     /// Request a conservative moving collection under the active budget.
     /// Every published guest handle remains a root.
     CollectGarbage,
@@ -622,6 +695,21 @@ where
         .ok_or(Fault::MissingCapability(Capability::Extension))?;
     match result {
         HostResult::Return(value) | HostResult::Throw(value) => check_value(value)?,
+        HostResult::FunctionIntrinsic {
+            function,
+            intrinsic,
+        } => {
+            check_value(Value::Object(function))?;
+            if !heap.kind(function)?.is_callable() {
+                return Ok(HostResult::Error(ErrorKind::Type));
+            }
+            let realm = jillclimb_function_realm::get_funded(host, budget, heap, function).await?;
+            let Some(realm) = realm else {
+                return Ok(HostResult::Error(ErrorKind::Type));
+            };
+            let id = heap.intrinsic_in(realm, intrinsic.into())?;
+            return Ok(HostResult::Return(Value::Object(id)));
+        }
         HostResult::Error(_)
         | HostResult::CreateRealm(_)
         | HostResult::CollectGarbage

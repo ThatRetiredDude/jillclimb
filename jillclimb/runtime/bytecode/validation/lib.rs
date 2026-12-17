@@ -607,6 +607,7 @@ where
         let function = Function::decode(slot).ok_or(Fault::Bytecode(BytecodeError::Encoding))?;
         if !valid_span(function.source_start, function.source_end, source)
             || (function.kind.is_class() && !function.strict)
+            || (function.kind == FunctionKind::DefaultBase && function.length != 0)
             || (function.kind == FunctionKind::Initializer
                 && (!function.strict || function.length != 0 || function.name.is_some()))
             || function.registers == 0

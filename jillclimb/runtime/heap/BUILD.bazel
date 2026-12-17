@@ -24,6 +24,7 @@ interpreter_library(
         "//jillclimb/runtime/heap_record",
         "//jillclimb/runtime/heap_sequence",
         "//jillclimb/runtime/heap_storage",
+        "//jillclimb/runtime/index_sort",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/jobs",
         "//jillclimb/runtime/length",

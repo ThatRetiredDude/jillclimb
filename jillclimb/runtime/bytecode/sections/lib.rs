@@ -10,8 +10,9 @@ use jillclimb_records::{
 use jillclimb_utf16::SourceEncoding;
 
 /// Format of packed program images and typed bytecode cache records.
-/// Version 23 changes the exact verification work stored in each image.
-pub const BYTECODE_VERSION: u32 = 23;
+/// Version 24 distinguishes implicit base constructors and corrects the
+/// scope exits emitted for suspended class definitions.
+pub const BYTECODE_VERSION: u32 = 24;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CompileOptions {

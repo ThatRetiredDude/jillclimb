@@ -636,6 +636,7 @@ fn adjacent_region_roles() {
         (K::Generator, true, RETURN, flow),
         (K::Normal, true, generator, flow),
         (K::Class, true, fields, None),
+        (K::DefaultBase, true, fields, None),
         (K::DerivedClass, true, fields, flow),
         (
             K::DerivedClass,

@@ -37,7 +37,14 @@ impl Resume {
                 pin!(acquire(host, budget, heap, item)).await
             }
             Next::Instance(record, next) => {
-                let step = jillclimb_instanceof::resume(host, budget, heap, next, Ok(value))?;
+                let step = pin!(jillclimb_instanceof::resume(
+                    host,
+                    budget,
+                    heap,
+                    next,
+                    Ok(value)
+                ))
+                .await?;
                 pin!(instance(host, budget, heap, record, step)).await
             }
             Next::ReturnMethod(receiver, mode) => {
@@ -177,13 +184,14 @@ where
     // Read next before the prototype check, even if the result will
     // be the original iterator. Ignore overrides of @@hasInstance.
     let constructor = Value::Object(heap.intrinsic(Intrinsic::Iterator)?);
-    let step = jillclimb_instanceof::ordinary(
+    let step = pin!(jillclimb_instanceof::ordinary(
         host,
         budget,
         heap,
         constructor,
         Value::Object(record.iterator()),
-    )?;
+    ))
+    .await?;
     pin!(instance(host, budget, heap, record, step)).await
 }
 

@@ -837,6 +837,16 @@ fn function_regions() {
     };
     for (descriptor, exit, body, error) in [
         (function, ret, arg, None),
+        (
+            Function {
+                kind: FunctionKind::DefaultBase,
+                strict: true,
+                ..function
+            },
+            ret,
+            arg,
+            Some(BytecodeError::Function),
+        ),
         (function, jump(2), arg, Some(BytecodeError::ControlFlow)),
         (function, ret, jump(1), Some(BytecodeError::ControlFlow)),
         (

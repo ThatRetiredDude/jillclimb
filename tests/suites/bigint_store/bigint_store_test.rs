@@ -24,6 +24,7 @@ use jillclimb_value::BigIntId;
 struct TestHost {
     cancelled: AtomicBool,
     calls: AtomicUsize,
+    checks: AtomicUsize,
     failure: Mutex<Option<(usize, Failure)>>,
 }
 
@@ -31,6 +32,7 @@ impl Host for TestHost {
     type Error = fmt::Error;
 
     fn cancelled(&self) -> bool {
+        self.checks.fetch_add(1, Relaxed);
         self.cancelled.load(Relaxed)
     }
 }
@@ -513,12 +515,145 @@ fn restore_large_compact() {
     }
     let (mut stream, checkpoint) = save(&host, &budget, &table);
     assert_eq!(stream.0[1], Atom::U32(33));
+    // One temporary ID per entry, refunded whether verification succeeds
+    // or fails. A refused scratch buffer must not retain the main table.
+    let peak = 33 * (8 + 4);
+    policy.set(Resource::MemoryBytes, Limit::Finite(peak - 1));
+    let mut limited = stream.clone();
+    let (mut input, mut copied) =
+        Decoder::new(&host, &mut limited, &checkpoint, &policy, 1).unwrap();
+    assert!(matches!(
+        finish(BigInts::read_snapshot(&host, &mut copied, &mut input)),
+        Err(SnapshotError::Fault(Fault::Exhausted(
+            Resource::MemoryBytes
+        )))
+    ));
+    assert_eq!(copied.used(Resource::MemoryBytes), 0);
+    policy.set(Resource::MemoryBytes, Limit::Finite(peak));
     let (mut input, mut copied) =
         Decoder::new(&host, &mut stream, &checkpoint, &policy, 1).unwrap();
     let restored = finish(BigInts::read_snapshot(&host, &mut copied, &mut input)).unwrap();
     input.finish().unwrap();
     assert_eq!(copied.used(Resource::MemoryBytes), 33 * 8);
     assert_eq!(restored.bits64(BigIntId::new(33)).unwrap(), 33);
+}
+
+// Each case comes from a real table. Count cancellation checks separately
+// from construction and from guest fuel, which restore must not consume.
+fn restore_work(count: u32, indexed: bool) -> usize {
+    let host = TestHost::default();
+    let mut policy = Policy::permissive();
+    if !indexed {
+        // Enough for both exact tables during growth, but not spare buckets.
+        policy.set(
+            Resource::MemoryBytes,
+            Limit::Finite(usize::try_from(count).unwrap() * 16),
+        );
+    }
+    let mut budget = Budget::new(&policy);
+    let mut table = BigInts::new();
+    for i in 1..=count {
+        // Cancel the first hash step with the second limb. The common
+        // folded hash is 0xffff, so the cluster wraps around slot zero.
+        let high = (2_166_136_261 ^ i).wrapping_mul(16_777_619) ^ 0x95f3_51f3;
+        let bits = if indexed {
+            (u64::from(high) << 32) | u64::from(i)
+        } else {
+            u64::from(i)
+        };
+        let id = finish(table.intern64(&host, &mut budget, bits, false)).unwrap();
+        assert_eq!(id.index(), i);
+    }
+    let (mut stream, checkpoint) = save(&host, &budget, &table);
+    let original = stream.clone();
+    assert_eq!(stream.0[1], Atom::U32(count | (u32::from(indexed) << 31)));
+    if indexed {
+        // Even the worst cluster must fit into the existing allocation.
+        policy.set(
+            Resource::MemoryBytes,
+            Limit::Finite(budget.used(Resource::MemoryBytes)),
+        );
+    }
+    let (mut input, mut copied) =
+        Decoder::new(&host, &mut stream, &checkpoint, &policy, 1).unwrap();
+    host.checks.store(0, Relaxed);
+    let mut restored = finish(BigInts::read_snapshot(&host, &mut copied, &mut input)).unwrap();
+    input.finish().unwrap();
+    let checks = host.checks.load(Relaxed);
+    let (encoded, _) = save(&host, &copied, &restored);
+    assert_eq!(encoded.0, original.0);
+    for &resource in Resource::ALL {
+        assert_eq!(copied.used(resource), budget.used(resource));
+    }
+    // The first and last probes must pay exactly the live table's cost.
+    for i in [1, count, count / 2] {
+        let bits = table.bits64(BigIntId::new(i)).unwrap();
+        let expected = finish(table.intern64(&host, &mut budget, bits, false)).unwrap();
+        let actual = finish(restored.intern64(&host, &mut copied, bits, false)).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(copied.used(Resource::Fuel), budget.used(Resource::Fuel));
+    }
+    let mut corrupt = original;
+    let limbs = if indexed { 2 } else { 1 };
+    let last = corrupt.0.len() - limbs;
+    for offset in 0..limbs {
+        corrupt.0[last + offset] = corrupt.0[5 + offset];
+    }
+    let (mut input, mut copied) =
+        Decoder::new(&host, &mut corrupt, &checkpoint, &policy, 1).unwrap();
+    assert!(matches!(
+        finish(BigInts::read_snapshot(&host, &mut copied, &mut input)),
+        Err(SnapshotError::Invalid)
+    ));
+    assert_eq!(copied.used(Resource::MemoryBytes), 0);
+    checks
+}
+
+/// Compact storage must not entail checking every pair for duplicate values.
+#[test]
+fn compact_restore_work() {
+    let [small, large] = [512, 1024].map(|count| restore_work(count, false));
+    assert!(2 * large <= 5 * small, "small: {small}, large: {large}");
+}
+
+/// Rebuilding an index must not walk the same colliding prefix for each ID.
+#[test]
+fn colliding_restore_work() {
+    let [small, large] = [512, 1024].map(|count| restore_work(count, true));
+    assert!(2 * large <= 5 * small, "small: {small}, large: {large}");
+}
+
+/// Every width and sign group keeps the ID and lookup cost of each member.
+#[test]
+fn restore_mixed_widths() {
+    let host = TestHost::default();
+    let policy = Policy::permissive();
+    let mut budget = Budget::new(&policy);
+    let mut table = BigInts::new();
+    let mut values = Vec::new();
+    for i in 1..=65 {
+        let mut words = vec![7; 1 + i % 11];
+        words[0] = u32::try_from(i).unwrap();
+        for sign in [true, false] {
+            let value = BigInt::new(sign, &words).unwrap();
+            let id = finish(table.intern(&host, &mut budget, value)).unwrap();
+            values.push((sign, words.clone(), id));
+        }
+    }
+    let (mut stream, checkpoint) = save(&host, &budget, &table);
+    let (mut input, mut copied) =
+        Decoder::new(&host, &mut stream, &checkpoint, &policy, 1).unwrap();
+    let mut restored = finish(BigInts::read_snapshot(&host, &mut copied, &mut input)).unwrap();
+    input.finish().unwrap();
+    for (sign, words, id) in values {
+        let value = BigInt::new(sign, &words).unwrap();
+        assert_eq!(finish(table.intern(&host, &mut budget, value)).unwrap(), id);
+        assert_eq!(
+            finish(restored.intern(&host, &mut copied, value)).unwrap(),
+            id
+        );
+        assert_eq!(budget.used(Resource::Fuel), copied.used(Resource::Fuel));
+    }
 }
 
 /// Duplicate IDs, padded or empty magnitudes, forged signs and oversized

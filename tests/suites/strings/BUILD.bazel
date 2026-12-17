@@ -3,5 +3,8 @@ load("//build:rust.bzl", "host_test")
 host_test(
     name = "strings_test",
     src = "test.rs",
-    deps = ["//jillclimb/runtime/builtins/strings"],
+    deps = [
+        "//jillclimb/runtime/builtins/strings",
+        "//tests/suites/heap_test_host",
+    ],
 )

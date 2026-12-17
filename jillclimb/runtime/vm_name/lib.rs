@@ -57,17 +57,6 @@ pub enum Step {
 }
 
 impl Step {
-    /// A sloppy block function is projected onto the variable environment
-    /// without consulting intervening object environments.
-    pub fn projection(scope: EnvironmentId, value: Value, access: Access) -> Self {
-        let pending = Pending {
-            scope,
-            phase: Phase::Finish { typeof_name: false },
-        };
-        let step = accessor(access, Arguments::One(value));
-        Self::Access(step.map_resume(|()| Resume(Next::Name(pending))))
-    }
-
     fn mutation(step: CallStep<jillclimb_access_vm::Resume>) -> Self {
         Self::Access(step.map_resume(|next| Resume(Next::Mutation(next))))
     }

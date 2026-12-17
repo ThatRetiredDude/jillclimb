@@ -230,6 +230,48 @@ fn borrowed_async_generator_requests() {
     }
 }
 
+/// Each adopt closure owns its proxy argument array, even if the list moves
+/// before disposal in a third global.
+#[test]
+fn adopted_callback_realms() {
+    adopted_callbacks("DisposableStack", "moved.dispose();", 1, "log === 'ba'");
+}
+
+/// The next adoption must enter its own registration realm after an await,
+/// then return to the disposing realm to settle the outer promise.
+#[test]
+fn async_adopted_callback_realms() {
+    adopted_callbacks(
+        "AsyncDisposableStack",
+        "let result = moved.disposeAsync();
+         if (result instanceof owner.Promise) result.then(() => log += '!');",
+        4,
+        "log === 'ba!'",
+    );
+}
+
+fn adopted_callbacks(name: &str, dispose: &str, jobs: usize, inspect: &str) {
+    let setup = format!(
+        r"
+        const other = child(), owner = child(), stack = new {name}();
+        let log = '';
+        const callback = new Proxy(() => {{}}, {{
+            apply(_, receiver, args) {{
+                const realm = args[0] === 'a' ? globalThis : other;
+                log += receiver === undefined && args.length === 1 &&
+                    Object.getPrototypeOf(args) === realm.Array.prototype ? args[0] : '?';
+            }}
+        }});
+        stack.adopt('a', callback);
+        other.{name}.prototype.adopt.call(stack, 'b', callback.bind());
+        const moved = owner.{name}.prototype.move.call(stack);
+        Promise.resolve().then(() => {{ {dispose} }});
+        stack.disposed && !moved.disposed
+        "
+    );
+    compare_restored_jobs(&setup, jobs, inspect);
+}
+
 /// Revocation erases a callback's target after two jobs capture its
 /// realm. A dormant reaction selects a different realm when it settles.
 #[test]
@@ -251,6 +293,42 @@ fn captured_job_realms() {
         log === ''
     ";
     compare_restored_jobs(setup, 9, "log === 'ABPC'");
+}
+
+/// Without a handler the capability callback runs directly. Its proxy trap
+/// must not receive an argument array from the foreign source promise.
+#[test]
+fn handlerless_reaction_realms() {
+    let setup = r"
+        let source = child(), other = child(), log = '';
+        function attach(p, world, rejected, bound = false) {
+            function callback(mark, owner) {
+                let proxy = new owner.Proxy(source.Object, {
+                    apply(_, receiver, args) {
+                        log += receiver === undefined && args.length === 1 &&
+                            Object.getPrototypeOf(args) === owner.Array.prototype
+                            ? mark + args[0] : '!';
+                    }
+                });
+                return bound ? owner.Function.prototype.bind.call(proxy, undefined) : proxy;
+            }
+            p.constructor = { [Symbol.species]: function(executor) {
+                executor(callback('F', rejected ? source : world),
+                         callback('R', rejected ? world : source));
+            } };
+            world.Promise.prototype.then.call(p);
+        }
+        attach(source.Promise.resolve(1), globalThis, false);
+        attach(source.Promise.reject(2), other, true);
+        let a = source.Promise.withResolvers(), b = source.Promise.withResolvers();
+        attach(a.promise, globalThis, false);
+        attach(a.promise, other, false, true);
+        attach(b.promise, other, true, true);
+        attach(b.promise, globalThis, true);
+        Promise.resolve().then(() => { a.resolve(3); b.reject(4) });
+        log === ''
+    ";
+    compare_restored_jobs(setup, 7, "log === 'F1R2F3F3R4R4'");
 }
 
 /// Queued jobs retain aliased views and the callee realm across both codecs.
@@ -1076,4 +1154,42 @@ fn inconsistent_accounting_and_exhaustion_have_distinct_causes() {
             assert_eq!(eval(&live, "keep").unwrap(), Value::Number(42.0));
         }
     }
+}
+
+/// `ClassDefinitionEvaluation` supplies a built-in for the default constructor.
+/// Only it enters the callee realm before reading `newTarget.prototype`.
+#[test]
+fn default_constructor_prototype_realm() {
+    let setup = r"
+        let owner = child();
+        let implicit = owner.eval('(class { field = globalThis })');
+        let explicit = owner.eval('(class { constructor() {} })');
+        let reads = 0, parent;
+        const get = new Proxy(function(){}, {
+            apply(t, self, args) {
+                reads++;
+                parent = Object.getPrototypeOf(args);
+                return null;
+            }
+        });
+        const target = new Proxy(function(){}, {get});
+        owner.Array !== Array
+    ";
+    let inspect = r"
+        function revoked(ctor) {
+            const pair = Proxy.revocable(function(){}, {
+                get() { pair.revoke(); return null; }
+            });
+            try { Reflect.construct(ctor, [], pair.proxy); }
+            catch (e) { return Object.getPrototypeOf(e); }
+        }
+        const a = Reflect.construct(implicit, [], target);
+        const first = parent;
+        const b = Reflect.construct(explicit, [], target);
+        reads === 2 && first === owner.Array.prototype && parent === Array.prototype &&
+        a.field === owner && Object.getPrototypeOf(a) === Object.prototype &&
+        Object.getPrototypeOf(b) === Object.prototype &&
+        revoked(implicit) === owner.TypeError.prototype && revoked(explicit) === TypeError.prototype
+    ";
+    compare_restored_jobs(setup, 0, inspect);
 }

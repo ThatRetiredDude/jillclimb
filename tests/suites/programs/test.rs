@@ -1325,3 +1325,40 @@ fn retained_program_versions_must_match() {
         );
     }
 }
+
+/// Isolate shared-load checks from the cost of decoding identical images.
+#[test]
+fn shared_identity_restore_work() {
+    let host = Storage::default();
+    let policy = Policy::permissive();
+    let module = module();
+    let [small, large] = [128, 256].map(|n| {
+        let mut budget = Budget::new(&policy);
+        let mut table = Programs::new();
+        for _ in 0..n {
+            ready(table.retain(&host, &mut budget, &module)).unwrap();
+        }
+        let checks = |table: &Programs<Storage>, budget: &Budget| {
+            let (atoms, checkpoint) = save(table, budget);
+            *host.cancel_after.lock().unwrap() = Some(usize::MAX);
+            let (restored, balance) = restore(&host, &atoms, &checkpoint, &policy).unwrap();
+            let left = host.cancel_after.lock().unwrap().take().unwrap();
+            assert_eq!(save(&restored, &balance).0, atoms);
+            usize::MAX - left
+        };
+        let baseline = checks(&table, &budget);
+        for index in 0..n {
+            table
+                .share(
+                    &host,
+                    &mut budget,
+                    CodeId(index),
+                    jillclimb_value::ModuleIdentity(u64::from(index) << 32),
+                    ObjectId::new(index),
+                )
+                .unwrap();
+        }
+        checks(&table, &budget) - baseline
+    });
+    assert!(2 * large <= 5 * small, "small: {small}, large: {large}");
+}

@@ -10,6 +10,20 @@ use jillclimb_length::{absolute_index, clamped_index};
 use jillclimb_policy::{Budget, Host, Stop};
 use jillclimb_utf16::CodePoint;
 
+/// Admit the next code point without losing the scan position on a fuel wait.
+pub trait Work<E> {
+    fn step(&mut self) -> impl Future<Output = Result<(), E>> + Send;
+}
+
+impl<E, F> Work<E> for F
+where
+    F: FnMut() -> Result<(), E> + Send,
+{
+    async fn step(&mut self) -> Result<(), E> {
+        self()
+    }
+}
+
 /// A view of a string indexed by UTF-16 code units. Signed arguments have
 /// already undergone `ToIntegerOrInfinity` with saturation to the i64 range.
 /// Either extreme is beyond the maximum ECMAScript string length.
@@ -117,16 +131,12 @@ impl<'a> Text<'a> {
     }
 
     /// Trims ECMAScript `WhiteSpace` and `LineTerminator` code points only.
-    pub fn trim<E>(
-        self,
-        mode: Trim,
-        mut step: impl FnMut() -> Result<(), E>,
-    ) -> Result<Range<usize>, E> {
+    pub async fn trim<E>(self, mode: Trim, mut work: impl Work<E>) -> Result<Range<usize>, E> {
         let mut start = 0;
         let mut end = self.0.len();
         if mode != Trim::End {
             while let Some(point) = CodePoint::at(self.0, start) {
-                step()?;
+                work.step().await?;
                 if !is_trimmable(point) {
                     break;
                 }
@@ -135,7 +145,7 @@ impl<'a> Text<'a> {
         }
         if mode != Trim::Start {
             while end > start {
-                step()?;
+                work.step().await?;
                 let Some(point) = CodePoint::before(self.0, end) else {
                     break;
                 };
@@ -148,9 +158,9 @@ impl<'a> Text<'a> {
         Ok(start..end)
     }
 
-    pub fn is_well_formed<E>(self, mut step: impl FnMut() -> Result<(), E>) -> Result<bool, E> {
+    pub async fn is_well_formed<E>(self, mut work: impl Work<E>) -> Result<bool, E> {
         for point in char::decode_utf16(self.0.iter().copied()) {
-            step()?;
+            work.step().await?;
             if point.is_err() {
                 return Ok(false);
             }

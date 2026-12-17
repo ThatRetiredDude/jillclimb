@@ -99,6 +99,24 @@ where
     }
 }
 
+/// A realm-sensitive host operation can wait at each proxy or bound target.
+pub async fn get_funded<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    target: ObjectId,
+) -> Result<Option<RealmId>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let chain = Chain {
+        target,
+        check: RealmCheck::Always,
+        source: None,
+    };
+    walk(host, budget, heap, chain).await
+}
+
 /// Enqueue and restore use the same callback selection. Restore polls
 /// cancellation. Revocation erases the target's identity, so only the
 /// caller at enqueue time can choose the fallback realm.
@@ -140,11 +158,23 @@ where
         budget.charge_fuel(host, 1).await?;
         return heap.realm_of(source);
     };
-    let mut chain = Chain::job(source, handler);
+    let realm = walk(host, budget, heap, Chain::job(source, handler)).await?;
+    Ok(realm.unwrap_or_else(|| heap.realm()))
+}
+
+async fn walk<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    mut chain: Chain,
+) -> Result<Option<RealmId>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
     loop {
         budget.charge_fuel(host, 1).await?;
         if let ControlFlow::Break(realm) = chain.step(heap)? {
-            return Ok(realm.unwrap_or_else(|| heap.realm()));
+            return Ok(realm);
         }
     }
 }

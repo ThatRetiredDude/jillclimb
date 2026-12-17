@@ -601,6 +601,35 @@ fn constrained_native_stack() {
         .unwrap();
 }
 
+/// The clone and its diagnostic need not coexist. With exactly 34 units
+/// available, seven new flag units and the 28-unit error cannot both fit.
+#[test]
+fn failed_clone_at_capacity() {
+    for stored in [false, true] {
+        let mut f = Fixture::new();
+        let id = f.pattern(r"\1", "dgimsy");
+        f.property(id, "unicode", Descriptor::data(Value::Boolean(true)));
+        let input = Value::String(f.string(""));
+        if stored {
+            f.string("dgimsuy");
+        }
+        ready(f.heap.collect(&Local, &mut f.budget)).unwrap();
+        ready(f.heap.reserve(&Local, &mut f.budget, 6, 0)).unwrap();
+        let before = f.budget.used(Resource::MemoryBytes);
+        ready(f.heap.reserve(&Local, &mut f.budget, 0, 34)).unwrap();
+        let spare = (f.budget.used(Resource::MemoryBytes) - before) / size_of::<u16>();
+        f.string(&"x".repeat(spare - 34));
+
+        let step = f.call(id, RegExpMethod::MatchAll, input).unwrap();
+        jillclimb_heap_test_host::assert_intrinsic_error(&f.heap, step, ErrorKind::Syntax);
+        let flags = f
+            .heap
+            .find(&Local, &mut f.budget, &b"dgimsuy".map(u16::from))
+            .unwrap();
+        assert_eq!(flags.is_some(), stored);
+    }
+}
+
 /// Failed index conversion discards the fresh matcher and even a newly
 /// interned canonical flags spelling, so retry has no hidden object state.
 #[test]

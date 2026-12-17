@@ -10,7 +10,7 @@ use jillclimb_heap::{Heap, ObjectKind};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{
     ArrayMethod, Builtin, CollatorMethod, FunctionMethod, Intrinsic, Key, ProxyMethod,
-    WellKnownSymbol,
+    ReflectMethod, WellKnownSymbol,
 };
 use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
@@ -753,8 +753,8 @@ fn async_iteration() {
     assert_eq!(heap.intrinsic(Intrinsic::PromiseResolve).unwrap(), resolve);
 }
 
-/// Proxy has no own prototype. The original internal methods remain
-/// available after the guest deletes every property of Reflect.
+/// Proxy has no own prototype. The original internal methods and the
+/// callback adapter's `Reflect.apply` survive deletion from `Reflect`.
 #[test]
 fn proxy_methods() {
     let mut budget = Budget::new(&Policy::default());
@@ -787,13 +787,16 @@ fn proxy_methods() {
                 .unwrap(),
         );
         assert!(heap.delete(&Local, &mut budget, reflect, prop).unwrap());
+        if builtin == Builtin::Reflect(ReflectMethod::Apply) {
+            assert_eq!(builtin.original(), Some(Intrinsic::ReflectApply));
+        }
         if let Some(original) = builtin.original() {
             assert_eq!(heap.intrinsic(original).unwrap(), id);
             assert_eq!(heap.kind(id).unwrap(), ObjectKind::Builtin(builtin));
             count += 1;
         }
     }
-    assert_eq!(count, 11);
+    assert_eq!(count, 12);
 }
 
 /// Atomics is an ordinary, non-callable namespace. Its own symbol tag

@@ -6,10 +6,10 @@ use core::pin::pin;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_case_mapping::{Case, CaseMapping, Language};
 use jillclimb_coerce::Text;
-use jillclimb_heap::{Heap, HeapHost, Strings};
+use jillclimb_heap::{Heap, HeapHost, Render, Strings};
 use jillclimb_intrinsic::StringMethod;
 use jillclimb_locale_request::{ListResume, ListStep};
-use jillclimb_policy::{Budget, Fault, Host, Resource};
+use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_value::{StringId, Value};
 
 const TYPE: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(ErrorKind::Type));
@@ -65,26 +65,20 @@ impl Transform {
             };
             step = pin!(jillclimb_locale_request::next(host, budget, heap, cursor)).await?;
         }
-        let (length, original) = self.render(host, budget, heap.strings()?, None)?;
+        let (length, original) = pin!(self.map(host, budget, heap.strings()?, None)).await?;
         if let Some(id) = original {
             budget.check(host)?;
             return Ok(CallStep::Complete(BuiltinStep::Return(Value::String(id))));
         }
         pin!(heap.reserve(host, budget, 1, length)).await?;
         let mut batch = heap.batch();
-        let id = batch.create_string(host, budget, length, |strings, output, budget| {
-            let (used, _) = self.render(host, budget, strings, Some(output))?;
-            if used != length {
-                return Err(Fault::InvalidState);
-            }
-            Ok(used)
-        })?;
+        let id = pin!(batch.create_string_async(host, budget, length, self)).await?;
         budget.check(host)?;
         batch.commit();
         Ok(CallStep::Complete(BuiltinStep::Return(Value::String(id))))
     }
 
-    fn render<H>(
+    async fn map<H>(
         self,
         host: &H,
         budget: &mut Budget,
@@ -107,11 +101,11 @@ impl Transform {
         let mut used = 0usize;
         for chunk in CaseMapping::new(input, self.case, language) {
             // Contextual lookahead can produce an empty chunk.
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.charge_fuel(host, 1).await?;
             let end = used.checked_add(chunk.len()).ok_or(Fault::Overflow)?;
             if let Some(destination) = output.as_deref_mut() {
                 let part = destination.get_mut(used..end).ok_or(Fault::Capacity)?;
-                jillclimb_heap::copy(host, budget, chunk, part)?;
+                jillclimb_heap::copy_funded(host, budget, chunk, part).await?;
             } else if original.is_some() && input.get(used..end) != Some(chunk) {
                 // A metered step emits at most three units. Compare at the
                 // output offset so lookahead and deletions can emit nothing.
@@ -123,6 +117,19 @@ impl Transform {
             original = None;
         }
         Ok((used, original))
+    }
+}
+
+impl<H: Host> Render<H> for Transform {
+    async fn render(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        strings: Strings<'_>,
+        output: Option<&mut [u16]>,
+    ) -> Result<usize, Fault<H::Error>> {
+        let (used, _) = pin!(self.map(host, budget, strings, output)).await?;
+        Ok(used)
     }
 }
 

@@ -853,7 +853,7 @@ impl HeapAction<'_> {
             + ProgramHost
             + JobHost
             + ImportHost,
-        B: AsRef<[u8]>,
+        B: AsRef<[u8]> + Sync,
     {
         let host = bindings.host;
         let heap = &mut *bindings.heap;

@@ -229,6 +229,20 @@ where
 {
     heap.check_value(receiver)?;
     let selection = jillclimb_access::select(host, budget, heap, target, key)?;
+    read_selected(heap, selection, key, receiver)
+}
+
+/// Complete a funded prototype search with the original receiver, even
+/// when the selected property belongs to a shared ancestor.
+pub fn read_selected<H>(
+    heap: &Heap<H>,
+    selection: Selection,
+    key: PropertyKey,
+    receiver: Value,
+) -> Result<CallStep<()>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
     Read::selected(selection, receiver).key(heap, key)
 }
 

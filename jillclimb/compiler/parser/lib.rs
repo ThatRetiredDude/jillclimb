@@ -328,6 +328,7 @@ where
             let Some(index) = depth.checked_sub(1) else {
                 break;
             };
+            memory.guest_step(host).await?;
             let (action, context, pending) = forest
                 .step(host, memory, &mut frames, index, &mut cursor)
                 .map_err(ParseError::widen)?;
@@ -379,25 +380,6 @@ where
         let parsed = self.nodes.view(host, budget, ..self.used)?;
         let (action, pending) = frame.step(cursor, parsed)?;
         Ok((action, frame.context, pending))
-    }
-
-    fn resolve<H, E>(
-        &mut self,
-        host: &H,
-        budget: &mut Budget,
-        source: &str,
-        eval: EvalScope,
-        private: impl Fn(&mut Budget, &str) -> Result<bool, Fault<E>>,
-    ) -> Result<(), ParseError<E>>
-    where
-        H: Cancellation,
-    {
-        let output = self
-            .nodes
-            .view(host, budget, ..self.used)
-            .map_err(Fault::widen)?;
-        check_syntax(host, budget, source, output, eval).map_err(ParseError::widen)?;
-        jillclimb_parse_scope::check_in(host, budget, source, output, private)
     }
 }
 
@@ -456,7 +438,20 @@ where
     u32::try_from(source.len()).map_err(|_| Fault::Overflow)?;
     let mut memory = budget.reserve_live(host, Resource::MemoryBytes, 0)?;
     let mut forest = pin!(Forest::read(host, &mut memory, source, module, strict)).await?;
-    forest.resolve(host, &mut memory, source, eval, private)?;
+    let nodes = forest
+        .nodes
+        .view(host, &mut memory, ..forest.used)
+        .map_err(Fault::widen)?;
+    check_syntax(host, &mut memory, source, nodes, eval).map_err(ParseError::widen)?;
+    pin!(jillclimb_parse_stmt::check(
+        host,
+        &mut memory,
+        source,
+        nodes
+    ))
+    .await
+    .map_err(ParseError::widen)?;
+    jillclimb_parse_scope::check_in(host, &mut memory, source, nodes, private)?;
     let tree = Tree {
         buffer: forest.nodes.buffer,
         used: forest.used,
@@ -495,8 +490,7 @@ where
     jillclimb_parse_literal::resolve(host, budget, source, nodes)?;
     jillclimb_parse_context::check(host, budget, source, nodes, eval)?;
     jillclimb_parse_function::check(host, budget, source, nodes)?;
-    jillclimb_parse_module::check(host, budget, source, nodes)?;
-    jillclimb_parse_stmt::check(host, budget, source, nodes)
+    jillclimb_parse_module::check(host, budget, source, nodes)
 }
 
 /// Strictness also applies to text parsed before a directive, notably the

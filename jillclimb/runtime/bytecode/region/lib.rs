@@ -171,7 +171,7 @@ impl<'a> Region<'a> {
         // A base constructor initializes its fields before its parameters.
         // Keep the declaration prologue open only across this ordered prefix.
         if let Instruction::RunField { index: field } = instruction {
-            return self.kind == Some(FunctionKind::Class)
+            return self.kind.is_some_and(FunctionKind::is_base_class)
                 && index.checked_sub(self.first) == Some(field)
                 && (field == 0
                     || index.checked_sub(1).is_some_and(|previous| {

@@ -18,7 +18,7 @@ use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
 pub use jillclimb_regexp_get::read;
 pub use jillclimb_regexp_host::fault;
-pub use jillclimb_regexp_slots::{LastIndex, PatternSource, create};
+pub use jillclimb_regexp_slots::{LastIndex, PatternSource, Rejection, create};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 const PROTOTYPE: Intrinsic = Intrinsic::RegExpPrototype;
@@ -333,7 +333,7 @@ impl IntrinsicClone {
         budget: &mut Budget,
         heap: &mut Heap<H>,
         flags: StringId,
-    ) -> impl Future<Output = Result<BuiltinStep, Fault<H::Error>>>
+    ) -> impl Future<Output = Result<Result<ObjectId, Rejection>, Fault<H::Error>>>
     where
         H: HeapHost + PatternAccess<PatternError = <H as Host>::Error>,
     {
@@ -341,7 +341,7 @@ impl IntrinsicClone {
             prototype: self.prototype,
             legacy: true,
         };
-        target.initialize(
+        target.stage(
             host,
             budget,
             heap,

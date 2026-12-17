@@ -61,7 +61,8 @@ pub fn bind(item: Item, arg: &Js) -> Option<Extern> {
 }
 
 /// Low seven bits follow the binary value-type encoding. High bits convey
-/// non-nullability and the API-specific mutable or 64-bit flag.
+/// non-nullability, the mutable or 64-bit flag, and whether an adapter
+/// needs the defining module to check a concrete reference.
 pub fn ty(view: View<'_>, value: ValType, flag: bool) -> Result<f64, Error> {
     let code: u16 = match value {
         ValType::I32 => 127,
@@ -84,11 +85,12 @@ pub fn ty(view: View<'_>, value: ValType, flag: bool) -> Result<f64, Error> {
                 HeapType::NoFunc => 115,
                 HeapType::NoExn => 116,
                 HeapType::Type(i) => {
-                    match view.types.get(index(i)?).ok_or(Error::InvalidState)?.kind {
+                    let kind = match view.types.get(index(i)?).ok_or(Error::InvalidState)?.kind {
                         Composite::Func { .. } => 112,
                         Composite::Array(_) => 106,
                         Composite::Struct(_) => 107,
-                    }
+                    };
+                    kind | 512
                 }
             };
             base | if r.nullable { 0 } else { 128 }

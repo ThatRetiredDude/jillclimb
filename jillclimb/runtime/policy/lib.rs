@@ -180,6 +180,15 @@ impl Budget {
         pin!(self.fuel(host, amount)).await.map_err(Stop::fault)
     }
 
+    /// Guest compilation shares the execution schedule. Host compilation
+    /// has its own work quotas and must not consume a realm's fuel.
+    pub async fn guest_step(&mut self, host: &impl Cancellation) -> Result<(), Stop> {
+        if self.executing {
+            self.fuel(host, 1).await?;
+        }
+        Ok(())
+    }
+
     /// Check peak admission before reserving bytes or starting an allocator.
     pub async fn memory<H>(&mut self, host: &H, amount: usize) -> Result<(), Stop>
     where

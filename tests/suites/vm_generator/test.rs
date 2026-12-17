@@ -136,6 +136,60 @@ fn catch_and_finally() {
     );
 }
 
+/// Closing a generator mid-key must leave both the private class scope and
+/// the shadowing block. Only the return edge reaches this finally.
+#[test]
+fn close_in_private_class_key() {
+    check(
+        "let seen = '';
+        function* events() {
+            const value = 'outer';
+            try {
+                for (;;) {
+                    try {
+                        const value = 'inner';
+                        (class { #field; [yield value]() {} });
+                    } catch {}
+                }
+            } finally {
+                seen += value;
+            }
+        }
+        const it = events(), first = it.next(), last = it.return(42);
+        for (const event of events()) break;
+        first.value === 'inner' && last.done && last.value === 42 &&
+            seen === 'outerouter'",
+    );
+}
+
+/// Normal, throw and return edges join at the same depth even when a
+/// derived class uses separate scopes for its name and private members.
+#[test]
+fn resume_in_derived_class_key() {
+    check(
+        "let seen = '';
+        function* define() {
+            const value = 'outer';
+            try {
+                const value = 'inner';
+                class C extends Object { #x = 3; [yield value]() { return this.#x } }
+                return new C().key();
+            } finally {
+                seen += value;
+            }
+        }
+        const normal = define(), returned = define(), thrown = define();
+        normal.next();
+        returned.next();
+        thrown.next();
+        const first = normal.next('key'), second = returned.return(42);
+        let caught;
+        try { thrown.throw(7) } catch (e) { caught = e; }
+        first.done && first.value === 3 && second.done && second.value === 42 &&
+            caught === 7 && seen === 'outerouterouter'",
+    );
+}
+
 /// A guest cannot resume its executing generator or borrow the intrinsic
 /// method for a different receiver. Uncaught errors complete the generator.
 #[test]

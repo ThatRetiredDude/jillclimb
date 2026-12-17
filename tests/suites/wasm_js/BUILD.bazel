@@ -4,11 +4,26 @@ host_test(
     name = "wasm_js",
     src = "test.rs",
     compile_data = [
+        "callbacks.js",
         "poison.js",
         "roundtrip.js",
         "shared.js",
     ],
     data = ["//tests/conformance/host:behavior.js"],
+    deps = [
+        "//extensions/wasm",
+        "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/wasm_host",
+        "//tests/suites/wasm_js_host",
+        "//willclimb",
+    ],
+)
+
+host_test(
+    name = "growth_test",
+    size = "small",
+    src = "growth.rs",
     deps = [
         "//extensions/wasm",
         "//jillclimb",

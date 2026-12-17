@@ -819,7 +819,9 @@ where
                 BuiltinStep::Return(Value::Object(object))
             }
             // Resolved against the original argument list by extension::invoke.
-            HostResult::AliasLocalShared { .. } => return Err(Fault::InvalidState),
+            HostResult::AliasLocalShared { .. } | HostResult::FunctionIntrinsic { .. } => {
+                return Err(Fault::InvalidState);
+            }
             HostResult::DetachArrayBuffer { buffer, key } => {
                 match self.views(stack.budget()).inputs().buffer(buffer) {
                     // Ordinary buffers have an empty [[ArrayBufferDetachKey]].
@@ -856,7 +858,7 @@ where
     pub async fn start(
         &mut self,
         stack: &mut Stack<'_, H, Activation>,
-        target: Invocation,
+        mut target: Invocation,
         args: CallArgs<'_>,
     ) -> Result<Flow, Fault<H::Error>>
     where
@@ -910,55 +912,71 @@ where
                 return Ok(Flow::error(ErrorKind::Type));
             }
         }
+        // A rejected call throws in its caller. Check admission before any
+        // built-in (including a default constructor) enters the callee realm.
+        let entry = self.entry(stack, &mut target)?;
+        if entry.exhausted(host, stack) {
+            return Ok(Flow::Error(GuestError::StackOverflow));
+        }
         let args = match args {
             CallArgs::Ready(args) => args,
             CallArgs::Pending(args) => {
-                return pin!(self.stage(stack, target, args)).await;
+                return pin!(self.stage(stack, entry, target, args)).await;
             }
         };
         if let ObjectKind::Function {
             program, function, ..
         } = kind
         {
-            let construction = if let Some(new) = target.new_target
-                && self.is_derived(CodeId(program), FunctionId(function))?
-            {
-                Some(Construction::Derived(new))
-            } else if let Some(new) = target.new_target {
-                let step = pin!(jillclimb_constructor_prototype::begin(
-                    host,
-                    stack.budget(),
-                    self.heap,
-                    new,
-                    Intrinsic::ObjectPrototype,
-                ))
-                .await?;
-                match step {
-                    jillclimb_constructor_prototype::Step::Ready(prototype) => {
-                        Some(Construction::Base {
-                            target: new,
-                            prototype,
-                        })
+            let construction = if let Some(new) = target.new_target {
+                let kind = self.function_kind(CodeId(program), FunctionId(function))?;
+                if kind == FunctionKind::DerivedClass {
+                    Some(Construction::Derived(new))
+                } else {
+                    // ClassDefinitionEvaluation creates a built-in for a missing
+                    // constructor. Only that base constructor enters its realm
+                    // before OrdinaryCreateFromConstructor reads newTarget.prototype.
+                    if kind == FunctionKind::DefaultBase {
+                        self.heap.enter_realm(self.heap.realm_of(target.callee)?)?;
                     }
-                    jillclimb_constructor_prototype::Step::Invoke(step) => {
-                        let frame =
-                            Activation::Native(Native::new(self.heap.realm(), Some(target)));
-                        pin!(stack.push(host, frame, 0, args)).await?;
-                        return advance(host, stack, &step, |()| Resume::Prototype);
+                    let step = pin!(jillclimb_constructor_prototype::begin(
+                        host,
+                        stack.budget(),
+                        self.heap,
+                        new,
+                        Intrinsic::ObjectPrototype,
+                    ))
+                    .await?;
+                    match step {
+                        jillclimb_constructor_prototype::Step::Ready(prototype) => {
+                            Some(Construction::Base {
+                                target: new,
+                                prototype,
+                            })
+                        }
+                        jillclimb_constructor_prototype::Step::Invoke(step) => {
+                            let frame =
+                                Activation::Native(Native::new(self.heap.realm(), Some(target)));
+                            pin!(stack.push(host, frame, 0, args)).await?;
+                            return advance(host, stack, &step, |()| Resume::Prototype);
+                        }
                     }
                 }
             } else {
                 None
             };
-            return pin!(self.guest(stack, target, args, construction)).await;
+            return pin!(self.guest(stack, entry, target, args, construction)).await;
         }
-        pin!(self.native(stack, kind, target, args)).await
+        pin!(self.native(stack, entry, kind, target, args)).await
     }
 
     // Keep the metadata lookup off the call dispatcher’s poll stack.
-    fn is_derived(&self, code: CodeId, function: FunctionId) -> Result<bool, Fault<H::Error>> {
-        let meta = self.programs.function(code, function)?;
-        Ok(meta.kind == FunctionKind::DerivedClass)
+    fn function_kind(
+        &self,
+        code: CodeId,
+        function: FunctionId,
+    ) -> Result<FunctionKind, Fault<H::Error>> {
+        Ok(self.programs.function(code, function)?.kind)
     }
 
     pub async fn derived(
@@ -1067,7 +1085,8 @@ where
     async fn stage(
         &mut self,
         stack: &mut Stack<'_, H, Activation>,
-        mut target: Invocation,
+        entry: Entry,
+        target: Invocation,
         args: PendingArgs,
     ) -> Result<Flow, Fault<H::Error>> {
         let host = self.host;
@@ -1075,10 +1094,6 @@ where
             PendingArgs::List(list) => self.heap.argument_count(list)?,
             PendingArgs::ArrayLike(_) => 0,
         };
-        let entry = self.entry(stack, &mut target)?;
-        if entry.exhausted(host, stack) {
-            return Ok(Flow::Error(GuestError::StackOverflow));
-        }
         pin!(entry.enter_native(
             host,
             stack,
@@ -1108,7 +1123,8 @@ where
     async fn guest(
         &mut self,
         stack: &mut Stack<'_, H, Activation>,
-        mut target: Invocation,
+        entry: Entry,
+        target: Invocation,
         args: Arguments<'_>,
         new_target: Option<Construction>,
     ) -> Result<Flow, Fault<H::Error>> {
@@ -1122,10 +1138,6 @@ where
         else {
             return Err(Fault::InvalidState);
         };
-        let entry = self.entry(stack, &mut target)?;
-        if entry.exhausted(host, stack) {
-            return Ok(Flow::Error(GuestError::StackOverflow));
-        }
         let target = Invocation {
             callee: target.callee,
             receiver: target.receiver,
@@ -1204,8 +1216,9 @@ where
     async fn native(
         &mut self,
         stack: &mut Stack<'_, H, Activation>,
+        entry: Entry,
         kind: ObjectKind,
-        mut target: Invocation,
+        target: Invocation,
         args: Arguments<'_>,
     ) -> Result<Flow, Fault<H::Error>>
     where
@@ -1220,10 +1233,6 @@ where
             ObjectKind::BoundFunction { .. } | ObjectKind::Proxy { .. } | ObjectKind::Await { .. }
         ) {
             self.heap.enter_realm(self.heap.realm_of(target.callee)?)?;
-        }
-        let entry = self.entry(stack, &mut target)?;
-        if entry.exhausted(host, stack) {
-            return Ok(Flow::Error(GuestError::StackOverflow));
         }
         pin!(entry.enter_native(host, stack, self.heap.realm(), &target, 0, args)).await?;
         if matches!(kind, ObjectKind::BoundFunction { .. }) {
@@ -1681,11 +1690,16 @@ where
                         target: new,
                         prototype,
                     };
-                    // The forwarding frame retains the original destination.
+                    // The forwarding frame retains the original destination,
+                    // so the constructor needs another frame after the getter.
                     native.resume = Some(Resume::Forward(jillclimb_vm_forward::Resume::Forwarded));
                     target.destination = None;
+                    if Entry::Push.exhausted(host, stack) {
+                        return Ok(Flow::Error(GuestError::StackOverflow));
+                    }
                     return pin!(self.guest(
                         stack,
+                        Entry::Push,
                         target,
                         Arguments::Forward { skip: 0 },
                         Some(construction)

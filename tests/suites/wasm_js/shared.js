@@ -25,7 +25,10 @@ for (const mem of [
   const waiter = Atomics.waitAsync(new Int32Array(mem.buffer), 0, 1);
   if (!waiter.async || x.grow() !== 1) throw Error("missing waiter");
   if (x.notify() !== 1 || x.notify() !== 0) throw Error("wrong notification count");
+  if (x.add(65536) !== 0) throw Error("expected fresh page");
+  old[4] = 9;
   const current = new Uint8Array(mem.buffer);
+  if (current[4] !== 9 || current[65536] !== 1) throw Error("lost writes after growth");
   if (old.length !== 65536 || current.length !== 131072) throw Error("wrong alias lengths");
   old[0] = 42;
   if (x.add(0) !== 42 || old[0] !== 43 || current[0] !== 43) throw Error("lost alias");

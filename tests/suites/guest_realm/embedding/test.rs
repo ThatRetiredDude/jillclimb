@@ -43,6 +43,7 @@ struct Services {
     pause: AtomicBool,
     cancelled: AtomicBool,
     revoked: AtomicBool,
+    call_limit: Option<usize>,
     clock: jillclimb_host::ManualClock,
 }
 
@@ -103,7 +104,19 @@ impl jillclimb::ClockHost<TryReserveError> for Services {
     }
 }
 
-jillclimb_host::implement_storage!(Services => storage; clock, realms, scripts);
+impl<C: Copy + Send> jillclimb::StackHost<C> for Services {
+    type Callers = Self;
+
+    fn frame_provider(&self) -> &Self::Callers {
+        self
+    }
+
+    fn call_limit(&self) -> Option<usize> {
+        self.call_limit
+    }
+}
+
+jillclimb_host::implement_storage!(Services => storage; clock, realms, scripts, callers);
 
 fn program(source: &str) -> Program<Vec<u8>> {
     run(compile(
@@ -363,6 +376,54 @@ fn suspended_disposable_prototype() {
             }
         }
     }
+}
+
+/// Species construction allocates both the view and its buffer in the
+/// selected constructor's realm, not necessarily the borrowed method's.
+#[test]
+fn typed_species_buffer_realm() {
+    let host = Services::default();
+    let realm = host.start(&Policy::default());
+    check(
+        &realm,
+        r"
+        const other = create(), source = new Uint8Array([11]);
+        const proto = Object.getPrototypeOf, methods = other.Uint8Array.prototype;
+        const slice = methods.slice.call(source);
+        const mapped = methods.map.call(source, x => x + 1);
+        source.constructor = undefined;
+        const fallback = methods.slice.call(source);
+        proto(slice) === Uint8Array.prototype && slice[0] === 11 &&
+        proto(slice.buffer) === ArrayBuffer.prototype &&
+        proto(mapped.buffer) === ArrayBuffer.prototype && mapped[0] === 12 &&
+        proto(fallback) === other.Uint8Array.prototype &&
+        proto(fallback.buffer) === other.ArrayBuffer.prototype
+        ",
+    );
+}
+
+/// A constructor error after species selection belongs to the constructor's
+/// realm, even when the borrowed method resumes after a guest getter.
+#[test]
+fn typed_species_error_realm() {
+    let host = Services::default();
+    let realm = host.start(&Policy::default());
+    check(
+        &realm,
+        r"
+        const other = create(), source = new other.Uint8Array(2);
+        let error;
+        source.constructor = {
+            get [Symbol.species]() {
+                source.buffer.transfer();
+                return other.Uint8Array;
+            }
+        };
+        try { Uint8Array.prototype.subarray.call(source, 1) }
+        catch (e) { error = e }
+        Object.getPrototypeOf(error) === other.TypeError.prototype
+        ",
+    );
 }
 
 /// A borrowed copying method chooses its own realm and the receiver's
@@ -1066,4 +1127,56 @@ fn ambiguous_disposal_realm() {
             Err(ExecutionError::Fault(Fault::Unsupported))
         ));
     }
+}
+
+fn limited_calls(source: &str) {
+    let host = Services {
+        call_limit: Some(3),
+        ..Services::default()
+    };
+    let realm = host.start(&Policy::default());
+    check(
+        &realm,
+        r"
+        const other = create();
+        function attempt(f, construct) {
+            try { if (construct) new f(); else f(); }
+            catch (e) { return e; }
+        }
+        function atLimit(f, construct) {
+            const e = attempt(f, construct);
+            return e;
+        }
+        other.RangeError !== RangeError
+    ",
+    );
+    check(&realm, source);
+}
+
+/// A rejected native call has no callee realm. A throw inside an admitted
+/// built-in still belongs to that built-in's realm.
+#[test]
+fn rejected_native_call_realm() {
+    limited_calls(
+        r"
+        const parse = other.JSON.parse;
+        Object.getPrototypeOf(atLimit(parse, false)) === RangeError.prototype &&
+        Object.getPrototypeOf(atLimit(other.Array, true)) === RangeError.prototype &&
+        Object.getPrototypeOf(attempt(parse, false)) === other.SyntaxError.prototype
+    ",
+    );
+}
+
+/// The synthesized base constructor also enters its realm only after admission.
+#[test]
+fn rejected_base_constructor_realm() {
+    limited_calls(
+        r"
+        const implicit = other.eval('(class {})');
+        const explicit = other.eval('(class { constructor() {} })');
+        Object.getPrototypeOf(atLimit(implicit, true)) === RangeError.prototype &&
+        Object.getPrototypeOf(atLimit(explicit, true)) === RangeError.prototype &&
+        new implicit() instanceof implicit
+    ",
+    );
 }

@@ -10,8 +10,9 @@ use jillclimb_policy::{Budget, Cancellation, Fault, Host, Limit, Policy, Resourc
 use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};
 
 /// The sole supported realm stream version.
-/// Version 29 removes the realm's Intl configuration flag.
-pub const SNAPSHOT_VERSION: u32 = 29;
+/// Version 30 records the registration realm for adopted resources
+/// and changes the realm assigned to handlerless promise jobs.
+pub const SNAPSHOT_VERSION: u32 = 30;
 
 /// A codec must bound its own encoded size and work. Discard partial output
 /// unless export returns a checkpoint.

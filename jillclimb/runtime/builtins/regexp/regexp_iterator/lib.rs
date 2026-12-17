@@ -138,9 +138,14 @@ where
     }
     pin!(heap.reserve(host, budget, slots, units)).await?;
     let mut batch = heap.batch();
-    let (regexp, modes) = match pin!(construct(host, budget, &mut batch, receiver, false)).await? {
+    let result = pin!(construct(host, budget, &mut batch, receiver, false)).await?;
+    let (regexp, modes) = match result {
         Constructed::Matcher(id, modes) => (id, modes),
-        Constructed::Abrupt(step) => return Ok(step),
+        Constructed::Abrupt(reason) => {
+            // Discard the temporary flag spelling before reserving the diagnostic.
+            drop(batch);
+            return pin!(reason.raise(host, budget, heap)).await;
+        }
     };
     let value = read(host, budget, &batch, receiver, &b"lastIndex".map(u16::from))?;
     let Some(start) = to_number(host, budget, &batch, value)? else {

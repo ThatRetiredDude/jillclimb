@@ -9,7 +9,7 @@ use core::pin::pin;
 use jillclimb_binary::{to_integer_saturating, to_uint16};
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_coerce::{Text as Spelling, to_number, to_number_in};
-use jillclimb_heap::{Heap, HeapHost, ObjectKind, Strings, UnitWriter};
+use jillclimb_heap::{Generate, Heap, HeapHost, ObjectKind, Strings, UnitWriter};
 use jillclimb_intrinsic::{Intrinsic, StringMethod};
 use jillclimb_length::{Length, array_length};
 use jillclimb_policy::{Budget, Cancellation, Fault, Host, Resource, Stop};
@@ -84,6 +84,17 @@ impl Wrapper {
         budget.check(host)?;
         batch.commit();
         Ok(BuiltinStep::Return(Value::Object(object)))
+    }
+}
+
+struct Scan<'a, H> {
+    host: &'a H,
+    budget: &'a mut Budget,
+}
+
+impl<H: Host> jillclimb_strings::Work<Fault<H::Error>> for Scan<'_, H> {
+    async fn step(&mut self) -> Result<(), Fault<H::Error>> {
+        self.budget.charge_fuel(self.host, 1).await
     }
 }
 
@@ -328,9 +339,17 @@ impl<H: HeapHost> Context<'_, H> {
         self.part(source, range)
     }
 
-    fn trim(&mut self, source: Spelling, mode: Trim) -> Result<Action, Fault<H::Error>> {
+    async fn trim(&mut self, source: Spelling, mode: Trim) -> Result<Action, Fault<H::Error>> {
         let text = Text::new(source.units(self.heap.strings()?)?);
-        let range = text.trim(mode, || self.budget.charge(self.host, Resource::Fuel, 1))?;
+        let range = text
+            .trim(
+                mode,
+                Scan {
+                    host: self.host,
+                    budget: self.budget,
+                },
+            )
+            .await?;
         self.part(source, range)
     }
 
@@ -398,7 +417,7 @@ impl<H: HeapHost> Context<'_, H> {
         ))
     }
 
-    fn html(
+    async fn html(
         &mut self,
         source: Spelling,
         tag: &'static str,
@@ -418,20 +437,18 @@ impl<H: HeapHost> Context<'_, H> {
             tag,
             attribute,
         };
-        let mut length = 0_usize;
-        if let Err(error) = html.emit(self.heap.strings()?, |units| {
-            self.budget
-                .spend(self.host, Resource::Fuel, 1)
-                .map_err(Stop::fault)?;
-            length = length.checked_add(units.len()).ok_or(Fault::Overflow)?;
-            Ok(())
-        }) {
-            return Err(error.widen());
-        }
-        Ok(Action::make(length, Contents::Html(html)))
+        let mut size = HtmlLength {
+            host: self.host,
+            budget: self.budget,
+            length: 0,
+        };
+        pin!(html.emit(self.heap.strings()?, &mut size))
+            .await
+            .map_err(Fault::widen)?;
+        Ok(Action::make(size.length, Contents::Html(html)))
     }
 
-    fn operation(
+    async fn operation(
         &mut self,
         method: StringMethod,
         source: Spelling,
@@ -451,16 +468,20 @@ impl<H: HeapHost> Context<'_, H> {
             StringMethod::Slice => self.slice(source, args, Slice::Relative),
             StringMethod::Substring => self.slice(source, args, Slice::Absolute),
             StringMethod::Substr => self.slice(source, args, Slice::Length),
-            StringMethod::Trim => self.trim(source, Trim::Both),
-            StringMethod::TrimStart => self.trim(source, Trim::Start),
-            StringMethod::TrimEnd => self.trim(source, Trim::End),
+            StringMethod::Trim => pin!(self.trim(source, Trim::Both)).await,
+            StringMethod::TrimStart => pin!(self.trim(source, Trim::Start)).await,
+            StringMethod::TrimEnd => pin!(self.trim(source, Trim::End)).await,
             StringMethod::Repeat => self.repeat(source, arg),
             StringMethod::PadStart => self.pad(source, args, true),
             StringMethod::PadEnd => self.pad(source, args, false),
             StringMethod::IsWellFormed => {
                 let text = Text::new(source.units(self.heap.strings()?)?);
-                let result =
-                    text.is_well_formed(|| self.budget.charge(self.host, Resource::Fuel, 1))?;
+                let result = text
+                    .is_well_formed(Scan {
+                        host: self.host,
+                        budget: self.budget,
+                    })
+                    .await?;
                 Ok(Action::Return(Value::Boolean(result)))
             }
             StringMethod::ToWellFormed => {
@@ -469,19 +490,19 @@ impl<H: HeapHost> Context<'_, H> {
             }
             StringMethod::Iterator => Ok(Action::Build(Product::Iterator(source))),
             StringMethod::Constructor => Ok(Action::Build(Product::Spelling(source))),
-            StringMethod::Anchor => self.html(source, "a", Some(("name", arg))),
-            StringMethod::Big => self.html(source, "big", None),
-            StringMethod::Blink => self.html(source, "blink", None),
-            StringMethod::Bold => self.html(source, "b", None),
-            StringMethod::Fixed => self.html(source, "tt", None),
-            StringMethod::Fontcolor => self.html(source, "font", Some(("color", arg))),
-            StringMethod::Fontsize => self.html(source, "font", Some(("size", arg))),
-            StringMethod::Italics => self.html(source, "i", None),
-            StringMethod::Link => self.html(source, "a", Some(("href", arg))),
-            StringMethod::Small => self.html(source, "small", None),
-            StringMethod::Strike => self.html(source, "strike", None),
-            StringMethod::Sub => self.html(source, "sub", None),
-            StringMethod::Sup => self.html(source, "sup", None),
+            StringMethod::Anchor => pin!(self.html(source, "a", Some(("name", arg)))).await,
+            StringMethod::Big => pin!(self.html(source, "big", None)).await,
+            StringMethod::Blink => pin!(self.html(source, "blink", None)).await,
+            StringMethod::Bold => pin!(self.html(source, "b", None)).await,
+            StringMethod::Fixed => pin!(self.html(source, "tt", None)).await,
+            StringMethod::Fontcolor => pin!(self.html(source, "font", Some(("color", arg)))).await,
+            StringMethod::Fontsize => pin!(self.html(source, "font", Some(("size", arg)))).await,
+            StringMethod::Italics => pin!(self.html(source, "i", None)).await,
+            StringMethod::Link => pin!(self.html(source, "a", Some(("href", arg)))).await,
+            StringMethod::Small => pin!(self.html(source, "small", None)).await,
+            StringMethod::Strike => pin!(self.html(source, "strike", None)).await,
+            StringMethod::Sub => pin!(self.html(source, "sub", None)).await,
+            StringMethod::Sup => pin!(self.html(source, "sup", None)).await,
             StringMethod::ToString
             | StringMethod::ValueOf
             | StringMethod::Concat
@@ -505,37 +526,22 @@ impl<H: HeapHost> Context<'_, H> {
         }
     }
 
-    fn finish(&mut self, product: Product, args: &[Value]) -> Result<Value, Fault<H::Error>> {
+    async fn finish(&mut self, product: Product, args: &[Value]) -> Result<Value, Fault<H::Error>> {
         match product {
             Product::Slice(text, range) => {
                 let id = text.intern(self.host, self.budget, self.heap)?;
-                Ok(Value::String(self.heap.intern_slice(
-                    self.host,
-                    self.budget,
-                    id,
-                    range,
-                )?))
+                Ok(Value::String(
+                    pin!(self.heap.intern_slice(self.host, self.budget, id, range)).await?,
+                ))
             }
             Product::String(length, contents) => {
-                let id = self.heap.generate_string(
+                let id = pin!(self.heap.generate_string_funded(
                     self.host,
                     self.budget,
-                    None,
                     length,
-                    |strings, units, budget| {
-                        let mut writer = Writer {
-                            host: self.host,
-                            budget,
-                            units,
-                        };
-                        match contents {
-                            Source::Codes(codes) => writer.codes(strings, codes, args),
-                            Source::Text(text) => {
-                                writer.write(strings, text, args).map_err(Fault::widen)
-                            }
-                        }
-                    },
-                )?;
+                    Generated { contents, args },
+                ))
+                .await?;
                 Ok(Value::String(id))
             }
             Product::Spelling(text) => Ok(Value::String(text.intern(
@@ -693,6 +699,33 @@ enum Source {
     Text(Contents),
 }
 
+struct Generated<'a> {
+    contents: Source,
+    args: &'a [Value],
+}
+
+impl<H: Host> Generate<H> for Generated<'_> {
+    async fn generate(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        strings: Strings<'_>,
+        units: &mut UnitWriter<'_>,
+    ) -> Result<(), Fault<H::Error>> {
+        let mut writer = Writer {
+            host,
+            budget,
+            units,
+        };
+        match self.contents {
+            Source::Codes(codes) => pin!(writer.codes(strings, codes, self.args)).await,
+            Source::Text(text) => pin!(writer.write(strings, text, self.args))
+                .await
+                .map_err(Fault::widen),
+        }
+    }
+}
+
 enum Contents {
     Empty,
     Concat(Value),
@@ -715,37 +748,61 @@ struct Html {
 
 impl Html {
     /// Annex B `CreateHTML` escapes only double quotes in the attribute.
-    fn emit(
+    async fn emit(
         &self,
         strings: Strings<'_>,
-        mut write: impl FnMut(&[u16]) -> Result<(), Fault<Infallible>>,
+        output: &mut impl HtmlSink,
     ) -> Result<(), Fault<Infallible>> {
-        write(&[0x3c])?;
+        output.append(&[0x3c]).await?;
         for unit in self.tag.encode_utf16() {
-            write(&[unit])?;
+            output.append(&[unit]).await?;
         }
         if let Some((name, ref value)) = self.attribute {
-            write(&[0x20])?;
+            output.append(&[0x20]).await?;
             for unit in name.encode_utf16() {
-                write(&[unit])?;
+                output.append(&[unit]).await?;
             }
-            write(&[0x3d, 0x22])?;
+            output.append(&[0x3d, 0x22]).await?;
             for &unit in value.units(strings)? {
                 if unit == 0x22 {
-                    write(&b"&quot;".map(u16::from))?;
+                    output.append(&b"&quot;".map(u16::from)).await?;
                 } else {
-                    write(&[unit])?;
+                    output.append(&[unit]).await?;
                 }
             }
-            write(&[0x22])?;
+            output.append(&[0x22]).await?;
         }
-        write(&[0x3e])?;
-        write(self.source.units(strings)?)?;
-        write(&[0x3c, 0x2f])?;
+        output.append(&[0x3e]).await?;
+        output.append(self.source.units(strings)?).await?;
+        output.append(&[0x3c, 0x2f]).await?;
         for unit in self.tag.encode_utf16() {
-            write(&[unit])?;
+            output.append(&[unit]).await?;
         }
-        write(&[0x3e])
+        output.append(&[0x3e]).await
+    }
+}
+
+trait HtmlSink {
+    fn append(
+        &mut self,
+        units: &[u16],
+    ) -> impl Future<Output = Result<(), Fault<Infallible>>> + Send;
+}
+
+struct HtmlLength<'a, C> {
+    host: &'a C,
+    budget: &'a mut Budget,
+    length: usize,
+}
+
+impl<C: Cancellation> HtmlSink for HtmlLength<'_, C> {
+    async fn append(&mut self, units: &[u16]) -> Result<(), Fault<Infallible>> {
+        self.budget.fuel(self.host, 1).await.map_err(Stop::fault)?;
+        self.length = self
+            .length
+            .checked_add(units.len())
+            .ok_or(Fault::Overflow)?;
+        Ok(())
     }
 }
 
@@ -756,7 +813,7 @@ struct Writer<'a, 'u, C> {
 }
 
 impl<H: Host> Writer<'_, '_, H> {
-    fn codes(
+    async fn codes(
         &mut self,
         strings: Strings<'_>,
         codes: Codes,
@@ -770,7 +827,7 @@ impl<H: Host> Writer<'_, '_, H> {
             let Some(point) = codes.point(value) else {
                 return Err(Fault::InvalidState);
             };
-            if let Err(error) = self.extend(point.encode(&mut pair).iter().copied()) {
+            if let Err(error) = self.extend(point.encode(&mut pair).iter().copied()).await {
                 return Err(error.widen());
             }
         }
@@ -778,10 +835,16 @@ impl<H: Host> Writer<'_, '_, H> {
     }
 }
 
+impl<C: Cancellation> HtmlSink for Writer<'_, '_, C> {
+    async fn append(&mut self, units: &[u16]) -> Result<(), Fault<Infallible>> {
+        self.extend(units.iter().copied()).await
+    }
+}
+
 // Output storage is already borrowed. Producing text needs only the
 // cancellation signal, with no host service error in the metered loops.
 impl<C: Cancellation> Writer<'_, '_, C> {
-    fn write(
+    async fn write(
         &mut self,
         strings: Strings<'_>,
         contents: Contents,
@@ -789,14 +852,12 @@ impl<C: Cancellation> Writer<'_, '_, C> {
     ) -> Result<(), Fault<Infallible>> {
         match contents {
             Contents::Empty => Ok(()),
-            Contents::Html(html) => html.emit(strings, |units| self.extend(units.iter().copied())),
+            Contents::Html(html) => pin!(html.emit(strings, self)).await,
             Contents::Concat(source) => {
                 for arg in core::iter::once(source).chain(args.iter().copied()) {
-                    self.budget
-                        .spend(self.host, Resource::Fuel, 1)
-                        .map_err(Stop::fault)?;
+                    self.budget.fuel(self.host, 1).await.map_err(Stop::fault)?;
                     let part = Spelling::converted(arg)?;
-                    self.extend(part.units(strings)?.iter().copied())?;
+                    self.extend(part.units(strings)?.iter().copied()).await?;
                 }
                 Ok(())
             }
@@ -805,16 +866,19 @@ impl<C: Cancellation> Writer<'_, '_, C> {
                     .units(strings)?
                     .get(range)
                     .ok_or(Fault::InvalidState)?;
-                self.extend(part.iter().copied())
+                self.extend(part.iter().copied()).await
             }
-            Contents::Repeat(source) => self.extend(
-                source
-                    .units(strings)?
-                    .iter()
-                    .copied()
-                    .cycle()
-                    .take(self.units.remaining()),
-            ),
+            Contents::Repeat(source) => {
+                self.extend(
+                    source
+                        .units(strings)?
+                        .iter()
+                        .copied()
+                        .cycle()
+                        .take(self.units.remaining()),
+                )
+                .await
+            }
             Contents::Pad {
                 source,
                 filler,
@@ -832,11 +896,12 @@ impl<C: Cancellation> Writer<'_, '_, C> {
                     .checked_sub(text.len())
                     .ok_or(Fault::InvalidState)?;
                 if !start {
-                    self.extend(text.iter().copied())?;
+                    self.extend(text.iter().copied()).await?;
                 }
-                self.extend(fill.iter().copied().cycle().take(count))?;
+                self.extend(fill.iter().copied().cycle().take(count))
+                    .await?;
                 if start {
-                    self.extend(text.iter().copied())?;
+                    self.extend(text.iter().copied()).await?;
                 }
                 Ok(())
             }
@@ -844,18 +909,20 @@ impl<C: Cancellation> Writer<'_, '_, C> {
                 let mut pair = [0; 2];
                 for point in char::decode_utf16(source.units(strings)?.iter().copied()) {
                     let scalar = point.unwrap_or(char::REPLACEMENT_CHARACTER);
-                    self.extend(scalar.encode_utf16(&mut pair).iter().copied())?;
+                    self.extend(scalar.encode_utf16(&mut pair).iter().copied())
+                        .await?;
                 }
                 Ok(())
             }
         }
     }
 
-    fn extend(&mut self, units: impl IntoIterator<Item = u16>) -> Result<(), Fault<Infallible>> {
+    async fn extend(
+        &mut self,
+        units: impl IntoIterator<Item = u16>,
+    ) -> Result<(), Fault<Infallible>> {
         for unit in units {
-            self.budget
-                .spend(self.host, Resource::Fuel, 1)
-                .map_err(Stop::fault)?;
+            self.budget.fuel(self.host, 1).await.map_err(Stop::fault)?;
             self.units.push(unit)?;
         }
         Ok(())
@@ -922,7 +989,7 @@ where
                 first: call.arg(0),
                 second: (!matches!(second, Value::Undefined)).then_some(second),
             };
-            ctx.operation(method, source, args)?
+            pin!(ctx.operation(method, source, args)).await?
         }
     };
     pin!(finish(ctx, action, call.args)).await
@@ -945,7 +1012,7 @@ where
 {
     budget.check(host)?;
     let mut ctx = Context { host, budget, heap };
-    let action = ctx.operation(method, source, Pair { first, second })?;
+    let action = pin!(ctx.operation(method, source, Pair { first, second })).await?;
     pin!(finish(ctx, action, &[])).await
 }
 
@@ -1011,7 +1078,7 @@ where
         Action::Build(product) => {
             let (slots, units) = product.storage();
             pin!(ctx.heap.reserve(host, ctx.budget, slots, units)).await?;
-            Ok(BuiltinStep::Return(ctx.finish(product, args)?))
+            Ok(BuiltinStep::Return(pin!(ctx.finish(product, args)).await?))
         }
     }
 }

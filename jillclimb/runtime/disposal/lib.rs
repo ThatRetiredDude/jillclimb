@@ -4,7 +4,7 @@
 
 use jillclimb_policy::Host;
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
-use jillclimb_value::{ObjectId, Value};
+use jillclimb_value::{ObjectId, RealmId, Value};
 
 /// The list retains its identity across `move`. A `use` call can capture it
 /// before a guest getter transfers ownership, then append to the same list.
@@ -137,6 +137,7 @@ pub enum Action {
         fallback: bool,
     },
     Adopt {
+        realm: RealmId,
         method: ObjectId,
         value: Value,
     },
@@ -164,8 +165,13 @@ impl Action {
                 out.u32(receiver.index())?;
                 out.flag(fallback)
             }
-            Self::Adopt { method, value } => {
+            Self::Adopt {
+                realm,
+                method,
+                value,
+            } => {
                 out.u8(1)?;
+                out.u32(realm.index())?;
                 out.u32(method.index())?;
                 out.value(value)
             }
@@ -191,6 +197,7 @@ impl Action {
                 fallback: input.flag()?,
             }),
             1 => Ok(Self::Adopt {
+                realm: RealmId::new(input.u32()?),
                 method: ObjectId::new(input.u32()?),
                 value: input.value()?,
             }),

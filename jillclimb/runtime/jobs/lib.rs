@@ -27,7 +27,7 @@ pub trait JobHost: Host {
 pub trait RealmSelector<E> {
     fn select(
         &mut self,
-        handler: Option<ObjectId>,
+        target: RealmTarget,
     ) -> impl Future<Output = Result<RealmId, Fault<E>>> + Send;
 }
 
@@ -152,7 +152,7 @@ impl<H: JobHost> Jobs<H> {
         promise: Promise,
         pair: Resolver,
         result: Settlement,
-        mut select: impl FnMut(Option<ObjectId>) -> Result<RealmId, Fault<H::Error>>,
+        mut select: impl FnMut(RealmTarget) -> Result<RealmId, Fault<H::Error>>,
     ) -> Result<SettlementPlan<'_, H>, Fault<H::Error>> {
         let mut list = promise.claimed(pair).ok_or(Fault::InvalidState)?;
         if list.count != 0 {
@@ -161,8 +161,8 @@ impl<H: JobHost> Jobs<H> {
                 return Err(Fault::InvalidState);
             }
             while list.count != 0 {
-                let (queued, handler) = list.selection(slots, pair.promise, result)?;
-                queued.stage(select(handler)?)?;
+                let (queued, target) = list.selection(slots, pair.promise, result)?;
+                queued.stage(select(target)?)?;
             }
         }
         Ok(SettlementPlan {
@@ -188,8 +188,8 @@ impl<H: JobHost> Jobs<H> {
                 return Err(Fault::InvalidState);
             }
             while list.count != 0 {
-                let (queued, handler) = list.selection(slots, pair.promise, result)?;
-                queued.stage(pin!(selector.select(handler)).await?)?;
+                let (queued, target) = list.selection(slots, pair.promise, result)?;
+                queued.stage(pin!(selector.select(target)).await?)?;
             }
         }
         Ok(SettlementPlan {
@@ -1298,6 +1298,18 @@ pub struct Reactions {
 }
 
 impl Reactions {
+    /// A missing handler forwards directly to the result capability. Use
+    /// that callback's own realm, not the source promise's or the target
+    /// behind a proxy, to create observable trap arguments and errors.
+    pub const fn realm_target(self, source: ObjectId, result: Settlement) -> RealmTarget {
+        let handler = self.selected(result).0;
+        let owner = match (handler, self.capability) {
+            (None, Some(pair)) => pair.selected(result).0,
+            _ => source,
+        };
+        RealmTarget { owner, handler }
+    }
+
     pub const fn selected(self, result: Settlement) -> (Option<ObjectId>, Value) {
         match result {
             Settlement::Fulfilled(value) => (self.fulfilled, value),
@@ -1310,6 +1322,23 @@ impl Reactions {
 pub struct Callbacks {
     pub resolve: ObjectId,
     pub reject: ObjectId,
+}
+
+impl Callbacks {
+    pub const fn selected(self, result: Settlement) -> (ObjectId, Value) {
+        match result {
+            Settlement::Fulfilled(value) => (self.resolve, value),
+            Settlement::Rejected(value) => (self.reject, value),
+        }
+    }
+}
+
+/// With a handler, the owner identifies the promise for internal awaits.
+/// Otherwise the job runs in the owner's realm without a function walk.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct RealmTarget {
+    pub owner: ObjectId,
+    pub handler: Option<ObjectId>,
 }
 
 /// Only ready jobs have an observable enqueue-time realm.
@@ -1693,14 +1722,22 @@ impl List {
         slots: &'a mut [JobSlot],
         owner: ObjectId,
         result: Settlement,
-    ) -> Result<(&'a mut Queued, Option<ObjectId>), Fault<E>> {
+    ) -> Result<(&'a mut Queued, RealmTarget), Fault<E>> {
         let slot = slots.get_mut(index(self.first)?).ok_or(Fault::Capacity)?;
         let Some(Payload::Job(queued)) = &mut slot.payload else {
             return Err(Fault::InvalidState);
         };
-        let (source, handler) = match queued.job {
-            Job::Reaction { promise, reactions } => (promise, reactions.selected(result).0),
-            Job::ImportReaction(reaction) => (reaction.evaluation, None),
+        let (source, target) = match queued.job {
+            Job::Reaction { promise, reactions } => {
+                (promise, reactions.realm_target(promise, result))
+            }
+            Job::ImportReaction(reaction) => (
+                reaction.evaluation,
+                RealmTarget {
+                    owner,
+                    handler: None,
+                },
+            ),
             Job::Thenable { .. } | Job::Import(_) | Job::Imported { .. } => {
                 return Err(Fault::InvalidState);
             }
@@ -1710,7 +1747,7 @@ impl List {
         }
         *self = self.rest(slot.next).ok_or(Fault::InvalidState)?;
 
-        Ok((queued, handler))
+        Ok((queued, target))
     }
 
     fn rest(self, next: Option<u32>) -> Option<Self> {
