@@ -9,7 +9,8 @@ use willclimb_decode::Reader;
 use willclimb_storage::{Buffer, Storage};
 use willclimb_types::{
     Bounds, Composite, Control, Data, Element, Error, Export, Field, Func, Global, HeapType,
-    Immediate, Import, Init, Item, Local, Mode, RefType, Span, Table, Type, ValType, index, size,
+    Immediate, Import, Init, Item, Local, Mode, Opcode, RefType, Span, Table, Type, ValType, index,
+    opcode as op, size,
 };
 use willclimb_view::View;
 
@@ -49,6 +50,21 @@ macro_rules! sections {
         }
     };
 }
+
+const MODULE_HEADER: [u8; 8] = *b"\0asm\x01\0\0\0";
+const REC_GROUP: u8 = 0x4e;
+const FINAL_SUBTYPE: u8 = 0x4f;
+const OPEN_SUBTYPE: u8 = 0x50;
+const ARRAY_TYPE: u8 = 0x5e;
+const STRUCT_TYPE: u8 = 0x5f;
+const FUNC_TYPE: u8 = 0x60;
+const EXCEPTION_ATTRIBUTE: u8 = 0;
+const TABLE_WITH_INIT: u8 = 0x40;
+const TABLE_INIT_PREFIX: [u8; 2] = [TABLE_WITH_INIT, 0];
+const ELEMENT_EXPRESSIONS: u32 = 0b100;
+const ELEMENT_FUNCREF: u8 = 0;
+const DEFAULT_SEGMENT_TARGET: u32 = 0;
+const NO_PARENT: usize = usize::MAX;
 
 sections!(
     funcs, globals, tables, memories, tags, imports, exports, elements, data, types, values,
@@ -128,6 +144,8 @@ where
     H: Storage,
     T: Send + Sync,
 {
+    const GROWTH_FACTOR: usize = 2;
+
     pub fn new(host: &H) -> Self {
         Self {
             inner: host.buffer(),
@@ -175,7 +193,11 @@ where
     ) -> Result<(), Error> {
         meter.charge(1).await?;
         if self.slice().len() == self.capacity {
-            let new = self.capacity.checked_mul(2).ok_or(Error::Capacity)?.max(1);
+            let new = self
+                .capacity
+                .checked_mul(Self::GROWTH_FACTOR)
+                .ok_or(Error::Capacity)?
+                .max(1);
             self.reserve(meter, new).await?;
         }
         self.inner.push(item).map_err(|_| Error::Allocation)
@@ -258,7 +280,7 @@ where
             max_body_bytes: 0,
         };
         let mut r = Reader::new(bytes, 0);
-        if r.fixed::<8>()? != *b"\0asm\x01\0\0\0" {
+        if r.fixed()? != MODULE_HEADER {
             return Err(Error::Malformed);
         }
         image.bytes.reserve(m, bytes.len()).await?;
@@ -266,46 +288,35 @@ where
         for &b in bytes {
             image.bytes.push(m, b).await?
         }
-        let mut last = 0;
+        let mut last = Section::Custom;
         while !r.done() {
-            let id = r.byte()?;
+            let section = Section::read(&mut r)?;
             let mut s = r.section()?;
-            if id == 0 {
+            if section == Section::Custom {
                 s.name()?;
                 continue;
             }
-            // The tag and data-count sections have late numeric IDs but
-            // appear before globals and code, respectively.
-            let order = match id {
-                1..=5 => id,
-                13 => 6,
-                6..=9 => id.checked_add(1).ok_or(Error::Malformed)?,
-                12 => 11,
-                10 => 12,
-                11 => 13,
-                _ => return Err(Error::Malformed),
-            };
-            if order <= last {
+            if section <= last {
                 return Err(Error::Malformed);
             }
-            last = order;
-            match id {
-                8 => image.start = Some(s.u32()?),
-                12 => image.data_count = Some(s.u32()?),
-                _ => {
-                    let count = s.length()?;
-                    if id == 1 {
-                        image.recursion_groups = count;
-                    }
-                    if id == 3 {
-                        image.functions = count;
-                    }
-                    if id == 10 {
-                        image.bodies = count;
-                    }
-                    for i in 0..count {
-                        image.entry(m, &mut s, id, i).await?;
-                    }
+            last = section;
+            if section == Section::Start {
+                image.start = Some(s.u32()?);
+            } else if section == Section::DataCount {
+                image.data_count = Some(s.u32()?);
+            } else {
+                let count = s.length()?;
+                if section == Section::Type {
+                    image.recursion_groups = count;
+                }
+                if section == Section::Function {
+                    image.functions = count;
+                }
+                if section == Section::Code {
+                    image.bodies = count;
+                }
+                for i in 0..count {
+                    image.entry(m, &mut s, section, i).await?;
                 }
             }
             if !s.done() {
@@ -348,73 +359,71 @@ where
         &mut self,
         m: &mut Meter<'_, H, impl Funding>,
         r: &mut Reader<'_>,
-        id: u8,
+        section: Section,
         i: usize,
     ) -> Result<(), Error> {
-        match id {
-            1 => self.group(m, r).await,
-            2 => {
+        match section {
+            Section::Type => self.group(m, r).await,
+            Section::Import => {
                 let module = r.name()?;
                 let name = r.name()?;
-                let item = match r.byte()? {
-                    0 => {
+                let item = match ExternalKind::read(r)? {
+                    ExternalKind::Function => {
                         let i = self.funcs.next()?;
                         self.function(m, r).await?;
                         Item::Func(i)
                     }
-                    1 => {
+                    ExternalKind::Table => {
                         let i = self.tables.next()?;
-                        self.table(m, r, false).await?;
+                        self.table(m, r, Origin::Imported).await?;
                         Item::Table(i)
                     }
-                    2 => {
+                    ExternalKind::Memory => {
                         let i = self.memories.next()?;
                         self.memories.push(m, r.bounds()?).await?;
                         Item::Memory(i)
                     }
-                    3 => {
+                    ExternalKind::Global => {
                         let i = self.globals.next()?;
-                        self.global(m, r, false).await?;
+                        self.global(m, r, Origin::Imported).await?;
                         Item::Global(i)
                     }
-                    4 => {
+                    ExternalKind::Tag => {
                         let i = self.tags.next()?;
                         self.tag(m, r).await?;
                         Item::Tag(i)
                     }
-                    _ => return Err(Error::Malformed),
                 };
                 self.imports.push(m, Import { module, name, item }).await
             }
-            3 => self.function(m, r).await,
-            4 => self.table(m, r, true).await,
-            5 => self.memories.push(m, r.bounds()?).await,
-            6 => self.global(m, r, true).await,
-            7 => {
+            Section::Function => self.function(m, r).await,
+            Section::Table => self.table(m, r, Origin::Defined).await,
+            Section::Memory => self.memories.push(m, r.bounds()?).await,
+            Section::Global => self.global(m, r, Origin::Defined).await,
+            Section::Export => {
                 let name = r.name()?;
-                let kind = r.byte()?;
+                let kind = ExternalKind::read(r)?;
                 let idx = r.u32()?;
                 let item = match kind {
-                    0 => {
+                    ExternalKind::Function => {
                         self.declare(idx)?;
                         Item::Func(idx)
                     }
-                    1 => Item::Table(idx),
-                    2 => Item::Memory(idx),
-                    3 => Item::Global(idx),
-                    4 => Item::Tag(idx),
-                    _ => return Err(Error::Malformed),
+                    ExternalKind::Table => Item::Table(idx),
+                    ExternalKind::Memory => Item::Memory(idx),
+                    ExternalKind::Global => Item::Global(idx),
+                    ExternalKind::Tag => Item::Tag(idx),
                 };
                 self.exports.push(m, Export { name, item }).await
             }
-            9 => self.element(m, r).await,
-            10 => self.body(m, r, i).await,
-            11 => {
-                let flag = r.u32()?;
-                if flag > 2 {
+            Section::Element => self.element(m, r).await,
+            Section::Code => self.body(m, r, i).await,
+            Section::Data => {
+                let encoding = ModeEncoding::decode(r.u32()?)?;
+                if encoding == ModeEncoding::Declarative {
                     return Err(Error::Malformed);
                 }
-                let mode = self.mode(m, r, flag).await?;
+                let mode = self.mode(m, r, encoding).await?;
                 self.data
                     .push(
                         m,
@@ -425,8 +434,8 @@ where
                     )
                     .await
             }
-            13 => self.tag(m, r).await,
-            _ => Err(Error::Malformed),
+            Section::Tag => self.tag(m, r).await,
+            Section::Custom | Section::Start | Section::DataCount => Err(Error::Malformed),
         }
     }
 
@@ -435,7 +444,7 @@ where
         m: &mut Meter<'_, H, impl Funding>,
         r: &mut Reader<'_>,
     ) -> Result<(), Error> {
-        let group = if r.peek()? == 0x4e {
+        let group = if r.peek()? == REC_GROUP {
             r.byte()?;
             self.types.span(r)?
         } else {
@@ -448,8 +457,8 @@ where
         for _ in 0..group.len {
             let mut final_ = true;
             let mut supertype = None;
-            if matches!(r.peek()?, 0x4f | 0x50) {
-                final_ = r.byte()? == 0x4f;
+            if matches!(r.peek()?, FINAL_SUBTYPE | OPEN_SUBTYPE) {
+                final_ = r.byte()? == FINAL_SUBTYPE;
                 for _ in 0..r.length()? {
                     if supertype.replace(r.u32()?).is_some() {
                         self.multiple_supers = true;
@@ -457,18 +466,18 @@ where
                 }
             }
             let kind = match r.byte()? {
-                0x60 => Composite::Func {
+                FUNC_TYPE => Composite::Func {
                     params: self.values(m, r).await?,
                     results: self.values(m, r).await?,
                 },
-                0x5f => {
+                STRUCT_TYPE => {
                     let span = self.fields.span(r)?;
                     for _ in 0..span.len {
                         self.fields.push(m, r.field()?).await?;
                     }
                     Composite::Struct(span)
                 }
-                0x5e => Composite::Array(r.field()?),
+                ARRAY_TYPE => Composite::Array(r.field()?),
                 _ => return Err(Error::Malformed),
             };
             let canonical = self.types.next()?;
@@ -512,7 +521,7 @@ where
         m: &mut Meter<'_, H, impl Funding>,
         r: &mut Reader<'_>,
     ) -> Result<(), Error> {
-        if r.byte()? != 0 {
+        if r.byte()? != EXCEPTION_ATTRIBUTE {
             return Err(Error::Malformed);
         }
         self.tags.push(m, r.u32()?).await
@@ -521,14 +530,13 @@ where
         &mut self,
         m: &mut Meter<'_, H, impl Funding>,
         r: &mut Reader<'_>,
-        defined: bool,
+        origin: Origin,
     ) -> Result<(), Error> {
         let ty = r.valtype()?;
         let mutable = r.flag()?;
-        let init = if defined {
-            Some(self.expr(m, r, false).await?)
-        } else {
-            None
+        let init = match origin {
+            Origin::Imported => None,
+            Origin::Defined => Some(self.expr(m, r, Expression::Initializer).await?),
         };
         self.globals.push(m, Global { ty, mutable, init }).await
     }
@@ -536,10 +544,10 @@ where
         &mut self,
         m: &mut Meter<'_, H, impl Funding>,
         r: &mut Reader<'_>,
-        defined: bool,
+        origin: Origin,
     ) -> Result<(), Error> {
-        let explicit = defined && r.peek()? == 0x40;
-        if explicit && r.fixed::<2>()? != [0x40, 0] {
+        let explicit = origin == Origin::Defined && r.peek()? == TABLE_WITH_INIT;
+        if explicit && r.fixed()? != TABLE_INIT_PREFIX {
             return Err(Error::Malformed);
         }
         let ty = r.reftype()?;
@@ -548,7 +556,7 @@ where
             return Err(Error::Malformed);
         }
         let init = if explicit {
-            Some(self.expr(m, r, false).await?)
+            Some(self.expr(m, r, Expression::Initializer).await?)
         } else {
             None
         };
@@ -594,7 +602,7 @@ where
                 )
                 .await?;
         }
-        let body = self.expr(m, &mut s, true).await?;
+        let body = self.expr(m, &mut s, Expression::FunctionBody).await?;
         if !s.done() {
             return Err(Error::Malformed);
         }
@@ -622,50 +630,50 @@ where
         &mut self,
         m: &mut Meter<'_, H, impl Funding>,
         r: &mut Reader<'_>,
-        flag: u32,
+        encoding: ModeEncoding,
     ) -> Result<Mode, Error> {
-        match flag {
-            1 => Ok(Mode::Passive),
-            3 => Ok(Mode::Declarative),
-            0 | 2 => {
-                let index = if flag == 2 { r.u32()? } else { 0 };
-                Ok(Mode::Active {
-                    index,
-                    offset: self.expr(m, r, false).await?,
-                })
-            }
-            _ => Err(Error::Malformed),
-        }
+        let index = match encoding {
+            ModeEncoding::Passive => return Ok(Mode::Passive),
+            ModeEncoding::Declarative => return Ok(Mode::Declarative),
+            ModeEncoding::ActiveDefault => DEFAULT_SEGMENT_TARGET,
+            ModeEncoding::ActiveIndexed => r.u32()?,
+        };
+        Ok(Mode::Active {
+            index,
+            offset: self.expr(m, r, Expression::Initializer).await?,
+        })
     }
     async fn element(
         &mut self,
         m: &mut Meter<'_, H, impl Funding>,
         r: &mut Reader<'_>,
     ) -> Result<(), Error> {
-        let flag = r.u32()?;
-        if flag > 7 {
-            return Err(Error::Malformed);
-        }
-        let mode = self.mode(m, r, flag & 3).await?;
-        let ty = if flag > 4 {
+        // Only the expression bit is independent of the mode. Leave any
+        // reserved bits in place so the mode decoder rejects them.
+        let flags = r.u32()?;
+        let expressions = flags & ELEMENT_EXPRESSIONS != 0;
+        let encoding = ModeEncoding::decode(flags & !ELEMENT_EXPRESSIONS)?;
+        let mode = self.mode(m, r, encoding).await?;
+        let implicit_type = encoding == ModeEncoding::ActiveDefault;
+        let ty = if expressions && !implicit_type {
             r.reftype()?
         } else {
-            if (1..=3).contains(&flag) && r.byte()? != 0 {
+            if !implicit_type && r.byte()? != ELEMENT_FUNCREF {
                 return Err(Error::Malformed);
             }
             RefType {
-                nullable: flag == 4,
+                nullable: expressions,
                 heap: HeapType::Func,
             }
         };
         let items = self.items.span(r)?;
         for _ in 0..items.len {
-            let item = if flag < 4 {
+            let item = if expressions {
+                Init::Expr(self.expr(m, r, Expression::Initializer).await?)
+            } else {
                 let idx = r.u32()?;
                 self.declare(idx)?;
                 Init::Func(idx)
-            } else {
-                Init::Expr(self.expr(m, r, false).await?)
             };
             self.items.push(m, item).await?;
         }
@@ -676,35 +684,46 @@ where
         &mut self,
         m: &mut Meter<'_, H, impl Funding>,
         r: &mut Reader<'_>,
-        body: bool,
+        kind: Expression,
     ) -> Result<usize, Error> {
         let start = r.pos;
         // Each unfinished control record links to its parent index. On
         // close, replace the index with the matching end's byte offset.
-        let mut top = usize::MAX;
+        let mut top = NO_PARENT;
         loop {
             m.charge(1).await?;
             let pc = r.pos;
             let instr = r.instruction()?;
-            if let (0xfb08, Immediate::Pair(_, n)) = (instr.op, instr.arg) {
-                self.max_fixed_array = self.max_fixed_array.max(n);
-            }
             // Every function that names a data segment needs the early count,
             // even if the code is unreachable or the data section is absent.
-            if body
+            if kind == Expression::FunctionBody
                 && self.data_count.is_none()
-                && matches!(instr.op, 0xfc08 | 0xfc09 | 0xfb09 | 0xfb12)
+                && matches!(
+                    instr.op,
+                    op::MEMORY_INIT | op::DATA_DROP | op::ARRAY_NEW_DATA | op::ARRAY_INIT_DATA
+                )
             {
                 return Err(Error::Malformed);
             }
-            match (instr.op, instr.arg) {
-                (2..=4 | 6 | 7 | 0x19 | 0x1f, _) => {
+            match instr.op {
+                op::ARRAY_NEW_FIXED => {
+                    if let Immediate::Pair(_, n) = instr.arg {
+                        self.max_fixed_array = self.max_fixed_array.max(n);
+                    }
+                }
+                op::BLOCK
+                | op::LOOP
+                | op::IF
+                | op::TRY
+                | op::CATCH
+                | op::CATCH_ALL
+                | op::TRY_TABLE => {
                     // Legacy catches form a forward chain for exception lookup.
                     // Each catch also links back to its predecessor until end.
-                    if matches!(instr.op, 7 | 0x19) {
+                    if matches!(instr.op, op::CATCH | op::CATCH_ALL) {
                         let (begin, ctrl) =
                             self.controls.edit().get_mut(top).ok_or(Error::Malformed)?;
-                        if !matches!(r.bytes.get(*begin), Some(6 | 7)) {
+                        if !matches!(opener(r, *begin), Some(op::TRY | op::CATCH)) {
                             return Err(Error::Malformed);
                         }
                         ctrl.otherwise = Some(pc);
@@ -724,17 +743,17 @@ where
                         .await?;
                     top = i;
                 }
-                (5, _) => {
+                op::ELSE => {
                     let (begin, ctrl) =
                         self.controls.edit().get_mut(top).ok_or(Error::Malformed)?;
-                    if r.bytes.get(*begin) != Some(&4) || ctrl.otherwise.replace(pc).is_some() {
+                    if opener(r, *begin) != Some(op::IF) || ctrl.otherwise.replace(pc).is_some() {
                         return Err(Error::Malformed);
                     }
                 }
-                (0x18, _) => {
+                op::DELEGATE => {
                     let (begin, ctrl) =
                         self.controls.edit().get_mut(top).ok_or(Error::Malformed)?;
-                    if r.bytes.get(*begin) != Some(&6) {
+                    if opener(r, *begin) != Some(op::TRY) {
                         return Err(Error::Malformed);
                     }
                     ctrl.otherwise = Some(pc);
@@ -742,8 +761,8 @@ where
                     // The delegate and its immediate together terminate the try.
                     ctrl.end = r.pos.checked_sub(1).ok_or(Error::Malformed)?;
                 }
-                (0x0b, _) => {
-                    if top == usize::MAX {
+                op::END => {
+                    if top == NO_PARENT {
                         return Ok(start);
                     }
                     loop {
@@ -751,15 +770,120 @@ where
                             self.controls.edit().get_mut(top).ok_or(Error::Capacity)?;
                         top = ctrl.end;
                         ctrl.end = pc;
-                        if !matches!(r.bytes.get(*begin), Some(7 | 0x19)) {
+                        if !matches!(opener(r, *begin), Some(op::CATCH | op::CATCH_ALL)) {
                             break;
                         }
                         m.charge(1).await?;
                     }
                 }
-                (0xd2, Immediate::U32(i)) if !body => self.declare(i)?,
+                op::REF_FUNC if kind == Expression::Initializer => {
+                    if let Immediate::U32(i) = instr.arg {
+                        self.declare(i)?;
+                    }
+                }
                 _ => {}
             }
         }
     }
+}
+
+/// Declaration order is the required module order, not the binary ID order:
+/// tag precedes global, and data count precedes code. Custom sections may repeat
+/// anywhere and do not advance the order.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum Section {
+    Custom,
+    Type,
+    Import,
+    Function,
+    Table,
+    Memory,
+    Tag,
+    Global,
+    Export,
+    Start,
+    Element,
+    DataCount,
+    Code,
+    Data,
+}
+
+impl Section {
+    fn read(r: &mut Reader<'_>) -> Result<Self, Error> {
+        match r.byte()? {
+            0 => Ok(Self::Custom),
+            1 => Ok(Self::Type),
+            2 => Ok(Self::Import),
+            3 => Ok(Self::Function),
+            4 => Ok(Self::Table),
+            5 => Ok(Self::Memory),
+            6 => Ok(Self::Global),
+            7 => Ok(Self::Export),
+            8 => Ok(Self::Start),
+            9 => Ok(Self::Element),
+            10 => Ok(Self::Code),
+            11 => Ok(Self::Data),
+            12 => Ok(Self::DataCount),
+            13 => Ok(Self::Tag),
+            _ => Err(Error::Malformed),
+        }
+    }
+}
+
+enum ExternalKind {
+    Function,
+    Table,
+    Memory,
+    Global,
+    Tag,
+}
+
+impl ExternalKind {
+    fn read(r: &mut Reader<'_>) -> Result<Self, Error> {
+        match r.byte()? {
+            0 => Ok(Self::Function),
+            1 => Ok(Self::Table),
+            2 => Ok(Self::Memory),
+            3 => Ok(Self::Global),
+            4 => Ok(Self::Tag),
+            _ => Err(Error::Malformed),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ModeEncoding {
+    ActiveDefault,
+    Passive,
+    ActiveIndexed,
+    Declarative,
+}
+
+impl ModeEncoding {
+    const fn decode(flags: u32) -> Result<Self, Error> {
+        match flags {
+            0 => Ok(Self::ActiveDefault),
+            1 => Ok(Self::Passive),
+            2 => Ok(Self::ActiveIndexed),
+            3 => Ok(Self::Declarative),
+            _ => Err(Error::Malformed),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Origin {
+    Imported,
+    Defined,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Expression {
+    FunctionBody,
+    Initializer,
+}
+
+// Only single-byte instructions open control records.
+fn opener(r: &Reader<'_>, begin: usize) -> Option<Opcode> {
+    r.bytes.get(begin).copied().and_then(op::single)
 }

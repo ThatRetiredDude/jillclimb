@@ -13,8 +13,8 @@ pub use willclimb_decode::{Reader, decode};
 pub use willclimb_sections::{Funding, Layout, Limits};
 pub use willclimb_types::{
     Block, Bounds, Catch, Composite, Control, Data, Element, Error, Export, Field, Func, Global,
-    HeapType, Immediate, Import, Init, Instruction, Item, Local, MemArg, Mode, Packed, RefType,
-    Span, Table, Type, ValType,
+    HeapType, Immediate, Import, Init, Instruction, Item, Local, MemArg, Mode, Opcode, PAGE_BYTES,
+    Packed, RefType, Span, Table, Type, ValType, opcode,
 };
 pub use willclimb_view::View;
 

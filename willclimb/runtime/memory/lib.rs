@@ -4,10 +4,13 @@
 
 use core::ops::Range;
 
-use willclimb_types::{Atomic, AtomicKind, MemArg, Packed, ValType};
+use willclimb_types::{
+    Access, Atomic, AtomicKind, MemArg, NaturalAlign, Opcode, Packed, V128_BYTES, ValType,
+    opcode as op,
+};
 use willclimb_value::{Trap, Value};
 
-pub const PAGE: usize = 65536;
+pub use willclimb_types::PAGE_BYTES as PAGE;
 
 /// Contiguous envelope of writes since the last host synchronization.
 #[derive(Default)]
@@ -79,58 +82,42 @@ fn effective_address(base: Value, arg: MemArg) -> Result<usize, Trap> {
     address(base)?.checked_add(offset).ok_or(Trap::MemoryBounds)
 }
 
+fn location(bytes: &mut [u8], base: Value, arg: MemArg) -> Result<(usize, &mut [u8]), Trap> {
+    let addr = effective_address(base, arg)?;
+    let memory = bytes.get_mut(addr..).ok_or(Trap::MemoryBounds)?;
+    Ok((addr, memory))
+}
+
 pub fn notify_address(base: Value, arg: MemArg, len: usize) -> Result<usize, Trap> {
     let addr = effective_address(base, arg)?;
-    if !addr.is_multiple_of(4) {
+    let n = NaturalAlign::Bits32.bytes();
+    if !addr.is_multiple_of(n) {
         return Err(Trap::UnalignedAtomic);
     }
-    range(addr, 4, len, Trap::MemoryBounds)?;
+    range(addr, n, len, Trap::MemoryBounds)?;
     Ok(addr)
 }
 
 pub fn access(
     bytes: &mut [u8],
     modified: &mut Modified,
-    op: u32,
+    op: Opcode,
     arg: MemArg,
     mut pop: impl FnMut() -> Result<Value, Trap>,
 ) -> Result<Option<Value>, Trap> {
-    let rhs = if matches!(op,0x36..=0x3e|0xfd0b|0xfd54..=0xfd5b|0xff01..=0xff02|0xff17..=0xff4e) {
-        pop()?
-    } else {
-        Value::I32(0)
-    };
-    let expected = if matches!(op, 0xff01 | 0xff02 | 0xff48..=0xff4e) {
-        pop()?
-    } else {
-        Value::I32(0)
-    };
-    let addr = effective_address(pop()?, arg)?;
-    let m = bytes.get_mut(addr..).ok_or(Trap::MemoryBounds)?;
-    let v = match op {
-        0xff00..=0xff4e => return atomic(op, addr, m, modified, expected, rhs),
-        0x28 => Value::I32(i32::from_le_bytes(read(m)?)),
-        0x29 => Value::I64(i64::from_le_bytes(read(m)?)),
-        0x2a => Value::F32(u32::from_le_bytes(read(m)?)),
-        0x2b => Value::F64(u64::from_le_bytes(read(m)?)),
-        0x2c => Value::I32(i32::from(i8::from_le_bytes(read(m)?))),
-        0x2d => Value::I32(i32::from(u8::from_le_bytes(read(m)?))),
-        0x2e => Value::I32(i32::from(i16::from_le_bytes(read(m)?))),
-        0x2f => Value::I32(i32::from(u16::from_le_bytes(read(m)?))),
-        0x30 => Value::I64(i64::from(i8::from_le_bytes(read(m)?))),
-        0x31 => Value::I64(i64::from(u8::from_le_bytes(read(m)?))),
-        0x32 => Value::I64(i64::from(i16::from_le_bytes(read(m)?))),
-        0x33 => Value::I64(i64::from(u16::from_le_bytes(read(m)?))),
-        0x34 => Value::I64(i64::from(i32::from_le_bytes(read(m)?))),
-        0x35 => Value::I64(i64::from(u32::from_le_bytes(read(m)?))),
-        0x36..=0x3e | 0xfd0b => {
-            let n = match op {
-                0x3a | 0x3c => 1,
-                0x3b | 0x3d => 2,
-                0x36 | 0x38 | 0x3e => 4,
-                0xfd0b => 16,
-                _ => 8,
-            };
+    if let Some(spec) = Atomic::decode(op) {
+        return atomic(&spec, bytes, modified, arg, pop);
+    }
+    let (access, natural) = Access::decode(op).map_err(|_| Trap::InvalidState)?;
+    let n = natural.bytes();
+    let result = match access {
+        Access::Load(_) => {
+            let (_, m) = location(bytes, pop()?, arg)?;
+            load(op, m, natural)?
+        }
+        Access::Store(_) => {
+            let rhs = pop()?;
+            let (addr, m) = location(bytes, pop()?, arg)?;
             match rhs {
                 Value::I32(v) => copy(m, &v.to_le_bytes(), n)?,
                 Value::I64(v) => copy(m, &v.to_le_bytes(), n)?,
@@ -142,46 +129,15 @@ pub fn access(
             modified.include(addr..addr.saturating_add(n));
             return Ok(None);
         }
-        0xfd00 => Value::V128(read(m)?),
-        0xfd01..=0xfd06 => {
-            let n = match op {
-                0xfd01 | 0xfd02 => 1,
-                0xfd03 | 0xfd04 => 2,
-                _ => 4,
-            };
-            let mut vec = [0; 16];
-            for (dst, src) in vec
-                .chunks_exact_mut(n << 1)
-                .zip(m.get(..8).ok_or(Trap::MemoryBounds)?.chunks_exact(n))
-            {
-                if op & 1 != 0 && src.last().is_some_and(|b| b & 0x80 != 0) {
-                    dst.fill(255);
-                }
-                copy(dst, src, n)?;
-            }
-            Value::V128(vec)
-        }
-        0xfd07..=0xfd0a => {
-            let n = match op {
-                0xfd07 => 1,
-                0xfd08 => 2,
-                0xfd09 => 4,
-                _ => 8,
-            };
-            let mut vec = [0; 16];
-            for dst in vec.chunks_exact_mut(n) {
-                copy(dst, m, n)?;
-            }
-            Value::V128(vec)
-        }
-        0xfd54..=0xfd5b => {
-            let n = 1usize << (op & 3);
+        Access::LoadLane | Access::StoreLane => {
+            let rhs = pop()?;
+            let (addr, m) = location(bytes, pop()?, arg)?;
             let mut vec = rhs.v128()?;
             let lane = vec
                 .chunks_exact_mut(n)
                 .nth(usize::from(arg.lane))
                 .ok_or(Trap::InvalidState)?;
-            if op >= 0xfd58 {
+            if access == Access::StoreLane {
                 copy(m, lane, n)?;
                 modified.include(addr..addr.saturating_add(n));
                 return Ok(None);
@@ -189,33 +145,94 @@ pub fn access(
             copy(lane, m, n)?;
             Value::V128(vec)
         }
-        0xfd5c | 0xfd5d => {
-            let mut vec = [0; 16];
-            copy(&mut vec, m, if op == 0xfd5c { 4 } else { 8 })?;
+    };
+    Ok(Some(result))
+}
+
+fn load(op: Opcode, m: &[u8], natural: NaturalAlign) -> Result<Value, Trap> {
+    Ok(match op {
+        op::I32_LOAD => Value::I32(i32::from_le_bytes(read(m)?)),
+        op::I64_LOAD => Value::I64(i64::from_le_bytes(read(m)?)),
+        op::F32_LOAD => Value::F32(u32::from_le_bytes(read(m)?)),
+        op::F64_LOAD => Value::F64(u64::from_le_bytes(read(m)?)),
+        op::I32_LOAD8_S => Value::I32(i32::from(i8::from_le_bytes(read(m)?))),
+        op::I32_LOAD8_U => Value::I32(i32::from(u8::from_le_bytes(read(m)?))),
+        op::I32_LOAD16_S => Value::I32(i32::from(i16::from_le_bytes(read(m)?))),
+        op::I32_LOAD16_U => Value::I32(i32::from(u16::from_le_bytes(read(m)?))),
+        op::I64_LOAD8_S => Value::I64(i64::from(i8::from_le_bytes(read(m)?))),
+        op::I64_LOAD8_U => Value::I64(i64::from(u8::from_le_bytes(read(m)?))),
+        op::I64_LOAD16_S => Value::I64(i64::from(i16::from_le_bytes(read(m)?))),
+        op::I64_LOAD16_U => Value::I64(i64::from(u16::from_le_bytes(read(m)?))),
+        op::I64_LOAD32_S => Value::I64(i64::from(i32::from_le_bytes(read(m)?))),
+        op::I64_LOAD32_U => Value::I64(i64::from(u32::from_le_bytes(read(m)?))),
+        op::V128_LOAD => Value::V128(read(m)?),
+        _ if op.between(op::V128_LOAD8X8_S, op::V128_LOAD32X2_U) => {
+            let (input, output) = match op {
+                op::V128_LOAD8X8_S | op::V128_LOAD8X8_U => (size_of::<u8>(), size_of::<u16>()),
+                op::V128_LOAD16X4_S | op::V128_LOAD16X4_U => (size_of::<u16>(), size_of::<u32>()),
+                _ => (size_of::<u32>(), size_of::<u64>()),
+            };
+            let signed = matches!(
+                op,
+                op::V128_LOAD8X8_S | op::V128_LOAD16X4_S | op::V128_LOAD32X2_S
+            );
+            let mut vec = [0; V128_BYTES];
+            for (dst, src) in vec.chunks_exact_mut(output).zip(
+                m.get(..natural.bytes())
+                    .ok_or(Trap::MemoryBounds)?
+                    .chunks_exact(input),
+            ) {
+                if signed && src.last().is_some_and(|b| b.cast_signed().is_negative()) {
+                    dst.fill(u8::MAX);
+                }
+                copy(dst, src, input)?;
+            }
+            Value::V128(vec)
+        }
+        _ if op.between(op::V128_LOAD8_SPLAT, op::V128_LOAD64_SPLAT) => {
+            let n = natural.bytes();
+            let mut vec = [0; V128_BYTES];
+            for dst in vec.chunks_exact_mut(n) {
+                copy(dst, m, n)?;
+            }
+            Value::V128(vec)
+        }
+        op::V128_LOAD32_ZERO | op::V128_LOAD64_ZERO => {
+            let mut vec = [0; V128_BYTES];
+            copy(&mut vec, m, natural.bytes())?;
             Value::V128(vec)
         }
         _ => return Err(Trap::InvalidState),
-    };
-    Ok(Some(v))
+    })
 }
 
 // The store is exclusively borrowed for the entire operation. There are no
 // other agents sharing storage. The embedder handles local notifications
 // and this agent has no permission to block.
 fn atomic(
-    op: u32,
-    addr: usize,
+    spec: &Atomic,
     bytes: &mut [u8],
     modified: &mut Modified,
-    expected: Value,
-    rhs: Value,
+    arg: MemArg,
+    mut pop: impl FnMut() -> Result<Value, Trap>,
 ) -> Result<Option<Value>, Trap> {
-    let spec = Atomic::decode(op).ok_or(Trap::InvalidState)?;
-    let n = 1usize.checked_shl(spec.align).ok_or(Trap::InvalidState)?;
+    let (rhs, expected) = match spec.kind {
+        AtomicKind::Load | AtomicKind::Notify => (None, None),
+        AtomicKind::Wait | AtomicKind::CompareExchange => (Some(pop()?), Some(pop()?)),
+        AtomicKind::Store
+        | AtomicKind::Exchange
+        | AtomicKind::Add
+        | AtomicKind::Sub
+        | AtomicKind::And
+        | AtomicKind::Or
+        | AtomicKind::Xor => (Some(pop()?), None),
+    };
+    let (addr, bytes) = location(bytes, pop()?, arg)?;
+    let n = spec.align.bytes();
     if !addr.is_multiple_of(n) {
         return Err(Trap::UnalignedAtomic);
     }
-    let mut old = [0; 8];
+    let mut old = [0; size_of::<u64>()];
     copy(&mut old, bytes, n)?;
     let lhs = u64::from_le_bytes(old);
     let bits = |value: Value| match value {
@@ -228,19 +245,19 @@ fn atomic(
     } else {
         Value::I64(lhs.cast_signed())
     };
-    let rhs = bits(rhs)?;
-    let value = match spec.kind {
-        AtomicKind::Notify => return Err(Trap::InvalidState),
-        AtomicKind::Wait => return Err(Trap::BlockingWait),
-        AtomicKind::Load => return Ok(Some(result)),
-        AtomicKind::Store | AtomicKind::Exchange => rhs,
-        AtomicKind::Add => lhs.wrapping_add(rhs),
-        AtomicKind::Sub => lhs.wrapping_sub(rhs),
-        AtomicKind::And => lhs & rhs,
-        AtomicKind::Or => lhs | rhs,
-        AtomicKind::Xor => lhs ^ rhs,
-        AtomicKind::CompareExchange => {
-            if old.get(..n) != bits(expected)?.to_le_bytes().get(..n) {
+    let value = match (spec.kind, rhs.map(bits).transpose()?) {
+        (AtomicKind::Load, _) => return Ok(Some(result)),
+        (AtomicKind::Notify, _) | (_, None) => return Err(Trap::InvalidState),
+        (AtomicKind::Wait, Some(_)) => return Err(Trap::BlockingWait),
+        (AtomicKind::Store | AtomicKind::Exchange, Some(rhs)) => rhs,
+        (AtomicKind::Add, Some(rhs)) => lhs.wrapping_add(rhs),
+        (AtomicKind::Sub, Some(rhs)) => lhs.wrapping_sub(rhs),
+        (AtomicKind::And, Some(rhs)) => lhs & rhs,
+        (AtomicKind::Or, Some(rhs)) => lhs | rhs,
+        (AtomicKind::Xor, Some(rhs)) => lhs ^ rhs,
+        (AtomicKind::CompareExchange, Some(rhs)) => {
+            let expected = bits(expected.ok_or(Trap::InvalidState)?)?;
+            if old.get(..n) != expected.to_le_bytes().get(..n) {
                 return Ok(Some(result));
             }
             rhs
@@ -253,11 +270,11 @@ fn atomic(
 
 pub const fn width(ty: Packed) -> Result<usize, Trap> {
     Ok(match ty {
-        Packed::I8 => 1,
-        Packed::I16 => 2,
-        Packed::Value(ValType::I32 | ValType::F32) => 4,
-        Packed::Value(ValType::I64 | ValType::F64) => 8,
-        Packed::Value(ValType::V128) => 16,
+        Packed::I8 => size_of::<u8>(),
+        Packed::I16 => size_of::<u16>(),
+        Packed::Value(ValType::I32 | ValType::F32) => size_of::<u32>(),
+        Packed::Value(ValType::I64 | ValType::F64) => size_of::<u64>(),
+        Packed::Value(ValType::V128) => V128_BYTES,
         Packed::Value(ValType::Ref(_)) => return Err(Trap::InvalidState),
     })
 }
@@ -283,7 +300,7 @@ pub const fn zero(ty: ValType) -> Value {
         ValType::I64 => Value::I64(0),
         ValType::F32 => Value::F32(0),
         ValType::F64 => Value::F64(0),
-        ValType::V128 => Value::V128([0; 16]),
+        ValType::V128 => Value::V128([0; V128_BYTES]),
         ValType::Ref(_) => Value::Ref(willclimb_value::Reference::Null),
     }
 }

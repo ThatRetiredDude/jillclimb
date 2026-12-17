@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 
 use jillclimb_wasm_host::{Local, wat};
 use wasmparser::{Validator, WasmFeatures};
-use willclimb::module::{HeapType, Layout, Span, ValType, decode, parse_sized};
+use willclimb::module::{HeapType, Layout, Span, ValType, decode, opcode as op, parse_sized};
 use willclimb::{Limits, ParseError, parse};
 
 const EXAMPLE: &str = r#"(module
@@ -86,18 +86,40 @@ fn repeat_counts_do_not_expand_during_validation() {
     assert_eq!(v.locals[0].count, u32::MAX);
 }
 
-/// Reserved immediate flags, SIMD holes and malformed control must fail
+/// SIMD subcode 256 must neither wrap to SIMD zero nor carry into atomic
+/// zero. Unlike either zero, it consumes no memory immediate.
+#[test]
+fn prefix_and_subcode_select_the_instruction() {
+    for (bytes, expected) in [
+        (&[0xfd, 0x80, 2][..], op::I8X16_RELAXED_SWIZZLE),
+        (&[0xfd, 0, 4, 0], op::V128_LOAD),
+        (&[0xfe, 0, 2, 0], op::MEMORY_ATOMIC_NOTIFY),
+        (&[0xfe, 3, 0], op::ATOMIC_FENCE),
+    ] {
+        let instruction = decode(bytes, 0).unwrap();
+        assert_eq!(instruction.op, expected);
+        assert_eq!(instruction.next, bytes.len());
+    }
+}
+
+/// Reserved immediate flags, opcode holes and malformed control must fail
 /// during decoding, even if the module also has an invalid type index.
 #[test]
 fn decode_before_validation() {
     let host = Local::default();
     for b in [
         &[0x1f, 0x40, 1, 4][..],
+        &[0x27],
         &[0xfb, 0x18, 4],
         &[0xfc, 0x12],
         &[0xfd, 0xbb, 1],
+        // Both subcodes would select i8x16.swizzle after truncation.
+        &[0xfd, 0x8e, 0x80, 4],
+        &[0xfd, 0x8e, 0x80, 0x80, 0x80, 0x10],
+        &[0xfe, 3, 1], // atomic.fence requires a reserved zero byte.
+        &[0xfe, 4],
     ] {
-        assert_eq!(decode(b, 0), Err(ParseError::Malformed));
+        assert_eq!(decode(b, 0), Err(ParseError::Malformed), "{b:?}");
     }
     for sections in [
         &[7, 4, 1, 0, 5, 0][..],
@@ -136,9 +158,12 @@ fn retry_partial_validation() {
     assert_eq!(v.controls.len(), 1);
     let pc = v.controls[0].0;
     let control = v.control(pc).unwrap();
-    assert_eq!(decode(v.bytes, pc).unwrap().op, 4);
-    assert_eq!(decode(v.bytes, control.otherwise.unwrap()).unwrap().op, 5);
-    assert_eq!(decode(v.bytes, control.end).unwrap().op, 0x0b);
+    assert_eq!(decode(v.bytes, pc).unwrap().op, op::IF);
+    assert_eq!(
+        decode(v.bytes, control.otherwise.unwrap()).unwrap().op,
+        op::ELSE
+    );
+    assert_eq!(decode(v.bytes, control.end).unwrap().op, op::END);
     assert_eq!(v.control(control.end), Err(ParseError::Invalid));
     assert_eq!(
         v.group_cost(Span { start: 0, len: 0 }),

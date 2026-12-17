@@ -1,0 +1,12 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "wasm_operands",
+    src = "test.rs",
+    deps = [
+        "//extensions/wasm/operands",
+        "//jillclimb",
+        "//tests/suites/wasm_host",
+        "//willclimb",
+    ],
+)

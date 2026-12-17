@@ -3,9 +3,39 @@
 #![forbid(unsafe_code)]
 
 use willclimb_types::{
-    Block, Bounds, Catch, Error, Field, HeapType, Immediate, Instruction, MemArg, Packed, RefType,
-    Span, ValType, size,
+    Block, Bounds, Catch, EMPTY_BLOCK_TYPE, Error, Field, HeapType, Immediate, Instruction, MemArg,
+    Packed, RefType, Span, ValType,
+    opcode::{self as op, Operand},
+    size,
 };
+
+const LEB_MORE: u8 = 0x80;
+const LEB_SIGN: u8 = 0x40;
+const LEB_PAYLOAD: u8 = 0x7f;
+const LEB_BITS: u32 = LEB_PAYLOAD.count_ones();
+
+// Core binary format: value types, packed storage and reference types.
+const I32: u8 = 0x7f;
+const I64: u8 = 0x7e;
+const F32: u8 = 0x7d;
+const F64: u8 = 0x7c;
+const V128: u8 = 0x7b;
+const I8: u8 = 0x78;
+const I16: u8 = 0x77;
+const REF_NULL: u8 = 0x63;
+const REF: u8 = 0x64;
+const NO_EXN: u8 = 0x74;
+const NO_FUNC: u8 = 0x73;
+const NO_EXTERN: u8 = 0x72;
+const NONE: u8 = 0x71;
+const FUNC: u8 = 0x70;
+const EXTERN: u8 = 0x6f;
+const ANY: u8 = 0x6e;
+const EQ: u8 = 0x6d;
+const I31: u8 = 0x6c;
+const STRUCT: u8 = 0x6b;
+const ARRAY: u8 = 0x6a;
+const EXN: u8 = 0x69;
 
 /// Section readers share absolute program counters but cannot overrun a section.
 pub struct Reader<'a> {
@@ -53,28 +83,28 @@ impl<'a> Reader<'a> {
             .map_err(|_| Error::Malformed)
     }
     pub fn u32(&mut self) -> Result<u32, Error> {
-        u32::try_from(self.leb(5, false)?).map_err(|_| Error::Malformed)
+        u32::try_from(self.leb(Leb::U32)?).map_err(|_| Error::Malformed)
     }
     fn u64(&mut self) -> Result<u64, Error> {
-        u64::try_from(self.leb(10, false)?).map_err(|_| Error::Malformed)
+        u64::try_from(self.leb(Leb::U64)?).map_err(|_| Error::Malformed)
     }
     fn typeidx(&mut self) -> Result<u32, Error> {
         // A type index in a block or heap type is a non-negative signed s33.
-        u32::try_from(self.leb(5, true)?).map_err(|_| Error::Malformed)
+        u32::try_from(self.leb(Leb::S33)?).map_err(|_| Error::Malformed)
     }
-    fn leb(&mut self, max: u32, signed: bool) -> Result<i128, Error> {
+    fn leb(&mut self, encoding: Leb) -> Result<i128, Error> {
         // The wide accumulator preserves all padding bits in the last group.
         // The caller checks the decoded range, including sign extension.
         let mut bits = 0;
         let mut shift = 0u32;
-        for _ in 0..max {
+        for _ in 0..encoding.bits().div_ceil(LEB_BITS) {
             let b = self.byte()?;
-            bits |= i128::from(b & 127)
+            bits |= i128::from(b & LEB_PAYLOAD)
                 .checked_shl(shift)
                 .ok_or(Error::Malformed)?;
-            shift = shift.checked_add(7).ok_or(Error::Malformed)?;
-            if b < 128 {
-                if signed && b >= 64 {
+            shift = shift.checked_add(LEB_BITS).ok_or(Error::Malformed)?;
+            if b & LEB_MORE == 0 {
+                if encoding.signed() && b & LEB_SIGN != 0 {
                     bits |= (-1i128).checked_shl(shift).ok_or(Error::Malformed)?;
                 }
                 return Ok(bits);
@@ -108,30 +138,33 @@ impl<'a> Reader<'a> {
         }
     }
     pub fn bounds(&mut self) -> Result<Bounds, Error> {
+        const MAXIMUM: u8 = 1;
+        const SHARED: u8 = 1 << 1;
+        const WIDE: u8 = 1 << 2;
         let flags = self.byte()?;
-        if flags & !7 != 0 || flags & 3 == 2 {
+        if flags & !(MAXIMUM | SHARED | WIDE) != 0 || flags & (MAXIMUM | SHARED) == SHARED {
             return Err(Error::Malformed);
         }
         let min = self.u64()?;
-        let max = if flags & 1 != 0 {
+        let max = if flags & MAXIMUM != 0 {
             Some(self.u64()?)
         } else {
             None
         };
         Ok(Bounds {
-            shared: flags & 2 != 0,
-            wide: flags & 4 != 0,
+            shared: flags & SHARED != 0,
+            wide: flags & WIDE != 0,
             min,
             max,
         })
     }
     pub fn valtype(&mut self) -> Result<ValType, Error> {
         let ty = match self.peek()? {
-            0x7f => ValType::I32,
-            0x7e => ValType::I64,
-            0x7d => ValType::F32,
-            0x7c => ValType::F64,
-            0x7b => ValType::V128,
+            I32 => ValType::I32,
+            I64 => ValType::I64,
+            F32 => ValType::F32,
+            F64 => ValType::F64,
+            V128 => ValType::V128,
             _ => return self.reftype().map(ValType::Ref),
         };
         self.byte()?;
@@ -139,11 +172,11 @@ impl<'a> Reader<'a> {
     }
     pub fn field(&mut self) -> Result<Field, Error> {
         let ty = match self.peek()? {
-            0x78 => {
+            I8 => {
                 self.byte()?;
                 Packed::I8
             }
-            0x77 => {
+            I16 => {
                 self.byte()?;
                 Packed::I16
             }
@@ -156,8 +189,8 @@ impl<'a> Reader<'a> {
     }
     pub fn reftype(&mut self) -> Result<RefType, Error> {
         let nullable = match self.peek()? {
-            0x63 | 0x64 => self.byte()? == 0x63,
-            0x69..=0x74 => true,
+            REF_NULL | REF => self.byte()? == REF_NULL,
+            EXN..=NO_EXN => true,
             _ => return Err(Error::Malformed),
         };
         Ok(RefType {
@@ -167,18 +200,18 @@ impl<'a> Reader<'a> {
     }
     fn heap(&mut self) -> Result<HeapType, Error> {
         let ty = match self.peek()? {
-            0x74 => HeapType::NoExn,
-            0x73 => HeapType::NoFunc,
-            0x72 => HeapType::NoExtern,
-            0x71 => HeapType::None,
-            0x70 => HeapType::Func,
-            0x6f => HeapType::Extern,
-            0x6e => HeapType::Any,
-            0x6d => HeapType::Eq,
-            0x6c => HeapType::I31,
-            0x6b => HeapType::Struct,
-            0x6a => HeapType::Array,
-            0x69 => HeapType::Exn,
+            NO_EXN => HeapType::NoExn,
+            NO_FUNC => HeapType::NoFunc,
+            NO_EXTERN => HeapType::NoExtern,
+            NONE => HeapType::None,
+            FUNC => HeapType::Func,
+            EXTERN => HeapType::Extern,
+            ANY => HeapType::Any,
+            EQ => HeapType::Eq,
+            I31 => HeapType::I31,
+            STRUCT => HeapType::Struct,
+            ARRAY => HeapType::Array,
+            EXN => HeapType::Exn,
             _ => return self.typeidx().map(HeapType::Type),
         };
         self.byte()?;
@@ -186,98 +219,68 @@ impl<'a> Reader<'a> {
     }
     pub fn block(&mut self) -> Result<Block, Error> {
         match self.peek()? {
-            0x40 => {
+            EMPTY_BLOCK_TYPE => {
                 self.byte()?;
                 Ok(Block::Empty)
             }
-            0x41..=0x7f => self.valtype().map(Block::Value),
+            byte if byte > EMPTY_BLOCK_TYPE && byte <= LEB_PAYLOAD => {
+                self.valtype().map(Block::Value)
+            }
             _ => self.typeidx().map(Block::Type),
         }
     }
     pub fn catch(&mut self) -> Result<Catch, Error> {
+        const WITH_REFERENCE: u8 = 1;
+        const CATCH_ALL: u8 = 1 << 1;
         let flags = self.byte()?;
-        if flags > 3 {
+        if flags & !(WITH_REFERENCE | CATCH_ALL) != 0 {
             return Err(Error::Malformed);
         }
-        let tag = if flags < 2 { Some(self.u32()?) } else { None };
+        let tag = if flags & CATCH_ALL == 0 {
+            Some(self.u32()?)
+        } else {
+            None
+        };
         Ok(Catch {
             tag,
             target: self.u32()?,
-            reference: flags & 1 != 0,
+            reference: flags & WITH_REFERENCE != 0,
         })
     }
-    fn memarg(&mut self, with_lane: bool) -> Result<Immediate, Error> {
+    fn memarg(&mut self) -> Result<MemArg, Error> {
+        const ALIGNMENT: u32 = 0x3f;
+        const EXPLICIT_MEMORY: u32 = 1 << 6;
         let flags = self.u32()?;
-        if flags >= 128 {
+        if flags & !(ALIGNMENT | EXPLICIT_MEMORY) != 0 {
             return Err(Error::Malformed);
         }
-        let memory = if flags & 64 != 0 { self.u32()? } else { 0 };
+        let memory = if flags & EXPLICIT_MEMORY != 0 {
+            self.u32()?
+        } else {
+            0
+        };
         let offset = self.u64()?;
-        let lane = if with_lane { self.byte()? } else { 0 };
-        Ok(Immediate::Mem(MemArg {
+        Ok(MemArg {
             memory,
-            align: flags & 63,
+            align: flags & ALIGNMENT,
             offset,
-            lane,
-        }))
+            lane: 0,
+        })
     }
     pub fn instruction(&mut self) -> Result<Instruction, Error> {
-        let b = self.byte()?;
-        let op = if matches!(b, 0xfb..=0xfe) {
-            let ext = self.u32()?;
-            let max = match b {
-                0xfb => 0x1e,
-                0xfc => 0x11,
-                0xfe => 0x4e,
-                _ => 0x113,
-            };
-            if ext > max {
-                return Err(Error::Malformed);
-            }
-            // Relaxed SIMD occupies 0xfe00..=0xfe13 in this flattened space.
-            let prefix = if b == 0xfe { 0xff } else { b };
-            (u32::from(prefix) << 8)
-                .checked_add(ext)
-                .ok_or(Error::Malformed)?
+        let byte = self.byte()?;
+        let op = if op::is_prefix(byte) {
+            op::prefixed(byte, self.u32()?)
         } else {
-            u32::from(b)
-        };
-        let arg = match op {
-            0x02..=0x04 | 0x06 => Immediate::Block(self.block()?),
-            0x07..=0x09
-            | 0x18
-            | 0x0c
-            | 0x0d
-            | 0x10
-            | 0x12
-            | 0x14
-            | 0x15
-            | 0x20..=0x26
-            | 0x3f
-            | 0x40
-            | 0xd2
-            | 0xd5
-            | 0xd6
-            | 0xfb00
-            | 0xfb01
-            | 0xfb06
-            | 0xfb07
-            | 0xfb0b..=0xfb0e
-            | 0xfb10
-            | 0xfc09
-            | 0xfc0b
-            | 0xfc0d
-            | 0xfc0f..=0xfc11 => Immediate::U32(self.u32()?),
-            0x11
-            | 0x13
-            | 0xfb02..=0xfb05
-            | 0xfb08..=0xfb0a
-            | 0xfb11..=0xfb13
-            | 0xfc08
-            | 0xfc0a
-            | 0xfc0c
-            | 0xfc0e => Immediate::Pair(self.u32()?, self.u32()?),
-            0x0e => {
+            op::single(byte)
+        }
+        .ok_or(Error::Malformed)?;
+        let arg = match op.operand() {
+            Operand::None => Immediate::None,
+            Operand::Block => Immediate::Block(self.block()?),
+            Operand::Index => Immediate::U32(self.u32()?),
+            Operand::Pair => Immediate::Pair(self.u32()?, self.u32()?),
+            Operand::Branches => {
                 let count = self.u32()?.checked_add(1).ok_or(Error::Malformed)?;
                 let start = self.pos;
                 for _ in 0..count {
@@ -285,7 +288,7 @@ impl<'a> Reader<'a> {
                 }
                 Immediate::List { start, count }
             }
-            0x1c => {
+            Operand::Types => {
                 let count = self.u32()?;
                 let start = self.pos;
                 for _ in 0..count {
@@ -293,7 +296,7 @@ impl<'a> Reader<'a> {
                 }
                 Immediate::List { start, count }
             }
-            0x1f => {
+            Operand::TryTable => {
                 let bt = self.block()?;
                 let count = self.u32()?;
                 let start = self.pos;
@@ -302,81 +305,78 @@ impl<'a> Reader<'a> {
                 }
                 Immediate::Try(bt, start, count)
             }
-            0x28..=0x3e | 0xfd00..=0xfd0b | 0xfd5c | 0xfd5d | 0xff00..=0xff02 | 0xff10..=0xff4e => {
-                self.memarg(false)?
+            Operand::Memory => Immediate::Mem(self.memarg()?),
+            Operand::MemoryLane => {
+                let mut arg = self.memarg()?;
+                arg.lane = self.byte()?;
+                Immediate::Mem(arg)
             }
-            0xfd54..=0xfd5b => self.memarg(true)?,
-            0xff03 if self.byte()? == 0 => Immediate::None,
-            0x41 => {
-                Immediate::I32(i32::try_from(self.leb(5, true)?).map_err(|_| Error::Malformed)?)
+            Operand::Fence => {
+                const RESERVED: u8 = 0;
+                if self.byte()? != RESERVED {
+                    return Err(Error::Malformed);
+                }
+                Immediate::None
             }
-            0x42 => {
-                Immediate::I64(i64::try_from(self.leb(10, true)?).map_err(|_| Error::Malformed)?)
+            Operand::I32 => {
+                Immediate::I32(i32::try_from(self.leb(Leb::S32)?).map_err(|_| Error::Malformed)?)
             }
-            0x43 => Immediate::F32(u32::from_le_bytes(self.fixed()?)),
-            0x44 => Immediate::F64(u64::from_le_bytes(self.fixed()?)),
-            0xd0 | 0xfb14..=0xfb17 => Immediate::Heap(self.heap()?),
-            0xfb18 | 0xfb19 => {
+            Operand::I64 => {
+                Immediate::I64(i64::try_from(self.leb(Leb::S64)?).map_err(|_| Error::Malformed)?)
+            }
+            Operand::F32 => Immediate::F32(u32::from_le_bytes(self.fixed()?)),
+            Operand::F64 => Immediate::F64(u64::from_le_bytes(self.fixed()?)),
+            Operand::Heap => Immediate::Heap(self.heap()?),
+            Operand::Cast => {
+                const FROM_NULLABLE: u8 = 1;
+                const TO_NULLABLE: u8 = 1 << 1;
                 let flags = self.byte()?;
-                if flags > 3 {
+                if flags & !(FROM_NULLABLE | TO_NULLABLE) != 0 {
                     return Err(Error::Malformed);
                 }
                 Immediate::Cast {
                     target: self.u32()?,
                     from: RefType {
-                        nullable: flags & 1 != 0,
+                        nullable: flags & FROM_NULLABLE != 0,
                         heap: self.heap()?,
                     },
                     to: RefType {
-                        nullable: flags & 2 != 0,
+                        nullable: flags & TO_NULLABLE != 0,
                         heap: self.heap()?,
                     },
                 }
             }
-            0xfd0c | 0xfd0d => Immediate::V128(self.fixed()?),
-            0xfd15..=0xfd22 => Immediate::U32(u32::from(self.byte()?)),
-            0xfd9a
-            | 0xfda2
-            | 0xfda5
-            | 0xfda6
-            | 0xfdaf
-            | 0xfdb0
-            | 0xfdb2..=0xfdb4
-            | 0xfdbb
-            | 0xfdc2
-            | 0xfdc5
-            | 0xfdc6
-            | 0xfdcf
-            | 0xfdd0
-            | 0xfdd2..=0xfdd4
-            | 0xfde2
-            | 0xfdee => return Err(Error::Malformed),
-            0
-            | 1
-            | 5
-            | 0x0a
-            | 0x0b
-            | 0x0f
-            | 0x19
-            | 0x1a
-            | 0x1b
-            | 0x45..=0xc4
-            | 0xd1
-            | 0xd3
-            | 0xd4
-            | 0xfb0f
-            | 0xfb1a..=0xfb1e
-            | 0xfc00..=0xfc07
-            | 0xfd0e..=0xfd14
-            | 0xfd23..=0xfd53
-            | 0xfd5e..=0xfe13 => Immediate::None,
-            _ => return Err(Error::Malformed),
+            Operand::V128 => Immediate::V128(self.fixed()?),
+            Operand::Lane => Immediate::U32(u32::from(self.byte()?)),
         };
         Ok(Instruction {
             op,
             arg,
             next: self.pos,
         })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Leb {
+    U32,
+    U64,
+    S32,
+    S33,
+    S64,
+}
+
+impl Leb {
+    const fn bits(self) -> u32 {
+        match self {
+            Self::U32 | Self::S32 => u32::BITS,
+            Self::U64 | Self::S64 => u64::BITS,
+            Self::S33 => 33,
+        }
+    }
+
+    const fn signed(self) -> bool {
+        matches!(self, Self::S32 | Self::S33 | Self::S64)
     }
 }
 

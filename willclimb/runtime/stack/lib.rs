@@ -5,9 +5,11 @@
 use climb_credit::Resource;
 use willclimb_memory::zero;
 use willclimb_task::{Error, Host, List, Task, add, ix, sub};
-use willclimb_types::{Block, Func, Immediate, Instruction};
+use willclimb_types::{Block, EMPTY_BLOCK_TYPE, Func, Immediate, Instruction, opcode as op};
 use willclimb_value::Value;
 use willclimb_view::View;
+
+const EMPTY_BLOCK_BYTES: usize = 2;
 
 pub struct Stack<H: Host> {
     pub values: List<H, Value>,
@@ -116,7 +118,7 @@ impl<H: Host> Stack<H> {
         pc: usize,
         ins: Instruction,
     ) -> Result<(), Error> {
-        if ins.op == 2
+        if ins.op == op::BLOCK
             && matches!(ins.arg, Immediate::Block(Block::Empty))
             && empty_block(view.bytes, ins.next)
         {
@@ -124,7 +126,7 @@ impl<H: Host> Stack<H> {
         }
         let control = view.control(pc)?;
         let (block, handler) = if let Immediate::Block(b) = ins.arg {
-            let handler = if ins.op == 6 {
+            let handler = if ins.op == op::TRY {
                 control.otherwise.map(Handler::Legacy)
             } else {
                 None
@@ -143,7 +145,7 @@ impl<H: Host> Stack<H> {
                 (p.len(), r.len())
             }
         };
-        if ins.op == 4 && self.values.pop()?.i32()? == 0 {
+        if ins.op == op::IF && self.values.pop()?.i32()? == 0 {
             let next = if let Some(alt) = control.otherwise {
                 add(alt, 1)?
             } else {
@@ -151,7 +153,7 @@ impl<H: Host> Stack<H> {
             };
             self.jump(next)?;
         }
-        let (branch, arity) = if ins.op == 3 {
+        let (branch, arity) = if ins.op == op::LOOP {
             (Destination::Loop(ins.next), params)
         } else {
             (Destination::Exit(add(control.end, 1)?), results)
@@ -191,7 +193,7 @@ impl<H: Host> Stack<H> {
                     break;
                 }
                 task.charge(1).await?;
-                next = add(next, 2)?;
+                next = add(next, EMPTY_BLOCK_BYTES)?;
                 self.jump(next)?;
             }
             if self.labels.count() == self.labels.capacity() {
@@ -264,5 +266,5 @@ enum Destination {
 }
 
 fn empty_block(bytes: &[u8], pc: usize) -> bool {
-    matches!(bytes.get(pc..), Some([0x02, 0x40, ..]))
+    matches!(bytes.get(pc..), Some([byte, EMPTY_BLOCK_TYPE, ..]) if op::single(*byte) == Some(op::BLOCK))
 }

@@ -6,10 +6,14 @@ use willclimb_decode::Reader;
 use willclimb_sections::{Array, Funding, Image, Meter};
 use willclimb_storage::Storage;
 use willclimb_types::{
-    Block, Bounds, Composite, Error, Field, Func, HeapType, Immediate, Init, Instruction, Item,
-    Local, MemArg, Mode, Packed, RefType, Span, ValType, check, get, index, size,
+    Access, Block, Bounds, Composite, Error, Field, Func, HeapType, Immediate, Init, Instruction,
+    Item, Local, MAX_MEMORY32_PAGES, MemArg, Mode, NaturalAlign, Opcode, PAGE_BYTES, Packed,
+    RefType, Span, V128_BYTES, ValType, check, get, index, opcode as op, size,
 };
 use willclimb_view::View;
+
+const MAX_MEMORY64_PAGES: u64 = 1 << (u64::BITS - PAGE_BYTES.trailing_zeros());
+const SHUFFLE_INPUT_BYTES: usize = 2 * V128_BYTES;
 
 /// Per-definition maxima collected during validation. Sharing a module with
 /// another store then needs no second walk to check that host's bounds.
@@ -49,7 +53,7 @@ impl Types<'_> {
 
 #[derive(Clone, Copy)]
 struct Label<'a> {
-    op: u32,
+    op: Opcode,
     inputs: &'a [ValType],
     outputs: Types<'a>,
     height: usize,
@@ -117,7 +121,14 @@ where
             *count = count.checked_add(1).ok_or(Error::Capacity)?;
         }
         for (i, &b) in v.memories.iter().enumerate() {
-            limits(b, if b.wide { 1 << 48 } else { 1 << 16 })?;
+            limits(
+                b,
+                if b.wide {
+                    MAX_MEMORY64_PAGES
+                } else {
+                    MAX_MEMORY32_PAGES
+                },
+            )?;
             sizes.initial_memory_pages = sizes.initial_memory_pages.max(b.min);
             sizes.declared_memory_pages = sizes.declared_memory_pages.max(b.max.unwrap_or(b.min));
             if i >= imported_memories {
@@ -243,7 +254,7 @@ where
         constant: Option<usize>,
     ) -> Result<(), Error> {
         let root = Label {
-            op: 2,
+            op: op::BLOCK,
             inputs: &[],
             outputs: result,
             height: 0,
@@ -258,20 +269,31 @@ where
             if let Some(n) = constant {
                 match (instr.op, instr.arg) {
                     (
-                        0x0b
-                        | 0x41..=0x44
-                        | 0xfd0c
-                        | 0x6a..=0x6c
-                        | 0x7c..=0x7e
-                        | 0xd0
-                        | 0xd2
-                        | 0xfb00
-                        | 0xfb01
-                        | 0xfb06..=0xfb08
-                        | 0xfb1a..=0xfb1c,
+                        op::END
+                        | op::I32_CONST
+                        | op::I64_CONST
+                        | op::F32_CONST
+                        | op::F64_CONST
+                        | op::V128_CONST
+                        | op::I32_ADD
+                        | op::I32_SUB
+                        | op::I32_MUL
+                        | op::I64_ADD
+                        | op::I64_SUB
+                        | op::I64_MUL
+                        | op::REF_NULL
+                        | op::REF_FUNC
+                        | op::STRUCT_NEW
+                        | op::STRUCT_NEW_DEFAULT
+                        | op::ARRAY_NEW
+                        | op::ARRAY_NEW_DEFAULT
+                        | op::ARRAY_NEW_FIXED
+                        | op::ANY_CONVERT_EXTERN
+                        | op::EXTERN_CONVERT_ANY
+                        | op::REF_I31,
                         _,
                     ) => {}
-                    (0x23, Immediate::U32(i)) => {
+                    (op::GLOBAL_GET, Immediate::U32(i)) => {
                         check(size(i)? < n && !get(self.view.globals, i)?.mutable)?;
                     }
                     _ => return Err(Error::Invalid),
@@ -306,7 +328,7 @@ where
     }
     fn label(&self, index: u32) -> Result<Types<'a>, Error> {
         let label = self.enclosing(index)?;
-        Ok(if label.op == 3 {
+        Ok(if label.op == op::LOOP {
             Types::Many(label.inputs)
         } else {
             label.outputs
@@ -350,8 +372,8 @@ where
         l.dead = true;
         Ok(())
     }
-    async fn block(&mut self, op: u32, bt: Block) -> Result<(), Error> {
-        if op == 4 {
+    async fn block(&mut self, op: Opcode, bt: Block) -> Result<(), Error> {
+        if op == op::IF {
             self.need(ValType::I32).await?;
         }
         let (inputs, outputs): (&[ValType], Types<'_>) = match bt {
@@ -377,7 +399,7 @@ where
         self.labels.push(self.meter, label).await?;
         self.push_all(inputs).await
     }
-    async fn finish(&mut self, arm: Option<(u32, &'a [ValType])>) -> Result<(), Error> {
+    async fn finish(&mut self, arm: Option<(Opcode, &'a [ValType])>) -> Result<(), Error> {
         let l = self.top()?;
         self.need_all(l.outputs.slice()).await?;
         check(self.stack.slice().len() == l.height)?;
@@ -396,7 +418,7 @@ where
                 .await?;
             return self.push_all(inputs).await;
         }
-        if l.op == 4 {
+        if l.op == op::IF {
             // An omitted else arm passes through the block inputs.
             sub_list(self.meter, &self.view, l.inputs, l.outputs.slice()).await?;
         }
@@ -452,17 +474,17 @@ where
         self.diverge()
     }
 
-    async fn call(&mut self, op: u32, arg: Immediate) -> Result<(), Error> {
+    async fn call(&mut self, op: Opcode, arg: Immediate) -> Result<(), Error> {
         let ty = match (op, arg) {
-            (0x10 | 0x12, Immediate::U32(i)) => get(self.view.funcs, i)?.ty,
-            (0x11 | 0x13, Immediate::Pair(ty, i)) => {
+            (op::CALL | op::RETURN_CALL, Immediate::U32(i)) => get(self.view.funcs, i)?.ty,
+            (op::CALL_INDIRECT | op::RETURN_CALL_INDIRECT, Immediate::Pair(ty, i)) => {
                 let t = get(self.view.tables, i)?;
                 self.sub(ValType::Ref(t.ty), ValType::reference(true, HeapType::Func))
                     .await?;
                 self.need(t.bounds.address()).await?;
                 ty
             }
-            (0x14 | 0x15, Immediate::U32(ty)) => {
+            (op::CALL_REF | op::RETURN_CALL_REF, Immediate::U32(ty)) => {
                 self.need(ValType::reference(true, HeapType::Type(ty)))
                     .await?;
                 ty
@@ -471,7 +493,10 @@ where
         };
         let (params, results) = self.view.signature(ty)?;
         self.need_all(params).await?;
-        if matches!(op, 0x12 | 0x13 | 0x15) {
+        if matches!(
+            op,
+            op::RETURN_CALL | op::RETURN_CALL_INDIRECT | op::RETURN_CALL_REF
+        ) {
             sub_list(self.meter, &self.view, results, self.results).await?;
             self.diverge()
         } else {
@@ -518,10 +543,10 @@ where
             Slot::Value(_) => Err(Error::Invalid),
         }
     }
-    async fn branch_ref(&mut self, op: u32, i: u32) -> Result<(), Error> {
+    async fn branch_ref(&mut self, op: Opcode, i: u32) -> Result<(), Error> {
         let args = self.label(i)?;
         let val = self.non_null().await?;
-        if op == 0xd5 {
+        if op == op::BR_ON_NULL {
             self.need_all(args.slice()).await?;
             self.push_all(args.slice()).await?;
             self.stack.push(self.meter, val).await
@@ -534,7 +559,7 @@ where
     }
     async fn branch_cast(
         &mut self,
-        op: u32,
+        op: Opcode,
         target: u32,
         from: RefType,
         to: RefType,
@@ -547,7 +572,7 @@ where
         check_value(source, self.view.types.len())?;
         check_value(dest, self.view.types.len())?;
         self.sub(dest, source).await?;
-        let (taken, next) = if op == 0xfb18 {
+        let (taken, next) = if op == op::BR_ON_CAST {
             (dest, diff)
         } else {
             (diff, dest)
@@ -563,46 +588,53 @@ where
         let op = i.op;
         let view = self.view;
         match (op, i.arg) {
-            (0, _) => self.diverge(),
-            (1, _) => Ok(()),
-            (2..=4 | 6, Immediate::Block(bt)) => self.block(op, bt).await,
-            (5, _) => self.finish(Some((op, self.top()?.inputs))).await,
-            (7, Immediate::U32(tag)) => {
+            (op::UNREACHABLE, _) => self.diverge(),
+            (op::NOP, _) => Ok(()),
+            (op::BLOCK | op::LOOP | op::IF | op::TRY, Immediate::Block(bt)) => {
+                self.block(op, bt).await
+            }
+            (op::ELSE, _) => self.finish(Some((op, self.top()?.inputs))).await,
+            (op::CATCH, Immediate::U32(tag)) => {
                 self.finish(Some((op, view.signature(get(view.tags, tag)?)?.0)))
                     .await
             }
-            (9, Immediate::U32(depth)) => {
-                check(matches!(self.enclosing(depth)?.op, 7 | 0x19))?;
+            (op::RETHROW, Immediate::U32(depth)) => {
+                check(matches!(
+                    self.enclosing(depth)?.op,
+                    op::CATCH | op::CATCH_ALL
+                ))?;
                 self.diverge()
             }
-            (0x0b, _) => self.finish(None).await,
-            (0x18, Immediate::U32(depth)) => {
+            (op::END, _) => self.finish(None).await,
+            (op::DELEGATE, Immediate::U32(depth)) => {
                 self.finish(None).await?;
                 self.enclosing(depth)?;
                 Ok(())
             }
-            (0x19, _) => self.finish(Some((op, &[]))).await,
-            (8, Immediate::U32(tag)) => {
+            (op::CATCH_ALL, _) => self.finish(Some((op, &[]))).await,
+            (op::THROW, Immediate::U32(tag)) => {
                 self.need_all(view.signature(get(view.tags, tag)?)?.0)
                     .await?;
                 self.diverge()
             }
-            (0x0a, _) => {
+            (op::THROW_REF, _) => {
                 self.need(ValType::reference(true, HeapType::Exn)).await?;
                 self.diverge()
             }
-            (0x0c, Immediate::U32(i)) => {
+            (op::BR, Immediate::U32(i)) => {
                 self.need_all(self.label(i)?.slice()).await?;
                 self.diverge()
             }
-            (0x0d, Immediate::U32(i)) => {
+            (op::BR_IF, Immediate::U32(i)) => {
                 self.need(ValType::I32).await?;
                 let args = self.label(i)?;
                 self.need_all(args.slice()).await?;
                 self.push_all(args.slice()).await
             }
-            (0x0e, Immediate::List { start, count }) => self.branch_table(start, count).await,
-            (0x0f, _) => {
+            (op::BR_TABLE, Immediate::List { start, count }) => {
+                self.branch_table(start, count).await
+            }
+            (op::RETURN, _) => {
                 self.need_all(self.results).await?;
                 self.diverge()
             }
@@ -614,26 +646,30 @@ where
         let op = i.op;
         let view = self.view;
         match (op, i.arg) {
-            (0..=0x0f | 0x18 | 0x19, _) => self.control(i).await,
-            (0x10..=0x15, arg) => self.call(op, arg).await,
-            (0x1a, _) => {
+            _ if op.between(op::UNREACHABLE, op::RETURN)
+                || matches!(op, op::DELEGATE | op::CATCH_ALL) =>
+            {
+                self.control(i).await
+            }
+            (_, arg) if op.between(op::CALL, op::RETURN_CALL_REF) => self.call(op, arg).await,
+            (op::DROP, _) => {
                 self.pop().await?;
                 Ok(())
             }
-            (0x1b, _) => self.select().await,
-            (0x1c, Immediate::List { start, count }) => {
+            (op::SELECT, _) => self.select().await,
+            (op::TYPED_SELECT, Immediate::List { start, count }) => {
                 check(count == 1)?;
                 let t = Reader::new(view.bytes, start).valtype()?;
                 check_value(t, view.types.len())?;
                 self.apply(&[t, t, ValType::I32], t).await
             }
-            (0x1f, Immediate::Try(bt, pc, n)) => {
+            (op::TRY_TABLE, Immediate::Try(bt, pc, n)) => {
                 self.catches(pc, n).await?;
                 self.block(op, bt).await
             }
-            (0x20..=0x22, Immediate::U32(i)) => {
+            (op::LOCAL_GET | op::LOCAL_SET | op::LOCAL_TEE, Immediate::U32(i)) => {
                 let (t, set) = self.local(i).await?;
-                if op == 0x20 {
+                if op == op::LOCAL_GET {
                     check(set)?;
                 } else {
                     self.need(t).await?;
@@ -641,67 +677,76 @@ where
                         self.initialized.push(self.meter, i).await?;
                     }
                 }
-                if op != 0x21 {
+                if op != op::LOCAL_SET {
                     self.push(t).await?;
                 }
                 Ok(())
             }
-            (0x23, Immediate::U32(i)) => self.push(get(view.globals, i)?.ty).await,
-            (0x24, Immediate::U32(i)) => {
+            (op::GLOBAL_GET, Immediate::U32(i)) => self.push(get(view.globals, i)?.ty).await,
+            (op::GLOBAL_SET, Immediate::U32(i)) => {
                 let g = get(view.globals, i)?;
                 check(g.mutable)?;
                 self.need(g.ty).await
             }
-            (0x25 | 0x26 | 0xfc0f..=0xfc11, Immediate::U32(i)) => {
+            (
+                op::TABLE_GET | op::TABLE_SET | op::TABLE_GROW | op::TABLE_SIZE | op::TABLE_FILL,
+                Immediate::U32(i),
+            ) => {
                 let t = get(view.tables, i)?;
                 let addr = t.bounds.address();
                 let e = ValType::Ref(t.ty);
                 match op {
-                    0x25 => self.apply(&[addr], e).await,
-                    0x26 => self.need_all(&[addr, e]).await,
-                    0xfc0f => self.apply(&[e, addr], addr).await,
-                    0xfc10 => self.push(addr).await,
+                    op::TABLE_GET => self.apply(&[addr], e).await,
+                    op::TABLE_SET => self.need_all(&[addr, e]).await,
+                    op::TABLE_GROW => self.apply(&[e, addr], addr).await,
+                    op::TABLE_SIZE => self.push(addr).await,
                     _ => self.need_all(&[addr, e, addr]).await,
                 }
             }
-            (0xff03, _) => Ok(()),
+            (op::ATOMIC_FENCE, _) => Ok(()),
             (_, Immediate::Mem(arg)) => self.memory(op, arg).await,
-            (0x3f | 0x40 | 0xfc0b, Immediate::U32(i)) => {
+            (op::MEMORY_SIZE | op::MEMORY_GROW | op::MEMORY_FILL, Immediate::U32(i)) => {
                 let addr = get(view.memories, i)?.address();
                 match op {
-                    0x3f => self.push(addr).await,
-                    0x40 => self.apply(&[addr], addr).await,
+                    op::MEMORY_SIZE => self.push(addr).await,
+                    op::MEMORY_GROW => self.apply(&[addr], addr).await,
                     _ => self.need_all(&[addr, ValType::I32, addr]).await,
                 }
             }
-            (0x41..=0xc4 | 0xfc00..=0xfc07, _) => self.number(op).await,
-            (0xd0, Immediate::Heap(h)) => {
+            _ if op.between(op::I32_CONST, op::I64_EXTEND32_S)
+                || op.between(op::I32_TRUNC_SAT_F32_S, op::I64_TRUNC_SAT_F64_U) =>
+            {
+                self.number(op).await
+            }
+            (op::REF_NULL, Immediate::Heap(h)) => {
                 let t = ValType::reference(true, h);
                 check_value(t, view.types.len())?;
                 self.push(t).await
             }
-            (0xd1, _) => {
+            (op::REF_IS_NULL, _) => {
                 self.non_null().await?;
                 self.push(ValType::I32).await
             }
-            (0xd2, Immediate::U32(idx)) => {
+            (op::REF_FUNC, Immediate::U32(idx)) => {
                 let func = get(view.funcs, idx)?;
                 check(func.declared)?;
                 self.push(ValType::reference(false, HeapType::Type(func.ty)))
                     .await
             }
-            (0xd3, _) => {
+            (op::REF_EQ, _) => {
                 self.apply(&[ValType::reference(true, HeapType::Eq); 2], ValType::I32)
                     .await
             }
-            (0xd4, _) => {
+            (op::REF_AS_NON_NULL, _) => {
                 let s = self.non_null().await?;
                 self.stack.push(self.meter, s).await
             }
-            (0xd5 | 0xd6, Immediate::U32(idx)) => self.branch_ref(op, idx).await,
-            (0xfb00..=0xfb1e, arg) => self.gc(op, arg).await,
-            (0xfc08 | 0xfc0c, Immediate::Pair(src, dst)) => {
-                let addr = if op == 0xfc08 {
+            (op::BR_ON_NULL | op::BR_ON_NON_NULL, Immediate::U32(idx)) => {
+                self.branch_ref(op, idx).await
+            }
+            (_, arg) if op.between(op::STRUCT_NEW, op::I31_GET_U) => self.gc(op, arg).await,
+            (op::MEMORY_INIT | op::TABLE_INIT, Immediate::Pair(src, dst)) => {
+                let addr = if op == op::MEMORY_INIT {
                     get(view.data, src)?;
                     get(view.memories, dst)?.address()
                 } else {
@@ -715,16 +760,16 @@ where
                 };
                 self.need_all(&[addr, ValType::I32, ValType::I32]).await
             }
-            (0xfc09, Immediate::U32(i)) => {
+            (op::DATA_DROP, Immediate::U32(i)) => {
                 get(view.data, i)?;
                 Ok(())
             }
-            (0xfc0d, Immediate::U32(i)) => {
+            (op::ELEM_DROP, Immediate::U32(i)) => {
                 get(view.elements, i)?;
                 Ok(())
             }
-            (0xfc0a | 0xfc0e, Immediate::Pair(dst, src)) => {
-                let (addr, src_bounds) = if op == 0xfc0a {
+            (op::MEMORY_COPY | op::TABLE_COPY, Immediate::Pair(dst, src)) => {
+                let (addr, src_bounds) = if op == op::MEMORY_COPY {
                     (get(view.memories, dst)?, get(view.memories, src)?)
                 } else {
                     let t = get(view.tables, dst)?;
@@ -743,13 +788,22 @@ where
                 ])
                 .await
             }
-            (0xfd0c, Immediate::V128(_)) => self.push(ValType::V128).await,
-            (0xfd0d, Immediate::V128(mask)) => {
-                check(mask.iter().all(|&i| i < 32))?;
+            (op::V128_CONST, Immediate::V128(_)) => self.push(ValType::V128).await,
+            (op::I8X16_SHUFFLE, Immediate::V128(mask)) => {
+                check(mask.iter().all(|&i| usize::from(i) < SHUFFLE_INPUT_BYTES))?;
                 self.apply(&[ValType::V128; 2], ValType::V128).await
             }
-            (0xfd15..=0xfd22, Immediate::U32(i)) => self.lane(op, i).await,
-            (0xfd0e..=0xfd14 | 0xfd23..=0xfe13, Immediate::None) => self.vector(op).await,
+            (_, Immediate::U32(i))
+                if op.between(op::I8X16_EXTRACT_LANE_S, op::F64X2_REPLACE_LANE) =>
+            {
+                self.lane(op, i).await
+            }
+            (_, Immediate::None)
+                if op.between(op::I8X16_SWIZZLE, op::F64X2_SPLAT)
+                    || op.between(op::I8X16_EQ, op::I32X4_RELAXED_DOT_I8X16_I7X16_ADD_S) =>
+            {
+                self.vector(op).await
+            }
             _ => Err(Error::Invalid),
         }
     }
@@ -766,16 +820,16 @@ where
         };
         Ok(f)
     }
-    async fn gc(&mut self, op: u32, arg: Immediate) -> Result<(), Error> {
+    async fn gc(&mut self, op: Opcode, arg: Immediate) -> Result<(), Error> {
         let v = self.view;
         let i32t = ValType::I32;
         let object = |i| ValType::reference(true, HeapType::Type(i));
         let new = |i| ValType::reference(false, HeapType::Type(i));
         match (op, arg) {
-            (0xfb00 | 0xfb01, Immediate::U32(i)) => {
+            (op::STRUCT_NEW | op::STRUCT_NEW_DEFAULT, Immediate::U32(i)) => {
                 for f in self.structure(i)?.iter().rev() {
                     self.meter.charge(1).await?;
-                    if op == 0xfb00 {
+                    if op == op::STRUCT_NEW {
                         self.need(f.ty.unpack()).await?;
                     } else {
                         check(f.ty.unpack().defaultable())?;
@@ -783,27 +837,30 @@ where
                 }
                 self.push(new(i)).await
             }
-            (0xfb02..=0xfb05, Immediate::Pair(i, idx)) => {
+            (
+                op::STRUCT_GET | op::STRUCT_GET_S | op::STRUCT_GET_U | op::STRUCT_SET,
+                Immediate::Pair(i, idx),
+            ) => {
                 let field = get(self.structure(i)?, idx)?;
-                if op == 0xfb05 {
+                if op == op::STRUCT_SET {
                     check(field.mutable)?;
                     self.need_all(&[object(i), field.ty.unpack()]).await
                 } else {
-                    check((op == 0xfb02) == matches!(field.ty, Packed::Value(_)))?;
+                    check((op == op::STRUCT_GET) == matches!(field.ty, Packed::Value(_)))?;
                     self.apply(&[object(i)], field.ty.unpack()).await
                 }
             }
-            (0xfb06 | 0xfb07, Immediate::U32(i)) => {
+            (op::ARRAY_NEW | op::ARRAY_NEW_DEFAULT, Immediate::U32(i)) => {
                 let t = self.array(i)?.ty.unpack();
                 self.need(i32t).await?;
-                if op == 0xfb06 {
+                if op == op::ARRAY_NEW {
                     self.need(t).await?;
                 } else {
                     check(t.defaultable())?;
                 }
                 self.push(new(i)).await
             }
-            (0xfb08, Immediate::Pair(i, n)) => {
+            (op::ARRAY_NEW_FIXED, Immediate::Pair(i, n)) => {
                 let t = self.array(i)?.ty.unpack();
                 for _ in 0..n {
                     let label = self.top()?;
@@ -814,41 +871,44 @@ where
                 }
                 self.push(new(i)).await
             }
-            (0xfb09 | 0xfb0a | 0xfb12 | 0xfb13, Immediate::Pair(i, segment)) => {
+            (
+                op::ARRAY_NEW_DATA | op::ARRAY_NEW_ELEM | op::ARRAY_INIT_DATA | op::ARRAY_INIT_ELEM,
+                Immediate::Pair(i, segment),
+            ) => {
                 let f = self.array(i)?;
                 let ty = f.ty.unpack();
-                if matches!(op, 0xfb09 | 0xfb12) {
+                if matches!(op, op::ARRAY_NEW_DATA | op::ARRAY_INIT_DATA) {
                     get(v.data, segment)?;
                     check(!matches!(ty, ValType::Ref(_)))?;
                 } else {
                     self.sub(ValType::Ref(get(v.elements, segment)?.ty), ty)
                         .await?;
                 }
-                if op >= 0xfb12 {
+                if matches!(op, op::ARRAY_INIT_DATA | op::ARRAY_INIT_ELEM) {
                     check(f.mutable)?;
                     self.need_all(&[object(i), i32t, i32t, i32t]).await
                 } else {
                     self.apply(&[i32t, i32t], new(i)).await
                 }
             }
-            (0xfb0b..=0xfb0d, Immediate::U32(i)) => {
+            (op::ARRAY_GET | op::ARRAY_GET_S | op::ARRAY_GET_U, Immediate::U32(i)) => {
                 let f = self.array(i)?;
-                check((op == 0xfb0b) == matches!(f.ty, Packed::Value(_)))?;
+                check((op == op::ARRAY_GET) == matches!(f.ty, Packed::Value(_)))?;
                 self.apply(&[object(i), i32t], f.ty.unpack()).await
             }
-            (0xfb0e | 0xfb10, Immediate::U32(i)) => {
+            (op::ARRAY_SET | op::ARRAY_FILL, Immediate::U32(i)) => {
                 let f = self.array(i)?;
                 check(f.mutable)?;
-                if op == 0xfb10 {
+                if op == op::ARRAY_FILL {
                     self.need(i32t).await?;
                 }
                 self.need_all(&[object(i), i32t, f.ty.unpack()]).await
             }
-            (0xfb0f, _) => {
+            (op::ARRAY_LEN, _) => {
                 self.apply(&[ValType::reference(true, HeapType::Array)], i32t)
                     .await
             }
-            (0xfb11, Immediate::Pair(i, j)) => {
+            (op::ARRAY_COPY, Immediate::Pair(i, j)) => {
                 let dest = self.array(i)?;
                 let src = self.array(j)?;
                 check(dest.mutable)?;
@@ -856,20 +916,28 @@ where
                 self.need_all(&[object(i), i32t, object(j), i32t, i32t])
                     .await
             }
-            (0xfb14..=0xfb17, Immediate::Heap(h)) => {
+            (
+                op::REF_TEST_NON_NULL
+                | op::REF_TEST_NULLABLE
+                | op::REF_CAST_NON_NULL
+                | op::REF_CAST_NULLABLE,
+                Immediate::Heap(h),
+            ) => {
                 self.need(ValType::reference(true, v.top(h)?)).await?;
-                self.push(if op < 0xfb16 {
-                    i32t
-                } else {
-                    ValType::reference(op == 0xfb17, h)
-                })
+                self.push(
+                    if matches!(op, op::REF_TEST_NON_NULL | op::REF_TEST_NULLABLE) {
+                        i32t
+                    } else {
+                        ValType::reference(op == op::REF_CAST_NULLABLE, h)
+                    },
+                )
                 .await
             }
             (_, Immediate::Cast { target, from, to }) => {
                 self.branch_cast(op, target, from, to).await
             }
-            (0xfb1a | 0xfb1b, _) => {
-                let (source, target) = if op == 0xfb1a {
+            (op::ANY_CONVERT_EXTERN | op::EXTERN_CONVERT_ANY, _) => {
+                let (source, target) = if op == op::ANY_CONVERT_EXTERN {
                     (HeapType::Extern, HeapType::Any)
                 } else {
                     (HeapType::Any, HeapType::Extern)
@@ -880,11 +948,11 @@ where
                 let nullable = matches!(arg,Slot::Value(ValType::Ref(t)) if t.nullable);
                 self.push(ValType::reference(nullable, target)).await
             }
-            (0xfb1c, _) => {
+            (op::REF_I31, _) => {
                 self.apply(&[i32t], ValType::reference(false, HeapType::I31))
                     .await
             }
-            (0xfb1d | 0xfb1e, _) => {
+            (op::I31_GET_S | op::I31_GET_U, _) => {
                 self.apply(&[ValType::reference(true, HeapType::I31)], i32t)
                     .await
             }
@@ -892,13 +960,13 @@ where
         }
     }
 
-    async fn memory(&mut self, op: u32, arg: MemArg) -> Result<(), Error> {
+    async fn memory(&mut self, op: Opcode, arg: MemArg) -> Result<(), Error> {
         let m = get(self.view.memories, arg.memory)?;
         let addr = m.address();
         check(m.wide || u32::try_from(arg.offset).is_ok())?;
         if let Some(atomic) = willclimb_types::Atomic::decode(op) {
             use willclimb_types::AtomicKind;
-            check(arg.align == atomic.align)?;
+            check(arg.align == atomic.align.exponent())?;
             let ty = atomic.ty;
             return match atomic.kind {
                 AtomicKind::Wait => self.apply(&[addr, ty, ValType::I64], ValType::I32).await,
@@ -914,122 +982,207 @@ where
                 | AtomicKind::Exchange => self.apply(&[addr, ty], ty).await,
             };
         }
-        let natural = match op {
-            0x2c | 0x2d | 0x30 | 0x31 | 0x3a | 0x3c | 0xfd07 | 0xfd54 | 0xfd58 => 0,
-            0x2e | 0x2f | 0x32 | 0x33 | 0x3b | 0x3d | 0xfd08 | 0xfd55 | 0xfd59 => 1,
-            0x28 | 0x2a | 0x34 | 0x35 | 0x36 | 0x38 | 0x3e | 0xfd09 | 0xfd56 | 0xfd5a | 0xfd5c => 2,
-            0x29 | 0x2b | 0x37 | 0x39 | 0xfd01..=0xfd06 | 0xfd0a | 0xfd57 | 0xfd5b | 0xfd5d => 3,
-            0xfd00 | 0xfd0b => 4,
-            _ => return Err(Error::Invalid),
-        };
-        check(arg.align <= natural)?;
-        if matches!(op, 0xfd54..=0xfd5b) {
-            check(arg.lane < 16u8.checked_shr(natural).ok_or(Error::Invalid)?)?;
+        let (access, natural) = Access::decode(op)?;
+        check(arg.align <= natural.exponent())?;
+        if matches!(access, Access::LoadLane | Access::StoreLane) {
+            check(usize::from(arg.lane) < natural.lanes()?)?;
         }
-        let ty = match op {
-            0x28 | 0x2c..=0x2f | 0x36 | 0x3a | 0x3b => ValType::I32,
-            0x29 | 0x30..=0x35 | 0x37 | 0x3c..=0x3e => ValType::I64,
-            0x2a | 0x38 => ValType::F32,
-            0x2b | 0x39 => ValType::F64,
-            _ => ValType::V128,
-        };
-        match op {
-            0x36..=0x3e | 0xfd0b | 0xfd58..=0xfd5b => self.need_all(&[addr, ty]).await,
-            0xfd54..=0xfd57 => self.apply(&[addr, ty], ty).await,
-            _ => self.apply(&[addr], ty).await,
+        match access {
+            Access::Load(ty) => self.apply(&[addr], ty).await,
+            Access::Store(ty) => self.need_all(&[addr, ty]).await,
+            Access::LoadLane => self.apply(&[addr, ValType::V128], ValType::V128).await,
+            Access::StoreLane => self.need_all(&[addr, ValType::V128]).await,
         }
     }
 
-    async fn number(&mut self, op: u32) -> Result<(), Error> {
+    async fn number(&mut self, op: Opcode) -> Result<(), Error> {
         use willclimb_types::ValType::{F32, F64, I32, I64};
         let (arg, out) = match op {
-            0x41 => return self.push(I32).await,
-            0x42 => return self.push(I64).await,
-            0x43 => return self.push(F32).await,
-            0x44 => return self.push(F64).await,
-            0x46..=0x4f | 0x6a..=0x78 => return self.apply(&[I32; 2], I32).await,
-            0x51..=0x5a => return self.apply(&[I64; 2], I32).await,
-            0x5b..=0x60 => return self.apply(&[F32; 2], I32).await,
-            0x61..=0x66 => return self.apply(&[F64; 2], I32).await,
-            0x7c..=0x8a => return self.apply(&[I64; 2], I64).await,
-            0x92..=0x98 => return self.apply(&[F32; 2], F32).await,
-            0xa0..=0xa6 => return self.apply(&[F64; 2], F64).await,
-            0x45 | 0x67..=0x69 | 0xc0 | 0xc1 => (I32, I32),
-            0x79..=0x7b | 0xc2..=0xc4 => (I64, I64),
-            0x8b..=0x91 => (F32, F32),
-            0x99..=0x9f => (F64, F64),
-            0x50 | 0xa7 => (I64, I32),
-            0xa8 | 0xa9 | 0xbc | 0xfc00 | 0xfc01 => (F32, I32),
-            0xaa | 0xab | 0xfc02 | 0xfc03 => (F64, I32),
-            0xac | 0xad => (I32, I64),
-            0xae | 0xaf | 0xfc04 | 0xfc05 => (F32, I64),
-            0xb0 | 0xb1 | 0xbd | 0xfc06 | 0xfc07 => (F64, I64),
-            0xb2 | 0xb3 | 0xbe => (I32, F32),
-            0xb4 | 0xb5 => (I64, F32),
-            0xb6 => (F64, F32),
-            0xb7 | 0xb8 => (I32, F64),
-            0xb9 | 0xba | 0xbf => (I64, F64),
-            0xbb => (F32, F64),
+            op::I32_CONST => return self.push(I32).await,
+            op::I64_CONST => return self.push(I64).await,
+            op::F32_CONST => return self.push(F32).await,
+            op::F64_CONST => return self.push(F64).await,
+            _ if op.between(op::I32_EQ, op::I32_GE_U) || op.between(op::I32_ADD, op::I32_ROTR) => {
+                return self.apply(&[I32; 2], I32).await;
+            }
+            _ if op.between(op::I64_EQ, op::I64_GE_U) => return self.apply(&[I64; 2], I32).await,
+            _ if op.between(op::F32_EQ, op::F32_GE) => return self.apply(&[F32; 2], I32).await,
+            _ if op.between(op::F64_EQ, op::F64_GE) => return self.apply(&[F64; 2], I32).await,
+            _ if op.between(op::I64_ADD, op::I64_ROTR) => return self.apply(&[I64; 2], I64).await,
+            _ if op.between(op::F32_ADD, op::F32_COPYSIGN) => {
+                return self.apply(&[F32; 2], F32).await;
+            }
+            _ if op.between(op::F64_ADD, op::F64_COPYSIGN) => {
+                return self.apply(&[F64; 2], F64).await;
+            }
+            op::I32_EQZ
+            | op::I32_CLZ
+            | op::I32_CTZ
+            | op::I32_POPCNT
+            | op::I32_EXTEND8_S
+            | op::I32_EXTEND16_S => (I32, I32),
+            op::I64_CLZ
+            | op::I64_CTZ
+            | op::I64_POPCNT
+            | op::I64_EXTEND8_S
+            | op::I64_EXTEND16_S
+            | op::I64_EXTEND32_S => (I64, I64),
+            _ if op.between(op::F32_ABS, op::F32_SQRT) => (F32, F32),
+            _ if op.between(op::F64_ABS, op::F64_SQRT) => (F64, F64),
+            op::I64_EQZ | op::I32_WRAP_I64 => (I64, I32),
+            op::I32_TRUNC_F32_S
+            | op::I32_TRUNC_F32_U
+            | op::I32_REINTERPRET_F32
+            | op::I32_TRUNC_SAT_F32_S
+            | op::I32_TRUNC_SAT_F32_U => (F32, I32),
+            op::I32_TRUNC_F64_S
+            | op::I32_TRUNC_F64_U
+            | op::I32_TRUNC_SAT_F64_S
+            | op::I32_TRUNC_SAT_F64_U => (F64, I32),
+            op::I64_EXTEND_I32_S | op::I64_EXTEND_I32_U => (I32, I64),
+            op::I64_TRUNC_F32_S
+            | op::I64_TRUNC_F32_U
+            | op::I64_TRUNC_SAT_F32_S
+            | op::I64_TRUNC_SAT_F32_U => (F32, I64),
+            op::I64_TRUNC_F64_S
+            | op::I64_TRUNC_F64_U
+            | op::I64_REINTERPRET_F64
+            | op::I64_TRUNC_SAT_F64_S
+            | op::I64_TRUNC_SAT_F64_U => (F64, I64),
+            op::F32_CONVERT_I32_S | op::F32_CONVERT_I32_U | op::F32_REINTERPRET_I32 => (I32, F32),
+            op::F32_CONVERT_I64_S | op::F32_CONVERT_I64_U => (I64, F32),
+            op::F32_DEMOTE_F64 => (F64, F32),
+            op::F64_CONVERT_I32_S | op::F64_CONVERT_I32_U => (I32, F64),
+            op::F64_CONVERT_I64_S | op::F64_CONVERT_I64_U | op::F64_REINTERPRET_I64 => (I64, F64),
+            op::F64_PROMOTE_F32 => (F32, F64),
             _ => return Err(Error::Invalid),
         };
         self.apply(&[arg], out).await
     }
 
-    async fn lane(&mut self, op: u32, i: u32) -> Result<(), Error> {
+    async fn lane(&mut self, op: Opcode, i: u32) -> Result<(), Error> {
         use willclimb_types::ValType::{F32, F64, I32, I64, V128};
-        let (lanes, scalar) = match op {
-            0xfd15..=0xfd17 => (16, I32),
-            0xfd18..=0xfd1a => (8, I32),
-            0xfd1b | 0xfd1c => (4, I32),
-            0xfd1d | 0xfd1e => (2, I64),
-            0xfd1f | 0xfd20 => (4, F32),
-            _ => (2, F64),
+        let (width, scalar) = match op {
+            op::I8X16_EXTRACT_LANE_S | op::I8X16_EXTRACT_LANE_U | op::I8X16_REPLACE_LANE => {
+                (NaturalAlign::Bits8, I32)
+            }
+            op::I16X8_EXTRACT_LANE_S | op::I16X8_EXTRACT_LANE_U | op::I16X8_REPLACE_LANE => {
+                (NaturalAlign::Bits16, I32)
+            }
+            op::I32X4_EXTRACT_LANE | op::I32X4_REPLACE_LANE => (NaturalAlign::Bits32, I32),
+            op::I64X2_EXTRACT_LANE | op::I64X2_REPLACE_LANE => (NaturalAlign::Bits64, I64),
+            op::F32X4_EXTRACT_LANE | op::F32X4_REPLACE_LANE => (NaturalAlign::Bits32, F32),
+            op::F64X2_EXTRACT_LANE | op::F64X2_REPLACE_LANE => (NaturalAlign::Bits64, F64),
+            _ => return Err(Error::Invalid),
         };
-        check(i < lanes)?;
-        if matches!(op, 0xfd17 | 0xfd1a | 0xfd1c | 0xfd1e | 0xfd20 | 0xfd22) {
+        check(size(i)? < width.lanes()?)?;
+        if matches!(
+            op,
+            op::I8X16_REPLACE_LANE
+                | op::I16X8_REPLACE_LANE
+                | op::I32X4_REPLACE_LANE
+                | op::I64X2_REPLACE_LANE
+                | op::F32X4_REPLACE_LANE
+                | op::F64X2_REPLACE_LANE
+        ) {
             self.apply(&[V128, scalar], V128).await
         } else {
             self.apply(&[V128], scalar).await
         }
     }
 
-    async fn vector(&mut self, op: u32) -> Result<(), Error> {
+    async fn vector(&mut self, op: Opcode) -> Result<(), Error> {
         use willclimb_types::ValType::{F32, F64, I32, I64, V128};
         match op {
-            0xfd0f..=0xfd11 => self.apply(&[I32], V128).await,
-            0xfd12 => self.apply(&[I64], V128).await,
-            0xfd13 => self.apply(&[F32], V128).await,
-            0xfd14 => self.apply(&[F64], V128).await,
-            0xfd53 | 0xfd63 | 0xfd64 | 0xfd83 | 0xfd84 | 0xfda3 | 0xfda4 | 0xfdc3 | 0xfdc4 => {
-                self.apply(&[V128], I32).await
-            }
-            0xfd52 | 0xfe05..=0xfe0c | 0xfe13 => self.apply(&[V128; 3], V128).await,
-            0xfd6b..=0xfd6d | 0xfd8b..=0xfd8d | 0xfdab..=0xfdad | 0xfdcb..=0xfdcd => {
-                self.apply(&[V128, I32], V128).await
-            }
-            0xfd4d
-            | 0xfd5e..=0xfd62
-            | 0xfd67..=0xfd6a
-            | 0xfd74
-            | 0xfd75
-            | 0xfd7a
-            | 0xfd7c..=0xfd81
-            | 0xfd87..=0xfd8a
-            | 0xfd94
-            | 0xfda0
-            | 0xfda1
-            | 0xfda7..=0xfdaa
-            | 0xfdc0
-            | 0xfdc1
-            | 0xfdc7..=0xfdca
-            | 0xfde0
-            | 0xfde1
-            | 0xfde3
-            | 0xfdec
-            | 0xfded
-            | 0xfdef
-            | 0xfdf8..=0xfdff
-            | 0xfe01..=0xfe04 => self.apply(&[V128], V128).await,
+            op::I8X16_SPLAT | op::I16X8_SPLAT | op::I32X4_SPLAT => self.apply(&[I32], V128).await,
+            op::I64X2_SPLAT => self.apply(&[I64], V128).await,
+            op::F32X4_SPLAT => self.apply(&[F32], V128).await,
+            op::F64X2_SPLAT => self.apply(&[F64], V128).await,
+            op::V128_ANY_TRUE
+            | op::I8X16_ALL_TRUE
+            | op::I8X16_BITMASK
+            | op::I16X8_ALL_TRUE
+            | op::I16X8_BITMASK
+            | op::I32X4_ALL_TRUE
+            | op::I32X4_BITMASK
+            | op::I64X2_ALL_TRUE
+            | op::I64X2_BITMASK => self.apply(&[V128], I32).await,
+            op::V128_BITSELECT
+            | op::F32X4_RELAXED_MADD
+            | op::F32X4_RELAXED_NMADD
+            | op::F64X2_RELAXED_MADD
+            | op::F64X2_RELAXED_NMADD
+            | op::I8X16_RELAXED_LANESELECT
+            | op::I16X8_RELAXED_LANESELECT
+            | op::I32X4_RELAXED_LANESELECT
+            | op::I64X2_RELAXED_LANESELECT
+            | op::I32X4_RELAXED_DOT_I8X16_I7X16_ADD_S => self.apply(&[V128; 3], V128).await,
+            op::I8X16_SHL
+            | op::I8X16_SHR_S
+            | op::I8X16_SHR_U
+            | op::I16X8_SHL
+            | op::I16X8_SHR_S
+            | op::I16X8_SHR_U
+            | op::I32X4_SHL
+            | op::I32X4_SHR_S
+            | op::I32X4_SHR_U
+            | op::I64X2_SHL
+            | op::I64X2_SHR_S
+            | op::I64X2_SHR_U => self.apply(&[V128, I32], V128).await,
+            op::V128_NOT
+            | op::F32X4_DEMOTE_F64X2_ZERO
+            | op::F64X2_PROMOTE_LOW_F32X4
+            | op::I8X16_ABS
+            | op::I8X16_NEG
+            | op::I8X16_POPCNT
+            | op::F32X4_CEIL
+            | op::F32X4_FLOOR
+            | op::F32X4_TRUNC
+            | op::F32X4_NEAREST
+            | op::F64X2_CEIL
+            | op::F64X2_FLOOR
+            | op::F64X2_TRUNC
+            | op::I16X8_EXTADD_PAIRWISE_I8X16_S
+            | op::I16X8_EXTADD_PAIRWISE_I8X16_U
+            | op::I32X4_EXTADD_PAIRWISE_I16X8_S
+            | op::I32X4_EXTADD_PAIRWISE_I16X8_U
+            | op::I16X8_ABS
+            | op::I16X8_NEG
+            | op::I16X8_EXTEND_LOW_I8X16_S
+            | op::I16X8_EXTEND_HIGH_I8X16_S
+            | op::I16X8_EXTEND_LOW_I8X16_U
+            | op::I16X8_EXTEND_HIGH_I8X16_U
+            | op::F64X2_NEAREST
+            | op::I32X4_ABS
+            | op::I32X4_NEG
+            | op::I32X4_EXTEND_LOW_I16X8_S
+            | op::I32X4_EXTEND_HIGH_I16X8_S
+            | op::I32X4_EXTEND_LOW_I16X8_U
+            | op::I32X4_EXTEND_HIGH_I16X8_U
+            | op::I64X2_ABS
+            | op::I64X2_NEG
+            | op::I64X2_EXTEND_LOW_I32X4_S
+            | op::I64X2_EXTEND_HIGH_I32X4_S
+            | op::I64X2_EXTEND_LOW_I32X4_U
+            | op::I64X2_EXTEND_HIGH_I32X4_U
+            | op::F32X4_ABS
+            | op::F32X4_NEG
+            | op::F32X4_SQRT
+            | op::F64X2_ABS
+            | op::F64X2_NEG
+            | op::F64X2_SQRT
+            | op::I32X4_TRUNC_SAT_F32X4_S
+            | op::I32X4_TRUNC_SAT_F32X4_U
+            | op::F32X4_CONVERT_I32X4_S
+            | op::F32X4_CONVERT_I32X4_U
+            | op::I32X4_TRUNC_SAT_F64X2_S_ZERO
+            | op::I32X4_TRUNC_SAT_F64X2_U_ZERO
+            | op::F64X2_CONVERT_LOW_I32X4_S
+            | op::F64X2_CONVERT_LOW_I32X4_U
+            | op::I32X4_RELAXED_TRUNC_F32X4_S
+            | op::I32X4_RELAXED_TRUNC_F32X4_U
+            | op::I32X4_RELAXED_TRUNC_F64X2_S_ZERO
+            | op::I32X4_RELAXED_TRUNC_F64X2_U_ZERO => self.apply(&[V128], V128).await,
             _ => self.apply(&[V128; 2], V128).await,
         }
     }

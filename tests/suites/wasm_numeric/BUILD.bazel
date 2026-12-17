@@ -4,6 +4,7 @@ host_test(
     name = "numeric_test",
     src = "test.rs",
     deps = [
+        "//willclimb/module/opcode",
         "//willclimb/runtime/numeric",
         "//willclimb/runtime/value",
     ],

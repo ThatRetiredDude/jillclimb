@@ -7,7 +7,9 @@ use core::ops::Range;
 
 use willclimb_memory::{address, range, unpack, width, zero};
 use willclimb_task::{Error, Host, List, Task, add, ix, mul, sub};
-use willclimb_types::{Composite, Field, Immediate, Instruction, Packed, Span, get};
+use willclimb_types::{
+    Composite, Field, Immediate, Instruction, Opcode, Packed, Span, get, opcode as op,
+};
 use willclimb_value::{Reference, Trap, Value};
 use willclimb_view::View;
 
@@ -36,25 +38,35 @@ impl<'a> Context<'a> {
     fn segment(
         &self,
         ty: Packed,
-        data: bool,
+        op: Opcode,
         start: usize,
         count: usize,
     ) -> Result<Source<'a>, Error> {
-        if data {
-            let n = mul(count, width(ty)?)?;
-            let span = range(start, n, self.data.len(), Trap::MemoryBounds)?;
-            Ok(Source::Bytes(
-                ty,
-                self.data.get(span).ok_or(Error::InvalidState)?,
-            ))
-        } else {
-            let span = range(start, count, self.elem.len(), Trap::TableBounds)?;
-            Ok(Source::Values(
-                ty,
-                self.elem.get(span).ok_or(Error::InvalidState)?,
-            ))
+        match op {
+            op::ARRAY_NEW_DATA | op::ARRAY_INIT_DATA => {
+                let n = mul(count, width(ty)?)?;
+                let span = range(start, n, self.data.len(), Trap::MemoryBounds)?;
+                Ok(Source::Bytes(
+                    ty,
+                    self.data.get(span).ok_or(Error::InvalidState)?,
+                ))
+            }
+            op::ARRAY_NEW_ELEM | op::ARRAY_INIT_ELEM => {
+                let span = range(start, count, self.elem.len(), Trap::TableBounds)?;
+                Ok(Source::Values(
+                    ty,
+                    self.elem.get(span).ok_or(Error::InvalidState)?,
+                ))
+            }
+            _ => Err(Error::InvalidState),
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum ObjectKind {
+    Struct,
+    Array,
 }
 
 pub struct Heap<H: Host> {
@@ -73,13 +85,14 @@ where
         }
     }
 
-    fn object(&self, value: Value, array: bool) -> Result<Object, Error> {
+    fn object(&self, value: Value, kind: ObjectKind) -> Result<Object, Error> {
         let reference = value.reference()?;
         if reference == Reference::Null {
             return Err(Trap::Null.into());
         }
-        match (reference, array) {
-            (Reference::Struct(i), false) | (Reference::Array(i), true) => self.objects.get(i),
+        match (reference, kind) {
+            (Reference::Struct(i), ObjectKind::Struct)
+            | (Reference::Array(i), ObjectKind::Array) => self.objects.get(i),
             _ => Err(Error::InvalidState),
         }
     }
@@ -91,8 +104,8 @@ where
         ins: Instruction,
         context: Context<'_>,
     ) -> Result<(), Error> {
-        if ins.op == 0xfb0f {
-            let n = self.object(stack.pop()?, true)?.fields.len;
+        if ins.op == op::ARRAY_LEN {
+            let n = self.object(stack.pop()?, ObjectKind::Array)?.fields.len;
             let n = u32::try_from(n).map_err(|_| Error::InvalidState)?;
             return stack.put(Value::I32(n.cast_signed()));
         }
@@ -108,14 +121,14 @@ where
             Composite::Struct(span) => {
                 let fields = context.view.fields(span)?;
                 match ins.op {
-                    0xfb00 | 0xfb01 => {
+                    op::STRUCT_NEW | op::STRUCT_NEW_DEFAULT => {
                         let n = fields.len();
-                        let start = if ins.op == 0xfb00 {
+                        let start = if ins.op == op::STRUCT_NEW {
                             sub(stack.count(), n)?
                         } else {
                             stack.count()
                         };
-                        let inputs = if ins.op == 0xfb00 {
+                        let inputs = if ins.op == op::STRUCT_NEW {
                             Some(stack.read().get(start..).ok_or(Error::InvalidState)?)
                         } else {
                             None
@@ -126,36 +139,40 @@ where
                         stack.truncate(start);
                         Value::Ref(Reference::Struct(id))
                     }
-                    0xfb02..=0xfb05 => {
+                    op::STRUCT_GET | op::STRUCT_GET_S | op::STRUCT_GET_U | op::STRUCT_SET => {
                         let field = get(fields, i)?;
-                        let value = if ins.op == 0xfb05 {
+                        let value = if ins.op == op::STRUCT_SET {
                             Some(stack.pop()?)
                         } else {
                             None
                         };
-                        let object = self.object(stack.pop()?, false)?;
+                        let object = self.object(stack.pop()?, ObjectKind::Struct)?;
                         let at = object.range(ix(i)?, 1)?.start;
                         if let Some(x) = value {
-                            *self.cells.edit(at)? = packed(x, field.ty, false)?;
+                            *self.cells.edit(at)? = packed(x, field.ty)?;
                             return Ok(());
                         }
-                        packed(self.cells.get(at)?, field.ty, ins.op == 0xfb03)?
+                        read_field(self.cells.get(at)?, field.ty, ins.op)?
                     }
                     _ => return Err(Error::InvalidState),
                 }
             }
             Composite::Array(field) => match ins.op {
-                0xfb06..=0xfb0a => {
-                    let n = if ins.op == 0xfb08 {
+                op::ARRAY_NEW
+                | op::ARRAY_NEW_DEFAULT
+                | op::ARRAY_NEW_FIXED
+                | op::ARRAY_NEW_DATA
+                | op::ARRAY_NEW_ELEM => {
+                    let n = if ins.op == op::ARRAY_NEW_FIXED {
                         ix(i)?
                     } else {
                         address(stack.pop()?)?
                     };
                     let mut kept = None;
                     let source = match ins.op {
-                        0xfb06 => Source::Repeat(packed(stack.pop()?, field.ty, false)?),
-                        0xfb07 => Source::Repeat(zero(field.ty.unpack())),
-                        0xfb08 => {
+                        op::ARRAY_NEW => Source::Repeat(packed(stack.pop()?, field.ty)?),
+                        op::ARRAY_NEW_DEFAULT => Source::Repeat(zero(field.ty.unpack())),
+                        op::ARRAY_NEW_FIXED => {
                             let start = sub(stack.count(), n)?;
                             kept = Some(start);
                             Source::Values(
@@ -163,12 +180,7 @@ where
                                 stack.read().get(start..).ok_or(Error::InvalidState)?,
                             )
                         }
-                        _ => context.segment(
-                            field.ty,
-                            ins.op == 0xfb09,
-                            address(stack.pop()?)?,
-                            n,
-                        )?,
+                        _ => context.segment(field.ty, ins.op, address(stack.pop()?)?, n)?,
                     };
                     let id = self.allocate(task, context.owner, ty, n, source).await?;
                     if let Some(start) = kept {
@@ -176,22 +188,24 @@ where
                     }
                     Value::Ref(Reference::Array(id))
                 }
-                0xfb0b..=0xfb0e => {
-                    let value = if ins.op == 0xfb0e {
+                op::ARRAY_GET | op::ARRAY_GET_S | op::ARRAY_GET_U | op::ARRAY_SET => {
+                    let value = if ins.op == op::ARRAY_SET {
                         Some(stack.pop()?)
                     } else {
                         None
                     };
                     let index = address(stack.pop()?)?;
-                    let object = self.object(stack.pop()?, true)?;
+                    let object = self.object(stack.pop()?, ObjectKind::Array)?;
                     let at = object.range(index, 1)?.start;
                     if let Some(x) = value {
-                        *self.cells.edit(at)? = packed(x, field.ty, false)?;
+                        *self.cells.edit(at)? = packed(x, field.ty)?;
                         return Ok(());
                     }
-                    packed(self.cells.get(at)?, field.ty, ins.op == 0xfb0c)?
+                    read_field(self.cells.get(at)?, field.ty, ins.op)?
                 }
-                0xfb10..=0xfb13 => return self.bulk(task, stack, ins.op, field.ty, &context).await,
+                op::ARRAY_FILL | op::ARRAY_COPY | op::ARRAY_INIT_DATA | op::ARRAY_INIT_ELEM => {
+                    return self.bulk(task, stack, ins.op, field.ty, &context).await;
+                }
                 _ => return Err(Error::InvalidState),
             },
             Composite::Func { .. } => return Err(Error::InvalidState),
@@ -229,19 +243,21 @@ where
         &mut self,
         task: &mut Task<'_, H>,
         stack: &mut List<H, Value>,
-        op: u32,
+        op: Opcode,
         ty: Packed,
         context: &Context<'_>,
     ) -> Result<(), Error> {
         let count = address(stack.pop()?)?;
         let operand = stack.pop()?;
-        let source = if op == 0xfb11 {
-            Some(self.object(stack.pop()?, true)?)
+        let source = if op == op::ARRAY_COPY {
+            Some(self.object(stack.pop()?, ObjectKind::Array)?)
         } else {
             None
         };
         let start = address(stack.pop()?)?;
-        let dest = self.object(stack.pop()?, true)?.range(start, count)?;
+        let dest = self
+            .object(stack.pop()?, ObjectKind::Array)?
+            .range(start, count)?;
         if let Some(array) = source {
             let mut src = array.range(address(operand)?, count)?;
             task.charge(count).await?;
@@ -259,10 +275,10 @@ where
                 }
             }
         } else {
-            let source = if op == 0xfb10 {
-                Source::Repeat(packed(operand, ty, false)?)
+            let source = if op == op::ARRAY_FILL {
+                Source::Repeat(packed(operand, ty)?)
             } else {
-                context.segment(ty, op == 0xfb12, address(operand)?, count)?
+                context.segment(ty, op, address(operand)?, count)?
             };
             task.charge(count).await?;
             for (i, to) in dest.enumerate() {
@@ -287,15 +303,13 @@ impl Source<'_> {
             Self::Struct(fields, inputs) => {
                 let ty = fields.get(i).ok_or(Error::InvalidState)?.ty;
                 if let Some(values) = inputs {
-                    packed(*values.get(i).ok_or(Error::InvalidState)?, ty, false)
+                    packed(*values.get(i).ok_or(Error::InvalidState)?, ty)
                 } else {
                     Ok(zero(ty.unpack()))
                 }
             }
             Self::Repeat(value) => Ok(value),
-            Self::Values(ty, values) => {
-                packed(*values.get(i).ok_or(Error::InvalidState)?, ty, false)
-            }
+            Self::Values(ty, values) => packed(*values.get(i).ok_or(Error::InvalidState)?, ty),
             Self::Bytes(ty, bytes) => {
                 let offset = mul(i, width(ty)?)?;
                 Ok(unpack(bytes.get(offset..).ok_or(Error::InvalidState)?, ty)?)
@@ -304,14 +318,23 @@ impl Source<'_> {
     }
 }
 
-fn packed(value: Value, ty: Packed, signed: bool) -> Result<Value, Error> {
-    // Pack on write. Only the signed field readers sign-extend.
-    let n = match ty {
-        Packed::I8 if signed => (value.i32()? << 24) >> 24,
-        Packed::I8 => value.i32()? & 0xff,
-        Packed::I16 if signed => (value.i32()? << 16) >> 16,
-        Packed::I16 => value.i32()? & 0xffff,
+// Writes keep only the low bits. Signed readers extend them on demand.
+fn packed(value: Value, ty: Packed) -> Result<Value, Error> {
+    match ty {
+        Packed::I8 => Ok(Value::I32(value.i32()? & i32::from(u8::MAX))),
+        Packed::I16 => Ok(Value::I32(value.i32()? & i32::from(u16::MAX))),
+        Packed::Value(_) => Ok(value),
+    }
+}
+
+fn read_field(value: Value, ty: Packed, op: Opcode) -> Result<Value, Error> {
+    if !matches!(op, op::STRUCT_GET_S | op::ARRAY_GET_S) {
+        return packed(value, ty);
+    }
+    let shift = match ty {
+        Packed::I8 => i32::BITS - i8::BITS,
+        Packed::I16 => i32::BITS - i16::BITS,
         Packed::Value(_) => return Ok(value),
     };
-    Ok(Value::I32(n))
+    Ok(Value::I32((value.i32()? << shift) >> shift))
 }

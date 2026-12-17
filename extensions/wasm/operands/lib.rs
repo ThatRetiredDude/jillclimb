@@ -7,10 +7,84 @@ use jillclimb::Value as Js;
 use willclimb::module::{Composite, HeapType, Item, ValType, View};
 use willclimb::{Error, Extern, Reference, Value};
 
+pub const OPERAND_WORDS: usize = 3;
+const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+const I31_PAYLOAD: u32 = 0x7fff_ffff;
+const WRAP_EXTERN: i64 = 1;
+const PARAMETERS: usize = 0;
+const SIGNATURE_END: f64 = -1.0;
+const GROWTH_FAILED: i64 = -1;
+
+// The JS bootstrap uses the low seven bits for the type. Only type queries
+// may also include these flags; value operands must carry an unadorned tag.
+const NON_NULL: u16 = 0x80;
+const MUTABLE_OR_WIDE: u16 = 0x100;
+const CONCRETE: u16 = 0x200;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Field {
+    Tag,
+    Low,
+    High,
+}
+
+impl TryFrom<usize> for Field {
+    type Error = Error;
+
+    fn try_from(index: usize) -> Result<Self, Error> {
+        match index {
+            0 => Ok(Self::Tag),
+            1 => Ok(Self::Low),
+            2 => Ok(Self::High),
+            _ => Err(Error::Argument),
+        }
+    }
+}
+
+/// The same bit conveys mutability for globals and address width for tables.
+#[derive(Clone, Copy)]
+pub enum TypeUse {
+    Signature,
+    Global { mutable: bool },
+    Table { wide: bool },
+}
+
+/// Only reference operands may request an external wrapper.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Decoded {
+    Value(Value),
+    Wrap(Reference),
+}
+
+// These codes are private to the JS bridge. They follow the binary type
+// encodings but also distinguish host references and null values.
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Tag(u16);
+
+impl Tag {
+    const I32: Self = Self(0x7f);
+    const I64: Self = Self(0x7e);
+    const F32: Self = Self(0x7d);
+    const F64: Self = Self(0x7c);
+    const V128: Self = Self(0x7b);
+    const NO_EXN: Self = Self(0x74);
+    const NO_FUNC: Self = Self(0x73);
+    const NO_EXTERN: Self = Self(0x72);
+    const NULL: Self = Self(0x71);
+    const FUNC: Self = Self(0x70);
+    const EXTERN: Self = Self(0x6f);
+    const ANY: Self = Self(0x6e);
+    const EQ: Self = Self(0x6d);
+    const I31: Self = Self(0x6c);
+    const STRUCT: Self = Self(0x6b);
+    const ARRAY: Self = Self(0x6a);
+    const EXN: Self = Self(0x69);
+}
+
 /// Addresses must round trip through an ECMAScript safe integer.
 pub fn number(id: usize) -> Result<f64, Error> {
     let n = i64::try_from(id).map_err(|_| Error::Overflow)?;
-    if n > 9_007_199_254_740_991 {
+    if n.unsigned_abs() > MAX_SAFE_INTEGER {
         return Err(Error::Overflow);
     }
     Ok(from_int64(n))
@@ -20,7 +94,7 @@ pub fn integer(arg: &Js) -> Result<i64, Error> {
         return Err(Error::Argument);
     };
     let i = to_int64(n);
-    if i.unsigned_abs() > 9_007_199_254_740_991
+    if i.unsigned_abs() > MAX_SAFE_INTEGER
         || from_int64(i).to_bits() != n.to_bits() && n.to_bits() != (-0.0_f64).to_bits()
     {
         return Err(Error::Argument);
@@ -60,127 +134,138 @@ pub fn bind(item: Item, arg: &Js) -> Option<Extern> {
     })
 }
 
-/// Low seven bits follow the binary value-type encoding. High bits convey
-/// non-nullability, the mutable or 64-bit flag, and whether an adapter
-/// needs the defining module to check a concrete reference.
-pub fn ty(view: View<'_>, value: ValType, flag: bool) -> Result<f64, Error> {
-    let code: u16 = match value {
-        ValType::I32 => 127,
-        ValType::I64 => 126,
-        ValType::F32 => 125,
-        ValType::F64 => 124,
-        ValType::V128 => 123,
+pub fn ty(view: View<'_>, value: ValType, usage: TypeUse) -> Result<f64, Error> {
+    let mut flags = match usage {
+        TypeUse::Global { mutable: true } | TypeUse::Table { wide: true } => MUTABLE_OR_WIDE,
+        TypeUse::Signature
+        | TypeUse::Global { mutable: false }
+        | TypeUse::Table { wide: false } => 0,
+    };
+    let tag = match value {
+        ValType::I32 => Tag::I32,
+        ValType::I64 => Tag::I64,
+        ValType::F32 => Tag::F32,
+        ValType::F64 => Tag::F64,
+        ValType::V128 => Tag::V128,
         ValType::Ref(r) => {
-            let base = match r.heap {
-                HeapType::Func => 112,
-                HeapType::Extern => 111,
-                HeapType::Any => 110,
-                HeapType::Eq => 109,
-                HeapType::I31 => 108,
-                HeapType::Struct => 107,
-                HeapType::Array => 106,
-                HeapType::Exn => 105,
-                HeapType::None => 113,
-                HeapType::NoExtern => 114,
-                HeapType::NoFunc => 115,
-                HeapType::NoExn => 116,
+            if !r.nullable {
+                flags |= NON_NULL;
+            }
+            match r.heap {
+                HeapType::Func => Tag::FUNC,
+                HeapType::Extern => Tag::EXTERN,
+                HeapType::Any => Tag::ANY,
+                HeapType::Eq => Tag::EQ,
+                HeapType::I31 => Tag::I31,
+                HeapType::Struct => Tag::STRUCT,
+                HeapType::Array => Tag::ARRAY,
+                HeapType::Exn => Tag::EXN,
+                HeapType::None => Tag::NULL,
+                HeapType::NoExtern => Tag::NO_EXTERN,
+                HeapType::NoFunc => Tag::NO_FUNC,
+                HeapType::NoExn => Tag::NO_EXN,
                 HeapType::Type(i) => {
-                    let kind = match view.types.get(index(i)?).ok_or(Error::InvalidState)?.kind {
-                        Composite::Func { .. } => 112,
-                        Composite::Array(_) => 106,
-                        Composite::Struct(_) => 107,
-                    };
-                    kind | 512
+                    flags |= CONCRETE;
+                    match view.types.get(index(i)?).ok_or(Error::InvalidState)?.kind {
+                        Composite::Func { .. } => Tag::FUNC,
+                        Composite::Array(_) => Tag::ARRAY,
+                        Composite::Struct(_) => Tag::STRUCT,
+                    }
                 }
-            };
-            base | if r.nullable { 0 } else { 128 }
+            }
         }
     };
-    Ok(f64::from(code | if flag { 256 } else { 0 }))
+    Ok(f64::from(tag.0 | flags))
 }
+
 pub fn signature(
     view: View<'_>,
     (params, results): (&[ValType], &[ValType]),
     side: usize,
     j: usize,
 ) -> Result<f64, Error> {
-    let types = if side == 0 { params } else { results };
+    let types = if side == PARAMETERS { params } else { results };
     types
         .get(j)
-        .map_or_else(|| Ok(-1.0), |t| ty(view, *t, false))
+        .map_or_else(|| Ok(SIGNATURE_END), |t| ty(view, *t, TypeUse::Signature))
 }
 
 /// The JS layer performs coercions before it calls the native service.
-pub fn unpack(args: &[Js]) -> Result<(Value, bool), Error> {
-    let [code, low, high] = args else {
-        return Err(Error::Argument);
-    };
+pub fn unpack(args: &[Js]) -> Result<Decoded, Error> {
+    let [code, low, high]: &[Js; OPERAND_WORDS] = args.try_into().map_err(|_| Error::Argument)?;
     let Js::Number(n) = *low else {
         return Err(Error::Argument);
     };
     let word = |v| u32::try_from(integer(v)?).map_err(|_| Error::Argument);
     let addr = || usize::try_from(integer(low)?).map_err(|_| Error::Argument);
-    let code = integer(code)?;
-    let v = match code {
-        127 => Value::I32(i32::try_from(integer(low)?).map_err(|_| Error::Argument)?),
-        126 => Value::I64(((u64::from(word(high)?) << 32) | u64::from(word(low)?)).cast_signed()),
-        125 => Value::F32(SINGLE.encode(n)),
-        124 => Value::F64(n.to_bits()),
-        113 => Value::Ref(Reference::Null),
-        112 => Value::Ref(Reference::Func(addr()?)),
-        111 => Value::Ref(Reference::Extern(word(low)?)),
-        110 => Value::Ref(Reference::Host(word(low)?)),
-        108 => Value::Ref(Reference::I31(word(low)? & 0x7fff_ffff)),
-        107 => Value::Ref(Reference::Struct(addr()?)),
-        106 => Value::Ref(Reference::Array(addr()?)),
-        105 => Value::Ref(Reference::Exn(addr()?)),
+    let gc = |reference| {
+        if integer(high)? == WRAP_EXTERN {
+            Ok(Decoded::Wrap(reference))
+        } else {
+            Ok(Decoded::Value(Value::Ref(reference)))
+        }
+    };
+    let tag = Tag(u16::try_from(integer(code)?).map_err(|_| Error::Argument)?);
+    let value = match tag {
+        Tag::I32 => Value::I32(i32::try_from(integer(low)?).map_err(|_| Error::Argument)?),
+        Tag::I64 => Value::I64(
+            ((u64::from(word(high)?) << u32::BITS) | u64::from(word(low)?)).cast_signed(),
+        ),
+        Tag::F32 => Value::F32(SINGLE.encode(n)),
+        Tag::F64 => Value::F64(n.to_bits()),
+        Tag::NULL => Value::Ref(Reference::Null),
+        Tag::FUNC => Value::Ref(Reference::Func(addr()?)),
+        Tag::EXTERN => Value::Ref(Reference::Extern(word(low)?)),
+        Tag::ANY => Value::Ref(Reference::Host(word(low)?)),
+        Tag::I31 => return gc(Reference::I31(word(low)? & I31_PAYLOAD)),
+        Tag::STRUCT => return gc(Reference::Struct(addr()?)),
+        Tag::ARRAY => return gc(Reference::Array(addr()?)),
+        Tag::EXN => Value::Ref(Reference::Exn(addr()?)),
         _ => return Err(Error::Argument),
     };
-    Ok((v, matches!(code, 106..=108) && integer(high)? == 1))
+    Ok(Decoded::Value(value))
 }
 
-pub fn pack(v: Value, field: usize) -> Result<f64, Error> {
-    let (code, low) = match v {
-        Value::I32(n) => (127, f64::from(n)),
+pub fn pack(v: Value, field: Field) -> Result<f64, Error> {
+    let (tag, low) = match v {
+        Value::I32(n) => (Tag::I32, f64::from(n)),
         Value::I64(n) => {
-            if field == 2 {
-                return Ok(f64::from(low_word(n.cast_unsigned() >> 32)));
+            if field == Field::High {
+                return Ok(f64::from(low_word(n.cast_unsigned() >> u32::BITS)));
             }
-            (126, f64::from(low_word(n.cast_unsigned())))
+            (Tag::I64, f64::from(low_word(n.cast_unsigned())))
         }
-        Value::F32(bits) => (125, f64::from(f32::from_bits(bits))),
-        Value::F64(bits) => (124, f64::from_bits(bits)),
-        Value::V128(_) => (123, 0.0),
+        Value::F32(bits) => (Tag::F32, f64::from(f32::from_bits(bits))),
+        Value::F64(bits) => (Tag::F64, f64::from_bits(bits)),
+        Value::V128(_) => (Tag::V128, 0.0),
         Value::Ref(r) => match r {
-            Reference::Null => (113, 0.0),
-            Reference::Func(i) => (112, number(i)?),
-            Reference::Extern(i) => (111, f64::from(i)),
-            Reference::Host(i) => (110, f64::from(i)),
-            Reference::I31(i) => (108, f64::from(i)),
-            Reference::Struct(i) => (107, number(i)?),
-            Reference::Array(i) => (106, number(i)?),
-            Reference::Exn(i) => (105, number(i)?),
+            Reference::Null => (Tag::NULL, 0.0),
+            Reference::Func(i) => (Tag::FUNC, number(i)?),
+            Reference::Extern(i) => (Tag::EXTERN, f64::from(i)),
+            Reference::Host(i) => (Tag::ANY, f64::from(i)),
+            Reference::I31(i) => (Tag::I31, f64::from(i)),
+            Reference::Struct(i) => (Tag::STRUCT, number(i)?),
+            Reference::Array(i) => (Tag::ARRAY, number(i)?),
+            Reference::Exn(i) => (Tag::EXN, number(i)?),
             Reference::InternalExtern(_) => return Err(Error::InvalidState),
         },
     };
-    match field {
-        0 => Ok(f64::from(code)),
-        1 => Ok(low),
-        2 => Ok(0.0),
-        _ => Err(Error::Argument),
-    }
+    Ok(match field {
+        Field::Tag => f64::from(tag.0),
+        Field::Low => low,
+        Field::High => 0.0,
+    })
 }
 
-pub fn grown(v: Value) -> Result<f64, Error> {
+/// Both growth operations return an all-ones index on failure. Keep this
+/// sentinel distinct from the JS service's numeric status codes.
+pub fn grown(v: Value) -> Result<Option<f64>, Error> {
     if let Value::I32(i) = v {
-        if i == -1 {
-            return Ok(-5.0);
-        }
-        return Ok(f64::from(i.cast_unsigned()));
+        return Ok((i64::from(i) != GROWTH_FAILED).then_some(f64::from(i.cast_unsigned())));
     }
     let n = v.i64()?;
-    if n == -1 {
-        return Ok(-5.0);
+    if n == GROWTH_FAILED {
+        return Ok(None);
     }
-    number(usize::try_from(n).map_err(|_| Error::Overflow)?)
+    number(usize::try_from(n).map_err(|_| Error::Overflow)?).map(Some)
 }

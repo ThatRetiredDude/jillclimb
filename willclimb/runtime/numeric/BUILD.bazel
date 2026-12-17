@@ -9,6 +9,7 @@ interpreter_library(
     ],
     deps = [
         "//lib/runtime/float",
+        "//willclimb/module/opcode",
         "//willclimb/runtime/numeric/real",
         "//willclimb/runtime/numeric/simd",
         "//willclimb/runtime/value",

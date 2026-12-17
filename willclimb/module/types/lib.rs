@@ -4,6 +4,14 @@
 
 use core::fmt;
 
+pub use willclimb_opcode as opcode;
+pub use willclimb_opcode::Opcode;
+
+pub const EMPTY_BLOCK_TYPE: u8 = 0x40;
+pub const V128_BYTES: usize = 16;
+pub const PAGE_BYTES: usize = 65_536;
+pub const MAX_MEMORY32_PAGES: u64 = 1 << (u32::BITS - PAGE_BYTES.trailing_zeros());
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum ValType {
     I32,
@@ -68,6 +76,101 @@ pub struct MemArg {
     pub lane: u8,
 }
 
+/// The natural alignment depends on the access width, which can be
+/// smaller than the stack operand. Use the same width when checking
+/// the declared alignment and when accessing memory at runtime.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NaturalAlign {
+    Bits8,
+    Bits16,
+    Bits32,
+    Bits64,
+    Bits128,
+}
+
+impl NaturalAlign {
+    pub const fn bytes(self) -> usize {
+        match self {
+            Self::Bits8 => size_of::<u8>(),
+            Self::Bits16 => size_of::<u16>(),
+            Self::Bits32 => size_of::<u32>(),
+            Self::Bits64 => size_of::<u64>(),
+            Self::Bits128 => V128_BYTES,
+        }
+    }
+
+    /// WebAssembly encodes alignment as the base-two logarithm of the width.
+    pub const fn exponent(self) -> u32 {
+        self.bytes().trailing_zeros()
+    }
+
+    pub fn lanes(self) -> Result<usize, Error> {
+        V128_BYTES
+            .checked_shr(self.exponent())
+            .ok_or(Error::Invalid)
+    }
+}
+
+/// Stack operands for non-atomic memory instructions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Access {
+    Load(ValType),
+    Store(ValType),
+    LoadLane,
+    StoreLane,
+}
+
+impl Access {
+    pub const fn decode(op: Opcode) -> Result<(Self, NaturalAlign), Error> {
+        use NaturalAlign as Align;
+        use ValType::{F32, F64, I32, I64, V128};
+        Ok(match op {
+            opcode::I32_LOAD => (Self::Load(I32), Align::Bits32),
+            opcode::I64_LOAD => (Self::Load(I64), Align::Bits64),
+            opcode::F32_LOAD => (Self::Load(F32), Align::Bits32),
+            opcode::F64_LOAD => (Self::Load(F64), Align::Bits64),
+            opcode::I32_LOAD8_S | opcode::I32_LOAD8_U => (Self::Load(I32), Align::Bits8),
+            opcode::I32_LOAD16_S | opcode::I32_LOAD16_U => (Self::Load(I32), Align::Bits16),
+            opcode::I64_LOAD8_S | opcode::I64_LOAD8_U => (Self::Load(I64), Align::Bits8),
+            opcode::I64_LOAD16_S | opcode::I64_LOAD16_U => (Self::Load(I64), Align::Bits16),
+            opcode::I64_LOAD32_S | opcode::I64_LOAD32_U => (Self::Load(I64), Align::Bits32),
+            opcode::I32_STORE => (Self::Store(I32), Align::Bits32),
+            opcode::I64_STORE => (Self::Store(I64), Align::Bits64),
+            opcode::F32_STORE => (Self::Store(F32), Align::Bits32),
+            opcode::F64_STORE => (Self::Store(F64), Align::Bits64),
+            opcode::I32_STORE8 => (Self::Store(I32), Align::Bits8),
+            opcode::I32_STORE16 => (Self::Store(I32), Align::Bits16),
+            opcode::I64_STORE8 => (Self::Store(I64), Align::Bits8),
+            opcode::I64_STORE16 => (Self::Store(I64), Align::Bits16),
+            opcode::I64_STORE32 => (Self::Store(I64), Align::Bits32),
+            opcode::V128_LOAD => (Self::Load(V128), Align::Bits128),
+            opcode::V128_LOAD8X8_S
+            | opcode::V128_LOAD8X8_U
+            | opcode::V128_LOAD16X4_S
+            | opcode::V128_LOAD16X4_U
+            | opcode::V128_LOAD32X2_S
+            | opcode::V128_LOAD32X2_U
+            | opcode::V128_LOAD64_SPLAT
+            | opcode::V128_LOAD64_ZERO => (Self::Load(V128), Align::Bits64),
+            opcode::V128_LOAD8_SPLAT => (Self::Load(V128), Align::Bits8),
+            opcode::V128_LOAD16_SPLAT => (Self::Load(V128), Align::Bits16),
+            opcode::V128_LOAD32_SPLAT | opcode::V128_LOAD32_ZERO => {
+                (Self::Load(V128), Align::Bits32)
+            }
+            opcode::V128_STORE => (Self::Store(V128), Align::Bits128),
+            opcode::V128_LOAD8_LANE => (Self::LoadLane, Align::Bits8),
+            opcode::V128_LOAD16_LANE => (Self::LoadLane, Align::Bits16),
+            opcode::V128_LOAD32_LANE => (Self::LoadLane, Align::Bits32),
+            opcode::V128_LOAD64_LANE => (Self::LoadLane, Align::Bits64),
+            opcode::V128_STORE8_LANE => (Self::StoreLane, Align::Bits8),
+            opcode::V128_STORE16_LANE => (Self::StoreLane, Align::Bits16),
+            opcode::V128_STORE32_LANE => (Self::StoreLane, Align::Bits32),
+            opcode::V128_STORE64_LANE => (Self::StoreLane, Align::Bits64),
+            _ => return Err(Error::Invalid),
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AtomicKind {
     Notify,
@@ -87,42 +190,45 @@ pub enum AtomicKind {
 pub struct Atomic {
     pub kind: AtomicKind,
     pub ty: ValType,
-    pub align: u32,
+    pub align: NaturalAlign,
 }
 
 impl Atomic {
-    pub fn decode(op: u32) -> Option<Self> {
-        let (kind, shape) = match op {
-            0xff00 => (AtomicKind::Notify, 0),
-            0xff01 => (AtomicKind::Wait, 0),
-            0xff02 => (AtomicKind::Wait, 1),
-            0xff10..=0xff4e => {
-                let n = op.checked_sub(0xff10)?;
-                let kind = match n.checked_div(7)? {
-                    0 => AtomicKind::Load,
-                    1 => AtomicKind::Store,
-                    2 => AtomicKind::Add,
-                    3 => AtomicKind::Sub,
-                    4 => AtomicKind::And,
-                    5 => AtomicKind::Or,
-                    6 => AtomicKind::Xor,
-                    7 => AtomicKind::Exchange,
-                    _ => AtomicKind::CompareExchange,
-                };
-                (kind, n.checked_rem(7)?)
+    pub fn decode(op: Opcode) -> Option<Self> {
+        // The threads encoding repeats these shapes in the same order
+        // for every load, store and read-modify-write family.
+        const SHAPES: &[(ValType, NaturalAlign)] = &[
+            (ValType::I32, NaturalAlign::Bits32),
+            (ValType::I64, NaturalAlign::Bits64),
+            (ValType::I32, NaturalAlign::Bits8),
+            (ValType::I32, NaturalAlign::Bits16),
+            (ValType::I64, NaturalAlign::Bits8),
+            (ValType::I64, NaturalAlign::Bits16),
+            (ValType::I64, NaturalAlign::Bits32),
+        ];
+        const OPERATIONS: &[AtomicKind] = &[
+            AtomicKind::Load,
+            AtomicKind::Store,
+            AtomicKind::Add,
+            AtomicKind::Sub,
+            AtomicKind::And,
+            AtomicKind::Or,
+            AtomicKind::Xor,
+            AtomicKind::Exchange,
+            AtomicKind::CompareExchange,
+        ];
+        let (kind, ty, align) = match op {
+            opcode::MEMORY_ATOMIC_NOTIFY => {
+                (AtomicKind::Notify, ValType::I32, NaturalAlign::Bits32)
             }
-            _ => return None,
-        };
-        let ty = if matches!(shape, 0 | 2 | 3) {
-            ValType::I32
-        } else {
-            ValType::I64
-        };
-        let align = match shape {
-            2 | 4 => 0,
-            3 | 5 => 1,
-            1 => 3,
-            _ => 2,
+            opcode::MEMORY_ATOMIC_WAIT32 => (AtomicKind::Wait, ValType::I32, NaturalAlign::Bits32),
+            opcode::MEMORY_ATOMIC_WAIT64 => (AtomicKind::Wait, ValType::I64, NaturalAlign::Bits64),
+            _ => {
+                let index = usize::try_from(op.offset_from(opcode::I32_ATOMIC_LOAD)?).ok()?;
+                let kind = *OPERATIONS.get(index.checked_div(SHAPES.len())?)?;
+                let (ty, align) = *SHAPES.get(index.checked_rem(SHAPES.len())?)?;
+                (kind, ty, align)
+            }
         };
         Some(Self { kind, ty, align })
     }
@@ -144,7 +250,7 @@ pub enum Immediate {
     I64(i64),
     F32(u32),
     F64(u64),
-    V128([u8; 16]),
+    V128([u8; V128_BYTES]),
     Block(Block),
     List {
         start: usize,
@@ -162,8 +268,7 @@ pub enum Immediate {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Instruction {
-    /// Single byte opcode or prefix * 256 + extended opcode.
-    pub op: u32,
+    pub op: Opcode,
     pub next: usize,
     pub arg: Immediate,
 }

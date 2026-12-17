@@ -3,7 +3,7 @@
 #![cfg(test)]
 
 use jillclimb_wasm_host::{Local, run, wat};
-use willclimb::module::{HeapType, Immediate, Instruction, MemArg, Packed, ValType};
+use willclimb::module::{HeapType, Immediate, Instruction, MemArg, Packed, ValType, opcode as op};
 use willclimb::{Error, Limits, Policy, Reference, Store, Trap, Value, parse};
 use willclimb_aggregate::{Context, Heap};
 use willclimb_memory::{Modified, access, unpack, width};
@@ -54,13 +54,15 @@ fn reference_storage() {
     let mut modified = Modified::default();
     let mut values = [Value::Ref(Reference::I31(0)), Value::I32(0)].into_iter();
     assert_eq!(
-        access(&mut bytes, &mut modified, 0x36, mem, || Ok(values
-            .next()
-            .unwrap())),
+        access(&mut bytes, &mut modified, op::I32_STORE, mem, || {
+            Ok(values.next().unwrap())
+        }),
         Err(Trap::InvalidState)
     );
     assert_eq!(
-        access(&mut bytes, &mut modified, 0xff, mem, || Ok(Value::I32(0))),
+        access(&mut bytes, &mut modified, op::NOP, mem, || {
+            Ok(Value::I32(0))
+        }),
         Err(Trap::InvalidState)
     );
     assert_eq!(bytes, [1; 16]);
@@ -82,11 +84,11 @@ fn mismatched_composites() {
     let mut heap = Heap::new(&host);
     run(stack.push(&mut task, Value::Ref(Reference::Struct(0)))).unwrap();
     for (op, arg) in [
-        (0xfb00, Immediate::None),
-        (0xfb00, Immediate::U32(0)),
-        (0xfb06, Immediate::U32(1)),
-        (0xfb00, Immediate::U32(2)),
-        (0xfb0f, Immediate::None),
+        (op::STRUCT_NEW, Immediate::None),
+        (op::STRUCT_NEW, Immediate::U32(0)),
+        (op::ARRAY_NEW, Immediate::U32(1)),
+        (op::STRUCT_NEW, Immediate::U32(2)),
+        (op::ARRAY_LEN, Immediate::None),
     ] {
         let ins = Instruction { op, arg, next: 0 };
         let context = Context {
@@ -121,7 +123,7 @@ fn stack_boundaries() {
         assert_eq!(stack.values.read(), &[Value::I32(5)]);
     }
     let ins = Instruction {
-        op: 2,
+        op: op::BLOCK,
         arg: Immediate::None,
         next: 0,
     };
@@ -130,4 +132,31 @@ fn stack_boundaries() {
         Err(Error::InvalidState)
     );
     assert!(stack.labels.read().is_empty());
+}
+
+/// Packed fields and widening loads extend the stored bits according to
+/// the reader's signedness, not the sign of the original input.
+#[test]
+fn packed_extensions() {
+    let source = wat(r#"
+      (module
+        (type $s (struct (field i8)))
+        (type $a (array i16))
+        (memory 1)
+        (data (i32.const 0) "\80")
+        (func (export "read") (result i32 i32 i32 i32)
+          (struct.get_s $s 0 (struct.new $s (i32.const 255)))
+          (array.get_u $a (array.new $a (i32.const -1) (i32.const 1)) (i32.const 0))
+          (i16x8.extract_lane_s 0 (v128.load8x8_s (i32.const 0)))
+          (i16x8.extract_lane_u 0 (v128.load8x8_u (i32.const 0)))))
+    "#);
+    let host = Local::default();
+    let module = parse(&host, &source, Limits::default()).unwrap();
+    let mut store = Store::new(&host, Policy::default());
+    let instance = run(store.instantiate(&module, |_, _, _| None)).unwrap();
+    let read = store.export(instance, "read").unwrap();
+    assert_eq!(
+        run(store.invoke(read, &[])).unwrap(),
+        [-1, i32::from(u16::MAX), -128, 128].map(Value::I32)
+    );
 }

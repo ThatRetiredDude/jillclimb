@@ -9,9 +9,10 @@ use jillclimb::{
     self as js, ExtensionHost, ExtensionId, HostBinding, HostCall, HostResult, Realm, Runtime,
     Value as Js,
 };
-use jillclimb_extension_metadata::Reply;
+use jillclimb_extension_metadata::{Query, Reply, TAG};
 use jillclimb_extension_operands::{
-    address, at, bind, grown, integer, number, pack, signature, ty, unpack,
+    Decoded, Field, OPERAND_WORDS, TypeUse, address, at, bind, grown, integer, number, pack,
+    signature, ty, unpack,
 };
 use willclimb::module::ValType;
 use willclimb::{
@@ -50,6 +51,12 @@ pub const WEB_LIMITS: EmbeddingLimits = EmbeddingLimits {
 };
 
 const API: &str = include_str!("api.js");
+const NOTIFY_MEMORY: usize = 0;
+const NOTIFY_OFFSET: usize = 1;
+const NOTIFY_LIMIT: usize = 2;
+const SHARED_MEMORY_BIT: u32 = 1;
+const WIDE_MEMORY_BIT: u32 = 2;
+const PAGE_SHIFT: u32 = willclimb::module::PAGE_BYTES.trailing_zeros();
 
 #[derive(Debug)]
 pub enum SetupError<E> {
@@ -140,74 +147,70 @@ impl<'a, H: Modules> Bridge<'a, H> {
     where
         J: ExtensionHost,
     {
-        let op = at(call.arguments(), 0)?;
-        if op == 99 && self.bound.is_none() {
-            let Some(&Js::Object(binding)) = call.arguments().get(1) else {
+        let request = Request::decode(at(call.arguments(), 0)?);
+        if !matches!(request, Request::Bind) {
+            if self.bound.is_none() {
                 return Err(Error::InvalidState);
-            };
-            self.bound = Some(binding);
-            return Ok(HostResult::Return(Js::Number(0.0)));
+            }
+            self.store.charge(1, 0).await?;
         }
-        if self.bound.is_none() || op == 99 {
-            return Err(Error::InvalidState);
-        }
-        self.store.charge(1, 0).await?;
-        if op == 130 {
-            let intrinsic = match at(call.arguments(), 2)? {
-                0 => js::RealmIntrinsic::TypeError,
-                1 => js::RealmIntrinsic::ReflectApply,
-                2 => js::RealmIntrinsic::BigIntAsIntN,
-                3 => js::RealmIntrinsic::MathMax,
-                4 => js::RealmIntrinsic::ReflectGet,
-                5 => js::RealmIntrinsic::Object,
-                6 => js::RealmIntrinsic::FunctionPrototype,
-                7 => js::RealmIntrinsic::Proxy,
-                8 => js::RealmIntrinsic::Array,
-                9 => js::RealmIntrinsic::Error,
-                _ => return Err(Error::InvalidState),
-            };
-            let id = call
-                .associated_intrinsic(1, intrinsic)
-                .map_err(|_| Error::InvalidState)?
-                .ok_or(Error::InvalidState)?;
-            return Ok(HostResult::Return(Js::Object(id)));
-        }
-        if matches!(op, 120 | 121) {
-            let Some(&Js::Object(function)) = call.arguments().get(1) else {
-                return Err(Error::Argument);
-            };
-            let intrinsic = if op == 120 {
-                js::RealmIntrinsic::ObjectPrototype
-            } else {
-                js::RealmIntrinsic::ErrorPrototype
-            };
-            return Ok(HostResult::FunctionIntrinsic {
-                function,
-                intrinsic,
-            });
-        }
-        if op == 42 {
-            let previous = matches!(call.arguments().get(1), Some(Js::Object(_))).then_some(1);
-            return Ok(HostResult::AliasLocalShared { previous, next: 2 });
-        }
-        if op == 34 {
-            call.protect_buffer(1, false)
-                .map_err(|_| Error::InvalidState)?;
-            return Ok(HostResult::DetachArrayBuffer {
-                buffer: *call.arguments().get(1).ok_or(Error::Argument)?,
-                key: None,
-            });
-        }
+        let op = match request {
+            Request::Bind => {
+                if self.bound.is_some() {
+                    return Err(Error::InvalidState);
+                }
+                let Some(&Js::Object(binding)) = call.arguments().get(1) else {
+                    return Err(Error::InvalidState);
+                };
+                self.bound = Some(binding);
+                return Ok(HostResult::Return(Js::Number(Status::Success.code())));
+            }
+            Request::CallbackIntrinsic => {
+                let intrinsic = callback_intrinsic(at(call.arguments(), 2)?)?;
+                let id = call
+                    .associated_intrinsic(1, intrinsic)
+                    .map_err(|_| Error::InvalidState)?
+                    .ok_or(Error::InvalidState)?;
+                return Ok(HostResult::Return(Js::Object(id)));
+            }
+            Request::FunctionIntrinsic(intrinsic) => {
+                let Some(&Js::Object(function)) = call.arguments().get(1) else {
+                    return Err(Error::Argument);
+                };
+                return Ok(HostResult::FunctionIntrinsic {
+                    function,
+                    intrinsic,
+                });
+            }
+            Request::AliasShared => {
+                let previous = matches!(call.arguments().get(1), Some(Js::Object(_))).then_some(1);
+                return Ok(HostResult::AliasLocalShared { previous, next: 2 });
+            }
+            Request::Detach => {
+                call.protect_buffer(1, false)
+                    .map_err(|_| Error::InvalidState)?;
+                return Ok(HostResult::DetachArrayBuffer {
+                    buffer: *call.arguments().get(1).ok_or(Error::Argument)?,
+                    key: None,
+                });
+            }
+            Request::Unknown => {
+                return Ok(HostResult::Return(Js::Number(
+                    Status::InvalidArgument.code(),
+                )));
+            }
+            Request::Command(command) => command,
+        };
         let result = pin!(self.command(op, &mut call)).await;
         let n = match result {
             Ok(n) => n,
-            Err(Error::Unlinkable) => -2.0,
-            Err(Error::Trap(_)) if matches!(op, 27 | 28) => -5.0,
-            Err(Error::Trap(_) | Error::Exhaustion) => -3.0,
-            Err(Error::Argument) => -4.0,
+            Err(Error::Unlinkable) => Status::LinkError.code(),
+            Err(Error::Trap(_)) if op.is_table_access() => Status::OutOfBounds.code(),
+            Err(Error::Trap(_) | Error::Exhaustion) => Status::Trap.code(),
+            Err(Error::Argument) => Status::InvalidArgument.code(),
             Err(Error::Exception(id)) => {
                 self.exception = Some(id);
-                -6.0
+                Status::Thrown.code()
             }
             Err(
                 e @ (Error::Allocation
@@ -233,7 +236,7 @@ impl<'a, H: Modules> Bridge<'a, H> {
     async fn parse(
         &mut self,
         bytes: &[u8],
-        validate: bool,
+        mode: ParseMode,
         strings: bool,
         namespace: Option<&[u16]>,
     ) -> Result<f64, Error> {
@@ -241,7 +244,7 @@ impl<'a, H: Modules> Bridge<'a, H> {
         let module = match pin!(self.store.parse(bytes, &mut remaining)).await? {
             Ok(m) => m,
             Err(ParseError::Invalid | ParseError::Malformed | ParseError::Disallowed) => {
-                return Ok(if validate { 0.0 } else { -1.0 });
+                return Ok(mode.reject(Status::InvalidModule));
             }
             Err(ParseError::Limit) => return Err(Error::Limit(Resource::MemoryBytes)),
             Err(ParseError::Cancelled) => return Err(Error::Cancelled),
@@ -256,11 +259,11 @@ impl<'a, H: Modules> Bridge<'a, H> {
                 let units = import.module.len.checked_add(1).ok_or(Error::Overflow)?;
                 self.store.charge(work_units(units)?, 0).await?;
                 if !jillclimb_extension_metadata::compatible(&view, import, strings, namespace)? {
-                    return Ok(if validate { 0.0 } else { -8.0 });
+                    return Ok(mode.reject(Status::InvalidBuiltin));
                 }
             }
         }
-        if validate {
+        if matches!(mode, ParseMode::Validate) {
             return Ok(1.0);
         }
         let retained = jillclimb_extension_snapshot::module_size::<H>(self.limits, remaining)?;
@@ -273,25 +276,25 @@ impl<'a, H: Modules> Bridge<'a, H> {
         number(len)
     }
 
-    async fn command<J>(&mut self, op: usize, call: &mut HostCall<'_, J>) -> Result<f64, Error>
+    async fn command<J>(&mut self, op: Command, call: &mut HostCall<'_, J>) -> Result<f64, Error>
     where
         J: ExtensionHost,
     {
         let args = call.arguments();
-        if matches!(op, 12 | 39) && self.store.check_module(self.module(at(args, 1)?)?).is_err() {
-            return Ok(-5.0);
+        if op.needs_module_check() && self.store.check_module(self.module(at(args, 1)?)?).is_err() {
+            return Ok(Status::OutOfBounds.code());
         }
         match op {
             // IDL conversion checks the brand. Options and prototype getters
             // can resize the backing buffer before we need the actual bytes.
-            122 => {
+            Command::BufferSource => {
                 if call.is_buffer_source(1).map_err(|_| Error::InvalidState)? {
-                    Ok(0.0)
+                    Ok(Status::Success.code())
                 } else {
                     Err(Error::Argument)
                 }
             }
-            0 | 1 => {
+            Command::Parse(mode) => {
                 let bytes = call
                     .bytes(1)
                     .map_err(|_| Error::InvalidState)?
@@ -304,14 +307,14 @@ impl<'a, H: Modules> Bridge<'a, H> {
                     None | Some(Js::Null) => None,
                     _ => return Err(Error::Argument),
                 };
-                pin!(self.parse(bytes, op == 0, strings, namespace)).await
+                pin!(self.parse(bytes, mode, strings, namespace)).await
             }
-            2..=11 => {
+            Command::Metadata(query) => {
                 let view = self.module(at(args, 1)?)?.view();
-                if matches!(op, 7..=9) || op == 6 && at(args, 2)? == 3 {
+                if query.scans_binary(args)? {
                     self.store.charge(work_units(view.bytes.len())?, 0).await?;
                 }
-                match jillclimb_extension_metadata::query(view, op, args)? {
+                match jillclimb_extension_metadata::query(view, query, args)? {
                     Reply::Number(n) => Ok(n),
                     Reply::Copy { to, bytes } => {
                         self.store.charge(work_units(bytes.len())?, 0).await?;
@@ -319,14 +322,14 @@ impl<'a, H: Modules> Bridge<'a, H> {
                     }
                 }
             }
-            12 | 17..=19 => pin!(self.execute(op, args)).await,
-            140 => number(self.store.suspension_depth()),
-            141 => {
+            Command::Execute(op) => pin!(self.execute(op, args)).await,
+            Command::Depth => number(self.store.suspension_depth()),
+            Command::Abandon => {
                 self.store.abandon_to(at(args, 1)?)?;
-                Ok(0.0)
+                Ok(Status::Success.code())
             }
-            13 => number(self.instance.ok_or(Error::InvalidState)?),
-            14 => {
+            Command::LastInstance => number(self.instance.ok_or(Error::InvalidState)?),
+            Command::ExportAddress => {
                 let instance = self.store.instance(at(args, 1)?)?;
                 address(
                     self.store
@@ -334,12 +337,12 @@ impl<'a, H: Modules> Bridge<'a, H> {
                         .ok_or(Error::Argument)?,
                 )
             }
-            15 => Ok(f64::from(
+            Command::FunctionIndex => Ok(f64::from(
                 self.store.function_index(Extern::Func(at(args, 1)?))?,
             )),
-            16 => {
+            Command::Signature => {
                 let i = at(args, 2)?;
-                let ext = if at(args, 1)? == 4 {
+                let ext = if at(args, 1)? == usize::from(TAG) {
                     Extern::Tag(i)
                 } else {
                     Extern::Func(i)
@@ -351,53 +354,45 @@ impl<'a, H: Modules> Bridge<'a, H> {
                     at(args, 4)?,
                 )
             }
-            100 => {
+            Command::CheckOperand => {
                 let id = at(args, 2)?;
                 let index = at(args, 3)?;
-                let target = match at(args, 1)? {
-                    17 => Operand::Parameter(Extern::Func(id), index),
-                    18 => Operand::CallbackResult(index),
-                    26 | 28 => Operand::TableElement(Extern::Table(id)),
-                    38 => Operand::Parameter(Extern::Tag(id), index),
-                    _ => return Err(Error::Argument),
-                };
-                let (value, false) = unpack(args.get(4..).ok_or(Error::Argument)?)? else {
+                let target = Request::decode(at(args, 1)?).operand_target(id, index)?;
+                let Decoded::Value(value) = unpack(args.get(4..).ok_or(Error::Argument)?)? else {
                     return Err(Error::Argument);
                 };
                 self.store.check_operand(target, value).await?;
-                Ok(0.0)
+                Ok(Status::Success.code())
             }
-            20 => self.read_slot(at(args, 1)?, at(args, 2)?),
-            21..=28 | 39 => pin!(self.variable(op, args)).await,
-            29..=33 | 40 => pin!(self.memory(op, call)).await,
-            35 => number(self.exception.ok_or(Error::InvalidState)?),
-            36 => address(self.store.exception_payload(at(args, 1)?)?.0),
-            37 => {
+            Command::Slot => self.read_slot(at(args, 1)?, at(args, 2)?),
+            Command::Variable(op) => pin!(self.variable(op, args)).await,
+            Command::Memory(op) => pin!(self.memory(op, call)).await,
+            Command::LastException => number(self.exception.ok_or(Error::InvalidState)?),
+            Command::ExceptionTag => address(self.store.exception_payload(at(args, 1)?)?.0),
+            Command::ExceptionRead => {
                 self.slot = Slot::Exception(at(args, 1)?);
-                Ok(0.0)
+                Ok(Status::Success.code())
             }
-            38 => {
+            Command::ExceptionNew => {
                 let tag = Extern::Tag(at(args, 1)?);
                 self.arguments(args, 2).await?;
                 number(self.store.exception(tag, self.inputs.as_ref()).await?)
             }
-            _ => Err(Error::Argument),
         }
     }
 
     async fn operand(&mut self, args: &[Js]) -> Result<Value, Error> {
-        let (value, wrap) = unpack(args)?;
-        if wrap {
-            Ok(Value::Ref(
-                self.store.wrap_extern(value.reference()?).await?,
-            ))
-        } else {
-            Ok(value)
+        match unpack(args)? {
+            Decoded::Value(value) => Ok(value),
+            Decoded::Wrap(reference) => Ok(Value::Ref(self.store.wrap_extern(reference).await?)),
         }
     }
 
     async fn arguments(&mut self, args: &[Js], start: usize) -> Result<(), Error> {
-        let (parts, tail) = args.get(start..).ok_or(Error::Argument)?.as_chunks::<3>();
+        let (parts, tail) = args
+            .get(start..)
+            .ok_or(Error::Argument)?
+            .as_chunks::<OPERAND_WORDS>();
         if !tail.is_empty() {
             return Err(Error::Argument);
         }
@@ -419,10 +414,10 @@ impl<'a, H: Modules> Bridge<'a, H> {
         Ok(())
     }
 
-    async fn execute(&mut self, op: usize, args: &[Js]) -> Result<f64, Error> {
+    async fn execute(&mut self, op: Invocation, args: &[Js]) -> Result<f64, Error> {
         // A nested adapter may itself have been interrupted. A reply must
         // never pop its suspension in place of the one we are answering.
-        let args = if matches!(op, 18 | 19) {
+        let args = if matches!(op, Invocation::Resume | Invocation::Throw) {
             let (last, operands) = args.split_last().ok_or(Error::Argument)?;
             let base = usize::try_from(integer(last)?).map_err(|_| Error::Argument)?;
             if self.store.suspension_depth().checked_sub(1) != Some(base) {
@@ -434,7 +429,7 @@ impl<'a, H: Modules> Bridge<'a, H> {
         };
         self.slot = Slot::Stack;
         let step = match op {
-            12 => {
+            Invocation::Instantiate => {
                 let module = self.module(at(args, 1)?)?;
                 let bindings = args.get(2..).ok_or(Error::Argument)?;
                 let view = module.view();
@@ -449,28 +444,27 @@ impl<'a, H: Modules> Bridge<'a, H> {
                 }))
                 .await?
             }
-            17 => {
+            Invocation::Call => {
                 let f = Extern::Func(at(args, 1)?);
                 self.arguments(args, 2).await?;
                 pin!(self.store.begin_invoke(f, self.inputs.as_ref())).await?
             }
-            18 => {
+            Invocation::Resume => {
                 self.arguments(args, 1).await?;
                 pin!(self.store.resume(Ok(self.inputs.as_ref()))).await?
             }
-            19 => {
+            Invocation::Throw => {
                 let thrown = integer(args.get(1).ok_or(Error::Argument)?)?;
                 let e = usize::try_from(thrown)
                     .map_or(Error::Trap(willclimb::Trap::Unreachable), Error::Exception);
                 pin!(self.store.resume(Err(e))).await?
             }
-            _ => return Err(Error::Argument),
         };
         match step {
-            Step::Return => Ok(0.0),
+            Step::Return => Ok(Status::Success.code()),
             Step::Instance(instance) => {
                 self.instance = Some(instance.index());
-                Ok(0.0)
+                Ok(Status::Success.code())
             }
             Step::Call { key, .. } => Ok(f64::from(key)),
             Step::Notify {
@@ -483,7 +477,7 @@ impl<'a, H: Modules> Bridge<'a, H> {
                     address,
                     count,
                 };
-                Ok(-7.0)
+                Ok(Status::Notify.code())
             }
         }
     }
@@ -498,9 +492,9 @@ impl<'a, H: Modules> Bridge<'a, H> {
                 count,
             } => {
                 return match field {
-                    0 => number(*memory),
-                    1 => number(*address),
-                    2 => Ok(f64::from(*count)),
+                    NOTIFY_MEMORY => number(*memory),
+                    NOTIFY_OFFSET => number(*address),
+                    NOTIFY_LIMIT => Ok(f64::from(*count)),
                     _ => Err(Error::Argument),
                 };
             }
@@ -510,61 +504,75 @@ impl<'a, H: Modules> Bridge<'a, H> {
         if let Value::Ref(Reference::InternalExtern(id)) = v {
             v = Value::Ref(self.store.internal_extern(id)?);
         }
-        pack(v, field)
+        pack(v, Field::try_from(field)?)
     }
 
-    async fn variable(&mut self, op: usize, args: &[Js]) -> Result<f64, Error> {
+    async fn variable(&mut self, op: Variable, args: &[Js]) -> Result<f64, Error> {
         let id = at(args, 1)?;
         let global = Extern::Global(id);
         let table = Extern::Table(id);
         match op {
-            21 => {
+            Variable::GlobalType => {
                 let g = self.store.global_type(global)?;
-                return ty(self.store.owner(global)?, g.ty, g.mutable);
+                return ty(
+                    self.store.owner(global)?,
+                    g.ty,
+                    TypeUse::Global { mutable: g.mutable },
+                );
             }
-            22 => self.slot = Slot::Single(self.store.global(global)?),
-            23 | 39 => {
+            Variable::GlobalGet => self.slot = Slot::Single(self.store.global(global)?),
+            Variable::GlobalSet | Variable::GlobalNew => {
                 let value = self.operand(args.get(2..).ok_or(Error::Argument)?).await?;
-                if op == 39 {
+                if matches!(op, Variable::GlobalNew) {
                     let module = self.module(id)?;
                     return address(pin!(self.store.new_global(module, value)).await?);
                 }
                 self.store.global_set(global, value).await?;
             }
-            24 => {
+            Variable::TableType => {
                 let (elem, bounds, _) = self.store.table_type(table)?;
-                return ty(self.store.owner(table)?, ValType::Ref(elem), bounds.wide);
+                return ty(
+                    self.store.owner(table)?,
+                    ValType::Ref(elem),
+                    TypeUse::Table { wide: bounds.wide },
+                );
             }
-            25 => return number(self.store.table_type(table)?.2),
-            26 | 28 => {
+            Variable::TableLength => return number(self.store.table_type(table)?.2),
+            Variable::TableGrow | Variable::TableSet => {
                 let index = at(args, 2)?;
                 let value = self.operand(args.get(3..).ok_or(Error::Argument)?).await?;
-                if op == 26 {
-                    return grown(self.store.table_grow(table, index, value).await?);
+                if matches!(op, Variable::TableGrow) {
+                    return Ok(grown(self.store.table_grow(table, index, value).await?)?
+                        .unwrap_or(Status::OutOfBounds.code()));
                 }
                 self.store.table_set(table, index, value).await?;
             }
-            27 => self.slot = Slot::Single(self.store.table_get(table, at(args, 2)?)?),
-            _ => return Err(Error::Argument),
+            Variable::TableGet => {
+                self.slot = Slot::Single(self.store.table_get(table, at(args, 2)?)?)
+            }
         }
-        Ok(0.0)
+        Ok(Status::Success.code())
     }
 
-    async fn memory<J>(&mut self, op: usize, call: &mut HostCall<'_, J>) -> Result<f64, Error>
+    async fn memory<J>(&mut self, op: Memory, call: &mut HostCall<'_, J>) -> Result<f64, Error>
     where
         J: ExtensionHost,
     {
         let m = Extern::Memory(at(call.arguments(), 1)?);
         match op {
-            29 => {
+            Memory::Flags => {
                 let ty = self.store.memory_type(m)?;
                 Ok(f64::from(
-                    (u8::from(ty.wide) << 2) | (u8::from(ty.shared) << 1),
+                    (u8::from(ty.wide) << WIDE_MEMORY_BIT)
+                        | (u8::from(ty.shared) << SHARED_MEMORY_BIT),
                 ))
             }
-            30 => number(self.store.memory(m)?.len() >> 16),
-            31 => grown(self.store.memory_grow(m, at(call.arguments(), 2)?).await?),
-            32 | 33 => {
+            Memory::Pages => number(self.store.memory(m)?.len() >> PAGE_SHIFT),
+            Memory::Grow => Ok(
+                grown(self.store.memory_grow(m, at(call.arguments(), 2)?).await?)?
+                    .unwrap_or(Status::OutOfBounds.code()),
+            ),
+            Memory::In | Memory::Out => {
                 // Shared buffers stay live after growth. Only their prefix
                 // is exposed until JS asks for a larger alias.
                 let shared = self.store.memory_type(m)?.shared;
@@ -579,13 +587,220 @@ impl<'a, H: Modules> Bridge<'a, H> {
                 self.store.sync_memory(m, |bytes, modified| {
                     let bytes = bytes.get_mut(..len).ok_or(Error::InvalidState)?;
                     let modified = modified.start.min(len)..modified.end.min(len);
-                    call.sync_buffer(2, shared, bytes, (op == 33).then_some(modified))
-                        .map_err(|_| Error::InvalidState)
+                    call.sync_buffer(
+                        2,
+                        shared,
+                        bytes,
+                        matches!(op, Memory::Out).then_some(modified),
+                    )
+                    .map_err(|_| Error::InvalidState)
                 })?;
-                Ok(0.0)
+                Ok(Status::Success.code())
             }
-            40 => number(self.store.memory_epoch(m)?),
-            _ => Err(Error::Argument),
+            Memory::Generation => number(self.store.memory_epoch(m)?),
+        }
+    }
+}
+
+/// Numbers only cross the private service boundary. Keep this table in
+/// sync with api.js; each handler accepts only its own operations.
+enum Request {
+    Bind,
+    CallbackIntrinsic,
+    FunctionIntrinsic(js::RealmIntrinsic),
+    AliasShared,
+    Detach,
+    Command(Command),
+    Unknown,
+}
+
+impl Request {
+    const fn decode(selector: usize) -> Self {
+        let command = match selector {
+            0 => Command::Parse(ParseMode::Validate),
+            1 => Command::Parse(ParseMode::Retain),
+            2 => Command::Metadata(Query::ImportCount),
+            3 => Command::Metadata(Query::ExportCount),
+            4 => Command::Metadata(Query::ImportKind),
+            5 => Command::Metadata(Query::ExportKind),
+            6 => Command::Metadata(Query::Name),
+            7 => Command::Metadata(Query::CustomCount),
+            8 => Command::Metadata(Query::CustomLength),
+            9 => Command::Metadata(Query::CustomCopy),
+            10 => Command::Metadata(Query::ImportType),
+            11 => Command::Metadata(Query::ImportSignature),
+            12 => Command::Execute(Invocation::Instantiate),
+            13 => Command::LastInstance,
+            14 => Command::ExportAddress,
+            15 => Command::FunctionIndex,
+            16 => Command::Signature,
+            17 => Command::Execute(Invocation::Call),
+            18 => Command::Execute(Invocation::Resume),
+            19 => Command::Execute(Invocation::Throw),
+            20 => Command::Slot,
+            21 => Command::Variable(Variable::GlobalType),
+            22 => Command::Variable(Variable::GlobalGet),
+            23 => Command::Variable(Variable::GlobalSet),
+            24 => Command::Variable(Variable::TableType),
+            25 => Command::Variable(Variable::TableLength),
+            26 => Command::Variable(Variable::TableGrow),
+            27 => Command::Variable(Variable::TableGet),
+            28 => Command::Variable(Variable::TableSet),
+            29 => Command::Memory(Memory::Flags),
+            30 => Command::Memory(Memory::Pages),
+            31 => Command::Memory(Memory::Grow),
+            32 => Command::Memory(Memory::In),
+            33 => Command::Memory(Memory::Out),
+            34 => return Self::Detach,
+            35 => Command::LastException,
+            36 => Command::ExceptionTag,
+            37 => Command::ExceptionRead,
+            38 => Command::ExceptionNew,
+            39 => Command::Variable(Variable::GlobalNew),
+            40 => Command::Memory(Memory::Generation),
+            42 => return Self::AliasShared,
+            99 => return Self::Bind,
+            100 => Command::CheckOperand,
+            120 => return Self::FunctionIntrinsic(js::RealmIntrinsic::ObjectPrototype),
+            121 => return Self::FunctionIntrinsic(js::RealmIntrinsic::ErrorPrototype),
+            122 => Command::BufferSource,
+            130 => return Self::CallbackIntrinsic,
+            140 => Command::Depth,
+            141 => Command::Abandon,
+            _ => return Self::Unknown,
+        };
+        Self::Command(command)
+    }
+
+    const fn operand_target(self, id: usize, index: usize) -> Result<Operand, Error> {
+        let Self::Command(command) = self else {
+            return Err(Error::Argument);
+        };
+        if matches!(command, Command::Execute(Invocation::Call)) {
+            Ok(Operand::Parameter(Extern::Func(id), index))
+        } else if matches!(command, Command::Execute(Invocation::Resume)) {
+            Ok(Operand::CallbackResult(index))
+        } else if matches!(
+            command,
+            Command::Variable(Variable::TableGrow | Variable::TableSet)
+        ) {
+            Ok(Operand::TableElement(Extern::Table(id)))
+        } else if matches!(command, Command::ExceptionNew) {
+            Ok(Operand::Parameter(Extern::Tag(id), index))
+        } else {
+            Err(Error::Argument)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Command {
+    Parse(ParseMode),
+    Metadata(Query),
+    Execute(Invocation),
+    LastInstance,
+    ExportAddress,
+    FunctionIndex,
+    Signature,
+    Slot,
+    Variable(Variable),
+    Memory(Memory),
+    LastException,
+    ExceptionTag,
+    ExceptionRead,
+    ExceptionNew,
+    CheckOperand,
+    BufferSource,
+    Depth,
+    Abandon,
+}
+
+impl Command {
+    const fn is_table_access(self) -> bool {
+        matches!(
+            self,
+            Self::Variable(Variable::TableGet | Variable::TableSet)
+        )
+    }
+
+    const fn needs_module_check(self) -> bool {
+        matches!(
+            self,
+            Self::Execute(Invocation::Instantiate) | Self::Variable(Variable::GlobalNew)
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ParseMode {
+    Validate,
+    Retain,
+}
+
+impl ParseMode {
+    const fn reject(self, reason: Status) -> f64 {
+        match self {
+            Self::Validate => 0.0,
+            Self::Retain => reason.code(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Invocation {
+    Instantiate,
+    Call,
+    Resume,
+    Throw,
+}
+
+#[derive(Clone, Copy)]
+enum Variable {
+    GlobalType,
+    GlobalGet,
+    GlobalSet,
+    GlobalNew,
+    TableType,
+    TableLength,
+    TableGrow,
+    TableGet,
+    TableSet,
+}
+
+#[derive(Clone, Copy)]
+enum Memory {
+    Flags,
+    Pages,
+    Grow,
+    In,
+    Out,
+    Generation,
+}
+
+enum Status {
+    Success,
+    InvalidModule,
+    LinkError,
+    Trap,
+    InvalidArgument,
+    OutOfBounds,
+    Thrown,
+    Notify,
+    InvalidBuiltin,
+}
+
+impl Status {
+    const fn code(self) -> f64 {
+        match self {
+            Self::Success => 0.0,
+            Self::InvalidModule => -1.0,
+            Self::LinkError => -2.0,
+            Self::Trap => -3.0,
+            Self::InvalidArgument => -4.0,
+            Self::OutOfBounds => -5.0,
+            Self::Thrown => -6.0,
+            Self::Notify => -7.0,
+            Self::InvalidBuiltin => -8.0,
         }
     }
 }
@@ -633,6 +848,22 @@ where
     Ok(realm)
 }
 
+const fn callback_intrinsic(selector: usize) -> Result<js::RealmIntrinsic, Error> {
+    Ok(match selector {
+        0 => js::RealmIntrinsic::TypeError,
+        1 => js::RealmIntrinsic::ReflectApply,
+        2 => js::RealmIntrinsic::BigIntAsIntN,
+        3 => js::RealmIntrinsic::MathMax,
+        4 => js::RealmIntrinsic::ReflectGet,
+        5 => js::RealmIntrinsic::Object,
+        6 => js::RealmIntrinsic::FunctionPrototype,
+        7 => js::RealmIntrinsic::Proxy,
+        8 => js::RealmIntrinsic::Array,
+        9 => js::RealmIntrinsic::Error,
+        _ => return Err(Error::InvalidState),
+    })
+}
+
 fn destination<'a, J>(call: &'a mut HostCall<'_, J>, i: usize) -> Result<&'a mut [u8], Error>
 where
     J: ExtensionHost,
@@ -646,7 +877,7 @@ const fn copy(target: &mut [u8], source: &[u8]) -> Result<f64, Error> {
         return Err(Error::Argument);
     }
     target.copy_from_slice(source);
-    Ok(0.0)
+    Ok(Status::Success.code())
 }
 fn work_units(n: usize) -> Result<u64, Error> {
     u64::try_from(n).map_err(|_| Error::Overflow)

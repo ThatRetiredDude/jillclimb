@@ -6,6 +6,7 @@ interpreter_library(
     visibility = ["//willclimb/runtime/numeric:__pkg__"],
     deps = [
         "//lib/runtime/float",
+        "//willclimb/module/opcode",
         "//willclimb/runtime/numeric/real",
         "//willclimb/runtime/value",
     ],

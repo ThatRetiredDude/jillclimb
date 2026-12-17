@@ -7,7 +7,8 @@
 
   // Do not consult guest prototypes for internal lists, records or slot access.
   const { ArrayBuffer, SharedArrayBuffer, BigInt, Number, Error, TypeError, RangeError, Uint8Array, Proxy } = globalThis;
-  if (bridge(99, bridge) !== 0) throw new TypeError("WebAssembly service already bound");
+  const BIND = 99, SUCCESS = 0;
+  if (bridge(BIND, bridge) !== SUCCESS) throw new TypeError("WebAssembly service already bound");
   const { create, defineProperty, getPrototypeOf, setPrototypeOf, freeze, is } = Object;
   const { apply, construct } = Reflect;
   const { asIntN } = BigInt;
@@ -53,12 +54,31 @@
   const REALM_OBJECT = 120, REALM_ERROR = 121, BUFFER_SOURCE = 122;
   const DEPTH = 140, ABANDON = 141;
 
+  // On entry to Wasm a positive reply is a callback index; a negative
+  // one reports a failure or a request to notify local waiters.
+  const INVALID_MODULE = -1, LINK_ERROR = -2, TRAP = -3, INVALID_ARGUMENT = -4;
+  const OUT_OF_BOUNDS = -5, THROWN = -6, NOTIFY = -7, INVALID_BUILTIN = -8;
+  const BUILTIN_TRAP = -1;
+  const SLOT_TAG = 0, SLOT_LOW = 1, SLOT_HIGH = 2;
+  const NOTIFY_MEMORY = 0, NOTIFY_OFFSET = 1, NOTIFY_LIMIT = 2;
+  const IMPORT_MODULE = 0, IMPORT_NAME = 1, EXPORT_NAME = 2, CUSTOM_NAME = 3;
+  const PARAMETERS = 0, RESULTS = 1;
+
+  const CALLBACK_TYPE_ERROR = 0, CALLBACK_APPLY = 1, CALLBACK_AS_INT_N = 2;
+  const CALLBACK_TO_NUMBER = 3, CALLBACK_GET = 4, CALLBACK_OBJECT = 5;
+  const CALLBACK_FUNCTION_PROTOTYPE = 6, CALLBACK_PROXY = 7;
+  const CALLBACK_ARRAY = 8, CALLBACK_ERROR = 9;
+
   const FUNC = 0, TABLE = 1, MEMORY = 2, GLOBAL = 3, TAG = 4;
   const MODULE = 5, INSTANCE = 6, EXCEPTION = 7;
   const I32 = 127, I64 = 126, F32 = 125, F64 = 124, V128 = 123;
   const NULL = 113, FUNCREF = 112, EXTERN = 111, ANY = 110, EQ = 109;
   const I31 = 108, STRUCT = 107, ARRAY = 106, EXN = 105, NOEXN = 116;
   const NON_NULL = 128, MUTABLE = 256, WIDE = 256, CONCRETE = 512;
+  const TYPE_MASK = 127, WRAP_EXTERN = 1, I31_PAYLOAD = 0x7fffffff;
+  const WORD_BITS = 32n, WORD_MASK = 0xffffffffn, I64_BITS = 64;
+  const U32_MAX = 0xffffffff, U64_MAX = 0xffffffffffffffffn;
+  const HAS_MAXIMUM = 1, SHARED_MEMORY = 2, WIDE_ADDRESS = 4, PAGE_BYTES = 65536;
   const kinds = ["function", "table", "memory", "global", "tag"];
   const types = {__proto__: null, i32: I32, i64: I64, f32: F32, f64: F64,
                  v128: V128, anyfunc: FUNCREF, externref: EXTERN};
@@ -137,15 +157,17 @@
 
   function check(status, Type = TypeError) {
     if (status >= 0) return status;
-    if (status === -1) throw new CompileError("invalid WebAssembly module");
-    if (status === -2) throw new LinkError("incompatible WebAssembly import");
-    if (status === -4) throw new Type("invalid WebAssembly argument");
-    if (status === -5) throw new RangeError("WebAssembly bounds exceeded");
-    if (status === -6) throw exception(bridge(LAST_EXN));
-    if (status === -8) throw new CompileError("incompatible WebAssembly built-in");
+    if (status === INVALID_MODULE) throw new CompileError("invalid WebAssembly module");
+    if (status === LINK_ERROR) throw new LinkError("incompatible WebAssembly import");
+    if (status === INVALID_ARGUMENT) throw new Type("invalid WebAssembly argument");
+    if (status === OUT_OF_BOUNDS) throw new RangeError("WebAssembly bounds exceeded");
+    if (status === THROWN) throw exception(bridge(LAST_EXN));
+    if (status === INVALID_BUILTIN) throw new CompileError("incompatible WebAssembly built-in");
     throw new RuntimeError("WebAssembly trap");
   }
 
+  const UTF8_CONTINUATION = 0x80, UTF8_THREE = 0xe0, UTF8_FOUR = 0xf0;
+  const UTF8_PAYLOAD = 0x3f, UTF8_BITS = 6, CHUNK_POINTS = 256;
   // The module validator has already checked that names are well-formed UTF-8.
   function name(id, which, i) {
     const size = bridge(NAME, id, which, i);
@@ -156,13 +178,13 @@
     let j = 0, next = 0;
     while (j < size) {
       let code = bytes[j++];
-      if (code >= 128) {
-        let count = code < 224 ? 1 : code < 240 ? 2 : 3;
-        code &= 63 >> count;
-        while (count-- > 0) code = (code << 6) | (bytes[j++] & 63);
+      if (code >= UTF8_CONTINUATION) {
+        let count = code < UTF8_THREE ? 1 : code < UTF8_FOUR ? 2 : 3;
+        code &= UTF8_PAYLOAD >> count;
+        while (count-- > 0) code = (code << UTF8_BITS) | (bytes[j++] & UTF8_PAYLOAD);
       }
       points[next++] = code;
-      if (next === 256 || j === size) {
+      if (next === CHUNK_POINTS || j === size) {
         points.length = next;
         chunks[chunks.length] = apply(fromCodePoint, undefined, points);
         next = 0;
@@ -178,8 +200,8 @@
       const kind = kinds[bridge(imports ? IMPORT_KIND : EXPORT_KIND, m.id, i)];
       if (imports && m.hidden[i] !== undefined) continue;
       result[result.length] = imports
-        ? {module: name(m.id, 0, i), name: name(m.id, 1, i), kind}
-        : {name: name(m.id, 2, i), kind};
+        ? {module: name(m.id, IMPORT_MODULE, i), name: name(m.id, IMPORT_NAME, i), kind}
+        : {name: name(m.id, EXPORT_NAME, i), kind};
     }
     return setPrototypeOf(result, arrayPrototype);
   }
@@ -212,7 +234,7 @@
     if (flags.duplicate) {
       const valid = check(bridge(VALIDATE, bytes));
       if (op === VALIDATE) return 0;
-      return valid ? -8 : -1;
+      return valid ? INVALID_BUILTIN : INVALID_MODULE;
     }
     return bridge(op, bytes, flags.strings, flags.namespace);
   }
@@ -222,15 +244,36 @@
     if (!flags.strings && flags.namespace === null) return hidden;
     const n = bridge(IMPORT_COUNT, id);
     for (let i = 0; i < n; i++) {
-      const module = name(id, 0, i);
+      const module = name(id, IMPORT_MODULE, i);
       if (module === flags.namespace) {
-        hidden[i] = name(id, 1, i);
+        hidden[i] = name(id, IMPORT_NAME, i);
       } else if (flags.strings && module === "wasm:js-string") {
-        const entry = strings[name(id, 1, i)];
+        const entry = strings[name(id, IMPORT_NAME, i)];
         if (entry) hidden[i] = entry;
       }
     }
     return hidden;
+  }
+
+  // Core binary encodings for the private helper and constructor modules.
+  const TYPE_SECTION = 1, FUNCTION_SECTION = 3, TABLE_SECTION = 4, MEMORY_SECTION = 5;
+  const GLOBAL_SECTION = 6, EXPORT_SECTION = 7, CODE_SECTION = 10, TAG_SECTION = 13;
+  const ARRAY_TYPE = 0x5e, FUNCTION_TYPE = 0x60, REF_NULL_TYPE = 0x63, REF_TYPE = 0x64;
+  const PACKED_I16 = 0x77, END = 0x0b, LOCAL_GET = 0x20, REF_NULL = 0xd0;
+  const I32_CONST = 0x41, I64_CONST = 0x42, F32_CONST = 0x43, F64_CONST = 0x44;
+  const GC = 0xfb, ARRAY_GET_U = 0x0d, ARRAY_SET = 0x0e, ARRAY_LEN = 0x0f;
+  const EXTERN_CONVERT_ANY = 0x1b, REF_I31 = 0x1c;
+  const LEB_BITS = 7n, LEB_MORE = 0x80, LEB_MASK = 0x7fn;
+  function moduleHeader() {
+    return list(0, 97, 115, 109, 1, 0, 0, 0); // "\0asm", binary version 1
+  }
+  function sized(bytes, body) {
+    unsigned(bytes, body.length);
+    append(bytes, body);
+  }
+  function section(bytes, id, body) {
+    bytes[bytes.length] = id;
+    sized(bytes, body);
   }
 
   // Keep Wasm GC arrays opaque. Use ordinary validated code with (array
@@ -238,20 +281,25 @@
   let arrays;
   function arrayOps() {
     if (!arrays) {
-      const bytes = list(
-        0, 97, 115, 109, 1, 0, 0, 0,
-        1, 24, 4, 94, 119, 1, // array and three function types
-        96, 1, 99, 0, 1, 127,
-        96, 2, 99, 0, 127, 1, 127,
-        96, 3, 99, 0, 127, 127, 0,
-        3, 4, 3, 1, 2, 3,
-        7, 19, 3, // exports len, get, set
-        3, 108, 101, 110, 0, 0, 3, 103, 101, 116, 0, 1, 3, 115, 101, 116, 0, 2,
-        10, 30, 3,
-        6, 0, 32, 0, 251, 15, 11,                    // array.len
-        9, 0, 32, 0, 32, 1, 251, 13, 0, 11,          // array.get_u
-        11, 0, 32, 0, 32, 1, 32, 2, 251, 14, 0, 11   // array.set
-      );
+      const bytes = moduleHeader();
+      section(bytes, TYPE_SECTION, [
+        4, ARRAY_TYPE, PACKED_I16, 1,
+        FUNCTION_TYPE, 1, REF_NULL_TYPE, 0, 1, I32,
+        FUNCTION_TYPE, 2, REF_NULL_TYPE, 0, I32, 1, I32,
+        FUNCTION_TYPE, 3, REF_NULL_TYPE, 0, I32, I32, 0
+      ]);
+      section(bytes, FUNCTION_SECTION, [3, 1, 2, 3]);
+      section(bytes, EXPORT_SECTION, [
+        3,
+        3, 108, 101, 110, FUNC, 0, // len
+        3, 103, 101, 116, FUNC, 1, // get
+        3, 115, 101, 116, FUNC, 2  // set
+      ]);
+      const code = list(3);
+      sized(code, [0, LOCAL_GET, 0, GC, ARRAY_LEN, END]);
+      sized(code, [0, LOCAL_GET, 0, LOCAL_GET, 1, GC, ARRAY_GET_U, 0, END]);
+      sized(code, [0, LOCAL_GET, 0, LOCAL_GET, 1, LOCAL_GET, 2, GC, ARRAY_SET, 0, END]);
+      section(bytes, CODE_SECTION, code);
       const instance = new Instance(new Module(new Uint8Array(bytes)));
       arrays = slot(instance, INSTANCE).exports;
     }
@@ -324,7 +372,7 @@
       const key = `${sectionName}`;
       const result = list(), count = bridge(CUSTOM_COUNT, id);
       for (let i = 0; i < count; i++) {
-        if (key !== name(id, 3, i)) continue;
+        if (key !== name(id, CUSTOM_NAME, i)) continue;
         const size = bridge(CUSTOM_LENGTH, id, i);
         const buffer = new ArrayBuffer(size);
         check(bridge(CUSTOM_COPY, id, i, buffer));
@@ -346,19 +394,19 @@
   // target's. Importing a revoked callable proxy must not invoke or unwrap it.
   // Resolve original intrinsics directly, never through guest properties.
   function callbackRealm(fn) {
-    const Type = bridge(CALLBACK_INTRINSIC, fn, 0);
+    const Type = bridge(CALLBACK_INTRINSIC, fn, CALLBACK_TYPE_ERROR);
     if (Type === TypeError) return local;
     return {
       __proto__: null, TypeError: Type,
-      apply: bridge(CALLBACK_INTRINSIC, fn, 1),
-      asIntN: bridge(CALLBACK_INTRINSIC, fn, 2),
-      toNumber: bridge(CALLBACK_INTRINSIC, fn, 3),
-      get: bridge(CALLBACK_INTRINSIC, fn, 4),
-      Object: bridge(CALLBACK_INTRINSIC, fn, 5),
-      functionPrototype: bridge(CALLBACK_INTRINSIC, fn, 6),
-      Proxy: bridge(CALLBACK_INTRINSIC, fn, 7),
-      Array: bridge(CALLBACK_INTRINSIC, fn, 8),
-      Error: bridge(CALLBACK_INTRINSIC, fn, 9)
+      apply: bridge(CALLBACK_INTRINSIC, fn, CALLBACK_APPLY),
+      asIntN: bridge(CALLBACK_INTRINSIC, fn, CALLBACK_AS_INT_N),
+      toNumber: bridge(CALLBACK_INTRINSIC, fn, CALLBACK_TO_NUMBER),
+      get: bridge(CALLBACK_INTRINSIC, fn, CALLBACK_GET),
+      Object: bridge(CALLBACK_INTRINSIC, fn, CALLBACK_OBJECT),
+      functionPrototype: bridge(CALLBACK_INTRINSIC, fn, CALLBACK_FUNCTION_PROTOTYPE),
+      Proxy: bridge(CALLBACK_INTRINSIC, fn, CALLBACK_PROXY),
+      Array: bridge(CALLBACK_INTRINSIC, fn, CALLBACK_ARRAY),
+      Error: bridge(CALLBACK_INTRINSIC, fn, CALLBACK_ERROR)
     };
   }
   function importAddress(id, i, value, builtin) {
@@ -369,14 +417,14 @@
       const callback = callbacks.length;
       callbacks[callback] = {
         __proto__: null, builtin, fn: value, realm: callbackRealm(value),
-        params: signature(IMPORT_SIGNATURE, id, i, 0),
-        results: signature(IMPORT_SIGNATURE, id, i, 1)
+        params: signature(IMPORT_SIGNATURE, id, i, PARAMETERS),
+        results: signature(IMPORT_SIGNATURE, id, i, RESULTS)
       };
       return -callback;
     }
     if (kind === GLOBAL) {
       const type = bridge(IMPORT_TYPE, id, i);
-      const base = type & 127;
+      const base = type & TYPE_MASK;
       if (type & MUTABLE || base === V128 ||
           (base === I64 && typeof value !== "bigint") ||
           (base >= F64 && base !== I64 && typeof value !== "number")) {
@@ -407,8 +455,8 @@
         const hidden = m.hidden[i];
         let value = hidden;
         if (hidden === undefined) {
-          const group = object(imports[name(id, 0, i)]);
-          value = group[name(id, 1, i)];
+          const group = object(imports[name(id, IMPORT_MODULE, i)]);
+          value = group[name(id, IMPORT_NAME, i)];
         }
         args[args.length] = importAddress(id, i, value, hidden !== undefined);
       }
@@ -417,7 +465,7 @@
       const length = bridge(EXPORT_COUNT, id);
       for (let i = 0; i < length; i++) {
         const kind = bridge(EXPORT_KIND, id, i);
-        exports[name(id, 2, i)] = wrap(kind, bridge(EXPORT_ADDRESS, instance, i));
+        exports[name(id, EXPORT_NAME, i)] = wrap(kind, bridge(EXPORT_ADDRESS, instance, i));
       }
       record(receiver, INSTANCE, instance).exports = freeze(exports);
       return receiver;
@@ -456,7 +504,7 @@
     return id;
   }
   function exposed(type, Type = TypeError) {
-    const base = type & 127;
+    const base = type & TYPE_MASK;
     if (base === V128 || base === EXN || base === NOEXN) {
       throw new Type("JavaScript cannot represent this WebAssembly type");
     }
@@ -478,9 +526,9 @@
     }
     if (tag === I32) lo = (+value) | 0;
     else if (tag === I64) {
-      const signed = realm.asIntN(64, value);
-      lo = Number(signed & 0xffffffffn);
-      hi = Number((signed >> 32n) & 0xffffffffn);
+      const signed = realm.asIntN(I64_BITS, value);
+      lo = Number(signed & WORD_MASK);
+      hi = Number((signed >> WORD_BITS) & WORD_MASK);
     } else if (tag === F32) lo = fround(+value);
     else if (tag === F64) lo = +value;
     else if (value === null && !(type & NON_NULL)) tag = NULL;
@@ -490,12 +538,12 @@
       if (tag === FUNCREF && r && r.kind === FUNC) lo = r.id;
       else if ((tag === ANY || tag === EQ || tag === I31 || tag === EXTERN) &&
                typeof value === "number" && is(value, (value << 1) >> 1)) {
-        hi = tag === EXTERN ? 1 : 0;
+        hi = tag === EXTERN ? WRAP_EXTERN : 0;
         tag = I31;
-        lo = value & 0x7fffffff;
+        lo = value & I31_PAYLOAD;
       } else if (r && (r.kind === STRUCT || r.kind === ARRAY) &&
                  (tag === ANY || tag === EQ || tag === EXTERN || tag === r.kind)) {
-        hi = tag === EXTERN ? 1 : 0;
+        hi = tag === EXTERN ? WRAP_EXTERN : 0;
         tag = r.kind;
         lo = r.id;
       } else if (tag === ANY || tag === EXTERN) lo = externId(value);
@@ -513,8 +561,8 @@
     args[args.length] = hi;
   }
   function read(i, realm = local) {
-    const tag = exposed(bridge(SLOT, i, 0), realm.TypeError), lo = bridge(SLOT, i, 1);
-    if (tag === I64) return (BigInt(bridge(SLOT, i, 2) | 0) << 32n) | BigInt(lo);
+    const tag = exposed(bridge(SLOT, i, SLOT_TAG), realm.TypeError), lo = bridge(SLOT, i, SLOT_LOW);
+    if (tag === I64) return (BigInt(bridge(SLOT, i, SLOT_HIGH) | 0) << WORD_BITS) | BigInt(lo);
     if (tag >= F64) return lo;
     if (tag === NULL) return null;
     if (tag === I31) return (lo << 1) >> 1;
@@ -573,18 +621,18 @@
         // this step's result before refreshing any JS memory mirrors.
         let memory, offset, limit, entry, input, failure;
         try {
-          if (status === 0) {
+          if (status === SUCCESS) {
             if (!results) return bridge(LAST_INSTANCE);
-            if (simple) return bridge(SLOT, 0, 1);
+            if (simple) return bridge(SLOT, 0, SLOT_LOW);
             if (results.length === 1) return read(0, realm);
             if (results.length > 1) return setPrototypeOf(values(results.length, realm), realm.Array.prototype);
             return;
           }
-          if (status === -7) {
-            memory = bridge(SLOT, 0, 0);
-            offset = bridge(SLOT, 0, 1);
-            limit = bridge(SLOT, 0, 2);
-          } else if (status === -6) {
+          if (status === NOTIFY) {
+            memory = bridge(SLOT, 0, NOTIFY_MEMORY);
+            offset = bridge(SLOT, 0, NOTIFY_OFFSET);
+            limit = bridge(SLOT, 0, NOTIFY_LIMIT);
+          } else if (status === THROWN) {
             failure = bridge(LAST_EXN);
           } else if (status > 0) {
             entry = callbacks[status];
@@ -596,7 +644,7 @@
         } finally {
           syncMemories(false);
         }
-        if (status === -7) {
+        if (status === NOTIFY) {
           // Only the exposed prefix can have local waitAsync registrations.
           const wrapper = cached[MEMORY + ":" + memory];
           const r = wrapper && getSlot(wrapper);
@@ -604,8 +652,8 @@
           args = list(RESUME);
           encode(args, I32, count);
         } else {
-          if (status === -6) throw exception(failure, realm);
-          if (status === -3 && realm !== local) {
+          if (status === THROWN) throw exception(failure, realm);
+          if (status === TRAP && realm !== local) {
             const proto = fallback(realm.Error.prototype, "RuntimeError", true);
             throw setPrototypeOf(new realm.Error("WebAssembly trap"), proto);
           }
@@ -615,7 +663,7 @@
             args = callback(entry, input);
           } catch (error) {
             const r = getSlot(error);
-            if (entry.builtin) args = list(THROW, -1);
+            if (entry.builtin) args = list(THROW, BUILTIN_TRAP);
             else if (r && r.kind === EXCEPTION) args = list(THROW, r.id);
             else {
               const payload = list(EXN_NEW, slot(jsTag, TAG).id);
@@ -634,8 +682,8 @@
     }
   }
   function exportedFunction(id, realm) {
-    const params = signature(SIGNATURE, FUNC, id, 0);
-    const results = signature(SIGNATURE, FUNC, id, 1);
+    const params = signature(SIGNATURE, FUNC, id, PARAMETERS);
+    const results = signature(SIGNATURE, FUNC, id, RESULTS);
     // Zero-argument calls can share their immutable request even on reentry.
     // Numeric results have a known slot representation.
     const simple = params.length === 0 && results.length === 1 &&
@@ -664,10 +712,10 @@
     if (kind === TABLE) r.type = bridge(TABLE_TYPE, id);
     if (kind === MEMORY) {
       const flags = bridge(MEMORY_FLAGS, id);
-      r.wide = (flags & 4) !== 0;
-      r.shared = (flags & 2) !== 0;
+      r.wide = (flags & WIDE_ADDRESS) !== 0;
+      r.shared = (flags & SHARED_MEMORY) !== 0;
     }
-    if (kind === TAG) r.params = signature(SIGNATURE, TAG, id, 0);
+    if (kind === TAG) r.params = signature(SIGNATURE, TAG, id, PARAMETERS);
     // A call-depth error can interrupt any of the calls above. Only a
     // fully initialized wrapper may be returned by a subsequent lookup.
     cached[kind + ":" + id] = object;
@@ -701,9 +749,9 @@
   const modules = create(null);
   function unsigned(bytes, value) {
     let n = BigInt(value);
-    while (n >= 128n) {
-      bytes[bytes.length] = Number(n & 127n) | 128;
-      n >>= 7n;
+    while (n > LEB_MASK) {
+      bytes[bytes.length] = Number(n & LEB_MASK) | LEB_MORE;
+      n >>= LEB_BITS;
     }
     bytes[bytes.length] = Number(n);
   }
@@ -713,14 +761,14 @@
   function definition(kind, key, body) {
     const label = kind + ":" + key;
     if (modules[label] !== undefined) return modules[label];
-    const bytes = list(0, 97, 115, 109, 1, 0, 0, 0);
-    bytes[8] = kind === TAG ? 1 : kind === TABLE ? 4 : kind === MEMORY ? 5 : 6;
-    unsigned(bytes, body.length);
-    append(bytes, body);
-    if (kind === TAG) append(bytes, [13, 3, 1, 0, 0]);
-    append(bytes, [7, 4, 1, 0, kind, 0]);
+    const bytes = moduleHeader();
+    const idSection = kind === TAG ? TYPE_SECTION : kind === TABLE ? TABLE_SECTION :
+                      kind === MEMORY ? MEMORY_SECTION : GLOBAL_SECTION;
+    section(bytes, idSection, body);
+    if (kind === TAG) section(bytes, TAG_SECTION, [1, 0, 0]);
+    section(bytes, EXPORT_SECTION, [1, 0, kind, 0]);
     const id = bridge(PARSE, new Uint8Array(bytes));
-    if (id === -1 && (kind === TABLE || kind === MEMORY)) {
+    if (id === INVALID_MODULE && (kind === TABLE || kind === MEMORY)) {
       throw new RangeError("invalid WebAssembly table or memory size");
     }
     check(id);
@@ -741,22 +789,22 @@
     const args = list(GLOBAL_NEW, 0);
     encode(args, type, value);
     const body = list(1);
-    if (type & NON_NULL) body[body.length] = 100;
-    append(body, [type & 127, mutable ? 1 : 0]);
+    if (type & NON_NULL) body[body.length] = REF_TYPE;
+    append(body, [type & TYPE_MASK, mutable ? 1 : 0]);
     if (type & NON_NULL) {
-      const base = type & 127;
+      const base = type & TYPE_MASK;
       if (base !== ANY && base !== EQ && base !== I31 && base !== EXTERN) {
         throw new LinkError("use a WebAssembly.Global for this non-nullable reference");
       }
       // Use ref.i31 (i32.const 0) as the non-null template initializer.
-      append(body, [65, 0, 251, 28]);
-      if (base === EXTERN) append(body, [251, 27]); // extern.convert_any
+      append(body, [I32_CONST, 0, GC, REF_I31]);
+      if (base === EXTERN) append(body, [GC, EXTERN_CONVERT_ANY]);
     } else if (type >= F64) {
-      body[body.length] = 65 + I32 - type;
-      const size = type === F32 ? 4 : type === F64 ? 8 : 1;
-      for (let i = 0; i < size; i++) body[body.length] = 0;
-    } else append(body, [208, type]);
-    body[body.length] = 11;
+      if (type === F64) append(body, [F64_CONST, 0, 0, 0, 0, 0, 0, 0, 0]);
+      else if (type === F32) append(body, [F32_CONST, 0, 0, 0, 0]);
+      else append(body, [type === I64 ? I64_CONST : I32_CONST, 0]);
+    } else append(body, [REF_NULL, type]);
+    body[body.length] = END;
     args[1] = definition(GLOBAL, type + ":" + mutable, body);
     return check(apply(bridge, undefined, args));
   }
@@ -809,7 +857,7 @@
       throw new TypeError("use a BigInt for an i64 index or size");
     }
     const integer = BigInt(value);
-    if (integer < 0n || integer > 0xffffffffffffffffn) {
+    if (integer < 0n || integer > U64_MAX) {
       throw new TypeError("index or size is outside the unsigned 64-bit range");
     }
     return integer;
@@ -817,7 +865,7 @@
   function index(value, wide) {
     if (wide) return wideIndex(value);
     const n = trunc(+value);
-    if (!(n >= 0 && n <= 0xffffffff)) {
+    if (!(n >= 0 && n <= U32_MAX)) {
       throw new TypeError("index or size is outside the unsigned 32-bit range");
     }
     return n;
@@ -837,7 +885,8 @@
     if (max !== undefined && min > max) throw new RangeError("initial size exceeds maximum");
     if (shared && max === undefined) throw new TypeError("shared memory requires a maximum size");
     const body = kind === TABLE ? list(1, element) : list(1);
-    const flags = (wide ? 4 : 0) | (shared ? 2 : 0) | (max === undefined ? 0 : 1);
+    const flags = (wide ? WIDE_ADDRESS : 0) | (shared ? SHARED_MEMORY : 0) |
+                  (max === undefined ? 0 : HAS_MAXIMUM);
     body[body.length] = flags;
     unsigned(body, min);
     if (max !== undefined) unsigned(body, max);
@@ -925,7 +974,7 @@
       if (r.buffer && !r.shared) return r.buffer;
       const generation = bridge(MEMORY_GENERATION, r.id);
       if (generation !== r.generation) {
-        const size = bridge(MEMORY_PAGES, r.id) * 65536;
+        const size = bridge(MEMORY_PAGES, r.id) * PAGE_BYTES;
         const buffer = r.shared ? freeze(new SharedArrayBuffer(size)) : new ArrayBuffer(size);
         if (r.shared) {
           // Older aliases may have received writes since growth.
@@ -963,7 +1012,7 @@
         key += ":" + type;
       }
       const receiver = create(prototype(new.target, Tag, "Tag"));
-      const body = list(1, 96);
+      const body = list(1, FUNCTION_TYPE);
       unsigned(body, params.length);
       append(body, params);
       body[body.length] = 0;

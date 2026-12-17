@@ -4,6 +4,5 @@ interpreter_library(
     name = "types",
     src = "lib.rs",
     visibility = ["//willclimb:__subpackages__"],
-    deps = [
-    ],
+    deps = ["//willclimb/module/opcode"],
 )

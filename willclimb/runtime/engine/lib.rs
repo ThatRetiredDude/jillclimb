@@ -19,8 +19,8 @@ use willclimb_snapshot::{
 use willclimb_stack::{Handler, Stack};
 use willclimb_task::{Error, Host, List, Task, add, ix, mul, sub};
 use willclimb_types::{
-    Bounds, Composite, Global, HeapType, Immediate, Import, Init, Instruction, Item, Mode, Packed,
-    RefType, Span, ValType,
+    Bounds, Composite, Global, HeapType, Immediate, Import, Init, Instruction, Item,
+    MAX_MEMORY32_PAGES, Mode, Packed, RefType, Span, V128_BYTES, ValType, opcode as op,
 };
 use willclimb_value::{Extern, Reference, Trap, Value};
 use willclimb_view::View;
@@ -44,6 +44,20 @@ macro_rules! capacities {
 // already metered type list, never a host hash or a recursive tree walk.
 // No valid list can contain an element at usize::MAX.
 const NONE: usize = usize::MAX;
+const UNLINKED: usize = usize::MAX;
+const I31_MASK: u32 = 0x7fff_ffff;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum HostCalls {
+    Direct,
+    Suspend,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum CallMode {
+    Regular,
+    Tail,
+}
 
 /// Handles, including reference values, are local to their issuing store.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -495,7 +509,7 @@ impl<'a, H: Host> Store<'a, H> {
         let v = self.view(owner)?;
         for (i, bounds) in v.memories.iter().copied().enumerate() {
             let item = Item::Memory(index(i)?);
-            if self.addr(owner, item)? != usize::MAX {
+            if self.addr(owner, item)? != UNLINKED {
                 continue;
             }
             let epoch = input.count()?;
@@ -514,7 +528,7 @@ impl<'a, H: Host> Store<'a, H> {
         }
         for (i, t) in v.tables.iter().enumerate() {
             let item = Item::Table(index(i)?);
-            if self.addr(owner, item)? != usize::MAX {
+            if self.addr(owner, item)? != UNLINKED {
                 continue;
             }
             let len = input.count()?;
@@ -1059,7 +1073,7 @@ impl<'a, H: Host> Store<'a, H> {
         module: &'a Module<H>,
         resolve: impl FnMut(&Self, &str, &str) -> Option<Extern> + Send,
     ) -> Result<Instance, Error> {
-        let Step::Instance(i) = pin!(self.link(module, resolve, false)).await? else {
+        let Step::Instance(i) = pin!(self.link(module, resolve, HostCalls::Direct)).await? else {
             return Err(Error::InvalidState);
         };
         Ok(i)
@@ -1071,7 +1085,7 @@ impl<'a, H: Host> Store<'a, H> {
         module: &'a Module<H>,
         resolve: impl FnMut(&Self, &str, &str) -> Option<Extern> + Send,
     ) -> Result<Step, Error> {
-        pin!(self.link(module, resolve, true)).await
+        pin!(self.link(module, resolve, HostCalls::Suspend)).await
     }
 
     /// Check hard bounds before changing the store. Adapters can report
@@ -1098,13 +1112,13 @@ impl<'a, H: Host> Store<'a, H> {
         &mut self,
         module: &'a Module<H>,
         resolve: impl FnMut(&Self, &str, &str) -> Option<Extern> + Send,
-        stepping: bool,
+        calls: HostCalls,
     ) -> Result<Step, Error> {
         self.check()?;
         self.check_module(module)?;
         self.ready = false;
         self.reset();
-        let result = pin!(self.create(module, resolve, stepping)).await;
+        let result = pin!(self.create(module, resolve, calls)).await;
         self.finish(&result);
         result
     }
@@ -1153,7 +1167,7 @@ impl<'a, H: Host> Store<'a, H> {
         &mut self,
         module: &'a Module<H>,
         mut resolve: impl FnMut(&Self, &str, &str) -> Option<Extern> + Send,
-        stepping: bool,
+        calls: HostCalls,
     ) -> Result<Step, Error> {
         let base = self.addresses.count();
         let types = self.identities.count();
@@ -1191,7 +1205,7 @@ impl<'a, H: Host> Store<'a, H> {
         pin!(self.initialize(owner)).await?;
         if let Some(start) = v.start {
             let addr = self.addr(owner, Item::Func(start))?;
-            return pin!(self.run(Some(addr), Some(Instance(owner)), stepping)).await;
+            return pin!(self.run(Some(addr), Some(Instance(owner)), calls)).await;
         }
         self.task.check()?;
         Ok(Step::Instance(Instance(owner)))
@@ -1253,7 +1267,7 @@ impl<'a, H: Host> Store<'a, H> {
         let owner = self.modules.count();
         let base = self.addresses.count();
         self.addresses
-            .fill(&mut self.task, sub(linked.end, base)?, usize::MAX)
+            .fill(&mut self.task, sub(linked.end, base)?, UNLINKED)
             .await?;
         self.modules.push(&mut self.task, *linked).await?;
         if linked.source == owner {
@@ -1358,7 +1372,7 @@ impl<'a, H: Host> Store<'a, H> {
         }
         for (i, ty) in v.tags.iter().copied().enumerate() {
             let item = Item::Tag(index(i)?);
-            if self.addr(owner, item)? == usize::MAX {
+            if self.addr(owner, item)? == UNLINKED {
                 self.bind(owner, item, self.tags.count())?;
                 self.tags.push(&mut self.task, Tag { owner, ty }).await?;
             }
@@ -1370,7 +1384,7 @@ impl<'a, H: Host> Store<'a, H> {
         let v = self.view(owner)?;
         for (i, bounds) in v.memories.iter().copied().enumerate() {
             let item = Item::Memory(index(i)?);
-            if self.addr(owner, item)? != usize::MAX {
+            if self.addr(owner, item)? != UNLINKED {
                 continue;
             }
             let len = mul(extent(bounds.min)?, PAGE)?;
@@ -1405,7 +1419,7 @@ impl<'a, H: Host> Store<'a, H> {
         }
         for (i, table) in v.tables.iter().enumerate() {
             let item = Item::Table(index(i)?);
-            if self.addr(owner, item)? != usize::MAX {
+            if self.addr(owner, item)? != UNLINKED {
                 continue;
             }
             let len = extent(table.bounds.min)?;
@@ -1518,7 +1532,7 @@ impl<'a, H: Host> Store<'a, H> {
         loop {
             self.task.charge(1).await?;
             let ins = decode(v.bytes, pc)?;
-            if ins.op == 0x0b {
+            if ins.op == op::END {
                 return self.stack.values.pop();
             }
             pin!(self.operand(owner, ins)).await?;
@@ -1528,14 +1542,14 @@ impl<'a, H: Host> Store<'a, H> {
 
     /// Run one top-level call. Results borrow the reusable operand stack.
     pub async fn invoke(&mut self, export: Extern, args: &[Value]) -> Result<&[Value], Error> {
-        pin!(self.enter(export, args, false)).await?;
+        pin!(self.enter(export, args, HostCalls::Direct)).await?;
         self.values()
     }
 
     /// Pause for imported calls and shared memory notifications. The embedder
     /// can reenter from a call and resume suspended operations in LIFO order.
     pub async fn begin_invoke(&mut self, export: Extern, args: &[Value]) -> Result<Step, Error> {
-        pin!(self.enter(export, args, true)).await
+        pin!(self.enter(export, args, HostCalls::Suspend)).await
     }
 
     /// Results or arguments of the last successful step, until the next entry.
@@ -1552,7 +1566,7 @@ impl<'a, H: Host> Store<'a, H> {
         &mut self,
         export: Extern,
         args: &[Value],
-        stepping: bool,
+        calls: HostCalls,
     ) -> Result<Step, Error> {
         self.check()?;
         let Extern::Func(addr) = export else {
@@ -1567,7 +1581,7 @@ impl<'a, H: Host> Store<'a, H> {
         }
         self.ready = false;
         self.reset();
-        let result = pin!(self.start(addr, f.owner, args, params, stepping)).await;
+        let result = pin!(self.start(addr, f.owner, args, params, calls)).await;
         self.finish(&result);
         result
     }
@@ -1577,7 +1591,7 @@ impl<'a, H: Host> Store<'a, H> {
         owner: usize,
         args: &[Value],
         params: &[ValType],
-        stepping: bool,
+        calls: HostCalls,
     ) -> Result<Step, Error> {
         self.task.charge(add(args.len(), 1)?).await?;
         self.stack.values.room(&mut self.task, args.len()).await?;
@@ -1587,7 +1601,7 @@ impl<'a, H: Host> Store<'a, H> {
             }
             self.stack.values.put(*arg)?;
         }
-        pin!(self.run(Some(addr), None, stepping)).await
+        pin!(self.run(Some(addr), None, calls)).await
     }
 
     /// Number of suspended calls and notifications. A reentrant adapter
@@ -1652,7 +1666,7 @@ impl<'a, H: Host> Store<'a, H> {
                 }
             }
         }
-        pin!(self.run(None, c.instance, true)).await
+        pin!(self.run(None, c.instance, HostCalls::Suspend)).await
     }
 
     async fn suspend(
@@ -1685,15 +1699,15 @@ impl<'a, H: Host> Store<'a, H> {
     async fn call(
         &mut self,
         addr: usize,
-        tail: bool,
+        mode: CallMode,
         instance: Option<Instance>,
-        stepping: bool,
+        calls: HostCalls,
     ) -> Result<Option<Step>, Error> {
         let f = self.functions.get(addr)?;
         let v = self.view(f.owner)?;
         let func = get(v.funcs, f.index)?;
         let (params, results) = v.signature(func.ty)?;
-        if tail {
+        if mode == CallMode::Tail {
             self.stack.tail(&mut self.task, params.len()).await?;
         }
         if let Some(key) = f.host {
@@ -1702,7 +1716,7 @@ impl<'a, H: Host> Store<'a, H> {
                 .await?;
             let start = sub(self.stack.values.count(), params.len())?;
             let out = self.stack.values.count();
-            if stepping {
+            if calls == HostCalls::Suspend {
                 self.suspend(Pending::Call(addr), instance, start).await?;
                 return Ok(Some(Step::Call {
                     key,
@@ -1744,17 +1758,17 @@ impl<'a, H: Host> Store<'a, H> {
         &mut self,
         addr: Option<usize>,
         instance: Option<Instance>,
-        stepping: bool,
+        calls: HostCalls,
     ) -> Result<Step, Error> {
         if let Some(addr) = addr
-            && let Some(step) = pin!(self.call(addr, false, instance, stepping)).await?
+            && let Some(step) = pin!(self.call(addr, CallMode::Regular, instance, calls)).await?
         {
             return Ok(step);
         }
-        pin!(self.drive(instance, stepping)).await
+        pin!(self.drive(instance, calls)).await
     }
 
-    async fn drive(&mut self, instance: Option<Instance>, stepping: bool) -> Result<Step, Error> {
+    async fn drive(&mut self, instance: Option<Instance>, calls: HostCalls) -> Result<Step, Error> {
         let floor = self.floor();
         while self.stack.frames.count() > floor {
             let frame = self.stack.frame()?;
@@ -1763,9 +1777,9 @@ impl<'a, H: Host> Store<'a, H> {
             let bytes = self.view(owner)?.bytes;
             // Charge variable-length immediates before scanning their vectors.
             let mut header = Reader::new(bytes, frame.pc);
-            let byte = header.byte()?;
-            if byte == 0x0e || byte == 0x1f {
-                if byte == 0x1f {
+            let opcode = op::single(header.byte()?);
+            if matches!(opcode, Some(op::BR_TABLE | op::TRY_TABLE)) {
+                if opcode == Some(op::TRY_TABLE) {
                     header.block()?;
                 }
                 self.task.charge(ix(header.u32()?)?).await?;
@@ -1773,20 +1787,47 @@ impl<'a, H: Host> Store<'a, H> {
             let ins = decode(bytes, frame.pc)?;
             self.stack.jump(ins.next)?;
             match (ins.op, ins.arg) {
-                (0x10..=0x15, _) => {
+                (
+                    op::CALL
+                    | op::CALL_INDIRECT
+                    | op::RETURN_CALL
+                    | op::RETURN_CALL_INDIRECT
+                    | op::CALL_REF
+                    | op::RETURN_CALL_REF,
+                    _,
+                ) => {
                     let addr = self.callee(owner, ins).await?;
-                    let tail = matches!(ins.op, 0x12 | 0x13 | 0x15);
-                    if let Some(step) = pin!(self.call(addr, tail, instance, stepping)).await? {
+                    let mode = if matches!(
+                        ins.op,
+                        op::RETURN_CALL | op::RETURN_CALL_INDIRECT | op::RETURN_CALL_REF
+                    ) {
+                        CallMode::Tail
+                    } else {
+                        CallMode::Regular
+                    };
+                    if let Some(step) = pin!(self.call(addr, mode, instance, calls)).await? {
                         return Ok(step);
                     }
                 }
-                (0..=0x0f | 0x18 | 0x19 | 0x1f | 0xd5 | 0xd6 | 0xfb18 | 0xfb19, _) => {
+                (code, _)
+                    if code.between(op::UNREACHABLE, op::RETURN)
+                        || matches!(
+                            code,
+                            op::DELEGATE
+                                | op::CATCH_ALL
+                                | op::TRY_TABLE
+                                | op::BR_ON_NULL
+                                | op::BR_ON_NON_NULL
+                                | op::BR_ON_CAST
+                                | op::BR_ON_CAST_FAIL
+                        ) =>
+                {
                     pin!(self.control(frame, ins)).await?
                 }
-                (0x1a, _) => {
+                (op::DROP, _) => {
                     self.stack.values.pop()?;
                 }
-                (0x1b | 0x1c, _) => {
+                (op::SELECT | op::TYPED_SELECT, _) => {
                     let c = self.stack.values.pop()?.i32()?;
                     let b = self.stack.values.pop()?;
                     if c == 0 {
@@ -1798,33 +1839,47 @@ impl<'a, H: Host> Store<'a, H> {
                             .ok_or(Error::InvalidState)? = b;
                     }
                 }
-                (0x20..=0x22, Immediate::U32(idx)) => {
+                (op::LOCAL_GET | op::LOCAL_SET | op::LOCAL_TEE, Immediate::U32(idx)) => {
                     let idx = add(frame.base, ix(idx)?)?;
-                    if ins.op == 0x20 {
+                    if ins.op == op::LOCAL_GET {
                         let val = self.stack.values.get(idx)?;
                         self.stack.values.push(&mut self.task, val).await?;
                     } else {
                         let val = self.stack.values.pop()?;
                         *self.stack.values.edit(idx)? = val;
-                        if ins.op == 0x22 {
+                        if ins.op == op::LOCAL_TEE {
                             self.stack.values.put(val)?;
                         }
                     }
                 }
-                (0x24, Immediate::U32(idx)) => {
+                (op::GLOBAL_SET, Immediate::U32(idx)) => {
                     let slot = self.addr(owner, Item::Global(idx))?;
                     self.globals.edit(slot)?.value = self.stack.values.pop()?;
                 }
-                (0x25 | 0x26 | 0x3f | 0x40 | 0xfc08..=0xfc11, _) => {
-                    pin!(self.bulk(owner, ins)).await?
-                }
-                (0xff00, Immediate::Mem(arg)) => {
-                    if let Some(step) = pin!(self.notify(owner, arg, instance, stepping)).await? {
+                (
+                    op::TABLE_GET
+                    | op::TABLE_SET
+                    | op::MEMORY_SIZE
+                    | op::MEMORY_GROW
+                    | op::MEMORY_INIT
+                    | op::DATA_DROP
+                    | op::MEMORY_COPY
+                    | op::MEMORY_FILL
+                    | op::TABLE_INIT
+                    | op::ELEM_DROP
+                    | op::TABLE_COPY
+                    | op::TABLE_GROW
+                    | op::TABLE_SIZE
+                    | op::TABLE_FILL,
+                    _,
+                ) => pin!(self.bulk(owner, ins)).await?,
+                (op::MEMORY_ATOMIC_NOTIFY, Immediate::Mem(arg)) => {
+                    if let Some(step) = pin!(self.notify(owner, arg, instance, calls)).await? {
                         return Ok(step);
                     }
                 }
                 // An exclusive store executes one agent at a time.
-                (0xff03, _) => (),
+                (op::ATOMIC_FENCE, _) => (),
                 (_, Immediate::Mem(arg)) => {
                     let addr = self.addr(owner, Item::Memory(arg.memory))?;
                     let mem = self.memories.edit(addr)?;
@@ -1848,14 +1903,14 @@ impl<'a, H: Host> Store<'a, H> {
         owner: usize,
         arg: willclimb_types::MemArg,
         instance: Option<Instance>,
-        stepping: bool,
+        calls: HostCalls,
     ) -> Result<Option<Step>, Error> {
         let memory = self.addr(owner, Item::Memory(arg.memory))?;
         let mem = self.memories.at(memory)?;
         let count = self.stack.values.pop()?.i32()?.cast_unsigned();
         let address =
             willclimb_memory::notify_address(self.stack.values.pop()?, arg, mem.bytes.count())?;
-        if stepping && mem.bounds.shared && count != 0 {
+        if calls == HostCalls::Suspend && mem.bounds.shared && count != 0 {
             self.suspend(Pending::Notify(count), instance, self.stack.values.count())
                 .await?;
             return Ok(Some(Step::Notify {
@@ -1876,26 +1931,30 @@ impl<'a, H: Host> Store<'a, H> {
         let owner = frame.owner;
         let v = self.view(owner)?;
         match (ins.op, ins.arg) {
-            (0, _) => return Err(Trap::Unreachable.into()),
-            (1, _) => (),
-            (2..=4 | 6 | 0x1f, _) => self.stack.block(&mut self.task, v, frame.pc, ins).await?,
-            (5 | 7 | 0x19, _) => self.stack.branch(&mut self.task, 0).await?,
-            (8, Immediate::U32(tag)) => pin!(self.throw(owner, Some(tag))).await?,
-            (9, Immediate::U32(depth)) => {
+            (op::UNREACHABLE, _) => return Err(Trap::Unreachable.into()),
+            (op::NOP, _) => (),
+            (op::BLOCK | op::LOOP | op::IF | op::TRY | op::TRY_TABLE, _) => {
+                self.stack.block(&mut self.task, v, frame.pc, ins).await?
+            }
+            (op::ELSE | op::CATCH | op::CATCH_ALL, _) => {
+                self.stack.branch(&mut self.task, 0).await?
+            }
+            (op::THROW, Immediate::U32(tag)) => pin!(self.throw(owner, Some(tag))).await?,
+            (op::RETHROW, Immediate::U32(depth)) => {
                 let i = sub(sub(self.stack.labels.count(), 1)?, ix(depth)?)?;
                 let Some(Handler::Caught(id)) = self.stack.labels.get(i)?.handler else {
                     return Err(Error::InvalidState);
                 };
                 pin!(self.unwind(id)).await?;
             }
-            (0x0a, Immediate::None) => pin!(self.throw(owner, None)).await?,
-            (0x0b | 0x18, _) => self.stack.end(&mut self.task).await?,
-            (0x0c | 0x0d, Immediate::U32(idx)) => {
-                if ins.op == 0x0c || self.stack.values.pop()?.i32()? != 0 {
+            (op::THROW_REF, Immediate::None) => pin!(self.throw(owner, None)).await?,
+            (op::END | op::DELEGATE, _) => self.stack.end(&mut self.task).await?,
+            (op::BR | op::BR_IF, Immediate::U32(idx)) => {
+                if ins.op == op::BR || self.stack.values.pop()?.i32()? != 0 {
                     self.stack.branch(&mut self.task, ix(idx)?).await?;
                 }
             }
-            (0x0e, Immediate::List { start, count }) => {
+            (op::BR_TABLE, Immediate::List { start, count }) => {
                 let n = self
                     .stack
                     .values
@@ -1909,21 +1968,21 @@ impl<'a, H: Host> Store<'a, H> {
                 }
                 self.stack.branch(&mut self.task, ix(list.u32()?)?).await?;
             }
-            (0x0f, _) => {
+            (op::RETURN, _) => {
                 let depth = sub(sub(self.stack.labels.count(), 1)?, frame.labels)?;
                 self.stack.branch(&mut self.task, depth).await?;
             }
-            (0xd5 | 0xd6, Immediate::U32(idx)) => {
+            (op::BR_ON_NULL | op::BR_ON_NON_NULL, Immediate::U32(idx)) => {
                 let v = self.stack.values.pop()?;
                 let null = v.reference()? == Reference::Null;
                 if !null {
                     self.stack.values.put(v)?;
                 }
-                if null == (ins.op == 0xd5) {
+                if null == (ins.op == op::BR_ON_NULL) {
                     self.stack.branch(&mut self.task, ix(idx)?).await?;
                 }
             }
-            (0xfb18 | 0xfb19, Immediate::Cast { target, to, .. }) => {
+            (op::BR_ON_CAST | op::BR_ON_CAST_FAIL, Immediate::Cast { target, to, .. }) => {
                 let v = self
                     .stack
                     .values
@@ -1931,7 +1990,7 @@ impl<'a, H: Host> Store<'a, H> {
                     .last()
                     .copied()
                     .ok_or(Error::InvalidState)?;
-                if self.accept(owner, v, ValType::Ref(to)).await? == (ins.op == 0xfb18) {
+                if self.accept(owner, v, ValType::Ref(to)).await? == (ins.op == op::BR_ON_CAST) {
                     self.stack.branch(&mut self.task, ix(target)?).await?;
                 }
             }
@@ -1941,9 +2000,13 @@ impl<'a, H: Host> Store<'a, H> {
     }
     async fn callee(&mut self, owner: usize, ins: Instruction) -> Result<usize, Error> {
         let (ty, t) = match (ins.op, ins.arg) {
-            (0x10 | 0x12, Immediate::U32(i)) => return self.addr(owner, Item::Func(i)),
-            (0x14 | 0x15, Immediate::U32(_)) => return function(self.stack.values.pop()?),
-            (0x11 | 0x13, Immediate::Pair(ty, t)) => (ty, t),
+            (op::CALL | op::RETURN_CALL, Immediate::U32(i)) => {
+                return self.addr(owner, Item::Func(i));
+            }
+            (op::CALL_REF | op::RETURN_CALL_REF, Immediate::U32(_)) => {
+                return function(self.stack.values.pop()?);
+            }
+            (op::CALL_INDIRECT | op::RETURN_CALL_INDIRECT, Immediate::Pair(ty, t)) => (ty, t),
             _ => return Err(Error::InvalidState),
         };
         let value = self.stack.values.pop()?;
@@ -1961,43 +2024,47 @@ impl<'a, H: Host> Store<'a, H> {
     }
     async fn operand(&mut self, owner: usize, ins: Instruction) -> Result<(), Error> {
         let value = match (ins.op, ins.arg) {
-            (0x23, Immediate::U32(idx)) => {
+            (op::GLOBAL_GET, Immediate::U32(idx)) => {
                 self.globals
                     .get(self.addr(owner, Item::Global(idx))?)?
                     .value
             }
-            (0x41, Immediate::I32(v)) => Value::I32(v),
-            (0x42, Immediate::I64(v)) => Value::I64(v),
-            (0x43, Immediate::F32(v)) => Value::F32(v),
-            (0x44, Immediate::F64(v)) => Value::F64(v),
-            (0xfd0c, Immediate::V128(v)) => Value::V128(v),
-            (0xd0, _) => Value::Ref(Reference::Null),
-            (0xd1, _) => Value::I32(i32::from(
+            (op::I32_CONST, Immediate::I32(v)) => Value::I32(v),
+            (op::I64_CONST, Immediate::I64(v)) => Value::I64(v),
+            (op::F32_CONST, Immediate::F32(v)) => Value::F32(v),
+            (op::F64_CONST, Immediate::F64(v)) => Value::F64(v),
+            (op::V128_CONST, Immediate::V128(v)) => Value::V128(v),
+            (op::REF_NULL, _) => Value::Ref(Reference::Null),
+            (op::REF_IS_NULL, _) => Value::I32(i32::from(
                 self.stack.values.pop()?.reference()? == Reference::Null,
             )),
-            (0xd2, Immediate::U32(idx)) => {
+            (op::REF_FUNC, Immediate::U32(idx)) => {
                 Value::Ref(Reference::Func(self.addr(owner, Item::Func(idx))?))
             }
-            (0xd3, _) => Value::I32(i32::from(
+            (op::REF_EQ, _) => Value::I32(i32::from(
                 self.stack.values.pop()? == self.stack.values.pop()?,
             )),
-            (0xd4, _) => {
+            (op::REF_AS_NON_NULL, _) => {
                 let v = self.stack.values.pop()?;
                 if v.reference()? == Reference::Null {
                     return Err(Trap::Null.into());
                 }
                 v
             }
-            (0xfb00..=0xfb13, _) => {
+            (code, _) if code.between(op::STRUCT_NEW, op::ARRAY_INIT_ELEM) => {
                 let view = self.view(owner)?;
                 let linked = self.modules.at(owner)?;
                 let mut data: &[u8] = &[];
                 let mut elem: &[Value] = &[];
-                if let (0xfb09 | 0xfb12, Immediate::Pair(_, i)) = (ins.op, ins.arg) {
+                if let (op::ARRAY_NEW_DATA | op::ARRAY_INIT_DATA, Immediate::Pair(_, i)) =
+                    (ins.op, ins.arg)
+                {
                     let idx = ix(i)?;
                     data = self.data.get(add(linked.data, idx)?)?.slice(view.bytes)?;
                 }
-                if let (0xfb0a | 0xfb13, Immediate::Pair(_, i)) = (ins.op, ins.arg) {
+                if let (op::ARRAY_NEW_ELEM | op::ARRAY_INIT_ELEM, Immediate::Pair(_, i)) =
+                    (ins.op, ins.arg)
+                {
                     let idx = ix(i)?;
                     elem = self
                         .elements
@@ -2017,12 +2084,25 @@ impl<'a, H: Host> Store<'a, H> {
                 ))
                 .await;
             }
-            (0xfb14..=0xfb17, Immediate::Heap(heap)) => {
+            (
+                op::REF_TEST_NON_NULL
+                | op::REF_TEST_NULLABLE
+                | op::REF_CAST_NON_NULL
+                | op::REF_CAST_NULLABLE,
+                Immediate::Heap(heap),
+            ) => {
                 let v = self.stack.values.pop()?;
                 let ok = self
-                    .accept(owner, v, ValType::reference(ins.op & 1 != 0, heap))
+                    .accept(
+                        owner,
+                        v,
+                        ValType::reference(
+                            matches!(ins.op, op::REF_TEST_NULLABLE | op::REF_CAST_NULLABLE),
+                            heap,
+                        ),
+                    )
                     .await?;
-                if ins.op <= 0xfb15 {
+                if matches!(ins.op, op::REF_TEST_NON_NULL | op::REF_TEST_NULLABLE) {
                     Value::I32(i32::from(ok))
                 } else if ok {
                     v
@@ -2030,7 +2110,7 @@ impl<'a, H: Host> Store<'a, H> {
                     return Err(Trap::CastFailure.into());
                 }
             }
-            (0xfb1a | 0xfb1b, _) => {
+            (op::ANY_CONVERT_EXTERN | op::EXTERN_CONVERT_ANY, _) => {
                 let r = self.stack.values.pop()?.reference()?;
                 let r = match r {
                     Reference::Null => Reference::Null,
@@ -2044,14 +2124,14 @@ impl<'a, H: Host> Store<'a, H> {
                 };
                 Value::Ref(r)
             }
-            (0xfb1c, _) => Value::Ref(Reference::I31(
-                self.stack.values.pop()?.i32()?.cast_unsigned() & 0x7fff_ffff,
+            (op::REF_I31, _) => Value::Ref(Reference::I31(
+                self.stack.values.pop()?.i32()?.cast_unsigned() & I31_MASK,
             )),
-            (0xfb1d | 0xfb1e, _) => {
+            (op::I31_GET_S | op::I31_GET_U, _) => {
                 let Reference::I31(n) = self.stack.values.pop()?.reference()? else {
                     return Err(Trap::Null.into());
                 };
-                let v = if ins.op == 0xfb1d {
+                let v = if ins.op == op::I31_GET_S {
                     (n << 1).cast_signed() >> 1
                 } else {
                     n.cast_signed()
@@ -2067,9 +2147,9 @@ impl<'a, H: Host> Store<'a, H> {
                 let mask = if let Immediate::V128(m) = ins.arg {
                     m
                 } else {
-                    [0; 16]
+                    [0; V128_BYTES]
                 };
-                numeric(ins.op, lane, mask, || self.stack.values.take())?
+                numeric(ins.op, lane.into(), mask, || self.stack.values.take())?
             }
         };
         self.stack.values.push(&mut self.task, value).await
@@ -2132,7 +2212,7 @@ impl<'a, H: Host> Store<'a, H> {
             }
             Reference::Host(_) => HeapType::Any,
             Reference::I31(bits) => {
-                if bits > 0x7fff_ffff {
+                if bits > I31_MASK {
                     return Ok(false);
                 }
                 HeapType::I31
@@ -2167,10 +2247,10 @@ impl<'a, H: Host> Store<'a, H> {
     async fn bulk(&mut self, owner: usize, ins: Instruction) -> Result<(), Error> {
         let module = self.modules.at(owner)?;
         match (ins.op, ins.arg) {
-            (0x25 | 0x26, Immediate::U32(idx)) => {
+            (op::TABLE_GET | op::TABLE_SET, Immediate::U32(idx)) => {
                 let addr = self.addr(owner, Item::Table(idx))?;
                 let table = self.tables.edit(addr)?.items.write();
-                if ins.op == 0x26 {
+                if ins.op == op::TABLE_SET {
                     let v = self.stack.values.pop()?;
                     let slot = address(self.stack.values.pop()?)?;
                     *table.get_mut(slot).ok_or(Trap::TableBounds)? = v;
@@ -2181,10 +2261,10 @@ impl<'a, H: Host> Store<'a, H> {
                         .put(*table.get(slot).ok_or(Trap::TableBounds)?)?;
                 }
             }
-            (0x3f | 0x40, Immediate::U32(idx)) => {
+            (op::MEMORY_SIZE | op::MEMORY_GROW, Immediate::U32(idx)) => {
                 let addr = self.addr(owner, Item::Memory(idx))?;
                 let mem = self.memories.edit(addr)?;
-                let val = if ins.op == 0x40 {
+                let val = if ins.op == op::MEMORY_GROW {
                     let count = address(self.stack.values.pop()?)?;
                     mem.grow(&mut self.task, count).await?
                 } else {
@@ -2198,14 +2278,16 @@ impl<'a, H: Host> Store<'a, H> {
                 };
                 self.stack.values.push(&mut self.task, val).await?;
             }
-            (0xfc09, Immediate::U32(idx)) => self.data.edit(add(module.data, ix(idx)?)?)?.len = 0,
-            (0xfc0d, Immediate::U32(idx)) => {
+            (op::DATA_DROP, Immediate::U32(idx)) => {
+                self.data.edit(add(module.data, ix(idx)?)?)?.len = 0
+            }
+            (op::ELEM_DROP, Immediate::U32(idx)) => {
                 self.elements.edit(add(module.elements, ix(idx)?)?)?.len = 0
             }
-            (0xfc0f | 0xfc10, Immediate::U32(idx)) => {
+            (op::TABLE_GROW | op::TABLE_SIZE, Immediate::U32(idx)) => {
                 let addr = self.addr(owner, Item::Table(idx))?;
                 let table = self.tables.edit(addr)?;
-                let value = if ins.op == 0xfc0f {
+                let value = if ins.op == op::TABLE_GROW {
                     let count = address(self.stack.values.pop()?)?;
                     let v = self.stack.values.pop()?;
                     grow(&mut self.task, &mut table.items, table.bounds, count, 1, v).await?
@@ -2221,22 +2303,22 @@ impl<'a, H: Host> Store<'a, H> {
     async fn modify(&mut self, owner: usize, ins: Instruction) -> Result<(), Error> {
         let module = self.modules.at(owner)?;
         match (ins.op, ins.arg) {
-            (0xfc0b | 0xfc11, Immediate::U32(idx)) => {
+            (op::MEMORY_FILL | op::TABLE_FILL, Immediate::U32(idx)) => {
                 let n = address(self.stack.values.pop()?)?;
                 let value = self.stack.values.pop()?;
                 let dst = address(self.stack.values.pop()?)?;
                 let i = idx;
-                if ins.op == 0xfc0b {
+                if ins.op == op::MEMORY_FILL {
                     let addr = self.addr(owner, Item::Memory(i))?;
                     let block = self.memories.edit(addr)?;
                     let bytes = block.bytes.write();
                     let to = range(dst, n, bytes.len(), Trap::MemoryBounds)?;
                     self.task.charge(n).await?;
                     block.modified.include(to.clone());
-                    bytes
-                        .get_mut(to)
-                        .ok_or(Error::InvalidState)?
-                        .fill(u8::try_from(value.i32()? & 255).map_err(|_| Error::InvalidState)?);
+                    bytes.get_mut(to).ok_or(Error::InvalidState)?.fill(
+                        u8::try_from(value.i32()? & i32::from(u8::MAX))
+                            .map_err(|_| Error::InvalidState)?,
+                    );
                 } else {
                     let addr = self.addr(owner, Item::Table(i))?;
                     let items = self.tables.edit(addr)?.items.write();
@@ -2245,23 +2327,26 @@ impl<'a, H: Host> Store<'a, H> {
                     items.get_mut(to).ok_or(Error::InvalidState)?.fill(value);
                 }
             }
-            (0xfc08 | 0xfc0a | 0xfc0c | 0xfc0e, Immediate::Pair(a, b)) => {
+            (
+                op::MEMORY_INIT | op::MEMORY_COPY | op::TABLE_INIT | op::TABLE_COPY,
+                Immediate::Pair(a, b),
+            ) => {
                 let n = address(self.stack.values.pop()?)?;
                 let src = address(self.stack.values.pop()?)?;
                 let dst = address(self.stack.values.pop()?)?;
                 match ins.op {
-                    0xfc08 => {
+                    op::MEMORY_INIT => {
                         let addr = self.addr(owner, Item::Memory(b))?;
                         let d = self.data.get(add(module.data, ix(a)?)?)?;
                         self.init_memory(addr, d.slice(module.view.bytes)?, dst, src, n)
                             .await?;
                     }
-                    0xfc0c => {
+                    op::TABLE_INIT => {
                         let addr = self.addr(owner, Item::Table(b))?;
                         self.init_table(addr, add(module.elements, ix(a)?)?, dst, src, n)
                             .await?;
                     }
-                    0xfc0a => {
+                    op::MEMORY_COPY => {
                         let dst = (self.addr(owner, Item::Memory(a))?, dst);
                         let src = (self.addr(owner, Item::Memory(b))?, src);
                         transfer(
@@ -2379,12 +2464,12 @@ impl<'a, H: Host> Store<'a, H> {
                             self.task.charge(1).await?;
                             let arm = Reader::new(view.bytes, pc).instruction()?;
                             match (arm.op, arm.arg) {
-                                (0x18, Immediate::U32(depth)) => {
+                                (op::DELEGATE, Immediate::U32(depth)) => {
                                     let n = sub(self.stack.labels.count(), ix(depth)?)?;
                                     self.stack.labels.truncate(n);
                                     break;
                                 }
-                                (7, Immediate::U32(tag)) => {
+                                (op::CATCH, Immediate::U32(tag)) => {
                                     if self.addr(f.owner, Item::Tag(tag))? != ex.tag {
                                         let Some(next) = view.control(pc)?.otherwise else {
                                             break;
@@ -2393,13 +2478,13 @@ impl<'a, H: Host> Store<'a, H> {
                                         continue;
                                     }
                                 }
-                                (0x19, Immediate::None) => {}
+                                (op::CATCH_ALL, Immediate::None) => {}
                                 _ => return Err(Error::InvalidState),
                             }
                             // The handler executes inside the try's branch
                             // label and retains this exception for rethrow.
                             self.stack.values.truncate(label.base);
-                            if arm.op == 7 {
+                            if arm.op == op::CATCH {
                                 self.push_payload(ex).await?;
                             }
                             label.handler = Some(Handler::Caught(id));
@@ -2890,7 +2975,7 @@ where
     let max = if bounds.wide {
         u64::MAX
     } else if unit == PAGE {
-        65536
+        MAX_MEMORY32_PAGES
     } else {
         u64::from(u32::MAX)
     };
@@ -2979,7 +3064,7 @@ fn check_length(
     let max = if bounds.wide {
         u64::MAX
     } else if unit == PAGE {
-        65536
+        MAX_MEMORY32_PAGES
     } else {
         u64::from(u32::MAX)
     };

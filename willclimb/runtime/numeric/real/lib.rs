@@ -6,7 +6,13 @@
 use core::cmp::Ordering;
 
 use climb_float::{SINGLE, low_word};
+use willclimb_opcode::{self as op, Opcode};
 use willclimb_value::Trap;
+
+const U32_LIMIT: f64 = 4_294_967_296.0;
+const U64_LIMIT: f64 = U32_LIMIT * U32_LIMIT;
+const I32_LIMIT: f64 = U32_LIMIT / 2.0;
+const I64_LIMIT: f64 = U64_LIMIT / 2.0;
 
 #[derive(Clone, Copy)]
 pub enum Float {
@@ -37,8 +43,8 @@ impl Float {
 
     const fn sign_bit(self) -> u64 {
         match self {
-            Self::Single => 1 << 31,
-            Self::Double => 1 << 63,
+            Self::Single => 1 << (u32::BITS - 1),
+            Self::Double => 1 << (u64::BITS - 1),
         }
     }
 
@@ -111,23 +117,34 @@ impl Float {
     /// Convert the exact integer, rounding only once. For binary32, force
     /// an odd low bit in an inexact intermediate instead of rounding the
     /// binary64 result to a possible binary32 midpoint.
-    pub fn convert(self, bits: u64, signed: bool) -> u64 {
-        let negative = signed && bits.cast_signed() < 0;
+    pub fn convert(self, bits: u64, signedness: Signedness) -> u64 {
+        // Keep one bit less than binary64 precision so even the widest
+        // integer has an exactly representable odd intermediate.
+        const ODD_BIT: u64 = 1 << (u64::BITS - f64::MANTISSA_DIGITS + 1);
+        const DISCARDED: u64 = ODD_BIT - 1;
+
+        let negative = matches!(signedness, Signedness::Signed) && bits.cast_signed() < 0;
         let mut magnitude = if negative { bits.wrapping_neg() } else { bits };
-        if matches!(self, Self::Single) && magnitude >= 1 << 53 {
-            let discarded = magnitude & 0xfff;
-            magnitude &= !0xfff;
+        if matches!(self, Self::Single) && magnitude >= 1 << f64::MANTISSA_DIGITS {
+            let discarded = magnitude & DISCARDED;
+            magnitude &= !DISCARDED;
             if discarded != 0 {
-                magnitude |= 1 << 12;
+                magnitude |= ODD_BIT;
             }
         }
         let value = if magnitude.cast_signed() >= 0 {
             climb_float::from_int64(magnitude.cast_signed())
         } else {
-            f64::from(low_word(magnitude >> 32)) * 4_294_967_296.0 + f64::from(low_word(magnitude))
+            f64::from(low_word(magnitude >> u32::BITS)) * U32_LIMIT + f64::from(low_word(magnitude))
         };
         self.encode(if negative { -value } else { value })
     }
+}
+
+#[derive(Clone, Copy)]
+pub enum Signedness {
+    Signed,
+    Unsigned,
 }
 
 #[derive(Clone, Copy)]
@@ -172,52 +189,56 @@ pub enum Integer {
 impl Integer {
     /// Check the range *after* truncation, with an exclusive upper
     /// bound since neither 64-bit maximum is representable in binary64.
-    pub fn trunc(self, x: f64, saturating: bool) -> Result<u64, Trap> {
+    pub fn trunc(self, x: f64, overflow: Overflow) -> Result<u64, Trap> {
         let (lower, upper, min, max) = match self {
-            Self::I32 => (-2_147_483_648.0, 2_147_483_648.0, 1 << 31, (1 << 31) - 1),
-            Self::U32 => (0.0, 4_294_967_296.0, 0, (1 << 32) - 1),
-            Self::I64 => (
-                -9_223_372_036_854_775_808.0,
-                9_223_372_036_854_775_808.0,
-                1 << 63,
-                (1 << 63) - 1,
+            Self::I32 => (
+                -I32_LIMIT,
+                I32_LIMIT,
+                u64::from(i32::MIN.cast_unsigned()),
+                u64::from(i32::MAX.cast_unsigned()),
             ),
-            Self::U64 => (0.0, 18_446_744_073_709_551_616.0, 0, u64::MAX),
+            Self::U32 => (0.0, U32_LIMIT, 0, u64::from(u32::MAX)),
+            Self::I64 => (
+                -I64_LIMIT,
+                I64_LIMIT,
+                i64::MIN.cast_unsigned(),
+                i64::MAX.cast_unsigned(),
+            ),
+            Self::U64 => (0.0, U64_LIMIT, 0, u64::MAX),
         };
         let x = climb_float::trunc(x);
-        if x.is_nan() {
-            if saturating {
-                Ok(0)
-            } else {
-                Err(Trap::InvalidConversion)
-            }
+        let (error, saturated) = if x.is_nan() {
+            (Trap::InvalidConversion, 0)
         } else if x < lower {
-            if saturating {
-                Ok(min)
-            } else {
-                Err(Trap::IntegerOverflow)
-            }
+            (Trap::IntegerOverflow, min)
         } else if x >= upper {
-            if saturating {
-                Ok(max)
-            } else {
-                Err(Trap::IntegerOverflow)
-            }
+            (Trap::IntegerOverflow, max)
         } else {
-            Ok(climb_float::to_int64(x).cast_unsigned())
+            return Ok(climb_float::to_int64(x).cast_unsigned());
+        };
+        match overflow {
+            Overflow::Trap => Err(error),
+            Overflow::Saturate => Ok(saturated),
         }
     }
 }
 
-pub fn compare(op: u32, a: f64, b: f64) -> Result<bool, Trap> {
+/// Truncation policy for out-of-range results and NaN.
+#[derive(Clone, Copy)]
+pub enum Overflow {
+    Trap,
+    Saturate,
+}
+
+pub fn compare(op: Opcode, a: f64, b: f64) -> Result<bool, Trap> {
     let order = a.partial_cmp(&b);
     Ok(match op {
-        0 => order == Some(Ordering::Equal),
-        1 => order != Some(Ordering::Equal),
-        2 => a < b,
-        3 => a > b,
-        4 => a <= b,
-        5 => a >= b,
+        op::F32_EQ | op::F64_EQ | op::F32X4_EQ | op::F64X2_EQ => order == Some(Ordering::Equal),
+        op::F32_NE | op::F64_NE | op::F32X4_NE | op::F64X2_NE => order != Some(Ordering::Equal),
+        op::F32_LT | op::F64_LT | op::F32X4_LT | op::F64X2_LT => a < b,
+        op::F32_GT | op::F64_GT | op::F32X4_GT | op::F64X2_GT => a > b,
+        op::F32_LE | op::F64_LE | op::F32X4_LE | op::F64X2_LE => a <= b,
+        op::F32_GE | op::F64_GE | op::F32X4_GE | op::F64X2_GE => a >= b,
         _ => return Err(Trap::InvalidState),
     })
 }

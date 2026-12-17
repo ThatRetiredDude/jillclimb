@@ -3,11 +3,55 @@
 #![forbid(unsafe_code)]
 
 use jillclimb::Value as Js;
-use jillclimb_extension_operands::{at, index, number, signature, ty};
+use jillclimb_extension_operands::{TypeUse, at, index, number, signature, ty};
 use willclimb::Error;
 use willclimb::module::{
     Composite, HeapType, Import, Item, Packed, Reader, RefType, Type, ValType, View,
 };
+
+const FUNC: u8 = 0;
+const TABLE: u8 = 1;
+const MEMORY: u8 = 2;
+const GLOBAL: u8 = 3;
+pub const TAG: u8 = 4;
+
+const IMPORT_MODULE: usize = 0;
+const IMPORT_NAME: usize = 1;
+const EXPORT_NAME: usize = 2;
+const CUSTOM_NAME: usize = 3;
+const MODULE_HEADER_BYTES: usize = 8;
+const CUSTOM_SECTION: u8 = 0;
+
+#[derive(Clone, Copy)]
+pub enum Query {
+    ImportCount,
+    ExportCount,
+    ImportKind,
+    ExportKind,
+    Name,
+    CustomCount,
+    CustomLength,
+    CustomCopy,
+    ImportType,
+    ImportSignature,
+}
+
+impl Query {
+    /// The interpreter doesn't index custom sections. Charge the walk
+    /// before inspecting any section, even for a missing index.
+    pub fn scans_binary(self, args: &[Js]) -> Result<bool, Error> {
+        Ok(match self {
+            Self::CustomCount | Self::CustomLength | Self::CustomCopy => true,
+            Self::Name => at(args, 2)? == CUSTOM_NAME,
+            Self::ImportCount
+            | Self::ExportCount
+            | Self::ImportKind
+            | Self::ExportKind
+            | Self::ImportType
+            | Self::ImportSignature => false,
+        })
+    }
+}
 
 pub enum Reply<'a> {
     Number(f64),
@@ -20,22 +64,22 @@ struct Custom<'a> {
     count: usize,
 }
 
-pub fn query<'a>(view: View<'a>, op: usize, args: &[Js]) -> Result<Reply<'a>, Error> {
+pub fn query<'a>(view: View<'a>, op: Query, args: &[Js]) -> Result<Reply<'a>, Error> {
     let import = |i: usize| view.imports.get(i).ok_or(Error::Argument);
     let export = |i: usize| view.exports.get(i).ok_or(Error::Argument);
     let idx = || at(args, 2);
     let n = match op {
-        2 => number(view.imports.len())?,
-        3 => number(view.exports.len())?,
-        4 => kind(import(idx()?)?.item),
-        5 => kind(export(idx()?)?.item),
-        6 => {
+        Query::ImportCount => number(view.imports.len())?,
+        Query::ExportCount => number(view.exports.len())?,
+        Query::ImportKind => kind(import(idx()?)?.item),
+        Query::ExportKind => kind(export(idx()?)?.item),
+        Query::Name => {
             let i = at(args, 3)?;
             let bytes = match idx()? {
-                0 => import(i)?.module.slice(view.bytes)?,
-                1 => import(i)?.name.slice(view.bytes)?,
-                2 => export(i)?.name.slice(view.bytes)?,
-                3 => custom(view.bytes, i)?.name,
+                IMPORT_MODULE => import(i)?.module.slice(view.bytes)?,
+                IMPORT_NAME => import(i)?.name.slice(view.bytes)?,
+                EXPORT_NAME => export(i)?.name.slice(view.bytes)?,
+                CUSTOM_NAME => custom(view.bytes, Some(i))?.name,
                 _ => return Err(Error::Argument),
             };
             if matches!(args.get(4), Some(Js::Object(_))) {
@@ -43,22 +87,22 @@ pub fn query<'a>(view: View<'a>, op: usize, args: &[Js]) -> Result<Reply<'a>, Er
             }
             number(bytes.len())?
         }
-        7 => number(custom(view.bytes, usize::MAX)?.count)?,
-        8 => number(custom(view.bytes, idx()?)?.payload.len())?,
-        9 => {
+        Query::CustomCount => number(custom(view.bytes, None)?.count)?,
+        Query::CustomLength => number(custom(view.bytes, Some(idx()?))?.payload.len())?,
+        Query::CustomCopy => {
             return Ok(Reply::Copy {
                 to: 3,
-                bytes: custom(view.bytes, idx()?)?.payload,
+                bytes: custom(view.bytes, Some(idx()?))?.payload,
             });
         }
-        10 => {
+        Query::ImportType => {
             let Item::Global(i) = import(idx()?)?.item else {
                 return Err(Error::Argument);
             };
             let g = view.globals.get(index(i)?).ok_or(Error::InvalidState)?;
-            ty(view, g.ty, g.mutable)?
+            ty(view, g.ty, TypeUse::Global { mutable: g.mutable })?
         }
-        11 => {
+        Query::ImportSignature => {
             let item = import(idx()?)?.item;
             let t = match item {
                 Item::Func(i) => view.funcs.get(index(i)?).ok_or(Error::InvalidState)?.ty,
@@ -67,31 +111,30 @@ pub fn query<'a>(view: View<'a>, op: usize, args: &[Js]) -> Result<Reply<'a>, Er
             };
             signature(view, view.signature(t)?, at(args, 3)?, at(args, 4)?)?
         }
-        _ => return Err(Error::Argument),
     };
     Ok(Reply::Number(n))
 }
 
-const fn kind(item: Item) -> f64 {
-    match item {
-        Item::Func(_) => 0.0,
-        Item::Table(_) => 1.0,
-        Item::Memory(_) => 2.0,
-        Item::Global(_) => 3.0,
-        Item::Tag(_) => 4.0,
-    }
+fn kind(item: Item) -> f64 {
+    f64::from(match item {
+        Item::Func(_) => FUNC,
+        Item::Table(_) => TABLE,
+        Item::Memory(_) => MEMORY,
+        Item::Global(_) => GLOBAL,
+        Item::Tag(_) => TAG,
+    })
 }
 
 /// The core interpreter deliberately ignores custom sections. Walk
 /// section lengths only, preserving duplicates and original order.
-fn custom(bytes: &[u8], target: usize) -> Result<Custom<'_>, Error> {
-    let mut r = Reader::new(bytes, 8);
+fn custom(bytes: &[u8], target: Option<usize>) -> Result<Custom<'_>, Error> {
+    let mut r = Reader::new(bytes, MODULE_HEADER_BYTES);
     let mut count = 0_usize;
     while !r.done() {
         let id = r.byte()?;
         let mut section = r.section()?;
-        if id == 0 {
-            if target == count {
+        if id == CUSTOM_SECTION {
+            if target == Some(count) {
                 let name = section.string()?.slice(bytes)?;
                 let payload = section
                     .bytes
@@ -106,7 +149,7 @@ fn custom(bytes: &[u8], target: usize) -> Result<Custom<'_>, Error> {
             count = count.checked_add(1).ok_or(Error::Overflow)?;
         }
     }
-    if target != usize::MAX {
+    if target.is_some() {
         return Err(Error::Argument);
     }
     Ok(Custom {

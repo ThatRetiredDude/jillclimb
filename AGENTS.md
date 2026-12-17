@@ -53,7 +53,9 @@ Declare and pin Rust dependencies in Starlark. Refresh generated locks with `mis
 * Keep impls by their type. Put constructors first in impl blocks, then
   inherent impls from most to least generic, then trait impls. Put helper
   and error types after their users' impl blocks.
-* Prefer imperative control flow, nominal types, and minimal visibility.
+* Prefer imperative control flow and minimal visibility.
+* Never use magic numbers and avoid storing or passing basic primitives. Use
+  named constants and nominal newtypes wherever possible.
 * Parse, don't validate. Parse into types that encode invariants.
 * Avoid unrelated churn when making changes.
 * Prefer granular exhaustive error enums. Use `thiserror` in demos and tests.
