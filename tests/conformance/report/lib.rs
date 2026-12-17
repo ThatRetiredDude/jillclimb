@@ -285,14 +285,30 @@ impl Profile {
                 "duplicate implementation detail ID {id}"
             );
         }
+        let mut corrections = HashSet::new();
+        for (id, commit) in spec["merged_corrections"]
+            .as_object()
+            .context("missing merged corrections")?
+        {
+            ensure!(
+                commit.as_str().is_some_and(is_commit),
+                "expected a merged upstream commit for {id}"
+            );
+            ensure!(
+                !ungraded.contains(id.as_str()),
+                "overlapping exclusion for {id}"
+            );
+            corrections.insert(id.as_str());
+        }
         let mut seen = HashSet::new();
         let mut proposal_count = 0;
         for shard in shards {
-            proposal_count += p.record(shard, &mut seen, &mut ungraded)?;
+            proposal_count += p.record(shard, &mut seen, &mut ungraded, &mut corrections)?;
         }
         ensure!(
             p.required.total > 0
                 && ungraded.is_empty()
+                && corrections.is_empty()
                 && seen.len() == number(spec, "count")?
                 && p.staging.total == number(spec, "staging")?
                 && proposal_count == number(spec, "proposals")?,
@@ -307,6 +323,7 @@ impl Profile {
         shard: &Shard,
         seen: &mut HashSet<String>,
         ungraded: &mut HashSet<&str>,
+        corrections: &mut HashSet<&str>,
     ) -> Result<usize> {
         let results = contents(&shard.files, "results.tsv")?;
         let reviews = if shard.files.contains_key("exceptions.tsv") {
@@ -372,6 +389,14 @@ impl Profile {
             ensure!(fields.next().is_none(), "extra columns for {id}");
             let proposal = matches!(kind, "PROPOSAL_PASS" | "PROPOSAL_FAIL");
             proposal_count += usize::from(proposal);
+            // A stale declaration must fail grading, not hide the new outcome.
+            let corrected = corrections.remove(id);
+            if corrected {
+                ensure!(
+                    matches!(kind, "INVALID_TEST" | "FAIL" | "XPASS" | "ERROR"),
+                    "unexpected verdict for corrected test {id}"
+                );
+            }
             let score = if ungraded.remove(id) {
                 ensure!(
                     matches!(
@@ -385,6 +410,9 @@ impl Profile {
                     ),
                     "invalid implementation detail result for {id}"
                 );
+                &mut self.excluded
+            } else if kind == "INVALID_TEST" {
+                ensure!(corrected, "missing merged correction for {id}");
                 &mut self.excluded
             } else {
                 ensure!(
@@ -414,7 +442,7 @@ impl Profile {
                     outcome.unwrap_or_default()
                 }
                 "PROPOSAL_FAIL" => "",
-                "EXCEPTION" | "CONFLICT" => {
+                "EXCEPTION" | "CONFLICT" | "INVALID_TEST" => {
                     let (verdict, expected, reason) = notes
                         .remove(id)
                         .with_context(|| format!("missing exception for {id}"))?;
@@ -524,7 +552,7 @@ pub fn aggregate(
     let commit = status(stable, "STABLE_JILLCLIMB_COMMIT")?;
     if let Some(sha) = commit {
         ensure!(
-            sha.len() == 40 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            is_commit(sha),
             "expected a 40-character lowercase commit hash"
         );
     }
@@ -584,6 +612,10 @@ pub fn aggregate(
         "suite inventory does not match the catalog"
     );
     Ok(json!({"commit":commit, "started":started, "profiles":profiles}))
+}
+
+fn is_commit(sha: &str) -> bool {
+    sha.len() == 40 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn status<'a>(data: &'a str, key: &str) -> Result<Option<&'a str>> {

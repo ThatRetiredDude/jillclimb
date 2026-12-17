@@ -2,7 +2,7 @@
 
 load("//build:rust.bzl", "host_test")
 load(":catalog.bzl", "describe")
-load(":exceptions.bzl", "exception_table")
+load(":exceptions.bzl", "correction_ids", "exception_table")
 load(":resources.bzl", "upstream_resources")
 
 def _baseline_impl(ctx):
@@ -15,7 +15,7 @@ _baseline = rule(
     attrs = {"cases": attr.string_list(mandatory = True)},
 )
 
-def suite(name, src, count, digest, title = None, paths = {}, data = [], compile_data = [], known_failures = [], proposal_inventory = None, exceptions = {}, shards = None, deps = [], mode = None, upstream = True, staging_count = 0):
+def suite(name, src, count, digest, title = None, paths = {}, data = [], compile_data = [], known_failures = [], proposal_inventory = None, exceptions = {}, shards = None, deps = [], mode = None, upstream = True, staging_count = 0, merged_corrections = {}):
     """Run every case, checking the complete ID inventory even in strict mode."""
     baseline = name + "_baseline"
     _baseline(name = baseline, cases = known_failures)
@@ -23,6 +23,10 @@ def suite(name, src, count, digest, title = None, paths = {}, data = [], compile
     files["SUITE_EXCEPTIONS"] = exception_table(name, exceptions)
     env = {key: "$(rootpath %s)" % label for key, label in files.items()}
     env.update(SUITE = name, CASE_COUNT = str(count), CASE_DIGEST = digest)
+    if merged_corrections:
+        if staging_count and any([case.startswith("staging/") for case in merged_corrections]):
+            fail("staging cases are already outside the required score")
+        env["MERGED_CORRECTIONS"] = correction_ids(merged_corrections)
     if mode != None:
         env["SUITE_MODE"] = mode
     if proposal_inventory != None:
@@ -30,7 +34,7 @@ def suite(name, src, count, digest, title = None, paths = {}, data = [], compile
     tags = ["cpu:4"] if shards else []
     if upstream:
         lanes = 4 if shards else 1
-        describe(name, title, count, shards or 1, proposal_inventory[0] if proposal_inventory else 0, lanes = lanes, staging = staging_count)
+        describe(name, title, count, shards or 1, proposal_inventory[0] if proposal_inventory else 0, lanes = lanes, staging = staging_count, merged_corrections = merged_corrections)
         resources = upstream_resources(lanes)
         data = data + resources.data
         env.update(resources.env)

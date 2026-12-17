@@ -260,6 +260,36 @@ fn sharded_exceptions() -> Result<()> {
     Ok(())
 }
 
+/// A merged correction covers only its declared mismatch. Passing the old
+/// test or changing the observation still requires review.
+#[test]
+fn invalid_test() -> Result<()> {
+    let dir = Path::new(&env::var("TEST_TMPDIR")?).join("invalid-test");
+    fs::create_dir(&dir)?;
+    let table = dir.join("table");
+    let row = "1\tINVALID_TEST\tok 1\twrong assertion\n";
+    fs::write(&table, row)?;
+    let run = |ids: &str, mode: &str| -> Result<_> {
+        Ok(probe(&dir, 0, SMALL)?
+            .env("SUITE_EXCEPTIONS", &table)
+            .env("MERGED_CORRECTIONS", ids)
+            .env("JILLCLIMB_STRICT", "1")
+            .arg(mode)
+            .output()?)
+    };
+    for ids in ["", "5", "1\n5"] {
+        assert!(!run(ids, "failure")?.status.success());
+    }
+    assert!(run("1", "failure")?.status.success());
+    assert!(fs::read_to_string(dir.join("exceptions.tsv"))?.ends_with(row));
+    assert!(!run("1", "ordinary")?.status.success());
+    assert!(fs::read_to_string(dir.join("results.tsv"))?.contains("1\tXPASS\tok 1"));
+    fs::write(&table, row.replace("ok 1", "other"))?;
+    assert!(!run("1", "failure")?.status.success());
+    assert!(fs::read_to_string(dir.join("results.tsv"))?.contains("1\tFAIL\tok 1"));
+    Ok(())
+}
+
 /// Only the three witnessed guest outcomes can cross the worker boundary.
 /// They remain raw mismatches under a strict target.
 #[test]

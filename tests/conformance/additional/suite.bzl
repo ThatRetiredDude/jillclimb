@@ -2,7 +2,7 @@
 
 load("//build:rust.bzl", "host_test")
 load("//tests/conformance:catalog.bzl", "describe")
-load("//tests/conformance:exceptions.bzl", "exception_table")
+load("//tests/conformance:exceptions.bzl", "correction_ids", "exception_table")
 load("//tests/conformance:resources.bzl", "upstream_resources")
 
 def _case_list_impl(ctx):
@@ -38,11 +38,11 @@ _strict_test = rule(
     attrs = {"normal": attr.label(mandatory = True)},
 )
 
-def additional_suite(name, src, title, fixtures, count, digest, known_failures = [], shards = 1, size = "large", paths = {}, data = [], compile_data = [], deps = [], exceptions = {}, implementation_details = []):
+def additional_suite(name, src, title, fixtures, count, digest, known_failures = [], shards = 1, size = "large", paths = {}, data = [], compile_data = [], deps = [], exceptions = {}, implementation_details = [], merged_corrections = {}):
     """Require the same ordered inventory, fixtures and failures in both modes."""
     if shards < 1 or shards > count:
         fail("invalid profile shards or count")
-    describe(name + "_strict", title, count, shards, implementation_details = implementation_details)
+    describe(name + "_strict", title, count, shards, implementation_details = implementation_details, merged_corrections = merged_corrections)
     if len(digest) != 64 or [c for c in digest.elems() if c not in "0123456789abcdef"]:
         fail("expected lowercase SHA-256 of ordered LF-terminated IDs")
     if type(known_failures) == "string":
@@ -66,6 +66,8 @@ def additional_suite(name, src, title, fixtures, count, digest, known_failures =
         "PROFILE_WORKER": native.package_name() + "/" + name,
     }
     env.update(resources.env)
+    if merged_corrections:
+        env["MERGED_CORRECTIONS"] = correction_ids(merged_corrections)
     for key in paths:
         if key in files or key in env or key in ["ADDITIONAL_STRICT", "JILLCLIMB_STRICT", "JILLCLIMB_PROFILE_FIRST"] or key.startswith("TEST_"):
             fail("reserved suite environment variable %s" % key)

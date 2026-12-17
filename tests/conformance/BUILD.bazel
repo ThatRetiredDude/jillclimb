@@ -123,6 +123,9 @@ suite(
     digest = "58e9dbafeeadeb02",
     exceptions = "test262_exceptions.tsv",
     known_failures = KNOWN_FAILURES["test262"],
+    merged_corrections = {
+        "annexB/language/function-code/block-decl-func-skip-arguments.js:sloppy": "1ad4043dde692c50c4fe9da7501784ff1526f403",
+    },
     paths = {"LICENSE": "@test262_data//:LICENSE"},
     proposal_inventory = (1481, "93892a421e5c7ee0"),
     shards = 16,

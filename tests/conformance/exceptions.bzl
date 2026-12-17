@@ -6,10 +6,17 @@ def _field(text):
     return text
 
 def exception(observation, reason, kind = "EXCEPTION"):
-    """Describe one raw miss. Use CONFLICT for opposing upstream requirements."""
-    if kind not in ("EXCEPTION", "CONFLICT"):
+    """Review one mismatch. INVALID_TEST also requires a merged correction."""
+    if kind not in ("EXCEPTION", "CONFLICT", "INVALID_TEST"):
         fail("unknown exception kind %r" % kind)
     return struct(kind = kind, observation = _field(observation), reason = _field(reason))
+
+def correction_ids(merged_corrections):
+    """Reviewers verify the upstream merge. Pin its commit for offline runs."""
+    for case, commit in merged_corrections.items():
+        if len(commit) != 40 or not all([c in "0123456789abcdef" for c in commit.elems()]):
+            fail("expected a merged upstream commit for " + case)
+    return "\n".join([_field(case) for case in merged_corrections])
 
 def _table_impl(ctx):
     out = ctx.actions.declare_file(ctx.label.name + ".tsv")

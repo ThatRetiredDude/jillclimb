@@ -1,7 +1,7 @@
 //! Reviewed exceptions and final grades shared by the conformance harnesses.
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::error::Error;
 use std::fs::{self, File};
@@ -17,6 +17,8 @@ pub struct Exceptions(BTreeMap<String, Entry>);
 impl Exceptions {
     pub fn load() -> Result<Self> {
         let table = fs::read_to_string(env::var("SUITE_EXCEPTIONS")?)?;
+        let approved = env::var("MERGED_CORRECTIONS").unwrap_or_default();
+        let mut corrections: BTreeSet<_> = approved.lines().collect();
         let mut cases = BTreeMap::new();
         for row in table.split_terminator('\n') {
             let mut fields = row.split('\t');
@@ -42,6 +44,8 @@ impl Exceptions {
             let verdict = match kind {
                 "CONFLICT" => "CONFLICT",
                 "EXCEPTION" => "EXCEPTION",
+                "INVALID_TEST" if corrections.remove(id) => "INVALID_TEST",
+                "INVALID_TEST" => return Err(format!("missing merged correction for {id}").into()),
                 _ => return Err(format!("unknown exception kind {kind:?}").into()),
             };
             let entry = Entry {
@@ -53,6 +57,9 @@ impl Exceptions {
             if cases.insert(id.to_owned(), entry).is_some() {
                 return Err(format!("duplicate exception {id:?}").into());
             }
+        }
+        if let Some(id) = corrections.first() {
+            return Err(format!("unused merged correction for {id}").into());
         }
         Ok(Self(cases))
     }

@@ -663,7 +663,7 @@ function showScores(content, source) {
     ERROR: "Runner errors",
     XPASS: "Unexpected passes (review baseline)",
   };
-  const totals = {CONFLICT: 0, EXCEPTION: 0, XFAIL: 0};
+  const totals = {CONFLICT: 0, EXCEPTION: 0, XFAIL: 0, INVALID_TEST: 0};
   // Put failing grades first, then profiles with reviewed misses.
   const rank = p => !p.strict ? 0 : p.required.cases.length ? 1 : 2;
   profiles.sort((a, b) => rank(a) - rank(b));
@@ -698,8 +698,14 @@ function showScores(content, source) {
       notes.append(caseList(title, `${label} · ${cases.length}`, cases));
     }
     if (excluded.total) {
+      const invalid = excluded.cases.filter(c => c.verdict === "INVALID_TEST");
       const ungraded = excluded.cases.filter(c => c.verdict === "IMPLEMENTATION_DETAIL");
-      const failed = excluded.cases.filter(c => c.verdict !== "IMPLEMENTATION_DETAIL");
+      const failed = excluded.cases.filter(c => c.verdict === "FAIL" || c.verdict === "ERROR");
+      if (invalid.length) {
+        totals.INVALID_TEST += invalid.length;
+        notes.append(caseList(title, `Invalid tests · ${invalid.length} excluded from the raw rate`, invalid,
+          "Upstream has merged fixes for these tests. jillclimb still runs each pinned version and checks that the result matches the reviewed exception."));
+      }
       if (ungraded.length) {
         notes.append(caseList(title, `Engine-specific error text · ${ungraded.length} ungraded`, ungraded,
           "These tests compare the wording of error messages. jillclimb writes its own messages, so neither a match nor a mismatch counts toward the score."));
@@ -728,6 +734,7 @@ function showScores(content, source) {
   get("conflicts").textContent = totals.CONFLICT;
   get("gaps").textContent = totals.EXCEPTION;
   get("todos").textContent = totals.XFAIL;
+  get("invalid-tests").textContent = totals.INVALID_TEST;
   get("profiles").replaceChildren(...rows);
 }
 

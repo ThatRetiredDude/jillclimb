@@ -36,7 +36,7 @@ impl Fixture {
         ];
         let spec = json!({
             "title":"Demo", "label":"//demo:t", "shards":1, "count":count, "proposals":proposals, "count_files":[],
-            "implementation_details":[], "staging":0,
+            "implementation_details":[], "merged_corrections":{}, "staging":0,
             "source":"https://github.com/tc39/test262/tree/b0f0d0972a66d8d35665c16edba725889faef15b/test",
         });
         Ok(Self { dir, events, spec })
@@ -205,6 +205,48 @@ fn reviewed_misses() -> Result<()> {
         f.file("exceptions.tsv", &bad)?;
         assert!(f.read().is_err());
     }
+    Ok(())
+}
+
+/// Only an exact reviewed mismatch with a merged upstream correction can
+/// leave the denominator. It remains visible without triggering peer replay.
+#[test]
+fn invalid_test() -> Result<()> {
+    let mut f = Fixture::new("invalid-test", 2, 0)?;
+    let rows = format!("{PRIMARY}a\tPASS\tok\nb\tINVALID_TEST\tbad\n");
+    f.file("results.tsv", &rows)?;
+    let note = format!("{EXCEPTIONS}b\tINVALID_TEST\tbad\twrong assertion\n");
+    f.file("exceptions.tsv", &note)?;
+    assert!(f.read().is_err());
+    f.spec["merged_corrections"] = json!({"b":"https://github.com/tc39/test262/pull/5112"});
+    assert!(f.read().is_err());
+    f.spec["merged_corrections"] = json!({"b":"1ad4043dde692c50c4fe9da7501784ff1526f403"});
+    let run = f.read()?;
+    assert!(run.passed());
+    assert!(run.misses().is_empty());
+    let profile = &run.summary(None)["profiles"][0];
+    assert_eq!(
+        profile["required"],
+        json!({"passed":1,"total":1,"cases":[]})
+    );
+    assert_eq!(
+        profile["excluded"],
+        json!({"passed":0,"total":1,"cases":[
+            {"id":"b","verdict":"INVALID_TEST","reason":"wrong assertion"},
+        ]})
+    );
+    f.file("exceptions.tsv", &note.replace("bad", "other"))?;
+    assert!(f.read().is_err());
+    f.file("exceptions.tsv", EXCEPTIONS)?;
+    assert!(f.read().is_err());
+    f.file(
+        "results.tsv",
+        &rows.replace("INVALID_TEST\tbad", "XPASS\tok"),
+    )?;
+    f.fail();
+    let run = f.read()?;
+    assert!(!run.passed());
+    assert_eq!(run.summary(None)["profiles"][0]["required"]["total"], 2);
     Ok(())
 }
 

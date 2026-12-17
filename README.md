@@ -474,7 +474,7 @@ results are missing or inconsistent, the command fails and leaves any
 previous file intact.
 
 On Linux x86-64, add `--comparisons /tmp/peers.json` after `--` to replay
-raw misses, including reviewed exceptions, staging and proposal misses, in a
+raw misses, including graded exceptions, staging and proposal misses, in a
 separate Bazel test. Keep this per-case file private. The replay uses the
 [pinned shells](tests/oracles/engines.MODULE.bazel): Node for V8, Bun
 for JavaScriptCore and the standalone SpiderMonkey shell. These are
@@ -506,8 +506,9 @@ alongside the observed result.
 For a sloppy block function named `arguments`, jillclimb follows
 [Test262's upstream correction](https://github.com/tc39/test262/pull/5112).
 The declaration replaces the implicit binding and preserves an explicit
-parameter of the same name. Remove the [pinned case's conflict](tests/conformance/test262_exceptions.tsv)
-and its [independent check](tests/conformance/test262.rs) when the pin includes the correction.
+parameter of the same name. When the pin includes that correction, remove the
+[exception](tests/conformance/test262_exceptions.tsv), [merged commit](tests/conformance/BUILD.bazel)
+and [independent check](tests/conformance/test262.rs).
 
 Workers use `Policy::permissive()` for fuel and storage. Run them with
 external process supervision. Bazel sets a timeout on each shard. The
@@ -596,6 +597,15 @@ Each row contains the case ID, kind, observation and reason, separated by
 tabs, with no header. The default kind is `EXCEPTION`. Use `CONFLICT` for
 verified disagreements. Keep outstanding engine bugs in `known_failures`.
 
+Use `INVALID_TEST` only for a required case when upstream has **merged a
+correction to that test** and the pin still predates it. An open PR, a spec
+disagreement or another engine's behavior is not enough. Verify the merge
+and affected case during review. Cite the correction in the reason and map
+the exact case ID to the full upstream commit hash in `merged_corrections`.
+The runner and report use this declaration offline. A matching result
+appears under `excluded`, outside the pass count, denominator and peer
+replays. Remove both declarations when updating to the corrected test.
+
 Every case still runs. Both modes require a completed observation.
 If a Test262 script returns `ok` but a separate probe detects skipped
 assertions, the declaration must match `ok missing ` followed by the
@@ -604,7 +614,7 @@ Worker failures and throws with missing prerequisites remain ineligible.
 Changed observations, unexpected passes, missing
 IDs, duplicate or overlapping entries, and blank reasons fail the check.
 Each shard writes the matched declarations and their reasons to
-`exceptions.tsv`. Both verdicts remain **misses** in `results.tsv`.
+`exceptions.tsv`. `EXCEPTION` and `CONFLICT` remain **misses** in `results.tsv`.
 Only required cases contribute to the raw rate. A green strict run can
 therefore have raw misses.
 The [TC39 parser table](tests/conformance/parser_conflicts.tsv) separates
