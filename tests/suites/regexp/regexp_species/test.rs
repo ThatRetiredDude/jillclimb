@@ -2,14 +2,15 @@
 #![forbid(unsafe_code)]
 
 use jillclimb_call::{BuiltinStep, CallStep, ErrorKind, Source};
-use jillclimb_coerce::ascii_string;
+use jillclimb_coerce::{Text, ascii_string};
 use jillclimb_heap::{Heap, ObjectKind};
 use jillclimb_host::{Local, run};
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
 use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
 use jillclimb_property::Descriptor;
+use jillclimb_regexp_index::Modes;
 use jillclimb_regexp_instance::{LastIndex, Rejection, create};
-use jillclimb_regexp_species::{Constructed, Resume, Step, begin, construct, resume};
+use jillclimb_regexp_species::{PendingMatcher, Resume, Step, begin, resume};
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
 fn instance(heap: &mut Heap<Local>, budget: &mut Budget, flags: &[u8]) -> ObjectId {
@@ -44,6 +45,39 @@ fn slots(heap: &Heap<Local>, id: ObjectId) -> (StringId, StringId) {
     (source, flags)
 }
 
+fn stage<'h>(
+    heap: &'h mut Heap<Local>,
+    budget: &mut Budget,
+    receiver: ObjectId,
+    sticky: bool,
+) -> Result<PendingMatcher<'h, Local>, Rejection> {
+    run(PendingMatcher::new(&Local, budget, heap, receiver, sticky)).unwrap()
+}
+
+fn publish(
+    heap: &mut Heap<Local>,
+    budget: &mut Budget,
+    receiver: ObjectId,
+    sticky: bool,
+) -> (ObjectId, Modes) {
+    let source = slots(heap, receiver).0;
+    let subject = Text::converted::<std::convert::Infallible>(Value::String(source)).unwrap();
+    let pending = stage(heap, budget, receiver, sticky).unwrap();
+    let modes = pending.modes();
+    let iterator = pending.commit(&Local, budget, &subject).unwrap().unwrap();
+    let ObjectKind::RegExpStringIterator {
+        regexp,
+        global,
+        unicode,
+        ..
+    } = heap.kind(iterator).unwrap()
+    else {
+        panic!("expected a RegExp string iterator")
+    };
+    assert_eq!((global, unicode), (modes.global, modes.unicode));
+    (regexp, modes)
+}
+
 /// Clones use the intrinsic constructor, retain the same source and
 /// append y exactly once for split. The receiver stays unchanged.
 #[test]
@@ -54,10 +88,7 @@ fn intrinsic_clone() {
         let original = instance(&mut heap, &mut budget, flags);
         let expected = slots(&heap, original);
         for sticky in [false, true] {
-            let result = run(construct(&Local, &mut budget, &mut heap, original, sticky)).unwrap();
-            let Constructed::Matcher(id, modes) = result else {
-                panic!("{result:?}")
-            };
+            let (id, modes) = publish(&mut heap, &mut budget, original, sticky);
             assert_ne!(id, original);
             assert!(modes.global && modes.unicode);
             assert_eq!(modes.sticky, flags.contains(&b'y'));
@@ -83,6 +114,26 @@ fn intrinsic_clone() {
     }
 }
 
+/// Dropping a staged clone discards both its identity and its new flags
+/// spelling. Retrying in the same heap must leave the receiver untouched.
+#[test]
+fn discard_matcher() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = run(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
+    let receiver = instance(&mut heap, &mut budget, b"vg");
+    let original = slots(&heap, receiver);
+    let flags = b"gv".map(u16::from);
+    assert_eq!(heap.find(&Local, &mut budget, &flags).unwrap(), None);
+    let before = heap.slot_count().unwrap();
+    drop(stage(&mut heap, &mut budget, receiver, false).unwrap());
+    assert_eq!(heap.slot_count().unwrap(), before);
+    assert_eq!(heap.find(&Local, &mut budget, &flags).unwrap(), None);
+    let (matcher, _) = publish(&mut heap, &mut budget, receiver, false);
+    assert_ne!(receiver, matcher);
+    assert_eq!(heap.string(slots(&heap, matcher).1).unwrap(), flags);
+    assert_eq!(slots(&heap, receiver), original);
+}
+
 /// Species is resolved before invalid flags. A null species selects the
 /// original constructor, and an own flags property takes precedence.
 #[test]
@@ -98,8 +149,10 @@ fn overrides() {
     let invalid = Value::String(run(ascii_string(&Local, &mut budget, &mut heap, b"uv")).unwrap());
     define(&mut heap, &mut budget, id, flags, invalid);
     define(&mut heap, &mut budget, id, key, Value::Null);
-    let result = run(construct(&Local, &mut budget, &mut heap, id, false)).unwrap();
-    assert!(matches!(result, Constructed::Abrupt(Rejection::Type)));
+    assert!(matches!(
+        stage(&mut heap, &mut budget, id, false),
+        Err(Rejection::Type)
+    ));
     run(heap.reserve(&Local, &mut budget, 1, 0)).unwrap();
     let ctor = heap
         .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
@@ -107,18 +160,18 @@ fn overrides() {
     define(&mut heap, &mut budget, id, key, Value::Object(ctor));
     let species = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Species).unwrap());
     define(&mut heap, &mut budget, ctor, species, Value::Object(ctor));
-    let result = run(construct(&Local, &mut budget, &mut heap, id, false)).unwrap();
-    assert!(matches!(result, Constructed::Abrupt(Rejection::Type)));
+    assert!(matches!(
+        stage(&mut heap, &mut budget, id, false),
+        Err(Rejection::Type)
+    ));
     define(&mut heap, &mut budget, ctor, species, Value::Null);
-    let result = run(construct(&Local, &mut budget, &mut heap, id, true)).unwrap();
-    assert!(matches!(result, Constructed::Abrupt(Rejection::Syntax)));
+    assert!(matches!(
+        stage(&mut heap, &mut budget, id, true),
+        Err(Rejection::Syntax)
+    ));
     let valid = Value::String(run(ascii_string(&Local, &mut budget, &mut heap, b"iy")).unwrap());
     define(&mut heap, &mut budget, id, flags, valid);
-    let Constructed::Matcher(matcher, modes) =
-        run(construct(&Local, &mut budget, &mut heap, id, true)).unwrap()
-    else {
-        panic!()
-    };
+    let (matcher, modes) = publish(&mut heap, &mut budget, id, true);
     assert!(modes.sticky && !modes.global);
     assert_eq!(Value::String(slots(&heap, matcher).1), valid);
 }

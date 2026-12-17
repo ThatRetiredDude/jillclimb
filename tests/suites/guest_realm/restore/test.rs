@@ -316,7 +316,10 @@ fn handlerless_reaction_realms() {
                 executor(callback('F', rejected ? source : world),
                          callback('R', rejected ? world : source));
             } };
-            world.Promise.prototype.then.call(p);
+            // The opposite arm can have a handler in a different realm.
+            const unused = bound ? source.Object : undefined;
+            world.Promise.prototype.then.call(p,
+                rejected ? unused : undefined, rejected ? undefined : unused);
         }
         attach(source.Promise.resolve(1), globalThis, false);
         attach(source.Promise.reject(2), other, true);

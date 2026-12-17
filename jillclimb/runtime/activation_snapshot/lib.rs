@@ -334,10 +334,10 @@ where
         let Some(Job::Reaction {
             promise,
             reactions:
-                Reactions {
+                Reactions::Then {
                     fulfilled: None,
                     rejected: None,
-                    capability: Some(callbacks),
+                    capability: callbacks,
                 },
         }) = dormant.next(self.jobs)?
         else {

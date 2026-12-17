@@ -1,4 +1,4 @@
-//! Promise callback identity is immutable.
+//! Promise callback identity and reaction registration.
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
@@ -15,4 +15,30 @@ fn cannot_reassign_an_issued_identity() {
         "item.id = item.id()",
         "E0616",
     );
+}
+
+/// A missing handler always has a callback to forward the settlement to.
+#[test]
+fn forwarding_requires_a_result_capability() {
+    check(
+        "use jillclimb_jobs::{Callbacks, Reactions};
+         pub fn forward(callbacks: Callbacks) -> Reactions {
+             Reactions::Then { fulfilled: None, rejected: None, capability: callbacks }
+         }",
+        "capability: callbacks",
+        "capability: None",
+        "E0308",
+    );
+}
+
+/// Await supplies no result capability, so both settlement paths need a handler.
+#[test]
+fn awaiting_requires_both_handlers() {
+    let client = "use jillclimb_jobs::Reactions;
+        use jillclimb_value::ObjectId;
+        pub fn suspend(ok: ObjectId, error: ObjectId) -> Reactions {
+            Reactions::Await { fulfilled: ok, rejected: error }
+        }";
+    check(client, "fulfilled: ok", "fulfilled: None", "E0308");
+    check(client, "rejected: error", "rejected: None", "E0308");
 }

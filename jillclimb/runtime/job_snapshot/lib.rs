@@ -6,8 +6,8 @@
 use jillclimb_await_pair::Handlers;
 use jillclimb_heap::{AsyncGenerator, Heap, HeapHost, ObjectKind};
 use jillclimb_jobs::{
-    Callback, Callbacks, Capture, Function, Job, JobHost, Jobs, Promise, Reactions, Restore,
-    Settlement,
+    Callback, Callbacks, Capture, Function, Job, JobHost, Jobs, Promise, Reactions, RealmTarget,
+    Restore, Settlement,
 };
 use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_promise_elements::{Element, Kind};
@@ -472,14 +472,25 @@ where
     H: Host,
     W: Writer,
 {
-    for handler in [reactions.fulfilled, reactions.rejected] {
+    let (fulfilled, rejected, capability) = match reactions {
+        Reactions::Then {
+            fulfilled,
+            rejected,
+            capability,
+        } => (fulfilled, rejected, Some(capability)),
+        Reactions::Await {
+            fulfilled,
+            rejected,
+        } => (Some(fulfilled), Some(rejected), None),
+    };
+    for handler in [fulfilled, rejected] {
         out.flag(handler.is_some())?;
         if let Some(id) = handler {
             out.u32(id.index())?
         }
     }
-    out.flag(reactions.capability.is_some())?;
-    if let Some(callbacks) = reactions.capability {
+    out.flag(capability.is_some())?;
+    if let Some(callbacks) = capability {
         out.u32(callbacks.resolve.index())?;
         out.u32(callbacks.reject.index())?;
     }
@@ -511,8 +522,8 @@ where
             let result = promise.result().ok_or(SnapshotError::Invalid)?;
             let fulfilled = input.flag()?;
             let reactions = read_reactions(input, heap, id, fulfilled)?;
-            let target = reactions.realm_target(id, result);
-            check_capture(input, heap, realm, target.owner, target.handler)?;
+            let target = reactions.selected(result).realm_target(id);
+            check_capture(input, heap, realm, target)?;
             return jobs.reaction(&mut promise, reactions, Some(realm));
         }
         Ready::Thenable => {
@@ -520,7 +531,11 @@ where
             heap.check_value(Value::Object(thenable))
                 .map_err(SnapshotError::link)?;
             let function = read_callable(input, heap)?;
-            check_capture(input, heap, realm, id, Some(function))?;
+            let target = RealmTarget::Handler {
+                source: id,
+                function,
+            };
+            check_capture(input, heap, realm, target)?;
             let then = Callback { function, realm };
             jobs.thenable(&mut promise, thenable, then)?;
         }
@@ -604,22 +619,21 @@ fn check_capture<H, R>(
     input: &mut Decoder<'_, H, R>,
     heap: &Heap<H>,
     captured: RealmId,
-    source: ObjectId,
-    handler: Option<ObjectId>,
+    target: RealmTarget,
 ) -> Result<(), SnapshotError<H::Error, R::Error>>
 where
     H: HeapHost,
     R: Reader,
 {
-    let expected = if let Some(target) = handler
+    let expected = if let RealmTarget::Handler { function, .. } = target
         && !matches!(
-            heap.object_at(target.index())?,
+            heap.object_at(function.index())?,
             Some(ObjectKind::Await { .. })
         ) {
         input.check()?;
-        heap.indexed_job_realm(target)?
+        heap.indexed_job_realm(function)?
     } else {
-        jillclimb_function_realm::job(heap, source, handler, || input.check())?
+        jillclimb_function_realm::job(heap, target, || input.check())?
     };
     if expected.is_some_and(|realm| realm != captured) {
         return Err(SnapshotError::Invalid);
@@ -647,27 +661,21 @@ where
     } else {
         None
     };
-    let capability = if input.flag()? {
-        Some(Callbacks {
-            resolve: read_callable(input, heap)?,
-            reject: read_callable(input, heap)?,
-        })
-    } else {
-        None
+    if !input.flag()? {
+        return Handlers::link(heap, source, fulfilled, rejected).map_err(SnapshotError::link);
+    }
+    let capability = Callbacks {
+        resolve: read_callable(input, heap)?,
+        reject: read_callable(input, heap)?,
     };
-    let reactions = Reactions {
+    for id in [fulfilled, rejected].into_iter().flatten() {
+        require_callable(heap, id)?;
+    }
+    Ok(Reactions::Then {
         fulfilled,
         rejected,
         capability,
-    };
-    if capability.is_none() {
-        Handlers::link(heap, source, reactions).map_err(SnapshotError::link)?;
-    } else {
-        for id in [fulfilled, rejected].into_iter().flatten() {
-            require_callable(heap, id)?;
-        }
-    }
-    Ok(reactions)
+    })
 }
 
 fn read_callable<H, R>(

@@ -1000,6 +1000,18 @@ pub enum Settlement {
     Rejected(Value),
 }
 
+impl Settlement {
+    const fn select<T>(self, fulfilled: T, rejected: T) -> (T, Value)
+    where
+        T: Copy,
+    {
+        match self {
+            Self::Fulfilled(value) => (fulfilled, value),
+            Self::Rejected(reason) => (rejected, reason),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Function {
     Resolve(Resolver),
@@ -1290,30 +1302,77 @@ pub struct Callback {
     pub realm: RealmId,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Reactions {
-    pub fulfilled: Option<ObjectId>,
-    pub rejected: Option<ObjectId>,
-    pub capability: Option<Callbacks>,
+/// A missing handler must be able to forward the settlement to the
+/// result capability. Await has no such capability and supplies both handlers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Reactions {
+    Then {
+        fulfilled: Option<ObjectId>,
+        rejected: Option<ObjectId>,
+        capability: Callbacks,
+    },
+    Await {
+        fulfilled: ObjectId,
+        rejected: ObjectId,
+    },
 }
 
 impl Reactions {
-    /// A missing handler forwards directly to the result capability. Use
-    /// that callback's own realm, not the source promise's or the target
-    /// behind a proxy, to create observable trap arguments and errors.
-    pub const fn realm_target(self, source: ObjectId, result: Settlement) -> RealmTarget {
-        let handler = self.selected(result).0;
-        let owner = match (handler, self.capability) {
-            (None, Some(pair)) => pair.selected(result).0,
-            _ => source,
-        };
-        RealmTarget { owner, handler }
+    /// Enqueue, restore and dispatch must agree on the function to call.
+    pub const fn selected(self, result: Settlement) -> Reaction {
+        match self {
+            Self::Then {
+                fulfilled,
+                rejected,
+                capability,
+            } => {
+                let (handler, argument) = result.select(fulfilled, rejected);
+                if let Some(function) = handler {
+                    Reaction::Handler {
+                        function,
+                        argument,
+                        capability: Some(capability),
+                    }
+                } else {
+                    let (function, argument) = capability.selected(result);
+                    Reaction::Forward { function, argument }
+                }
+            }
+            Self::Await {
+                fulfilled,
+                rejected,
+            } => {
+                let (function, argument) = result.select(fulfilled, rejected);
+                Reaction::Handler {
+                    function,
+                    argument,
+                    capability: None,
+                }
+            }
+        }
     }
+}
 
-    pub const fn selected(self, result: Settlement) -> (Option<ObjectId>, Value) {
-        match result {
-            Settlement::Fulfilled(value) => (self.fulfilled, value),
-            Settlement::Rejected(value) => (self.rejected, value),
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Reaction {
+    Handler {
+        function: ObjectId,
+        argument: Value,
+        capability: Option<Callbacks>,
+    },
+    Forward {
+        function: ObjectId,
+        argument: Value,
+    },
+}
+
+impl Reaction {
+    /// Forwarding uses the callback's own realm, not the source promise's
+    /// or the target behind a proxy, for observable trap arguments and errors.
+    pub const fn realm_target(self, source: ObjectId) -> RealmTarget {
+        match self {
+            Self::Handler { function, .. } => RealmTarget::Handler { source, function },
+            Self::Forward { function, .. } => RealmTarget::Direct(function),
         }
     }
 }
@@ -1326,19 +1385,19 @@ pub struct Callbacks {
 
 impl Callbacks {
     pub const fn selected(self, result: Settlement) -> (ObjectId, Value) {
-        match result {
-            Settlement::Fulfilled(value) => (self.resolve, value),
-            Settlement::Rejected(value) => (self.reject, value),
-        }
+        result.select(self.resolve, self.reject)
     }
 }
 
-/// With a handler, the owner identifies the promise for internal awaits.
-/// Otherwise the job runs in the owner's realm without a function walk.
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub struct RealmTarget {
-    pub owner: ObjectId,
-    pub handler: Option<ObjectId>,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RealmTarget {
+    /// Walk the handler's function chain, checking the source for internal awaits.
+    Handler {
+        source: ObjectId,
+        function: ObjectId,
+    },
+    /// Use the object's own realm without following bound or proxy targets.
+    Direct(ObjectId),
 }
 
 /// Only ready jobs have an observable enqueue-time realm.
@@ -1729,15 +1788,9 @@ impl List {
         };
         let (source, target) = match queued.job {
             Job::Reaction { promise, reactions } => {
-                (promise, reactions.realm_target(promise, result))
+                (promise, reactions.selected(result).realm_target(promise))
             }
-            Job::ImportReaction(reaction) => (
-                reaction.evaluation,
-                RealmTarget {
-                    owner,
-                    handler: None,
-                },
-            ),
+            Job::ImportReaction(reaction) => (reaction.evaluation, RealmTarget::Direct(owner)),
             Job::Thenable { .. } | Job::Import(_) | Job::Imported { .. } => {
                 return Err(Fault::InvalidState);
             }

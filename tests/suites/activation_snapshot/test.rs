@@ -1461,6 +1461,12 @@ fn await_handlers_are_private_and_paired() {
             let reference = SnapshotError::Record(SnapshotRecordError::Reference);
             let reject =
                 |edits: &[(usize, Atom)]| stream.reject(&policy, &checkpoint, edits, &reference);
+            // Without a result capability neither handler may be omitted.
+            for handler in [*first, first + 2] {
+                let mut missing = stream.clone();
+                missing.atoms.remove(handler + 1);
+                missing.reject(&policy, &checkpoint, &[(handler, U8(0))], &reference);
+            }
             reject(&[(first + 1, peer), (first + 3, owner)]);
             reject(&[(second + 3, peer)]);
             reject(&[(second + 1, owner), (second + 3, peer)]);

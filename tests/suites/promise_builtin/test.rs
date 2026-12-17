@@ -313,10 +313,13 @@ fn interrupted(policy: &Policy, op: Transition, view: usize) -> usize {
                 &host,
                 &mut budget,
                 &mut source,
-                Reactions {
+                Reactions::Then {
                     fulfilled: Some(handler),
-                    rejected: Some(handler),
-                    capability: None,
+                    rejected: None,
+                    capability: Callbacks {
+                        resolve: handler,
+                        reject: handler,
+                    },
                 },
                 RealmId::PRIMARY,
             )

@@ -5,6 +5,7 @@ host_test(
     src = "test.rs",
     deps = [
         "//jillclimb/runtime/bootstrap",
+        "//jillclimb/runtime/builtins/regexp/regexp_index",
         "//jillclimb/runtime/builtins/regexp/regexp_instance",
         "//jillclimb/runtime/builtins/regexp/regexp_species",
         "//jillclimb/runtime/call",

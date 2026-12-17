@@ -12,7 +12,7 @@ use std::task::{Context, Poll, Waker};
 use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
-use jillclimb_jobs::{Capture, Function, Job, Jobs, Reactions, Settlement};
+use jillclimb_jobs::{Callbacks, Capture, Function, Job, Jobs, Reactions, Settlement};
 use jillclimb_policy::{Budget, Fault, Host, Policy, Resource};
 use jillclimb_promise_objects::{Capability, Functions, attach, capture, completed};
 use jillclimb_value::{ObjectId, Value};
@@ -187,10 +187,9 @@ fn growth() {
     }
 }
 
-/// Reactions without a result capability require both handlers and a
-/// branded source. Denying admission must roll back the staged handler.
+/// Rejecting an unbranded source must roll back the staged handler.
 #[test]
-fn invalid_reactions_rollback_the_native_handler() {
+fn invalid_source_rolls_back_the_native_handler() {
     let mut budget = Budget::new(&Policy::default());
     let mut heap = callback_heap(&mut budget);
     let source = ready(completed(&Local, &mut budget, &mut heap, Ok(()))).unwrap();
@@ -199,12 +198,7 @@ fn invalid_reactions_rollback_the_native_handler() {
     let mut jobs = Jobs::new();
     ready(jobs.reserve(&Local, &mut budget)).unwrap();
     let slots = heap.slot_count().unwrap();
-    for (id, fulfill, reject) in [
-        (ordinary, true, true),
-        (source, false, true),
-        (source, true, false),
-        (source, true, true),
-    ] {
+    for id in [ordinary, source] {
         let mut batch = heap.batch();
         let mut functions = Functions::new(&Local, &mut budget, &mut batch).unwrap();
         assert!(matches!(
@@ -213,13 +207,16 @@ fn invalid_reactions_rollback_the_native_handler() {
         ));
         let outcome = Settlement::Fulfilled(Value::Null);
         let handler = functions.thunk(outcome).unwrap();
-        let reactions = Reactions {
-            fulfilled: fulfill.then_some(handler),
-            rejected: reject.then_some(handler),
-            capability: None,
+        let reactions = Reactions::Then {
+            fulfilled: Some(handler),
+            rejected: None,
+            capability: Callbacks {
+                resolve: handler,
+                reject: handler,
+            },
         };
         let result = ready(attach(&Local, &mut budget, batch, &mut jobs, id, reactions));
-        if id == source && fulfill && reject {
+        if id == source {
             result.unwrap();
             assert_eq!(
                 heap.kind(handler).unwrap(),

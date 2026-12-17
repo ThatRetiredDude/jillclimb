@@ -459,7 +459,7 @@ where
     let stage = |budget: &mut Budget, heap: &mut Heap<H>| {
         let input = text.intern(host, budget, heap)?;
         let id =
-            jillclimb_regexp_iterator::install(host, budget, heap, subject.receiver, input, modes)?;
+            jillclimb_regexp_species::install(host, budget, heap, subject.receiver, input, modes)?;
         Ok(Value::Object(id))
     };
     if let Some(value) = copy {

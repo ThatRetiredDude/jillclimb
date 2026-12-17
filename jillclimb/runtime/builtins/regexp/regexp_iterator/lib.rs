@@ -5,18 +5,16 @@
 use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, ErrorKind};
-use jillclimb_coerce::{Text, to_number};
+use jillclimb_coerce::Text;
 use jillclimb_heap::{Batch, Heap, HeapHost, ObjectKind};
-use jillclimb_intrinsic::Intrinsic;
-use jillclimb_length::Length;
 use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_regexp::Pattern;
 use jillclimb_regexp_exec::{Match, MatchStack, RegExpAccess, native_exec};
 use jillclimb_regexp_history::{History, Tracking};
-use jillclimb_regexp_index::{Modes, advance};
-use jillclimb_regexp_instance::{LastIndex, PatternSource, read};
+use jillclimb_regexp_index::advance;
+use jillclimb_regexp_instance::{LastIndex, PatternSource};
 use jillclimb_regexp_result::Captures;
-use jillclimb_regexp_species::{Constructed, construct};
+use jillclimb_regexp_species::PendingMatcher;
 use jillclimb_value::{ObjectId, StringId, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
@@ -137,52 +135,18 @@ where
             .ok_or(Fault::Overflow)?;
     }
     pin!(heap.reserve(host, budget, slots, units)).await?;
-    let mut batch = heap.batch();
-    let result = pin!(construct(host, budget, &mut batch, receiver, false)).await?;
-    let (regexp, modes) = match result {
-        Constructed::Matcher(id, modes) => (id, modes),
-        Constructed::Abrupt(reason) => {
-            // Discard the temporary flag spelling before reserving the diagnostic.
-            drop(batch);
-            return pin!(reason.raise(host, budget, heap)).await;
+    let outcome = {
+        let staged = pin!(PendingMatcher::new(host, budget, heap, receiver, false)).await?;
+        match staged {
+            Ok(pending) => pending.commit(host, budget, &subject)?,
+            Err(reason) => Err(reason),
         }
     };
-    let value = read(host, budget, &batch, receiver, &b"lastIndex".map(u16::from))?;
-    let Some(start) = to_number(host, budget, &batch, value)? else {
-        return Ok(TYPE_ERROR);
-    };
-    let value = Value::Number(Length::from_number(start).number());
-    let last = LastIndex::get(host, budget, &batch, regexp)?;
-    if !last.writable {
-        return Ok(TYPE_ERROR);
+    // The temporary flags and matcher are gone before we allocate a diagnostic.
+    match outcome {
+        Ok(id) => Ok(BuiltinStep::Return(Value::Object(id))),
+        Err(reason) => pin!(reason.raise(host, budget, heap)).await,
     }
-    let input = subject.intern(host, budget, &mut batch)?;
-    let result = install(host, budget, &mut batch, regexp, input, modes)?;
-    batch.commit_set(host, budget, regexp, last.key, value)?;
-    Ok(BuiltinStep::Return(Value::Object(result)))
-}
-
-/// Install the new iterator in the caller's unpublished storage.
-pub fn install<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    regexp: ObjectId,
-    input: StringId,
-    modes: Modes,
-) -> Result<ObjectId, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let kind = ObjectKind::RegExpStringIterator {
-        regexp,
-        input,
-        global: modes.global,
-        unicode: modes.unicode,
-        done: false,
-    };
-    let prototype = heap.intrinsic(Intrinsic::RegExpStringIteratorPrototype)?;
-    heap.create_object(host, budget, kind, Some(prototype))
 }
 
 /// Publish one guest match. Re-entry may already have finished this

@@ -32,14 +32,7 @@ impl<H: HeapHost> jillclimb_jobs::RealmSelector<H::Error> for Selector<'_, H> {
             self.budget.charge_fuel(self.host, 1).await?;
             return Ok(realm);
         }
-        let realm = pin!(job_funded(
-            self.host,
-            self.budget,
-            self.heap,
-            target.owner,
-            target.handler
-        ))
-        .await?;
+        let realm = pin!(job_funded(self.host, self.budget, self.heap, target)).await?;
         self.last = Some((target, realm));
         Ok(realm)
     }
@@ -345,22 +338,10 @@ where
     let ObjectKind::Promise(mut promise) = batch.kind(source)? else {
         return Err(Fault::InvalidState);
     };
-    if reactions.capability.is_none()
-        && (reactions.fulfilled.is_none() || reactions.rejected.is_none())
-    {
-        return Err(Fault::InvalidState);
-    }
     let realm = if let Some(result) = promise.result() {
         budget.check_charge(host, Resource::Jobs, 1)?;
-        let target = reactions.realm_target(source, result);
-        pin!(job_funded(
-            host,
-            budget,
-            &batch,
-            target.owner,
-            target.handler
-        ))
-        .await?
+        let target = reactions.selected(result).realm_target(source);
+        pin!(job_funded(host, budget, &batch, target)).await?
     } else {
         RealmId::PRIMARY
     };

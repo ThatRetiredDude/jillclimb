@@ -20,17 +20,15 @@ impl Handlers {
     pub fn link<H>(
         heap: &mut Heap<H>,
         source: ObjectId,
-        reactions: Reactions,
-    ) -> Result<(), Fault<H::Error>>
+        fulfilled: Option<ObjectId>,
+        rejected: Option<ObjectId>,
+    ) -> Result<Reactions, Fault<H::Error>>
     where
         H: HeapHost,
     {
-        let owner = reactions.fulfilled.ok_or(Fault::InvalidState)?;
+        let owner = fulfilled.ok_or(Fault::InvalidState)?;
         let pair = Self::read(heap, owner, false)?;
-        if pair.source != source
-            || Some(pair.reject) != reactions.rejected
-            || reactions.capability.is_some()
-        {
+        if pair.source != source || Some(pair.reject) != rejected {
             return Err(Fault::InvalidState);
         }
         for id in [owner, pair.reject] {
@@ -41,7 +39,10 @@ impl Handlers {
             *linked = true;
             heap.set_kind(id, kind)?;
         }
-        Ok(())
+        Ok(Reactions::Await {
+            fulfilled: owner,
+            rejected: pair.reject,
+        })
     }
 
     /// Resolve either issued handler. No guest reference can name

@@ -140,10 +140,10 @@ where
                 self.heap.batch(),
                 self.jobs,
                 cap.promise,
-                Reactions {
+                Reactions::Then {
                     fulfilled: None,
                     rejected: None,
-                    capability: Some(top.callbacks),
+                    capability: top.callbacks,
                 },
             ))
             .await?;
@@ -220,10 +220,9 @@ where
                 output,
             },
         )?;
-        let reactions = Reactions {
-            fulfilled: Some(owner),
-            rejected: Some(reject),
-            capability: None,
+        let reactions = Reactions::Await {
+            fulfilled: owner,
+            rejected: reject,
         };
         pin!(jillclimb_promise_objects::attach(
             host,

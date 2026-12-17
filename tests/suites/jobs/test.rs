@@ -10,10 +10,15 @@ use std::task::{Context, Poll, Waker};
 
 use jillclimb_jobs::{
     Callback, Callbacks, Deadline, Import, Job, JobHost, JobSlot, Jobs, Promise, Reactions,
-    Request, Requests, Resumption, Settlement, Waiter,
+    RealmTarget, Request, Requests, Resumption, Settlement, Waiter,
 };
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_value::{ObjectId, RealmId, StringId, Value};
+
+const CALLBACKS: Callbacks = Callbacks {
+    resolve: ObjectId::new(11),
+    reject: ObjectId::new(12),
+};
 
 #[derive(Default)]
 struct Store {
@@ -99,9 +104,10 @@ fn reserve(
 }
 
 fn handlers(index: u32) -> Reactions {
-    Reactions {
+    Reactions::Then {
         fulfilled: Some(ObjectId::new(index)),
-        ..Reactions::default()
+        rejected: None,
+        capability: CALLBACKS,
     }
 }
 
@@ -113,10 +119,7 @@ const fn request(i: u32) -> Request {
             1 => Resumption::Throw(value),
             _ => Resumption::Return(value),
         },
-        callbacks: Callbacks {
-            resolve: ObjectId::new(11),
-            reject: ObjectId::new(12),
-        },
+        callbacks: CALLBACKS,
     }
 }
 
@@ -476,7 +479,11 @@ fn completed_promises() {
         assert!(!promise.handled());
         assert_eq!(promise.dormant().count(), 0);
         reserve(&mut jobs, &host, &mut budget).unwrap();
-        let reactions = Reactions::default();
+        let reactions = Reactions::Then {
+            fulfilled: None,
+            rejected: None,
+            capability: CALLBACKS,
+        };
         jobs.then(
             &host,
             &mut budget,
@@ -814,7 +821,9 @@ fn interrupted_realm_selection() {
         assert!(promise.claim(pair));
         let fulfilled = Settlement::Fulfilled(Value::Null);
         let failed = jobs.prepare_settlement(promise, pair, fulfilled, |target| {
-            if target.handler == Some(ObjectId::new(2)) {
+            if let RealmTarget::Handler { function, .. } = target
+                && function == ObjectId::new(2)
+            {
                 return Err(Fault::Capacity);
             }
             Ok(RealmId::new(77))
@@ -838,7 +847,7 @@ fn interrupted_realm_selection() {
         let result = Settlement::Rejected(Value::Null);
         let captured = jobs
             .prepare_settlement(promise, pair, result, |target| {
-                assert_eq!(target.handler, None);
+                assert_eq!(target, RealmTarget::Direct(CALLBACKS.reject));
                 Ok(RealmId::new(44))
             })
             .unwrap();
@@ -1178,10 +1187,9 @@ fn retry_mixed_import_reactions() {
 
         evaluation = jobs
             .prepare_settlement(evaluation, producer, result, |target| {
-                Ok(if target.handler.is_some() {
-                    foreign
-                } else {
-                    primary
+                Ok(match target {
+                    RealmTarget::Handler { .. } => foreign,
+                    RealmTarget::Direct(_) => primary,
                 })
             })
             .unwrap()

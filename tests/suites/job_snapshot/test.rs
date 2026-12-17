@@ -32,6 +32,15 @@ const RESOLVE: ObjectId = ObjectId::new(2);
 const REJECT: ObjectId = ObjectId::new(3);
 const THENABLE: ObjectId = ObjectId::new(4);
 const CTOR: ObjectId = ObjectId::new(5);
+const CALLBACKS: Callbacks = Callbacks {
+    resolve: RESOLVE,
+    reject: REJECT,
+};
+const FORWARD: Reactions = Reactions::Then {
+    fulfilled: None,
+    rejected: None,
+    capability: CALLBACKS,
+};
 const LOAD: Import = Import {
     promise: A,
     referrer: 0,
@@ -202,10 +211,6 @@ impl Instance {
         let mut this = Self::empty(host, policy);
         let (mut a, first) = Promise::new(A);
         let (mut b, second) = Promise::new(B);
-        let pair = Callbacks {
-            resolve: RESOLVE,
-            reject: REJECT,
-        };
         this.heap
             .set_kind(
                 RESOLVE,
@@ -220,10 +225,10 @@ impl Instance {
             .unwrap();
         for (id, handler) in [(A, RESOLVE), (B, RESOLVE), (A, REJECT)] {
             let source = if id == A { &mut a } else { &mut b };
-            let reactions = Reactions {
+            let reactions = Reactions::Then {
                 fulfilled: Some(handler),
                 rejected: None,
-                capability: Some(pair),
+                capability: CALLBACKS,
             };
             ready(this.jobs.reserve(host, &mut this.budget)).unwrap();
             this.jobs
@@ -803,14 +808,8 @@ fn changed_views_during_realm_capture() {
         let mut jobs = Jobs::new();
         let (mut promise, pair) = Promise::new(A);
         ready(jobs.reserve(&host, &mut budget)).unwrap();
-        jobs.then(
-            &host,
-            &mut budget,
-            &mut promise,
-            Reactions::default(),
-            RealmId::PRIMARY,
-        )
-        .unwrap();
+        jobs.then(&host, &mut budget, &mut promise, FORWARD, RealmId::PRIMARY)
+            .unwrap();
         assert!(promise.claim(pair));
         let outcome = Settlement::Fulfilled(Value::Null);
         *host.mode.lock().unwrap() = Mode::LongWrite;
@@ -868,13 +867,13 @@ fn captured_reaction_realm() {
         let foreign = batch.create_object(&host, &mut budget, func, None).unwrap();
         batch.commit();
         let mut promise = Promise::completed(id, Err(Value::Undefined));
-        let reactions = Reactions {
+        let reactions = Reactions::Then {
             fulfilled: Some(local),
             rejected: Some(foreign),
-            capability: Some(Callbacks {
+            capability: Callbacks {
                 resolve: local,
                 reject: local,
-            }),
+            },
         };
         let mut jobs = Jobs::new();
         ready(jobs.reserve(&host, &mut budget)).unwrap();
@@ -1366,13 +1365,7 @@ fn export_checks_dormant_owners() {
         ready(source.jobs.reserve(&host, &mut source.budget)).unwrap();
         source
             .jobs
-            .then(
-                &host,
-                &mut source.budget,
-                &mut a,
-                Reactions::default(),
-                RealmId::PRIMARY,
-            )
+            .then(&host, &mut source.budget, &mut a, FORWARD, RealmId::PRIMARY)
             .unwrap();
         source.heap.set_kind(A, ObjectKind::Promise(a)).unwrap();
 
@@ -1405,13 +1398,7 @@ fn export_checks_dormant_owners() {
         ready(queue.reserve(&host, &mut budget)).unwrap();
         let (mut b, _) = Promise::new(B);
         queue
-            .then(
-                &host,
-                &mut budget,
-                &mut b,
-                Reactions::default(),
-                RealmId::PRIMARY,
-            )
+            .then(&host, &mut budget, &mut b, FORWARD, RealmId::PRIMARY)
             .unwrap();
         assert_invalid(capture(&source.heap, &queue), false);
         source.heap.set_kind(A, ObjectKind::Promise(b)).unwrap();
@@ -1489,7 +1476,7 @@ fn partial_job_restore_releases_the_arena() {
                         matches!(cut, Link::ReadyTooSoon),
                     )?;
                     if matches!(cut, Link::ExtraReaction) {
-                        staged.reaction(&mut b, Reactions::default(), None)?;
+                        staged.reaction(&mut b, FORWARD, None)?;
                     }
                     requests = staged.read_requests(input, CTOR, |value, callbacks| {
                         assert_eq!(value, Value::Object(A));

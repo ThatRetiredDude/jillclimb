@@ -9,8 +9,8 @@ use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::{Batch, Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{Intrinsic, PromiseMethod, WellKnownSymbol};
 use jillclimb_jobs::{
-    Callback, Callbacks, Capture, Function, Job, JobHost, Jobs, Promise, Reactions, Resolver,
-    Settlement,
+    Callback, Callbacks, Capture, Function, Job, JobHost, Jobs, Promise, Reaction, Reactions,
+    RealmTarget, Resolver, Settlement,
 };
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_promise_elements::Kind as Collection;
@@ -690,8 +690,10 @@ where
                         self.host,
                         self.budget,
                         self.heap,
-                        pair.promise(),
-                        Some(then),
+                        RealmTarget::Handler {
+                            source: pair.promise(),
+                            function: then
+                        },
                     ))
                     .await?;
                     let callback = Callback {
@@ -840,10 +842,10 @@ where
                 }))
             }
             Purpose::Then(then) => {
-                let reactions = Reactions {
+                let reactions = Reactions::Then {
                     fulfilled: then.fulfilled,
                     rejected: then.rejected,
-                    capability: Some(cap.callbacks),
+                    capability: cap.callbacks,
                 };
                 pin!(attach(host, budget, batch, jobs, then.source, reactions)).await?;
                 Ok(Action::returned(Value::Object(cap.promise)))
@@ -1036,17 +1038,15 @@ where
                 return Err(Fault::InvalidState);
             };
             let outcome = source.result().ok_or(Fault::InvalidState)?;
-            let (handler, arg) = reactions.selected(outcome);
-            let action = if let Some(callee) = handler {
-                Action::call(
-                    callee,
-                    Value::Undefined,
-                    Arguments::One(arg),
-                    Next::Handler(reactions.capability),
-                )
-            } else {
-                forward(reactions.capability, outcome)?
+            let (callee, arg, next) = match reactions.selected(outcome) {
+                Reaction::Handler {
+                    function,
+                    argument,
+                    capability,
+                } => (function, argument, Next::Handler(capability)),
+                Reaction::Forward { function, argument } => (function, argument, Next::Forward),
             };
+            let action = Action::call(callee, Value::Undefined, Arguments::One(arg), next);
             jobs.pop(host, budget)?;
             action
         }

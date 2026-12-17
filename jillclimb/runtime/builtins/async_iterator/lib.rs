@@ -267,10 +267,10 @@ impl Reaction {
         } else {
             None
         };
-        let reactions = Reactions {
+        let reactions = Reactions::Then {
             fulfilled,
             rejected,
-            capability: Some(cap.callbacks),
+            capability: cap.callbacks,
         };
         pin!(jillclimb_promise_objects::attach(
             host, budget, batch, jobs, source, reactions

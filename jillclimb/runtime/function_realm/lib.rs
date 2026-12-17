@@ -5,6 +5,7 @@ use core::ops::ControlFlow;
 
 use jillclimb_await_pair::Handlers;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind, ProxyKind};
+use jillclimb_jobs::RealmTarget;
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_value::{ObjectId, RealmId};
 
@@ -122,19 +123,20 @@ where
 /// caller at enqueue time can choose the fallback realm.
 pub fn job<H, E>(
     heap: &Heap<H>,
-    source: ObjectId,
-    handler: Option<ObjectId>,
+    target: RealmTarget,
     mut work: impl FnMut() -> Result<(), E>,
 ) -> Result<Option<RealmId>, E>
 where
     H: HeapHost,
     E: From<Fault<H::Error>>,
 {
-    let Some(handler) = handler else {
-        work()?;
-        return Ok(Some(heap.realm_of(source)?));
+    let mut chain = match target {
+        RealmTarget::Handler { source, function } => Chain::job(source, function),
+        RealmTarget::Direct(owner) => {
+            work()?;
+            return Ok(Some(heap.realm_of(owner)?));
+        }
     };
-    let mut chain = Chain::job(source, handler);
     loop {
         work()?;
         if let ControlFlow::Break(realm) = chain.step(heap)? {
@@ -148,17 +150,19 @@ pub async fn job_funded<H>(
     host: &H,
     budget: &mut Budget,
     heap: &Heap<H>,
-    source: ObjectId,
-    handler: Option<ObjectId>,
+    target: RealmTarget,
 ) -> Result<RealmId, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    let Some(handler) = handler else {
-        budget.charge_fuel(host, 1).await?;
-        return heap.realm_of(source);
+    let chain = match target {
+        RealmTarget::Handler { source, function } => Chain::job(source, function),
+        RealmTarget::Direct(owner) => {
+            budget.charge_fuel(host, 1).await?;
+            return heap.realm_of(owner);
+        }
     };
-    let realm = walk(host, budget, heap, Chain::job(source, handler)).await?;
+    let realm = walk(host, budget, heap, chain).await?;
     Ok(realm.unwrap_or_else(|| heap.realm()))
 }
 
