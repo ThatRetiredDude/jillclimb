@@ -199,11 +199,14 @@ def _browser_site_impl(ctx):
     inputs = ctx.files.bundle + [ctx.file.conformance, notices]
     args = ctx.actions.args()
     args.add(site.path)
+
+    # Only final assembly needs the commit. The status file isn't a site asset.
+    args.add(ctx.info_file)
     args.add_all(inputs)
     ctx.actions.run(
         executable = ctx.executable._assemble,
         arguments = [args],
-        inputs = inputs,
+        inputs = inputs + [ctx.info_file],
         outputs = [site],
         mnemonic = "BrowserSite",
     )

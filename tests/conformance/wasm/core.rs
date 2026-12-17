@@ -1,5 +1,5 @@
 //! Strict runner for WebAssembly/spec test/core. WAST supplies the text
-//! parser and encoder. Willclimb alone decodes, validates and executes binaries.
+//! parser and encoder. willclimb alone decodes, validates and executes binaries.
 #![forbid(unsafe_code)]
 #![cfg(test)]
 

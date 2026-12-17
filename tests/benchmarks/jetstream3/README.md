@@ -38,7 +38,7 @@ bazel test --config=callgrind --test_env=BENCH_CASE=j2cl-box2d-wasm //tests/benc
 
 The suite ID is `jetstream3-wasm`. The [test host](../../suites/wasm_js_host/lib.rs)
 enables the [WebAssembly API](../../../extensions/wasm) in a fresh jillclimb
-realm backed by a Willclimb store. Each workload must enter a defined Wasm
+realm backed by a willclimb store. Each workload must enter a defined Wasm
 function, complete the upstream iteration and pass its checks. A successful
 JavaScript-only fallback cannot produce metrics. Neither interpreter has a
 fuel or memory quota. See the [measurement boundaries](../README.md#output-and-limits).

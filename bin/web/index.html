@@ -31,6 +31,7 @@
         <button aria-controls="console" aria-pressed="true">Console</button>
         <button aria-controls="inspector" aria-pressed="false">Variables</button>
       </div>
+      <a id="compare-link" href="#compare" aria-haspopup="dialog">Compare</a>
       <a id="conformance-link" href="#conformance" aria-haspopup="dialog">Conformance</a>
       <a id="licenses" href="./NOTICES.txt?v=BUILD" aria-haspopup="dialog">Licenses</a>
     </div>
@@ -129,6 +130,310 @@
       <div><dt>Step through the timeline with the slider focused</dt><dd><kbd>←</kbd> <kbd>→</kbd></dd></div>
     </dl>
     <form method="dialog"><button autofocus>Close</button></form>
+  </dialog>
+
+  <dialog class="report" id="engines" aria-labelledby="engines-title">
+    <form method="dialog">
+      <div>
+        <h2 id="engines-title">Compare JavaScript engines</h2>
+        <small>As of <time datetime="2026-12-17T03:54Z">17 Dec 2026, 03:54 UTC</time></small>
+      </div>
+      <button autofocus>Close</button>
+    </form>
+    <div id="compare-views" role="group" aria-label="Comparison view">
+      <button id="runtime-view" aria-controls="compare-runtime" aria-pressed="true">Runtime</button>
+      <button id="embedding-view" aria-controls="compare-embedding" aria-pressed="false">Embedding</button>
+    </div>
+    <section class="report-scroll" id="compare-runtime" aria-labelledby="runtime-view" tabindex="0">
+      <p><strong>jillclimb</strong> lets a Rust host add fuel or memory to a paused script and resume it
+        without repeating host calls. Between turns, the host can save and restore pending promises,
+        queued jobs and spent fuel.</p>
+      <table aria-labelledby="engines-title runtime-view">
+        <thead>
+          <tr>
+            <th scope="col">Engine / version</th>
+            <th scope="col">Language / memory safety</th>
+            <th scope="col">JS execution</th>
+            <th scope="col">Fuel</th>
+            <th scope="col">Resume after fuel runs out?</th>
+            <th scope="col">Memory limit</th>
+            <th scope="col">Garbage collection</th>
+            <th scope="col">Save &amp; restore</th>
+            <th scope="col">Guest Wasm</th>
+            <th scope="col">Engine as Wasm</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th scope="row">jillclimb<small>Commit <code>BUILD_COMMIT</code></small></th>
+            <td>Safe Rust<small><code>unsafe</code> forbidden in core</small></td>
+            <td>Interpreter<small>Registers</small></td>
+            <td>Yes<small>Instructions and built-ins</small></td>
+            <td>Yes<small>Host refills the budget</small></td>
+            <td>Live guest bytes<small>Refill on demand</small></td>
+            <td>Explicit compaction<small>Keeps published objects</small></td>
+            <td>Idle realm<small>Between turns</small></td>
+            <td>Optional<small>willclimb</small></td>
+            <td>Yes<small>This demo</small></td>
+          </tr>
+          <tr>
+            <th scope="row">
+              <a href="https://earendil-works.github.io/djs/" target="_blank" rel="noopener">djs</a>
+              <small><a href="https://github.com/earendil-works/djs/tree/v0.3.1" target="_blank" rel="noopener">0.3.1</a></small>
+            </th>
+            <td>
+              <a href="https://github.com/earendil-works/djs/blob/v0.3.1/crates/djs-core/src/lib.rs" target="_blank" rel="noopener">Rust, safe by default</a>
+              <small><a href="https://github.com/earendil-works/djs/blob/v0.3.1/crates/djs-wasm/Cargo.toml#L31-L33" target="_blank" rel="noopener"><code>unsafe</code> in shipped Wasm</a></small>
+            </td>
+            <td>Interpreter<small>Stack</small></td>
+            <td><a href="https://earendil-works.github.io/djs/limits.html" target="_blank" rel="noopener">Yes</a><small>Slices and total cap</small></td>
+            <td>No<small>Slices yield, total cap ends run</small></td>
+            <td><a href="https://earendil-works.github.io/djs/rust-api.html" target="_blank" rel="noopener">Adjustable heap cap</a><small>Rust host</small></td>
+            <td><a href="https://earendil-works.github.io/djs/gc.html" target="_blank" rel="noopener">Mark and compact</a></td>
+            <td><a href="https://earendil-works.github.io/djs/snapshots.html" target="_blank" rel="noopener">Idle run</a><small>Awaiting host calls</small></td>
+            <td>—</td>
+            <td>Yes<small><a href="https://earendil-works.github.io/djs/js-api.html" target="_blank" rel="noopener">djs.wasm</a></small></td>
+          </tr>
+          <tr>
+            <th scope="row">
+              <a href="https://github.com/boa-dev/boa/blob/v0.22/docs/vm.md" target="_blank" rel="noopener">Boa</a>
+              <small><a href="https://docs.rs/crate/boa_engine/0.22.0" target="_blank" rel="noopener">0.22.0</a></small>
+            </th>
+            <td>Rust<small><a href="https://docs.rs/boa_engine/0.22.0/src/boa_engine/vm/mod.rs.html#443" target="_blank" rel="noopener"><code>unsafe</code> in VM</a></small></td>
+            <td>Interpreter<small>Registers</small></td>
+            <td>
+              <a href="https://docs.rs/boa_engine/0.22.0/boa_engine/script/struct.Script.html#method.evaluate_async_with_budget" target="_blank" rel="noopener">Slices only</a>
+              <small>By instruction cost</small>
+            </td>
+            <td><a href="https://docs.rs/boa_engine/0.22.0/src/boa_engine/vm/mod.rs.html#950-983" target="_blank" rel="noopener">After a yield</a><small>Slice resets automatically</small></td>
+            <td>
+              <a href="https://docs.rs/boa_engine/0.22.0/boa_engine/vm/struct.RuntimeLimits.html" target="_blank" rel="noopener">Stack limits</a>
+              <small>No heap cap</small>
+            </td>
+            <td><a href="https://docs.rs/boa_gc/0.22.0/boa_gc/" target="_blank" rel="noopener">Mark and sweep</a></td>
+            <td>—</td>
+            <td>—</td>
+            <td>Yes<small><a href="https://github.com/boa-dev/boa/blob/v0.22/README.md#L118-L133" target="_blank" rel="noopener">wasm32</a></small></td>
+          </tr>
+          <tr>
+            <th scope="row">
+              <a href="https://bellard.org/quickjs/quickjs.html" target="_blank" rel="noopener">QuickJS</a>
+              <small><a href="https://github.com/bellard/quickjs/blob/3d5e064e9dd67c70f7962836505a7fa067bf0a4e/VERSION" target="_blank" rel="noopener">2026-06-04</a></small>
+            </th>
+            <td>C<small><a href="https://github.com/bellard/quickjs/blob/3d5e064e9dd67c70f7962836505a7fa067bf0a4e/quickjs.c#L2163-L2179" target="_blank" rel="noopener">Raw pointers</a></small></td>
+            <td>Interpreter<small>Stack</small></td>
+            <td>No<small>Interrupt callback</small></td>
+            <td>—</td>
+            <td>Adjustable cap<small>Per runtime</small></td>
+            <td>Reference counts<small>Cycle removal</small></td>
+            <td>Bytecode or data<small>Not a running VM</small></td>
+            <td>—</td>
+            <td>Third-party<small><a href="https://github.com/justjake/quickjs-emscripten" target="_blank" rel="noopener">Emscripten</a></small></td>
+          </tr>
+          <tr>
+            <th scope="row">
+              <a href="https://www.moddable.com/documentation/xs/XS%20in%20C" target="_blank" rel="noopener">Moddable XS</a>
+              <small><a href="https://github.com/Moddable-OpenSource/moddable/releases/tag/10.5.0" target="_blank" rel="noopener">SDK 10.5.0</a></small>
+            </th>
+            <td>C<small><a href="https://github.com/Moddable-OpenSource/moddable/blob/10.5.0/xs/sources/xsMemory.c#L220-L230" target="_blank" rel="noopener">Raw pointers</a></small></td>
+            <td>Interpreter<small>Stack</small></td>
+            <td>
+              <a href="https://github.com/Moddable-OpenSource/moddable/blob/10.5.0/xs/sources/xsRun.c#L4516-L4550" target="_blank" rel="noopener">Optional meter</a>
+            </td>
+            <td>No<small>Continue or abort in callback</small></td>
+            <td>Fixed at creation<small>On some hosts</small></td>
+            <td>Mark and sweep<small>Compacts chunks</small></td>
+            <td><a href="https://github.com/Moddable-OpenSource/moddable/blob/10.5.0/xs/sources/xsSnapshot.c" target="_blank" rel="noopener">VM snapshot</a></td>
+            <td>—</td>
+            <td>Yes<small><a href="https://github.com/Moddable-OpenSource/moddable/blob/10.5.0/tools/mcconfig/make.wasm.mk#L22-L70" target="_blank" rel="noopener">Emscripten</a></small></td>
+          </tr>
+          <tr>
+            <th scope="row">
+              <a href="https://v8.dev/docs" target="_blank" rel="noopener">V8</a>
+              <small><a href="https://github.com/v8/v8/blob/15.9.128.73/include/v8-version.h" target="_blank" rel="noopener">15.9.128.73</a></small>
+            </th>
+            <td>C++<small><a href="https://github.com/v8/v8/blob/15.9.128.73/src/heap/memory-allocator.cc#L90-L97" target="_blank" rel="noopener">Raw pointers</a></small></td>
+            <td>Interpreter + JIT<small><a href="https://v8.dev/docs/ignition" target="_blank" rel="noopener">Registers</a></small></td>
+            <td>No<small>Interrupt callback</small></td>
+            <td>—</td>
+            <td><a href="https://github.com/v8/v8/blob/15.9.128.73/include/v8-isolate.h" target="_blank" rel="noopener">Heap cap</a><small>Callback can raise it</small></td>
+            <td><a href="https://v8.dev/blog/trash-talk" target="_blank" rel="noopener">Generational</a></td>
+            <td><a href="https://v8.dev/blog/custom-startup-snapshots" target="_blank" rel="noopener">Startup snapshot</a><small>Initialized heap</small></td>
+            <td>Built in</td>
+            <td>—</td>
+          </tr>
+          <tr>
+            <th scope="row">
+              <a href="https://developer.apple.com/documentation/javascriptcore" target="_blank" rel="noopener">JavaScriptCore (JSC)</a>
+              <small><a href="https://developer.apple.com/documentation/safari-release-notes/safari-27_3-release-notes" target="_blank" rel="noopener">Safari 27.3</a></small>
+              <small><a href="https://github.com/WebKit/WebKit/tree/9b9c1454d4f7199c4f29bfcfcc1e5e49a567b599/Source/JavaScriptCore" target="_blank" rel="noopener">WebKit 9b9c1454</a></small>
+            </th>
+            <td>C++<small><a href="https://github.com/WebKit/WebKit/blob/9b9c1454d4f7199c4f29bfcfcc1e5e49a567b599/Source/JavaScriptCore/heap/Heap.cpp#L698-L716" target="_blank" rel="noopener">Raw pointers</a></small></td>
+            <td>Interpreter + JIT<small>Registers</small></td>
+            <td>
+              No<small><a href="https://github.com/WebKit/WebKit/blob/9b9c1454d4f7199c4f29bfcfcc1e5e49a567b599/Source/JavaScriptCore/API/JSContextRefPrivate.h" target="_blank" rel="noopener">Private time limit</a></small>
+            </td>
+            <td>—</td>
+            <td>
+              <a href="https://github.com/WebKit/WebKit/blob/9b9c1454d4f7199c4f29bfcfcc1e5e49a567b599/Source/JavaScriptCore/heap/Heap.cpp" target="_blank" rel="noopener">GC threshold</a>
+              <small>Not a hard cap</small>
+            </td>
+            <td><a href="https://webkit.org/blog/12967/understanding-gc-in-jsc-from-scratch/" target="_blank" rel="noopener">Generational</a></td>
+            <td><a href="https://webkit.org/blog/9329/a-new-bytecode-format-for-javascriptcore/" target="_blank" rel="noopener">Bytecode cache</a></td>
+            <td>Built in</td>
+            <td>Third-party<small><a href="https://mbbill.github.io/JSC.js/" target="_blank" rel="noopener">JSC.js</a></small></td>
+          </tr>
+          <tr>
+            <th scope="row">
+              <a href="https://spidermonkey.dev/" target="_blank" rel="noopener">SpiderMonkey</a>
+              <small><a href="https://www.firefox.com/en-US/firefox/162.0.1/releasenotes/" target="_blank" rel="noopener">Firefox 162.0.1</a></small>
+            </th>
+            <td>C++, Rust, JS<small><a href="https://github.com/mozilla-firefox/firefox/blob/FIREFOX_162_0_1_RELEASE/js/src/gc/Allocator.cpp#L76-L96" target="_blank" rel="noopener">Raw pointers in C++</a></small></td>
+            <td>Interpreter + JIT<small>Stack</small></td>
+            <td>No<small>Interrupt callback</small></td>
+            <td>—</td>
+            <td><a href="https://github.com/mozilla-firefox/firefox/blob/FIREFOX_162_0_1_RELEASE/js/public/GCAPI.h" target="_blank" rel="noopener">Soft GC heap cap</a><small>Adjustable</small></td>
+            <td><a href="https://firefox-source-docs.mozilla.org/js/gc.html" target="_blank" rel="noopener">Generational</a></td>
+            <td><a href="https://github.com/mozilla-firefox/firefox/blob/FIREFOX_162_0_1_RELEASE/js/public/experimental/JSStencil.h" target="_blank" rel="noopener">Compiled scripts</a></td>
+            <td>Built in</td>
+            <td>Yes<small><a href="https://spidermonkey.dev/" target="_blank" rel="noopener">WASI</a></small></td>
+          </tr>
+          <tr>
+            <th scope="row">
+              <a href="https://www.graalvm.org/javascript/" target="_blank" rel="noopener">GraalJS</a>
+              <small><a href="https://github.com/oracle/graaljs/releases/tag/graal-25.6.5.1" target="_blank" rel="noopener">25.6.5.1</a></small>
+            </th>
+            <td>Java<small><a href="https://github.com/oracle/graal/blob/8ef3c6d7f7383e2d69678031818b40c732d3bdb5/truffle/src/com.oracle.truffle.api/src/com/oracle/truffle/api/impl/FrameWithoutBoxing.java#L289-L331" target="_blank" rel="noopener"><code>Unsafe</code> in Truffle</a></small></td>
+            <td>Interpreter + JIT<small>Self-optimizing Truffle AST</small></td>
+            <td>No<small><a href="https://www.graalvm.org/latest/security-guide/sandboxing/" target="_blank" rel="noopener">Statement cap</a> cancels context</small></td>
+            <td>—</td>
+            <td>Soft heap cap<small>Sandbox option</small></td>
+            <td>JVM collector</td>
+            <td><a href="https://www.graalvm.org/latest/reference-manual/embed-languages/#code-caching-across-multiple-contexts" target="_blank" rel="noopener">Code cache</a></td>
+            <td>Optional<small>GraalWasm</small></td>
+            <td>—</td>
+          </tr>
+        </tbody>
+      </table>
+      <p><strong>Memory safety.</strong> jillclimb forbids <code>unsafe</code> in its interpreter libraries.
+        Embedders can still use <code>unsafe</code> in their own code. The table describes implementation
+        choices, not a security audit.</p>
+      <p><strong>Tradeoffs.</strong> V8, JSC, SpiderMonkey and GraalJS can compile hot JS to machine code.
+        jillclimb always interprets it. Its collector frees spare capacity but keeps objects alive once
+        it issues a handle, even after a script drops its last reference.</p>
+      <p><strong>GraalJS</strong> translates the parser’s tree into executable Truffle nodes.
+        For example, <a href="https://github.com/oracle/graaljs/blob/graal-25.6.5.1/graal-js/src/com.oracle.truffle.js/src/com/oracle/truffle/js/nodes/binary/JSAddNode.java#L82-L159" target="_blank" rel="noopener"><code>+</code> can specialize</a>
+        for numbers or strings. The JIT uses <a href="https://www.graalvm.org/jdk25.6/graalvm-as-a-platform/language-implementation-framework/PartialEvaluation/" target="_blank" rel="noopener">partial evaluation</a>
+        to compile hot functions.</p>
+      <p><strong>Fuel</strong> counts VM work, not elapsed time or source statements. A slice lets other
+        tasks run. With jillclimb, the host can resume a call even after it spends its entire budget.
+        The engine meters live memory separately, including scratch space.</p>
+      <p><strong>Guest Wasm</strong> means JS can run WebAssembly. <strong>Engine as Wasm</strong>
+        means the JS engine itself compiles to WebAssembly. Third-party ports may use a different
+        release. A dash means we found no documented support or the feature doesn’t apply.</p>
+      <p><strong>Versions.</strong> The jillclimb commit identifies the checkout used to build this demo.
+        The other versions are references for the dated review. The WebKit commit identifies the
+        JavaScriptCore source we inspected, not the exact Safari build.</p>
+      <p><strong>In this REPL.</strong> Run <code>release(2)</code> for 42, rewind to 03 and run
+        <code>release(60)</code> for 100. The checkpoint restores the pending promise without replaying setup.
+        A code cache skips compilation, not execution.
+        This host stops at the budget limit and doesn’t enable guest Wasm.</p>
+    </section>
+    <section class="report-scroll" id="compare-embedding" aria-labelledby="embedding-view" tabindex="0" hidden>
+      <p><strong>jillclimb</strong> starts without a clock, randomness, string compilation or dynamic imports.
+        The host grants each separately. It can also move a paused task to another thread without
+        giving two threads access to the realm at once.</p>
+      <table aria-labelledby="engines-title embedding-view">
+        <thead>
+          <tr>
+            <th scope="col">Engine / host API</th>
+            <th scope="col">Dependencies</th>
+            <th scope="col">Clock &amp; randomness</th>
+            <th scope="col">Eval &amp; imports</th>
+            <th scope="col">Compilation limits</th>
+            <th scope="col">Scheduling</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th scope="row">jillclimb<small>Async Rust</small></th>
+            <td><code>no_std</code><small>Only <code>core</code> and first-party crates</small></td>
+            <td>Host supplies both<small>Opt-in</small></td>
+            <td>Separate grants<small>Host loader</small></td>
+            <td>Separate budgets<small>Parse, lower, verify</small></td>
+            <td>Async <code>Send</code> futures<small>Resume on another thread</small></td>
+          </tr>
+          <tr>
+            <th scope="row">djs<small>Rust, JS via Wasm</small></th>
+            <td><code>no_std</code> + <code>alloc</code><small><a href="https://github.com/earendil-works/djs/blob/v0.3.1/crates/djs-libm/Cargo.toml" target="_blank" rel="noopener">Bundled libm</a></small></td>
+            <td><a href="https://earendil-works.github.io/djs/determinism.html" target="_blank" rel="noopener">Virtual clock and seed</a></td>
+            <td><a href="https://earendil-works.github.io/djs/language.html" target="_blank" rel="noopener">No direct eval</a><small>Host modules</small></td>
+            <td><a href="https://earendil-works.github.io/djs/limits.html" target="_blank" rel="noopener">Nesting limit</a><small>Module compilation uses heap, not fuel</small></td>
+            <td><a href="https://earendil-works.github.io/djs/rust-api.html" target="_blank" rel="noopener">Host steps the VM</a><small>Movable between steps</small></td>
+          </tr>
+          <tr>
+            <th scope="row">Boa<small>Rust</small></th>
+            <td><a href="https://docs.rs/crate/boa_engine/0.22.0" target="_blank" rel="noopener"><code>std</code> and external crates</a></td>
+            <td><a href="https://docs.rs/boa_engine/0.22.0/boa_engine/context/struct.ContextBuilder.html" target="_blank" rel="noopener">Host clock</a><small><a href="https://github.com/boa-dev/boa/blob/v0.22/core/engine/src/builtins/math/mod.rs#L784-L787" target="_blank" rel="noopener">Rust RNG</a></small></td>
+            <td><a href="https://docs.rs/boa_engine/0.22.0/boa_engine/context/trait.HostHooks.html#method.ensure_can_compile_strings" target="_blank" rel="noopener">Eval policy</a><small>Host loader</small></td>
+            <td><a href="https://docs.rs/boa_engine/0.22.0/src/boa_engine/script.rs.html#203-232" target="_blank" rel="noopener">Outside VM budget</a></td>
+            <td>Async evaluation<small><a href="https://docs.rs/boa_engine/0.22.0/boa_engine/context/struct.Context.html" target="_blank" rel="noopener">Thread-bound context</a></small></td>
+          </tr>
+          <tr>
+            <th scope="row">QuickJS<small>C</small></th>
+            <td><a href="https://bellard.org/quickjs/quickjs.html" target="_blank" rel="noopener">No third-party libraries</a></td>
+            <td>Optional Date<small><a href="https://github.com/bellard/quickjs/blob/3d5e064e9dd67c70f7962836505a7fa067bf0a4e/quickjs.c#L47146-L47154" target="_blank" rel="noopener">Time-based seed</a></small></td>
+            <td><a href="https://github.com/bellard/quickjs/blob/3d5e064e9dd67c70f7962836505a7fa067bf0a4e/quickjs.h#L399-L405" target="_blank" rel="noopener">Optional eval</a><small>Host loader</small></td>
+            <td><a href="https://github.com/bellard/quickjs/blob/3d5e064e9dd67c70f7962836505a7fa067bf0a4e/quickjs.h#L372-L375" target="_blank" rel="noopener">Shared memory and stack limits</a></td>
+            <td>One thread at a time<small><a href="https://github.com/bellard/quickjs/blob/3d5e064e9dd67c70f7962836505a7fa067bf0a4e/quickjs.h#L956-L977" target="_blank" rel="noopener">Host runs jobs</a></small></td>
+          </tr>
+          <tr>
+            <th scope="row">Moddable XS<small>C</small></th>
+            <td>Platform layer</td>
+            <td><a href="https://github.com/Moddable-OpenSource/moddable/blob/10.5.0/xs/sources/xsLockdown.c#L121-L139" target="_blank" rel="noopener">Lockdown restricts both</a></td>
+            <td><a href="https://github.com/Moddable-OpenSource/moddable/blob/10.5.0/documentation/xs/mods.md" target="_blank" rel="noopener">Can strip eval</a><small>Compartment imports</small></td>
+            <td><a href="https://github.com/Moddable-OpenSource/moddable/blob/10.5.0/xs/sources/xsCode.c#L389-L396" target="_blank" rel="noopener">Code generation shares work meter</a></td>
+            <td><a href="https://github.com/Moddable-OpenSource/moddable/blob/10.5.0/documentation/xs/XS%20in%20C.md#machine" target="_blank" rel="noopener">One machine per thread</a></td>
+          </tr>
+          <tr>
+            <th scope="row">V8<small>C++</small></th>
+            <td><a href="https://github.com/v8/v8/blob/15.9.128.73/DEPS" target="_blank" rel="noopener">Abseil, ICU for Intl</a></td>
+            <td><a href="https://github.com/v8/v8/blob/15.9.128.73/include/v8-platform.h" target="_blank" rel="noopener">Platform clock</a><small><a href="https://github.com/v8/v8/blob/15.9.128.73/include/v8-initialization.h" target="_blank" rel="noopener">Global entropy hook</a></small></td>
+            <td><a href="https://github.com/v8/v8/blob/15.9.128.73/include/v8-context.h" target="_blank" rel="noopener">Eval policy</a><small><a href="https://github.com/v8/v8/blob/15.9.128.73/include/v8-isolate.h" target="_blank" rel="noopener">Import callback</a></small></td>
+            <td><a href="https://github.com/v8/v8/blob/15.9.128.73/src/parsing/parse-info.cc" target="_blank" rel="noopener">Parser stack guard</a></td>
+            <td><a href="https://github.com/v8/v8/blob/15.9.128.73/include/v8-locker.h" target="_blank" rel="noopener">One thread at a time per isolate</a></td>
+          </tr>
+          <tr>
+            <th scope="row">JavaScriptCore (JSC)<small>C, Swift, Obj-C</small></th>
+            <td><a href="https://github.com/WebKit/WebKit/blob/9b9c1454d4f7199c4f29bfcfcc1e5e49a567b599/Source/JavaScriptCore/CMakeLists.txt" target="_blank" rel="noopener">WTF, bmalloc</a>, ICU</td>
+            <td><a href="https://github.com/WebKit/WebKit/blob/9b9c1454d4f7199c4f29bfcfcc1e5e49a567b599/Source/WTF/wtf/DateMath.h" target="_blank" rel="noopener">Wall clock</a><small><a href="https://github.com/WebKit/WebKit/blob/9b9c1454d4f7199c4f29bfcfcc1e5e49a567b599/Source/JavaScriptCore/runtime/JSGlobalObject.cpp" target="_blank" rel="noopener">Seed option</a></small></td>
+            <td>Private APIs<small><a href="https://github.com/WebKit/WebKit/blob/9b9c1454d4f7199c4f29bfcfcc1e5e49a567b599/Source/JavaScriptCore/API/JSContextRefPrivate.h" target="_blank" rel="noopener">Eval</a> and <a href="https://github.com/WebKit/WebKit/blob/9b9c1454d4f7199c4f29bfcfcc1e5e49a567b599/Source/JavaScriptCore/API/JSContextPrivate.h" target="_blank" rel="noopener">modules</a></small></td>
+            <td><a href="https://github.com/WebKit/WebKit/blob/9b9c1454d4f7199c4f29bfcfcc1e5e49a567b599/Source/JavaScriptCore/parser/Parser.cpp" target="_blank" rel="noopener">Parser stack checks</a></td>
+            <td><a href="https://github.com/WebKit/WebKit/blob/9b9c1454d4f7199c4f29bfcfcc1e5e49a567b599/Source/JavaScriptCore/API/JSVirtualMachine.h" target="_blank" rel="noopener">Serialized per VM</a><small>Run loop for deferred tasks</small></td>
+          </tr>
+          <tr>
+            <th scope="row">SpiderMonkey<small>C++, Rust</small></th>
+            <td><a href="https://github.com/mozilla-firefox/firefox/blob/FIREFOX_162_0_1_RELEASE/js/src/build/moz.build" target="_blank" rel="noopener">fdlibm, NSPR, ICU for Intl</a></td>
+            <td><a href="https://github.com/mozilla-firefox/firefox/blob/FIREFOX_162_0_1_RELEASE/js/public/Date.h" target="_blank" rel="noopener">Timer precision</a><small><a href="https://github.com/mozilla-firefox/firefox/blob/FIREFOX_162_0_1_RELEASE/js/public/Realm.h" target="_blank" rel="noopener">Reseed RNG</a></small></td>
+            <td><a href="https://github.com/mozilla-firefox/firefox/blob/FIREFOX_162_0_1_RELEASE/js/public/Principals.h" target="_blank" rel="noopener">Eval policy</a><small><a href="https://github.com/mozilla-firefox/firefox/blob/FIREFOX_162_0_1_RELEASE/js/public/Modules.h" target="_blank" rel="noopener">Module hook</a></small></td>
+            <td><a href="https://github.com/mozilla-firefox/firefox/blob/FIREFOX_162_0_1_RELEASE/js/public/experimental/CompileScript.h" target="_blank" rel="noopener">Frontend stack quota</a><small>Experimental cancellation</small></td>
+            <td><a href="https://github.com/mozilla-firefox/firefox/blob/FIREFOX_162_0_1_RELEASE/js/public/Context.h" target="_blank" rel="noopener">Thread-bound context</a><small>Host schedules jobs</small></td>
+          </tr>
+          <tr>
+            <th scope="row">GraalJS<small>Java</small></th>
+            <td><a href="https://github.com/oracle/graaljs/blob/graal-25.6.5.1/graal-js/mx.graal-js/suite.py#L514-L535" target="_blank" rel="noopener">Truffle, ICU4J</a></td>
+            <td>Timer precision<small><a href="https://github.com/oracle/graaljs/blob/graal-25.6.5.1/graal-js/src/com.oracle.truffle.js/src/com/oracle/truffle/js/builtins/math/RandomNode.java#L55-L56" target="_blank" rel="noopener">Per-realm RNG</a></small></td>
+            <td><a href="https://www.graalvm.org/javascript/docs/" target="_blank" rel="noopener">Eval switch</a><small>Module filesystem</small></td>
+            <td><a href="https://www.graalvm.org/jdk25.6/security-guide/sandboxing/#ast-depth-limit" target="_blank" rel="noopener">Expression depth</a><small>Per function in the sandbox</small></td>
+            <td><a href="https://www.graalvm.org/latest/reference-manual/js/Multithreading/" target="_blank" rel="noopener">One thread at a time per context</a></td>
+          </tr>
+        </tbody>
+      </table>
+      <p><strong>Dependencies</strong> are examples, not a full inventory.</p>
+      <p><strong>Compilation.</strong> A depth limit bounds nesting, not total work. jillclimb counts
+        parsing, bytecode generation and verification separately. Guest-initiated compilations draw
+        from the same three budgets across turns.</p>
+    </section>
   </dialog>
 
   <dialog class="report" id="scores" aria-labelledby="scores-title">

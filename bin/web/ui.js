@@ -743,16 +743,17 @@ function reportDialog(linkId, id, render) {
   const modal = get(id);
   const content = get(id + "-text");
   const status = modal.querySelector('[role="status"]');
-  const file = modal.querySelector("a[download]").href;
+  const file = modal.querySelector("a[download]")?.href;
   if (!modal.showModal) {
-    link.href = file;
+    if (file) link.href = file;
+    else link.hidden = true;
     return;
   }
 
   let loading = false;
   async function show() {
     modal.showModal();
-    if (!content.hidden || loading) return;
+    if (!render || !content.hidden || loading) return;
     loading = true;
     status.textContent = `Loading ${link.textContent}…`;
     try {
@@ -782,8 +783,10 @@ function reportDialog(linkId, id, render) {
       if (location.hash === link.hash) show();
       else modal.close();
     }
-    modal.onclose = () => {
-      if (modal.open || location.hash !== link.hash) return;
+    // A queued close event from Back can arrive after Forward reopens the dialog.
+    // Only the Close button and Escape should change history.
+    modal.onsubmit = modal.oncancel = () => {
+      if (location.hash !== link.hash) return;
       // Undo an in-page click, but never send a direct visitor back to the blog.
       if (history.state?.report === id) history.back();
       else history.replaceState(history.state, "", location.pathname + location.search);
@@ -793,6 +796,23 @@ function reportDialog(linkId, id, render) {
   }
 }
 
+// Reuse the column headings as labels when narrow screens stack the rows.
+for (const table of get("engines").querySelectorAll("table")) {
+  const headings = table.tHead.rows[0].cells;
+  for (const cell of table.querySelectorAll("td")) {
+    cell.dataset.label = headings[cell.cellIndex].textContent;
+  }
+}
+for (const view of get("compare-views").children) {
+  view.onclick = () => {
+    for (const button of get("compare-views").children) {
+      button.ariaPressed = String(button === view);
+      get(button.getAttribute("aria-controls")).hidden = button !== view;
+    }
+  };
+}
+
+reportDialog("compare-link", "engines");
 reportDialog("conformance-link", "scores", showScores);
 reportDialog("licenses", "notices", (content, source) => content.replaceChildren(...noticeEntries(source)));
 

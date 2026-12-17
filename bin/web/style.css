@@ -523,16 +523,13 @@ dialog form { justify-content: end; margin-top: 24px; }
   padding: 12px 14px;
   border-bottom: 1px solid var(--edge);
 }
-#scores table {
+.report table {
   width: 100%;
   border-spacing: 0;
-  font-variant-numeric: tabular-nums;
-  text-align: right;
   color: var(--ink);
 }
-#scores :is(th, td) { padding: 10px 14px; }
-#scores th { font-weight: 550; }
-#scores thead th {
+.report th { font-weight: 550; }
+.report thead th {
   position: sticky;
   top: 0;
   z-index: 1;
@@ -540,6 +537,8 @@ dialog form { justify-content: end; margin-top: 24px; }
   color: var(--muted);
   border-bottom: 1px solid var(--rule);
 }
+#scores table { font-variant-numeric: tabular-nums; text-align: right; }
+#scores :is(th, td) { padding: 10px 14px; }
 #scores th:first-child { text-align: left; }
 #profiles tr + tr:not(.cases) > * { border-top: 1px solid var(--edge); }
 #profiles tr:not(.cases):hover { background: var(--panel); }
@@ -563,6 +562,24 @@ dialog form { justify-content: end; margin-top: 24px; }
 .cases li + li { border-top: 1px solid var(--edge); }
 .cases code { display: block; font: 12px/1.5 var(--mono); }
 .cases li p { margin-bottom: 4px; }
+/* Keep the controls in place when switching to a shorter table. */
+#engines { width: 1400px; margin-top: 5dvh; }
+#compare-views { display: flex; gap: 6px; margin: 12px 0; }
+#compare-views button { border-color: transparent; color: var(--muted); }
+#compare-views button[aria-pressed=true] { color: var(--accent); background: var(--soft); }
+#engines .report-scroll { margin: 0; }
+#engines p { padding: 12px 16px; }
+#engines p + p { padding-top: 0; }
+#engines code { font-family: var(--mono); }
+#engines table { font-size: 13px; text-align: left; border-bottom: 1px solid var(--edge); }
+#engines :is(th, td) { padding: 10px clamp(6px, 3vw - 27px, 12px); vertical-align: top; }
+#engines thead th, #engines tr + tr > * { border-top: 1px solid var(--edge); }
+#engines tbody tr:hover { background: var(--panel); }
+#engines tbody tr:first-child { background: var(--soft); }
+#engines tbody tr:first-child th { color: var(--accent); font-weight: 700; }
+#engines small { display: block; font: 12px/1.5 system-ui, sans-serif; color: var(--muted); }
+#engines a { color: inherit; font-size: inherit; text-decoration-color: var(--rule); }
+#engines a:hover { color: var(--accent); text-decoration-color: currentColor; }
 #notices-text p {
   padding: 10px 14px;
   color: var(--muted);
@@ -593,6 +610,21 @@ dl > div { display: flex; align-items: center; justify-content: space-between; g
 dd { margin: 0; white-space: nowrap; }
 kbd { font: 12px var(--mono); padding: 2px 5px; border: 1px solid var(--rule); border-radius: 4px; }
 
+@media (width < 1080px) {
+  #engines thead { position: absolute; clip-path: inset(50%); }
+  #engines :is(table, tbody) { display: block; }
+  #engines tr {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px 16px;
+    padding: 14px 16px;
+    border-top: 1px solid var(--edge);
+  }
+  #engines :is(th, td), #engines tr + tr > * { padding: 0; border: 0; }
+  #engines th { grid-column: 1 / -1; font-size: 15px; }
+  #compare-embedding th small::before { content: "Host API: "; }
+  #engines td::before { content: attr(data-label); display: block; color: var(--muted); font-size: 11px; }
+}
 @media (width < 880px) {
   .subtitle { display: none; }
 }
@@ -638,6 +670,11 @@ kbd { font: 12px var(--mono); padding: 2px 5px; border: 1px solid var(--rule); b
   .mark { width: 28px; }
   .header-links, #views { gap: 10px; }
   .header-links :is(a, button) { font-size: 12px; }
+  #engines { padding: 12px; }
+  #compare-views { gap: 2px; }
+  #compare-views button { padding: 0 7px; font-size: 12px; }
+  #engines tr { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #engines th { grid-column: auto; }
   #status { font-size: 11px; }
   #reset { padding: 0 8px; height: 30px; }
   #reset svg { display: none; }
@@ -651,6 +688,10 @@ kbd { font: 12px var(--mono); padding: 2px 5px; border: 1px solid var(--rule); b
   .forked .transport button { flex: 1; height: 32px; }
   .transport button { padding: 0 7px; }
   nav label > span + span { font-size: 13px; }
+}
+@media (width < 360px) {
+  .header-links { flex-wrap: wrap; row-gap: 0; }
+  #views { flex-basis: 100%; }
 }
 @media (height < 580px) {
   header { padding-top: 6px; }

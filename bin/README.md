@@ -115,6 +115,22 @@ last only until reload. **Reset** replaces all branches with the example.
 Treat the serving origin as trusted: its scripts can read or replace the
 saved data. The guest cannot access browser storage.
 
+### Engine comparison
+
+Open **Compare** or link directly to [`#compare`](http://127.0.0.1:8754/#compare)
+on either build. The review date and other engines’ versions are fixed.
+Only the final site assembly reads the jillclimb commit from Bazel’s
+workspace status. It shows the checkout’s HEAD, not local changes, or
+`unknown` when building without Git.
+
+- **Runtime** distinguishes [refilling a suspended call](../README.md#schedule-an-interpreter-task)
+  from yielding between slices or [restoring an idle realm](../README.md#snapshot-a-repl).
+  It compares implementation languages and memory safety, and distinguishes running guest Wasm
+  from [building the engine itself as Wasm](../build/web/web.bzl).
+- **Embedding** compares [host grants](../README.md#embedder-responsibilities),
+  [compilation budgets](../lib/runtime/credit/lib.rs), dependencies
+  and [thread scheduling](../tests/suites/threads/test.rs).
+
 ### Conformance
 
 Run `mise run web-with-conformance` to build the demo with

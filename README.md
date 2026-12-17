@@ -3,7 +3,7 @@
 jillclimb is an in-process ECMAScript interpreter for 64-bit hosts. The
 [`jillclimb`](jillclimb/lib.rs) crate uses only `core` and first-party
 dependencies. Language and internationalization support are incomplete.
-[Willclimb](#willclimb) provides a separate WebAssembly interpreter.
+[willclimb](#willclimb) provides a separate WebAssembly interpreter.
 
 ## Run JavaScript and benchmarks
 
@@ -75,7 +75,7 @@ sysroot; the Cargo exports do not.
   manual test uses Git to create a local registry. It enables that registry
   only in a temporary copy of the source workspace. It never contacts crates.io.
 
-## Willclimb
+## willclimb
 
 [`//willclimb`](willclimb/lib.rs) is a standalone WebAssembly Core 3.0
 interpreter. It uses the same restricted Rust toolchain and host credit
@@ -92,7 +92,7 @@ The [strict runner](tests/conformance/wasm/core.rs) runs all 260 scripts
 and 62,804 assertions in the [pinned core suite](https://github.com/WebAssembly/spec/tree/9b21aa82d4c0505884771e33b4dfa37405b63e88/test/core),
 both fresh and through the module cache. The cached run restores each
 store halfway through the script and again at the end. A test-only WAT
-parser checks 1,284 malformed text assertions. Willclimb decodes, validates and
+parser checks 1,284 malformed text assertions. willclimb decodes, validates and
 executes the binaries. The runner permits no skipped or expected failures.
 Proposal suites, JS bindings, WASI and the component model are outside this
 target.

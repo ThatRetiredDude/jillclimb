@@ -1,6 +1,6 @@
 # jillclimb
 
-Always spell the project name `jillclimb` in lowercase, even at the start of a sentence.
+Always spell `jillclimb` and `willclimb` in lowercase, even at the start of a sentence.
 
 Implement current ECMA-262, ECMA-402 and WebAssembly Core 3.0. Keep lasting
 project constraints here, external requirements beside the code they govern,

@@ -1,6 +1,6 @@
 # Interpreter benchmarks
 
-These Bazel tests run fixed amounts of JavaScript and WebAssembly on jillclimb and Willclimb. They share a [deterministic clock and random source](../conformance/embedder/services/lib.rs) and report time and resource use per workload. They do not calculate official browser scores or compare against another engine.
+These Bazel tests run fixed amounts of JavaScript and WebAssembly on jillclimb and willclimb. They share a [deterministic clock and random source](../conformance/embedder/services/lib.rs) and report time and resource use per workload. They do not calculate official browser scores or compare against another engine.
 
 ## Run
 
@@ -138,7 +138,7 @@ behavior can still affect counts.
 | Label | Inventory | Work per case |
 | --- | --- | --- |
 | [`//tests/benchmarks/jetstream3`](jetstream3/README.md) | All 74 JavaScript workloads in the JetStream 3.0 default inventory | One fixed iteration per workload. |
-| [`//tests/benchmarks/jetstream3/wasm`](jetstream3/README.md#webassembly) | All 12 JetStream 3.0 Wasm workloads | One complete first iteration including startup, with the JavaScript API backed by Willclimb. |
+| [`//tests/benchmarks/jetstream3/wasm`](jetstream3/README.md#webassembly) | All 12 JetStream 3.0 Wasm workloads | One complete first iteration including startup, with the JavaScript API backed by willclimb. |
 | [`//tests/benchmarks/sunspider`](sunspider/test.rs) | All 26 scripts in WebKit's SunSpider 1.0 `LIST` | One full script. For the three files without self-checks, check the final formatted date or validation output length. |
 | [`//tests/benchmarks/boa`](boa/test.rs) | All 8 V8 v7 groups used in [Boa's interpreter comparison](https://boajs.dev/benchmarks) | One setup, run and teardown per registered benchmark, in order. Crypto and Earley-Boyer each register two. RegExp setup itself runs the workload once. |
 

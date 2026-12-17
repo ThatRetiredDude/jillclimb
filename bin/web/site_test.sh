@@ -20,6 +20,20 @@ grep -Fq "worker.js?v=$version\"" ui.js
 grep -Fq "engine.js?v=$version\"" worker.js
 grep -Fq "engine_bg.wasm?v=$version\"" worker.js
 
+# Both builds include the comparison, even without a conformance report.
+grep -Fq 'href="#compare"' index.html
+grep -Fq 'As of <time datetime=' index.html
+grep -Fq '<th scope="col">Engine / version</th>' index.html
+grep -Fq '<th scope="col">Language / memory safety</th>' index.html
+grep -Eq 'jillclimb<small>Commit <code>([0-9a-f]{8}|unknown)</code>' index.html
+test ! -e stable-status.txt
+grep -Fq '<th scope="col">Guest Wasm</th>' index.html
+grep -Fq '<th scope="col">Engine as Wasm</th>' index.html
+for view in runtime embedding; do
+    grep -Fq "aria-controls=\"compare-$view\"" index.html
+    grep -Fq "<table aria-labelledby=\"engines-title ${view}-view\">" index.html
+done
+
 # The dialog lists the project first and includes the source-built standard library.
 test "$(sed -n '/^  /{p;q;}' NOTICES.txt)" = '  jillclimb — Apache-2.0'
 grep -Fxq '  Rust standard library — MIT' NOTICES.txt
