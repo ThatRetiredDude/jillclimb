@@ -184,12 +184,28 @@ impl<'a, H: Modules> Bridge<'a, H> {
                 });
             }
             Request::AliasShared => {
+                let m = Extern::Memory(at(call.arguments(), 3)?);
                 let previous = matches!(call.arguments().get(1), Some(Js::Object(_))).then_some(1);
+                let id = previous
+                    .map(|i| call.mirror_id(i))
+                    .transpose()
+                    .map_err(|_| Error::Argument)?;
+                let len = call
+                    .bytes(2)
+                    .map_err(|_| Error::InvalidState)?
+                    .ok_or(Error::Argument)?
+                    .len();
+                let owner = self.store.check_memory_alias(m, id, len)?;
+                let previous = previous.map(|i| js::SharedPrefix::Mirror(i, owner));
                 return Ok(HostResult::AliasLocalShared { previous, next: 2 });
             }
             Request::Detach => {
-                call.protect_buffer(1, false)
-                    .map_err(|_| Error::InvalidState)?;
+                let m = Extern::Memory(at(call.arguments(), 2)?);
+                let id = call.mirror_id(1).map_err(|_| Error::Argument)?;
+                self.store.detach_memory_mirror(m, id, |memory| {
+                    call.release_mirror(1, memory)
+                        .map_err(|_| Error::InvalidState)
+                })?;
                 return Ok(HostResult::DetachArrayBuffer {
                     buffer: *call.arguments().get(1).ok_or(Error::Argument)?,
                     key: None,
@@ -573,29 +589,27 @@ impl<'a, H: Modules> Bridge<'a, H> {
                 grown(self.store.memory_grow(m, at(call.arguments(), 2)?).await?)?
                     .unwrap_or(Status::OutOfBounds.code()),
             ),
-            Memory::In | Memory::Out => {
+            Memory::Sync(direction) => {
                 // Shared buffers stay live after growth. Only their prefix
                 // is exposed until JS asks for a larger alias.
                 let shared = self.store.memory_type(m)?.shared;
-                let len = if shared {
-                    at(call.arguments(), 3)?
-                } else {
-                    self.store.memory(m)?.len()
-                };
-                // Charge the logical transfer. A snapshot can discard the
-                // cached ranges without changing observable fuel usage.
+                let id = call.mirror_id(2).map_err(|_| Error::Argument)?;
+                let len = at(call.arguments(), 3)?;
+                if len > self.store.memory(m)?.len() {
+                    return Err(Error::Argument);
+                }
+                // Charge the logical transfer regardless of which bytes changed.
                 self.store.charge(work_units(len)?, 0).await?;
-                self.store.sync_memory(m, |bytes, modified| {
-                    let bytes = bytes.get_mut(..len).ok_or(Error::InvalidState)?;
-                    let modified = modified.start.min(len)..modified.end.min(len);
-                    call.sync_buffer(
-                        2,
-                        shared,
-                        bytes,
-                        matches!(op, Memory::Out).then_some(modified),
-                    )
-                    .map_err(|_| Error::InvalidState)
-                })?;
+                self.store
+                    .sync_memory(m, id, len, direction, |memory, transfer| {
+                        call.sync_buffer(2, shared, memory, transfer).map_err(|e| {
+                            if matches!(e, js::Fault::InvalidState) {
+                                Error::Argument
+                            } else {
+                                Error::InvalidState
+                            }
+                        })
+                    })?;
                 Ok(Status::Success.code())
             }
             Memory::Generation => number(self.store.memory_epoch(m)?),
@@ -650,8 +664,8 @@ impl Request {
             29 => Command::Memory(Memory::Flags),
             30 => Command::Memory(Memory::Pages),
             31 => Command::Memory(Memory::Grow),
-            32 => Command::Memory(Memory::In),
-            33 => Command::Memory(Memory::Out),
+            32 => Command::Memory(Memory::Sync(willclimb::SyncDirection::Publish)),
+            33 => Command::Memory(Memory::Sync(willclimb::SyncDirection::Refresh)),
             34 => return Self::Detach,
             35 => Command::LastException,
             36 => Command::ExceptionTag,
@@ -773,8 +787,7 @@ enum Memory {
     Flags,
     Pages,
     Grow,
-    In,
-    Out,
+    Sync(willclimb::SyncDirection),
     Generation,
 }
 

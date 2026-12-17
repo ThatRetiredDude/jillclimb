@@ -15,7 +15,7 @@ use std::task::{Context, Poll, Waker};
 use jillclimb_binary::{ElementType, Numeric};
 use jillclimb_buffer_span::{Overlap, Span};
 use jillclimb_buffers::{
-    BufferHost, BufferId, BufferSlot, Buffers, Prepared, Resized, SharedMemory,
+    BufferHost, BufferId, BufferSlot, Buffers, Prepared, Resized, SharedMemory, SharedPrefix,
 };
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_snapshot::{
@@ -1188,7 +1188,9 @@ fn local_shared_growth() {
             .unwrap()
             .commit()
             .unwrap();
-        buffers.bind_local_shared(&mut budget, last, id).unwrap();
+        buffers
+            .bind_local_shared(&mut budget, last.map(SharedPrefix::Local), id)
+            .unwrap();
         buffers.get_mut(id).unwrap().1[len - 1] = u8::try_from(len).unwrap();
         last = Some(id);
     }
@@ -1247,8 +1249,14 @@ fn local_shared_growth() {
             .unwrap()
             .commit()
             .unwrap();
-        assert!(store.bind_local_shared(credit, Some(middle), next).is_err());
-        store.bind_local_shared(credit, Some(last), next).unwrap();
+        assert!(
+            store
+                .bind_local_shared(credit, Some(SharedPrefix::Local(middle)), next)
+                .is_err()
+        );
+        store
+            .bind_local_shared(credit, Some(SharedPrefix::Local(last)), next)
+            .unwrap();
         assert_eq!(store.get(next).unwrap().1, [7, 8, 3, 0]);
         // Different wrapper IDs share staged writes during a forward
         // slice. A shorter destination still reads the original suffix.
@@ -1271,4 +1279,41 @@ fn local_shared_growth() {
         assert_eq!(store.get(next).unwrap().1, [7, 0, 7, 0]);
         provider.check(credit, 4 * SLOT + 4);
     }
+}
+
+/// The generic alias service cannot redirect a memory-owned fixed buffer.
+#[test]
+fn bound_alias_requires_its_owner() {
+    let host = TestHost::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut buffers = Buffers::new();
+    let shape = Buffer::shared(1, None).unwrap();
+    let first = finish(buffers.prepare(&host, &mut budget, shape))
+        .unwrap()
+        .commit()
+        .unwrap();
+    let next = finish(buffers.prepare(&host, &mut budget, shape))
+        .unwrap()
+        .commit()
+        .unwrap();
+    buffers.bind_local_shared(&mut budget, None, first).unwrap();
+    buffers
+        .sync(
+            first,
+            true,
+            jillclimb_buffers::MemoryId(0),
+            jillclimb_buffers::MirrorTransfer::Initialize(&[42]),
+        )
+        .unwrap();
+    for previous in [
+        SharedPrefix::Local(first),
+        SharedPrefix::Mirror(first, jillclimb_buffers::MemoryId(1)),
+    ] {
+        assert_eq!(
+            buffers.bind_local_shared(&mut budget, Some(previous), next),
+            Err(Fault::InvalidState)
+        );
+    }
+    assert_eq!(buffers.get(first).unwrap().1, [42]);
+    assert_eq!(buffers.get(next).unwrap().1, [0]);
 }

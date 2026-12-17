@@ -348,3 +348,89 @@ fn indexed_module_capture() {
         assert!(matches!(id, Saved::Count(i) if *i == saved.modules - 1));
     }
 }
+
+/// A native memory and its JS backing store have exactly one pairing, even
+/// across restore. Rejected transfers cannot consume pending writes.
+#[test]
+fn memory_mirror_ownership() {
+    let policy = conformance_policy();
+    let limits = Limits::default();
+    let wasm = Wasm::default();
+    let js = Javascript::new(&wasm, policy.clone(), limits);
+    let realm = Realm::new(&js, &policy);
+    let probe = jillclimb::HostBinding::Function {
+        arity: 1,
+        service: SERVICE,
+    };
+    run(realm.install(None, "probe", probe)).unwrap();
+    let bytes = wat(r#"(module
+        (memory (export "first") 1)
+        (memory (export "second") 1)
+        (func (export "write") (i32.store8 (i32.const 0) (i32.const 42))))"#);
+    let setup = format!(
+        r#"
+        var PARSE = 1, INSTANTIATE = 12, INSTANCE = 13, EXPORT = 14, CALL = 17, BIND = 99;
+        var GROW = 31, IN = 32, OUT = 33, DETACH = 34, PAGE = 65536, REJECT = -4;
+        probe(BIND, probe);
+        probe(INSTANTIATE, probe(PARSE, new Uint8Array({bytes:?})));
+        var i = probe(INSTANCE), m = probe(EXPORT, i, 0), n = probe(EXPORT, i, 1);
+        var write = probe(EXPORT, i, 2);
+        var primary = new ArrayBuffer(PAGE), other = new ArrayBuffer(PAGE);
+        probe(OUT, m, primary, PAGE) === 0 && probe(CALL, write) === 0
+        "#
+    );
+    let code = run(compile(&Local, &setup, CompileOptions::default(), &policy)).unwrap();
+    assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
+
+    let mut output = Output::new(Encoding::Fixed);
+    let js_saved = realm.snapshot(&mut output).unwrap();
+    let (saved, stream) = capture(&js);
+    let fresh = Wasm::default();
+    let host = Javascript::new(&fresh, policy.clone(), limits);
+    let bridge = run(Bridge::restore(
+        &fresh,
+        policy.clone(),
+        limits,
+        &saved,
+        &mut Reader(&stream.0),
+    ))
+    .unwrap();
+    *host.bridge.lock().unwrap() = Some(bridge);
+    let resumed = run(Realm::restore(
+        &host,
+        &policy,
+        &js_saved,
+        &mut output.input(),
+    ))
+    .unwrap();
+    saved.trusted_rebind(&resumed, SERVICE).unwrap();
+
+    let check = r#"
+        const errors = [
+          probe(OUT, m, other, PAGE) !== REJECT,
+          probe(IN, m, other, PAGE) !== REJECT,
+          probe(OUT, n, primary, PAGE) !== REJECT,
+          probe(IN, m, primary, PAGE) !== REJECT,
+          probe(OUT, m, primary, PAGE) !== 0 || new Uint8Array(primary)[0] !== 42,
+          probe(OUT, n, other, PAGE) !== 0
+        ];
+        new Uint8Array(primary)[1] = 11;
+        errors.push(probe(OUT, m, primary, PAGE) !== REJECT);
+        errors.push(probe(IN, m, primary, PAGE) !== 0);
+        probe(GROW, m, 0);
+        errors.push(probe(IN, m, primary, PAGE) !== REJECT);
+        errors.push(probe(OUT, m, primary, PAGE) !== REJECT);
+        probe(DETACH, primary, m);
+        const next = new ArrayBuffer(PAGE);
+        errors.push(probe(OUT, m, next, PAGE) !== 0 || new Uint8Array(next)[1] !== 11);
+        // Bulk replacement of the local allocation preserves ownership.
+        new Uint8Array(next).set(new Uint8Array([12, 13]), 0);
+        errors.push(probe(IN, m, next, PAGE) !== 0);
+        errors.push(probe(OUT, m, next, PAGE) !== 0 || new Uint8Array(next)[0] !== 12);
+        errors.reduce((mask, failed, bit) => mask | (failed << bit), 0)
+    "#;
+    let check = run(compile(&Local, check, CompileOptions::default(), &policy)).unwrap();
+    let live = run(realm.execute(&check)).unwrap();
+    let restored = run(resumed.execute(&check)).unwrap();
+    assert_eq!((live, restored), (Value::Number(0.0), Value::Number(0.0)));
+}

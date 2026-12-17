@@ -942,3 +942,57 @@ fn shared_import_names() {
     );
     assert_eq!(attempted, 0);
 }
+
+/// A private memory has no aliases. Restore checks its generation and
+/// pending write range before making the native mirror available.
+#[test]
+fn mirror_metadata_is_checked_during_restore() {
+    let host = Local::default();
+    let module = parse(
+        &host,
+        &wat(r#"(module (memory (export "mem") 1))"#),
+        Limits::default(),
+    )
+    .unwrap();
+    let mut store = Store::new(&host, Policy::default());
+    let instance = run(store.instantiate(&module, |_, _, _| None)).unwrap();
+    let memory = store.export(instance, "mem").unwrap();
+    let len = store.memory(memory).unwrap().len();
+    let id = willclimb::MirrorId::new(0, 0).unwrap();
+    store
+        .sync_memory(
+            memory,
+            id,
+            len,
+            willclimb::SyncDirection::Refresh,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    let (checkpoint, stream) = snapshot(&store);
+    let block = stream
+        .0
+        .iter()
+        .position(|r| matches!(r, Saved::Bytes(b) if b.len() == len))
+        .unwrap();
+    for (owner, view, epoch, begin, end) in [
+        (1, 0, 0, 0, 0),
+        (usize::MAX, 0, 0, 0, 0),
+        (0, 1, 0, 0, 0),
+        (0, 0, 1, 0, 0),
+        (0, 0, 0, 1, 0),
+        (0, 0, 0, 0, len + 1),
+    ] {
+        let mut records = stream.0.clone();
+        let metadata = [owner, view, epoch, len, begin, end].map(Saved::Count);
+        records[block - metadata.len()..block].clone_from_slice(&metadata);
+        let restored = run(Store::restore(
+            &host,
+            Policy::default(),
+            &checkpoint,
+            &[&module],
+            &mut Reader(&records),
+            |_, _, _, _| None,
+        ));
+        assert_eq!(restored.err(), Some(SnapshotError::Identity));
+    }
+}

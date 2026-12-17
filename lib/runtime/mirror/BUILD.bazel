@@ -1,0 +1,12 @@
+load("//lib:rust.bzl", "shared_library")
+
+shared_library(
+    name = "mirror",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//lib:__subpackages__",
+        "//willclimb:__subpackages__",
+    ],
+    deps = [],
+)

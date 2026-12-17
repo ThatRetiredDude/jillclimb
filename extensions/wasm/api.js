@@ -615,7 +615,7 @@
     const base = bridge(DEPTH);
     try {
       while (true) {
-        syncMemories(true);
+        syncMemories(MEMORY_IN);
         const status = apply(bridge, undefined, args);
         // The next native entry can overwrite all visible slots. Capture
         // this step's result before refreshing any JS memory mirrors.
@@ -642,7 +642,7 @@
             } catch (error) { failure = error; }
           }
         } finally {
-          syncMemories(false);
+          syncMemories(MEMORY_OUT);
         }
         if (status === NOTIFY) {
           // Only the exposed prefix can have local waitAsync registrations.
@@ -949,16 +949,16 @@
   // After entering Wasm we must be able to invalidate every stale view,
   // even at the JS call limit. Use the same call depth in both directions
   // and leave replacement allocation (which can throw) to the getter.
-  function syncMemories(input, single) {
+  function syncMemories(direction, single) {
     const count = single ? 1 : memories.length;
     for (let i = 0; i < count; i++) {
       const r = single || memories[i];
       if (!r.buffer) continue;
-      if (!input && !r.shared && bridge(MEMORY_GENERATION, r.id) !== r.generation) {
-        bridge(DETACH, r.buffer);
+      if (direction === MEMORY_OUT && !r.shared && bridge(MEMORY_GENERATION, r.id) !== r.generation) {
+        bridge(DETACH, r.buffer, r.id);
         r.buffer = undefined;
       } else {
-        check(bridge(input ? MEMORY_IN : MEMORY_OUT, r.id, r.buffer, r.size));
+        check(bridge(direction, r.id, r.buffer, r.size));
       }
     }
   }
@@ -978,8 +978,8 @@
         const buffer = r.shared ? freeze(new SharedArrayBuffer(size)) : new ArrayBuffer(size);
         if (r.shared) {
           // Older aliases may have received writes since growth.
-          syncMemories(true, r);
-          bridge(ALIAS_SHARED, r.buffer, buffer);
+          syncMemories(MEMORY_IN, r);
+          bridge(ALIAS_SHARED, r.buffer, buffer, r.id);
         }
         check(bridge(MEMORY_OUT, r.id, buffer, size));
         if (r.generation === undefined) memories[memories.length] = r;
@@ -995,9 +995,9 @@
       if (amount > Number.MAX_SAFE_INTEGER) {
         throw new RangeError("Memory.grow: page count exceeds the safe integer range");
       }
-      syncMemories(true, r);
+      syncMemories(MEMORY_IN, r);
       const previous = check(bridge(MEMORY_GROW, r.id, amount));
-      syncMemories(false, r);
+      syncMemories(MEMORY_OUT, r);
       return r.wide ? BigInt(previous) : previous;
     }
   }

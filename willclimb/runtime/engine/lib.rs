@@ -25,6 +25,8 @@ use willclimb_types::{
 use willclimb_value::{Extern, Reference, Trap, Value};
 use willclimb_view::View;
 
+pub use climb_mirror::{MemoryId, MirrorId, MirrorTransfer};
+
 // The snapshot reader and writer must agree on the order of every list.
 // Keep reusable capacity: losing it changes future grant requests.
 macro_rules! capacities {
@@ -316,6 +318,16 @@ impl<'a, H: Host> Store<'a, H> {
             let addr = self.addr(owner, Item::Memory(index(i)?))?;
             let mem = self.memories.at(addr)?;
             out.count(mem.epoch)?;
+            out.count(usize::from(mem.mirror.is_some()))?;
+            if let Some(binding) = mem.mirror {
+                out.count(ix(binding.id.owner())?)?;
+                out.count(ix(binding.id.view())?)?;
+                out.count(binding.epoch)?;
+                out.count(binding.len)?;
+                let pending = mem.modified.range();
+                out.count(pending.start)?;
+                out.count(pending.end)?;
+            }
             out.put(Record::Bytes(mem.bytes.read()))?;
         }
         for i in tables..v.tables.len() {
@@ -521,14 +533,45 @@ impl<'a, H: Host> Store<'a, H> {
                 continue;
             }
             let epoch = input.count()?;
+            let (mirror, pending) = match input.count()? {
+                0 => (None, 0..0),
+                1 => {
+                    let owner =
+                        u32::try_from(input.count()?).map_err(|_| SnapshotError::Identity)?;
+                    let view =
+                        u32::try_from(input.count()?).map_err(|_| SnapshotError::Identity)?;
+                    let id = MirrorId::new(owner, view).ok_or(SnapshotError::Identity)?;
+                    let mirror = Mirror {
+                        id,
+                        epoch: input.count()?,
+                        len: input.count()?,
+                    };
+                    (Some(mirror), input.count()?..input.count()?)
+                }
+                _ => return Err(SnapshotError::Identity),
+            };
             let saved = input.bytes()?;
             check_length(self.task.host, bounds, saved.len(), PAGE)?;
+            if let Some(mirror) = mirror {
+                check_length(self.task.host, bounds, mirror.len, PAGE)?;
+                if mirror.epoch > epoch
+                    || mirror.len > saved.len()
+                    || (mirror.epoch == epoch && mirror.len != saved.len())
+                    || (!bounds.shared && !mirror.id.is_original())
+                    || saved.get(pending.clone()).is_none()
+                {
+                    return Err(SnapshotError::Identity);
+                }
+            }
+            let mut modified = Modified::default();
+            modified.include(pending);
             let mut bytes = List::new(self.task.host);
             bytes.fill(&mut self.task, saved.len(), 0).await?;
             copy_slice(Some(bytes.write()), Some(saved))?;
             self.bind(owner, item, self.memories.count())?;
             self.memories.put(Memory {
-                modified: Modified::default(),
+                modified,
+                mirror,
                 bounds,
                 bytes,
                 epoch,
@@ -932,20 +975,119 @@ impl<'a, H: Host> Store<'a, H> {
         Ok(memory.bytes.write())
     }
 
-    /// Synchronize with a single external mirror. Its owner must perform
-    /// a full copy on creation, growth and restore. A failed transfer
-    /// retains the pending writes for retry.
-    pub fn sync_memory(
+    /// Authorize a shared alias before the caller replaces its backing
+    /// allocation. Only the latest view may be extended after growth.
+    pub fn check_memory_alias(
+        &self,
+        export: Extern,
+        previous: Option<MirrorId>,
+        len: usize,
+    ) -> Result<MemoryId, Error> {
+        let addr = self.memory_address(export)?;
+        let memory = self.memories.at(addr)?;
+        if !memory.bounds.shared
+            || memory.bytes.count() != len
+            || memory.mirror.map(|m| m.id) != previous
+            || memory.mirror.is_some_and(|m| m.epoch == memory.epoch)
+        {
+            return Err(Error::Argument);
+        }
+        Ok(MemoryId(addr))
+    }
+
+    /// Only successful private growth permits the current mirror to detach.
+    pub fn detach_memory_mirror(
         &mut self,
         export: Extern,
-        transfer: impl FnOnce(&mut [u8], core::ops::Range<usize>) -> Result<(), Error>,
+        id: MirrorId,
+        release: impl FnOnce(MemoryId) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let i = self.memory_address(export)?;
         let memory = self.memories.edit(i)?;
-        transfer(memory.bytes.write(), memory.modified.range())?;
-        memory.modified = Modified::default();
+        let mirror = memory.mirror.ok_or(Error::Argument)?;
+        if memory.bounds.shared || mirror.id != id || mirror.epoch == memory.epoch {
+            return Err(Error::Argument);
+        }
+        release(MemoryId(i))?;
+        memory.mirror = None;
         Ok(())
     }
+
+    /// Transfer with the sole mirror of this store address. Only a
+    /// successful refresh acknowledges outstanding native writes.
+    pub fn sync_memory(
+        &mut self,
+        export: Extern,
+        id: MirrorId,
+        len: usize,
+        direction: SyncDirection,
+        transfer: impl FnOnce(MemoryId, MirrorTransfer<'_>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let i = self.memory_address(export)?;
+        let memory = self.memories.edit(i)?;
+        let full = memory.bytes.count();
+        let next = Mirror {
+            id,
+            len,
+            epoch: memory.epoch,
+        };
+        let pending = memory.modified.range();
+        let visible = pending.start.min(len)..pending.end.min(len);
+        let (binding, action) = match (memory.mirror, direction) {
+            (None, SyncDirection::Refresh) if id.is_original() && len == full => {
+                (next, MirrorTransfer::Initialize(memory.bytes.read()))
+            }
+            (Some(m), SyncDirection::Refresh)
+                if memory.bounds.shared
+                    && m.epoch < memory.epoch
+                    && id.extends(m.id)
+                    && len == full =>
+            {
+                // The newly visible suffix may contain writes made while
+                // the previous view exposed only a prefix.
+                (
+                    next,
+                    MirrorTransfer::Refresh {
+                        source: memory.bytes.read(),
+                        modified: 0..len,
+                    },
+                )
+            }
+            (Some(m), direction)
+                if m.id == id
+                    && m.len == len
+                    && (m.epoch == memory.epoch || memory.bounds.shared) =>
+            {
+                let action = match direction {
+                    SyncDirection::Publish => {
+                        if !visible.is_empty() {
+                            return Err(Error::Argument);
+                        }
+                        MirrorTransfer::Publish(
+                            memory
+                                .bytes
+                                .write()
+                                .get_mut(..len)
+                                .ok_or(Error::InvalidState)?,
+                        )
+                    }
+                    SyncDirection::Refresh => MirrorTransfer::Refresh {
+                        source: memory.bytes.read().get(..len).ok_or(Error::InvalidState)?,
+                        modified: visible,
+                    },
+                };
+                (m, action)
+            }
+            _ => return Err(Error::Argument),
+        };
+        transfer(MemoryId(i), action)?;
+        memory.mirror = Some(binding);
+        if direction == SyncDirection::Refresh {
+            memory.modified = Modified::default();
+        }
+        Ok(())
+    }
+
     pub async fn memory_grow(&mut self, export: Extern, delta: usize) -> Result<Value, Error> {
         let i = self.memory_address(export)?;
         self.task.charge(1).await?;
@@ -1407,6 +1549,7 @@ impl<'a, H: Host> Store<'a, H> {
                         modified: Modified::default(),
                         bounds,
                         bytes,
+                        mirror: None,
                         epoch: 0,
                     },
                 )
@@ -2843,7 +2986,22 @@ struct Tag {
     owner: usize,
     ty: u32,
 }
+/// Synchronization is relative to the external mirror.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum SyncDirection {
+    Publish,
+    Refresh,
+}
+
+#[derive(Clone, Copy)]
+struct Mirror {
+    id: MirrorId,
+    len: usize,
+    epoch: usize,
+}
+
 struct Memory<H: Host> {
+    mirror: Option<Mirror>,
     modified: Modified,
     epoch: usize,
     bounds: Bounds,

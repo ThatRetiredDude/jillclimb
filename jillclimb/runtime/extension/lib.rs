@@ -5,7 +5,9 @@ use core::future::{Future, ready};
 use core::pin::pin;
 
 use jillclimb_bigint_store::{BigIntHost, BigInts};
-use jillclimb_buffers::{BindingError, BufferHost, Buffers};
+use jillclimb_buffers::{
+    BindingError, BufferHost, BufferId, Buffers, MemoryId, MirrorId, MirrorTransfer, SharedPrefix,
+};
 use jillclimb_call::{Call, ErrorKind};
 use jillclimb_heap::{Batch, Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::Intrinsic;
@@ -358,34 +360,42 @@ impl<H: ExtensionHost> HostCall<'_, H> {
         Ok(bounds.ok().and_then(|r| bytes.get(r)))
     }
 
-    /// Reserve or release the detach key of a direct fixed local buffer.
-    /// Only trusted services owning the buffer should release the key.
-    pub fn protect_buffer(&mut self, index: usize, active: bool) -> Result<(), Fault<H::Error>> {
+    fn buffer_id(&self, index: usize) -> Result<BufferId, Fault<H::Error>> {
         let Some(&Value::Object(object)) = self.args.get(index) else {
             return Err(Fault::InvalidState);
         };
         let ObjectKind::ArrayBuffer(id) = self.heap.kind(object)? else {
             return Err(Fault::InvalidState);
         };
-        self.buffers.protect(id, active)
+        Ok(id)
+    }
+
+    /// Return the storage identity and current argument identity without
+    /// invoking guest code. Shared prefixes retain the original owner.
+    pub fn mirror_id(&self, index: usize) -> Result<MirrorId, Fault<H::Error>> {
+        let id = self.buffer_id(index)?;
+        MirrorId::new(self.buffers.owner(id)?.index(), id.index()).ok_or(Fault::InvalidState)
+    }
+
+    /// Release the detach key only for this memory's private buffer.
+    pub fn release_mirror(
+        &mut self,
+        index: usize,
+        memory: MemoryId,
+    ) -> Result<(), Fault<H::Error>> {
+        self.buffers.release_mirror(self.buffer_id(index)?, memory)
     }
 
     /// Transfer bytes for a trusted extension that owns a fixed buffer.
-    /// Only realm-local storage may participate, including aliased prefixes.
     pub fn sync_buffer(
         &mut self,
         index: usize,
         shared: bool,
-        external: &mut [u8],
-        modified: Option<core::ops::Range<usize>>,
+        memory: MemoryId,
+        transfer: MirrorTransfer<'_>,
     ) -> Result<(), Fault<H::Error>> {
-        let Some(&Value::Object(object)) = self.args.get(index) else {
-            return Err(Fault::InvalidState);
-        };
-        let ObjectKind::ArrayBuffer(id) = self.heap.kind(object)? else {
-            return Err(Fault::InvalidState);
-        };
-        self.buffers.sync(id, shared, external, modified)
+        self.buffers
+            .sync(self.buffer_id(index)?, shared, memory, transfer)
     }
 
     /// Writes require an explicitly supplied, mutable, local `ArrayBuffer`.
@@ -503,7 +513,7 @@ pub enum HostResult {
     /// Group successive fixed, isolated shared buffers. Indices refer
     /// only to direct arguments of the active call.
     AliasLocalShared {
-        previous: Option<usize>,
+        previous: Option<SharedPrefix<usize>>,
         next: usize,
     },
     /// Detach an ordinary `ArrayBuffer` after the host call finishes.
@@ -732,9 +742,13 @@ where
                 };
                 Ok(id)
             };
-            let previous = previous.map(buffer).transpose()?;
+            let previous = match previous {
+                Some(SharedPrefix::Local(i)) => Some(SharedPrefix::Local(buffer(i)?)),
+                Some(SharedPrefix::Mirror(i, m)) => Some(SharedPrefix::Mirror(buffer(i)?, m)),
+                None => None,
+            };
             let next = buffer(next)?;
-            if let Some(id) = previous {
+            if let Some(SharedPrefix::Local(id) | SharedPrefix::Mirror(id, _)) = previous {
                 budget
                     .charge_fuel(host, buffers.shape(host, id)?.byte_length())
                     .await?;

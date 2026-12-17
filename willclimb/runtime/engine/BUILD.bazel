@@ -6,6 +6,7 @@ interpreter_library(
     visibility = ["//willclimb:__subpackages__"],
     deps = [
         "//lib/runtime/credit",
+        "//lib/runtime/mirror",
         "//willclimb/module",
         "//willclimb/module/decode",
         "//willclimb/module/types",

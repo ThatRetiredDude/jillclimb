@@ -467,7 +467,7 @@ impl ExtensionHost for Services<'_, '_> {
                     next: 0,
                 },
                 [Value::Object(_), Value::Object(_)] => HostResult::AliasLocalShared {
-                    previous: Some(0),
+                    previous: Some(jillclimb::SharedPrefix::Local(0)),
                     next: 1,
                 },
                 _ => HostResult::Error(ErrorKind::Type),

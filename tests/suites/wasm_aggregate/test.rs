@@ -160,3 +160,40 @@ fn packed_extensions() {
         [-1, i32::from(u16::MAX), -128, 128].map(Value::I32)
     );
 }
+
+/// A narrow comparison refreshes the same lane regardless of the outcome.
+#[test]
+fn compare_exchange_refreshes_mirror_on_both_outcomes() {
+    let source = wat(r#"
+        (module
+          (memory (export "memory") 1 1 shared)
+          (func (export "compare") (param i64 i64) (result i64)
+            i32.const 8 local.get 0 local.get 1 i64.atomic.rmw8.cmpxchg_u))
+    "#);
+    let host = Local::default();
+    let module = parse(&host, &source, Limits::default()).unwrap();
+    let mut store = Store::new(&host, Policy::default());
+    let instance = run(store.instantiate(&module, |_, _, _| None)).unwrap();
+    let compare = store.export(instance, "compare").unwrap();
+    let memory = store.export(instance, "memory").unwrap();
+    let id = willclimb::MirrorId::new(0, 0).unwrap();
+    let len = store.memory(memory).unwrap().len();
+    let refresh = willclimb::SyncDirection::Refresh;
+    store
+        .sync_memory(memory, id, len, refresh, |_, _| Ok(()))
+        .unwrap();
+    for (expected, replacement) in [(0, 0), (1, 7)] {
+        let args = [Value::I64(expected), Value::I64(replacement)];
+        assert_eq!(run(store.invoke(compare, &args)).unwrap(), [Value::I64(0)]);
+        store
+            .sync_memory(memory, id, len, refresh, |_, transfer| {
+                let willclimb::MirrorTransfer::Refresh { source, modified } = transfer else {
+                    panic!("expected a refresh");
+                };
+                assert_eq!(source[8], 0);
+                assert_eq!(modified, 8..9);
+                Ok(())
+            })
+            .unwrap();
+    }
+}

@@ -15,5 +15,6 @@ interpreter_library(
         "//jillclimb/runtime/shared_memory",
         "//jillclimb/runtime/shared_wait",
         "//jillclimb/runtime/snapshot",
+        "//lib/runtime/mirror",
     ],
 )

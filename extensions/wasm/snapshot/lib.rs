@@ -12,8 +12,8 @@ use willclimb::{
     SnapshotError, SnapshotReader, SnapshotWriter, Store, Value, module,
 };
 
-// Version 7 pairs the saved bridge with the new callback and wrapper protocol.
-pub const SNAPSHOT_VERSION: u32 = 7;
+// Version 8 binds shared aliasing and detachment to a native memory.
+pub const SNAPSHOT_VERSION: u32 = 8;
 
 /// Fallible, in-memory storage for immutable modules. References must
 /// remain stable until the store is dropped. No I/O.

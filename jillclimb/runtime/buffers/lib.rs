@@ -20,9 +20,13 @@ use jillclimb_shared_wait::WaitSignal;
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, SnapshotRecordError, Writer};
 use jillclimb_typed_array::{Buffer, Transfer};
 
+pub use climb_mirror::{MemoryId, MirrorId, MirrorTransfer};
 pub use jillclimb_shared_memory::{
     BindError, BindingError, Block, Resized, SharedError, SharedId, SharedMemory,
 };
+
+const FIXED_SHARED: u8 = 2;
+const MIRRORED_SHARED: u8 = 4;
 
 /// Storage for one agent. Private slots and bytes are exclusively owned.
 /// Other agents can share a block only through an explicit binding.
@@ -122,6 +126,9 @@ impl<H: BufferHost> Buffers<H> {
         budget: &'a mut Budget,
         shape: Buffer,
     ) -> Result<Prepared<'a, H>, Fault<H::Error>> {
+        if shape.is_protected() {
+            return Err(Fault::InvalidState);
+        }
         if !Self::addressable(shape) {
             budget.check(host)?;
             return Err(Fault::Overflow);
@@ -207,7 +214,7 @@ impl<H: BufferHost> Buffers<H> {
     pub fn bind_local_shared(
         &mut self,
         budget: &mut Budget,
-        previous: Option<BufferId>,
+        previous: Option<SharedPrefix<BufferId>>,
         new: BufferId,
     ) -> Result<(), Fault<H::Error>> {
         let Slot::Local(entry) = self.slot(new)? else {
@@ -223,13 +230,17 @@ impl<H: BufferHost> Buffers<H> {
                 return Err(Fault::InvalidState);
             };
             *slot = Slot::Fixed(Fixed {
-                mirrored: false,
+                mirror: Mirror::Unbound,
                 first: length,
                 length,
                 last: new,
                 data: entry.data.take(),
             });
             return Ok(());
+        };
+        let (previous, expected) = match previous {
+            SharedPrefix::Local(id) => (id, Mirror::Unbound),
+            SharedPrefix::Mirror(id, memory) => (id, Mirror::Clean(memory)),
         };
         let owner = self.owner(previous)?;
         let indices = [owner.slot(self.count)?, new.slot(self.count)?];
@@ -241,7 +252,11 @@ impl<H: BufferHost> Buffers<H> {
         let (Slot::Fixed(fixed), Slot::Local(entry)) = (&mut base.0, &mut target.0) else {
             return Err(Fault::InvalidState);
         };
-        if previous != fixed.last || new.index() <= previous.index() || length < fixed.length {
+        if previous != fixed.last
+            || new.index() <= previous.index()
+            || length < fixed.length
+            || fixed.mirror != expected
+        {
             return Err(Fault::InvalidState);
         }
         let source = fixed.bytes()?;
@@ -251,7 +266,6 @@ impl<H: BufferHost> Buffers<H> {
             .ok_or(Fault::Capacity)?;
         budget.release(Resource::MemoryBytes, source.len())?;
         prefix.copy_from_slice(source);
-        fixed.mirrored = false;
         fixed.length = length;
         fixed.last = new;
         fixed.data = entry.data.take();
@@ -360,6 +374,8 @@ impl<H: BufferHost> Buffers<H> {
         let old = self.entry_mut(id)?;
         memory.check(host)?;
         memory.release(Resource::MemoryBytes, original.byte_length())?;
+        replacement.mirror = old.mirror;
+        replacement.mirror.invalidate();
         *old = replacement;
         memory.keep();
         Ok(result)
@@ -474,64 +490,60 @@ impl<H: BufferHost> Buffers<H> {
         }
     }
 
-    pub fn protect(&mut self, id: BufferId, active: bool) -> Result<(), Fault<H::Error>> {
+    /// Only the current owner may release a protected block for detachment.
+    pub fn release_mirror(
+        &mut self,
+        id: BufferId,
+        memory: MemoryId,
+    ) -> Result<(), Fault<H::Error>> {
         let entry = self.entry_mut(id)?;
+        if !entry.shape.is_protected() || entry.mirror != Mirror::Clean(memory) {
+            return Err(Fault::InvalidState);
+        }
         entry.shape = entry
             .shape
-            .protect(active)
+            .protect(false)
             .map_err(|_| Fault::InvalidState)?;
+        entry.mirror = Mirror::Unbound;
         Ok(())
     }
 
-    /// Synchronize an extension-owned, fixed buffer with one external copy.
-    /// The owner supplies the modified range on return from the extension,
-    /// or None on entry. A new or restored buffer needs a complete copy.
+    /// Transfer bytes through the newest view. All shared prefixes use the
+    /// original owner's mirror state, even after the backing allocation grows.
     pub fn sync(
         &mut self,
         id: BufferId,
         shared: bool,
-        external: &mut [u8],
-        modified: Option<Range<usize>>,
+        memory: MemoryId,
+        transfer: MirrorTransfer<'_>,
     ) -> Result<(), Fault<H::Error>> {
         let owner = self.owner(id)?;
-        let (mirrored, data) = match self.slot_mut(owner)? {
+        match self.slot_mut(owner)? {
             Slot::Local(entry) => {
-                if shared || entry.shape.byte_length() != external.len() {
+                if shared {
                     return Err(Fault::InvalidState);
                 }
-                entry.shape = entry.shape.protect(true).map_err(|_| Fault::InvalidState)?;
-                (&mut entry.mirrored, &mut entry.data)
+                let protected = entry.shape.protect(true).map_err(|_| Fault::InvalidState)?;
+                entry.mirror.transfer(
+                    memory,
+                    &mut entry.data,
+                    protected.byte_length(),
+                    transfer,
+                )?;
+                entry.shape = protected;
+                Ok(())
             }
             Slot::Fixed(base) => {
-                if !shared || id != base.last || base.length != external.len() {
+                if !shared || id != base.last {
                     return Err(Fault::InvalidState);
                 }
-                // Mutable access through any older prefix invalidates this flag.
-                (&mut base.mirrored, &mut base.data)
+                base.mirror
+                    .transfer(memory, &mut base.data, base.length, transfer)
             }
             Slot::Vacant | Slot::Prefix { .. } | Slot::Shared(_) | Slot::Escrow(_) => {
-                return Err(Fault::InvalidState);
+                Err(Fault::InvalidState)
             }
-        };
-        let local = match data {
-            Some(data) => data.as_mut(),
-            None => &mut [],
-        };
-        if local.len() != external.len() {
-            return Err(Fault::Capacity);
         }
-        match modified {
-            Some(range) if *mirrored => {
-                let from = external.get(range.clone()).ok_or(Fault::Capacity)?;
-                let to = local.get_mut(range).ok_or(Fault::Capacity)?;
-                to.copy_from_slice(from);
-            }
-            Some(_) => local.copy_from_slice(external),
-            None if !*mirrored => external.copy_from_slice(local),
-            None => (),
-        }
-        *mirrored = true;
-        Ok(())
     }
 
     pub fn get_mut(&mut self, id: BufferId) -> Result<(Buffer, &mut [u8]), Fault<H::Error>> {
@@ -541,7 +553,6 @@ impl<H: BufferHost> Buffers<H> {
             let Slot::Fixed(base) = self.slot_mut(owner)? else {
                 return Err(Fault::InvalidState);
             };
-            base.mirrored = false;
             let bytes = match &mut base.data {
                 Some(data) => data.as_mut(),
                 None => &mut [],
@@ -549,12 +560,11 @@ impl<H: BufferHost> Buffers<H> {
             if bytes.len() != base.length {
                 return Err(Fault::Capacity);
             }
-            return Ok((
-                shape,
-                bytes
-                    .get_mut(..shape.byte_length())
-                    .ok_or(Fault::Capacity)?,
-            ));
+            let view = bytes
+                .get_mut(..shape.byte_length())
+                .ok_or(Fault::Capacity)?;
+            base.mirror.invalidate();
+            return Ok((shape, view));
         }
         let entry = self.entry_mut(id)?;
         Ok((entry.shape, entry.bytes_mut()?))
@@ -597,8 +607,12 @@ impl<H: BufferHost> Buffers<H> {
             let bytes = match self.slot(id)? {
                 Slot::Fixed(base) => {
                     fixed_shape(base.length)?.write_snapshot(out)?;
-                    out.u8(2)?;
+                    let owned = base.mirror != Mirror::Unbound;
+                    out.u8(if owned { MIRRORED_SHARED } else { FIXED_SHARED })?;
                     out.size(base.first)?;
+                    if owned {
+                        base.mirror.write_snapshot(out)?;
+                    }
                     base.bytes()?
                 }
                 Slot::Prefix { owner, shape } => {
@@ -611,6 +625,8 @@ impl<H: BufferHost> Buffers<H> {
                     entry.shape.write_snapshot(out)?;
                     if entry.shape.is_shared() {
                         out.flag(false)?;
+                    } else if entry.shape.is_protected() {
+                        entry.mirror.write_snapshot(out)?;
                     }
                     entry.bytes()?
                 }
@@ -687,7 +703,7 @@ impl<H: BufferHost> Buffers<H> {
             }
             let first = match tag {
                 0 => None,
-                2 if shape.is_fixed_length() => {
+                FIXED_SHARED | MIRRORED_SHARED if shape.is_fixed_length() => {
                     let first = input.size()?;
                     if first > shape.byte_length() {
                         return Err(SnapshotError::Invalid);
@@ -735,6 +751,11 @@ impl<H: BufferHost> Buffers<H> {
                 }
                 _ => return Err(SnapshotRecordError::Flag.into()),
             };
+            let mirror = if tag == MIRRORED_SHARED || shape.is_protected() {
+                Mirror::read_snapshot(input)?
+            } else {
+                Mirror::Unbound
+            };
             input.require_remaining(
                 headers
                     .checked_add(shape.byte_length())
@@ -748,13 +769,16 @@ impl<H: BufferHost> Buffers<H> {
             let slot = slots.write()?.get_mut(index).ok_or(Fault::Capacity)?;
             slot.0 = match first {
                 Some(first) => Slot::Fixed(Fixed {
-                    mirrored: false,
+                    mirror,
                     first,
                     length: shape.byte_length(),
                     last: id,
                     data: entry.data,
                 }),
-                None => Slot::Local(entry),
+                None => {
+                    entry.mirror = mirror;
+                    Slot::Local(entry)
+                }
             };
         }
         if incomplete != 0 {
@@ -884,7 +908,7 @@ impl<H: BufferHost> Buffers<H> {
         Ok(Entry {
             shape,
             data,
-            mirrored: false,
+            mirror: Mirror::Unbound,
         })
     }
 }
@@ -1046,8 +1070,111 @@ enum Slot<B> {
     Escrow(Escrow),
 }
 
+/// Extending a mirrored shared prefix requires its native owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SharedPrefix<T> {
+    Local(T),
+    Mirror(T, MemoryId),
+}
+
+/// Only the memory that initialized a block may publish or refresh it.
+/// An unpublished local write survives both aliasing and snapshot restore.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Mirror {
+    Unbound,
+    Clean(MemoryId),
+    Dirty(MemoryId),
+}
+
+impl Mirror {
+    fn transfer<B, E>(
+        &mut self,
+        memory: MemoryId,
+        data: &mut Option<B>,
+        length: usize,
+        transfer: MirrorTransfer<'_>,
+    ) -> Result<(), Fault<E>>
+    where
+        B: AsMut<[u8]>,
+    {
+        let local = match data {
+            Some(data) => data.as_mut(),
+            None => &mut [],
+        };
+        if local.len() != length {
+            return Err(Fault::Capacity);
+        }
+        match transfer {
+            MirrorTransfer::Initialize(source) => {
+                if *self != Self::Unbound || source.len() != length {
+                    return Err(Fault::InvalidState);
+                }
+                local.copy_from_slice(source);
+            }
+            MirrorTransfer::Refresh { source, modified } => {
+                if *self != Self::Clean(memory) || source.len() != length {
+                    return Err(Fault::InvalidState);
+                }
+                let from = source.get(modified.clone()).ok_or(Fault::Capacity)?;
+                let to = local.get_mut(modified).ok_or(Fault::Capacity)?;
+                to.copy_from_slice(from);
+            }
+            MirrorTransfer::Publish(target) => {
+                if target.len() != length {
+                    return Err(Fault::InvalidState);
+                }
+                if *self == Self::Dirty(memory) {
+                    target.copy_from_slice(local);
+                } else if *self != Self::Clean(memory) {
+                    return Err(Fault::InvalidState);
+                }
+            }
+        }
+        *self = Self::Clean(memory);
+        Ok(())
+    }
+
+    const fn invalidate(&mut self) {
+        if let Self::Clean(memory) = *self {
+            *self = Self::Dirty(memory);
+        }
+    }
+
+    fn write_snapshot<H, W>(
+        self,
+        out: &mut Encoder<'_, H, W>,
+    ) -> Result<(), SnapshotError<H::Error, W::Error>>
+    where
+        H: Host,
+        W: Writer,
+    {
+        match self {
+            Self::Unbound => Err(SnapshotError::Invalid),
+            Self::Clean(memory) | Self::Dirty(memory) => {
+                out.size(memory.0)?;
+                out.flag(matches!(self, Self::Dirty(_)))
+            }
+        }
+    }
+
+    fn read_snapshot<H, R>(
+        input: &mut Decoder<'_, H, R>,
+    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        H: Host,
+        R: Reader,
+    {
+        let memory = MemoryId(input.size()?);
+        Ok(if input.flag()? {
+            Self::Dirty(memory)
+        } else {
+            Self::Clean(memory)
+        })
+    }
+}
+
 struct Fixed<B> {
-    mirrored: bool,
+    mirror: Mirror,
     first: usize,
     length: usize,
     last: BufferId,
@@ -1096,7 +1223,7 @@ impl SharedToken {
 }
 
 struct Entry<B> {
-    mirrored: bool,
+    mirror: Mirror,
     shape: Buffer,
     data: Option<B>,
 }
@@ -1114,7 +1241,6 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Entry<B> {
     }
 
     fn bytes_mut<E>(&mut self) -> Result<&mut [u8], Fault<E>> {
-        self.mirrored = false;
         let bytes = match &mut self.data {
             Some(data) => data.as_mut(),
             None => &mut [],
@@ -1122,6 +1248,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Entry<B> {
         if bytes.len() != self.shape.byte_length() {
             return Err(Fault::Capacity);
         }
+        self.mirror.invalidate();
         Ok(bytes)
     }
 

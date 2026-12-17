@@ -11,8 +11,8 @@ pub use climb_fuel_pump::{FuelLock, FuelPump, FuelState, FuelTicket, GrantError}
 pub use jillclimb_bigint_store::BigIntHost;
 pub use jillclimb_bootstrap::Pristine;
 pub use jillclimb_buffers::{
-    BindError, BindingError, BufferHost, BufferSlot, SharedError, SharedId, SharedMemory,
-    SharedToken,
+    BindError, BindingError, BufferHost, BufferSlot, MemoryId, MirrorId, MirrorTransfer,
+    SharedError, SharedId, SharedMemory, SharedPrefix, SharedToken,
 };
 pub use jillclimb_builtin::{
     Clock, ClockHost, Entropy, EntropyHost, JsonHost, JsonRecord, MatchAccess, MatchFrame,

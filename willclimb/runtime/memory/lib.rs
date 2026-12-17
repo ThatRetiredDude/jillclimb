@@ -12,7 +12,7 @@ use willclimb_value::{Trap, Value};
 
 pub use willclimb_types::PAGE_BYTES as PAGE;
 
-/// Contiguous envelope of writes since the last host synchronization.
+/// Contiguous envelope of writes and compare-exchanges since the last host synchronization.
 #[derive(Default)]
 pub struct Modified(Range<usize>);
 
@@ -245,25 +245,25 @@ fn atomic(
     } else {
         Value::I64(lhs.cast_signed())
     };
-    let value = match (spec.kind, rhs.map(bits).transpose()?) {
+    let replacement = match (spec.kind, rhs.map(bits).transpose()?) {
         (AtomicKind::Load, _) => return Ok(Some(result)),
         (AtomicKind::Notify, _) | (_, None) => return Err(Trap::InvalidState),
         (AtomicKind::Wait, Some(_)) => return Err(Trap::BlockingWait),
-        (AtomicKind::Store | AtomicKind::Exchange, Some(rhs)) => rhs,
-        (AtomicKind::Add, Some(rhs)) => lhs.wrapping_add(rhs),
-        (AtomicKind::Sub, Some(rhs)) => lhs.wrapping_sub(rhs),
-        (AtomicKind::And, Some(rhs)) => lhs & rhs,
-        (AtomicKind::Or, Some(rhs)) => lhs | rhs,
-        (AtomicKind::Xor, Some(rhs)) => lhs ^ rhs,
+        (AtomicKind::Store | AtomicKind::Exchange, Some(rhs)) => Some(rhs),
+        (AtomicKind::Add, Some(rhs)) => Some(lhs.wrapping_add(rhs)),
+        (AtomicKind::Sub, Some(rhs)) => Some(lhs.wrapping_sub(rhs)),
+        (AtomicKind::And, Some(rhs)) => Some(lhs & rhs),
+        (AtomicKind::Or, Some(rhs)) => Some(lhs | rhs),
+        (AtomicKind::Xor, Some(rhs)) => Some(lhs ^ rhs),
         (AtomicKind::CompareExchange, Some(rhs)) => {
             let expected = bits(expected.ok_or(Trap::InvalidState)?)?;
-            if old.get(..n) != expected.to_le_bytes().get(..n) {
-                return Ok(Some(result));
-            }
-            rhs
+            (old.get(..n) == expected.to_le_bytes().get(..n)).then_some(rhs)
         }
     };
-    copy(bytes, &value.to_le_bytes(), n)?;
+    if let Some(value) = replacement {
+        copy(bytes, &value.to_le_bytes(), n)?;
+    }
+    // A comparison's outcome must not change how much the host mirror refreshes.
     modified.include(addr..addr.saturating_add(n));
     Ok((spec.kind != AtomicKind::Store).then_some(result))
 }

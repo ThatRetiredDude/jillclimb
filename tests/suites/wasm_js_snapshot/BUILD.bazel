@@ -1,3 +1,4 @@
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 load("//build:rust.bzl", "host_test")
 
 host_test(
@@ -12,4 +13,10 @@ host_test(
         "//tests/suites/wasm_js_host",
         "//willclimb",
     ],
+)
+
+compile_fail_test(
+    name = "mirror_clients",
+    src = "clients.rs",
+    deps = ["//willclimb"],
 )

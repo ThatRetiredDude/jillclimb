@@ -201,13 +201,13 @@ impl Access {
         loop {
             let old = location.read(host, state.buffers, self.element)?;
             let bits = self.bits(old);
-            let Some(replacement) = action.apply(bits) else {
+            let Some(update) = action.apply(bits) else {
                 return Ok(pin!(state.value(old)).await?);
             };
             if let Numeric::Number(n) = old {
                 let destination = location.destination(host, state.buffers)?;
                 state.budget.check(host)?;
-                if destination.try_replace(bits, replacement) {
+                if destination.try_update(bits, update) {
                     return Ok(Value::Number(n));
                 }
             } else {
@@ -219,9 +219,7 @@ impl Access {
                 ))
                 .await?;
                 let destination = location.destination(host, state.buffers)?;
-                if let Some(id) =
-                    integer.commit_if(|| destination.try_replace(bits, replacement))?
-                {
+                if let Some(id) = integer.commit_if(|| destination.try_update(bits, update))? {
                     return Ok(Value::BigInt(id));
                 }
             }
@@ -322,8 +320,8 @@ pub enum Modify {
 impl Modify {
     /// Unsigned arithmetic modulo 2^64 followed by truncation yields the
     /// specified modular operation for every supported element width.
-    const fn apply(self, old: u64) -> Option<u64> {
-        Some(match self {
+    const fn apply(self, old: u64) -> Option<Update> {
+        let replacement = match self {
             Self::Load => return None,
             Self::Add(n) => old.wrapping_add(n),
             Self::Sub(n) => old.wrapping_sub(n),
@@ -336,12 +334,21 @@ impl Modify {
                 replacement,
             } => {
                 if old != expected {
-                    return None;
+                    return Some(Update::Mismatch);
                 }
                 replacement
             }
-        })
+        };
+        Some(Update::Replace(replacement))
     }
+}
+
+/// Both outcomes acquire a destination so a local mirror needs the same
+/// refresh. A mismatch linearized at the load and must never write back.
+#[derive(Clone, Copy)]
+enum Update {
+    Mismatch,
+    Replace(u64),
 }
 
 /// The wait key identifies a byte position independently of the view.
@@ -398,7 +405,11 @@ enum Destination<'a> {
 }
 
 impl Destination<'_> {
-    fn try_replace(self, expected: u64, replacement: u64) -> bool {
+    fn try_update(self, expected: u64, update: Update) -> bool {
+        let replacement = match update {
+            Update::Mismatch => return true,
+            Update::Replace(value) => value,
+        };
         match self {
             Self::Local(bytes) => {
                 publish(bytes, replacement);

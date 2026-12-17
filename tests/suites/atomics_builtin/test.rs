@@ -6,7 +6,7 @@ use jillclimb_atomics_builtin::{Resume, begin, resume};
 use jillclimb_bigint_store::BigInts;
 use jillclimb_binary::ElementType;
 use jillclimb_bootstrap::initialize;
-use jillclimb_buffers::{BufferId, Buffers};
+use jillclimb_buffers::{BufferId, Buffers, MemoryId, MirrorTransfer};
 use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::ObjectKind;
 use jillclimb_heap_test_host::{Local, ready};
@@ -288,4 +288,35 @@ fn suspended_quota() {
             assert_eq!(v.buffers.get(id).unwrap().1, [0; 4]);
         });
     }
+}
+
+/// Even a failed comparison must invalidate the mirror without writing the replacement.
+#[test]
+fn compare_exchange_invalidates_mirror_on_both_outcomes() {
+    let shape = Buffer::shared(8, None).unwrap();
+    realm(&Policy::default(), shape, |v, array, id| {
+        v.buffers.bind_local_shared(v.budget, None, id).unwrap();
+        let mut external = [0; 8];
+        let memory = MemoryId(0);
+        v.buffers
+            .sync(id, true, memory, MirrorTransfer::Initialize(&external))
+            .unwrap();
+        for (expected, replacement) in [(0.0, 0.0), (1.0, 7.0)] {
+            let args = [
+                array,
+                Value::Number(1.0),
+                Value::Number(expected),
+                Value::Number(replacement),
+            ];
+            let step = start(v, Method::CompareExchange, &args);
+            assert_eq!(completed(step), BuiltinStep::Return(Value::Number(0.0)));
+            assert_eq!(v.buffers.get(id).unwrap().1, [0; 8]);
+            // A sentinel distinguishes a copy from a skipped transfer even when bytes match.
+            external.fill(u8::MAX);
+            v.buffers
+                .sync(id, true, memory, MirrorTransfer::Publish(&mut external))
+                .unwrap();
+            assert_eq!(external, [0; 8]);
+        }
+    });
 }
