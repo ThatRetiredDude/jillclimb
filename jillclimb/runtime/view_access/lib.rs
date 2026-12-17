@@ -12,7 +12,7 @@ use jillclimb_call::{Call, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_length::Length;
 use jillclimb_policy::{Budget, Fault, Resource};
-use jillclimb_property::{Change, Descriptor, Kind, Partial};
+use jillclimb_property::{Change, Descriptor, Element, Kind, Partial};
 use jillclimb_typed_array::TypedArray;
 use jillclimb_typed_index::Index;
 use jillclimb_value::{ObjectId, Value};
@@ -371,6 +371,17 @@ pub struct Indexed {
 }
 
 impl Indexed {
+    /// The witness contains bounds and buffer flags. Computing attributes
+    /// here cannot read an element or intern its value in the `BigInt` store.
+    pub fn attributes(self, index: Index) -> Option<Element> {
+        self.range(index)?;
+        Some(if self.backing.shape.is_immutable() {
+            Element::Immutable
+        } else {
+            Element::Mutable
+        })
+    }
+
     pub fn range(self, index: Index) -> Option<Range<usize>> {
         match index {
             Index::At(position) => self.view.index(self.backing.shape, position),

@@ -121,7 +121,9 @@ impl Resume {
     const fn keys(self) -> Option<Keys> {
         match self.0 {
             Phase::List(..) => None,
-            Phase::Descriptor(scan, _) | Phase::Value(scan) => Some(scan.keys),
+            Phase::Descriptor(scan) | Phase::Attributes(scan, _) | Phase::Value(scan) => {
+                Some(scan.keys)
+            }
         }
     }
 
@@ -139,7 +141,8 @@ impl Resume {
 #[derive(Clone, Copy, Debug)]
 enum Phase {
     List(ObjectId, Properties),
-    Descriptor(Scan, PropertyKey),
+    Descriptor(Scan),
+    Attributes(Scan, PropertyKey),
     Value(Scan),
 }
 
@@ -167,9 +170,15 @@ impl Phase {
                 scan.stage(host, budget, heap, Descriptor::data(value))?;
                 scan
             }
-            Self::Descriptor(mut scan, key) => {
-                if let Some(desc) = jillclimb_proxy_trap::descriptor(host, budget, heap, value)?
-                    && scan.selection.includes(key, desc.enumerable)
+            Self::Descriptor(mut scan) => {
+                if let Some(desc) = jillclimb_proxy_trap::descriptor(host, budget, heap, value)? {
+                    scan.stage(host, budget, heap, desc)?;
+                }
+                scan
+            }
+            Self::Attributes(mut scan, key) => {
+                if let Some(own) = jillclimb_proxy_trap::attributes(host, budget, heap, value)?
+                    && own.enumerable
                 {
                     if matches!(scan.selection, Properties::Entries | Properties::Values) {
                         // A proxy's [[Get]] is independent of its own descriptor.
@@ -180,7 +189,7 @@ impl Phase {
                             Resume(Self::Value(scan)),
                         );
                     }
-                    scan.stage(host, budget, heap, desc)?;
+                    scan.stage(host, budget, heap, Descriptor::data(Value::Undefined))?;
                 }
                 scan
             }
@@ -258,11 +267,19 @@ impl Scan {
                 continue;
             }
             if self.intercept {
-                return reflect(
+                if self.selection == Properties::Descriptors {
+                    return reflect(
+                        heap,
+                        ReflectMethod::GetOwnPropertyDescriptor,
+                        Arguments::Two([Value::Object(self.source), key.value()]),
+                        Resume(Phase::Descriptor(self)),
+                    );
+                }
+                return jillclimb_proxy_trap::own_attributes(
                     heap,
-                    ReflectMethod::GetOwnPropertyDescriptor,
-                    Arguments::Two([Value::Object(self.source), key.value()]),
-                    Resume(Phase::Descriptor(self, key)),
+                    self.source,
+                    key,
+                    Resume(Phase::Attributes(self, key)),
                 );
             }
             let Some(descriptor) = heap.own(host, budget, self.source, key)? else {

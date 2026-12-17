@@ -8,12 +8,13 @@ use jillclimb_bigint_store::BigIntHost;
 use jillclimb_buffers::BufferHost;
 use jillclimb_call::BuiltinStep::{Error, Return, Throw};
 use jillclimb_call::CallStep::Complete;
-use jillclimb_call::{Arguments, Call, CallStep, ErrorKind};
+use jillclimb_call::{Arguments, Call, CallStep, ErrorKind, OwnQuery};
 use jillclimb_descriptor_read::Read;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{Builtin, ObjectMethod as O, ReflectMethod as R};
 use jillclimb_policy::Fault;
 use jillclimb_primitive::Hint;
+use jillclimb_property::Element;
 use jillclimb_typed_index::Index;
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 use jillclimb_view_access::{Definition, Views};
@@ -462,4 +463,40 @@ where
         }
     }
     output
+}
+
+/// Private query with a converted key. Do not manufacture a guest
+/// descriptor when the index can be answered from bounds alone.
+pub async fn own_query<H>(
+    views: &mut Views<'_, H>,
+    query: OwnQuery,
+    object: ObjectId,
+    key: PropertyKey,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost + BufferHost + BigIntHost,
+{
+    views.budget.charge_fuel(views.host, 1).await?;
+    if matches!(views.heap.kind(object)?, ObjectKind::TypedArray { .. })
+        && let Some(index) = jillclimb_view_reference::index(views, key.value())?
+    {
+        let value = match (query, views.indexed(object)?.attributes(index)) {
+            (_, None) => Value::Undefined,
+            (OwnQuery::FixedValue, Some(Element::Immutable)) => {
+                pin!(views.describe(object, index)).await?
+            }
+            (_, Some(element)) => element.reply(),
+        };
+        return Ok(Complete(Return(value)));
+    }
+    let step = pin!(jillclimb_reflect_builtin::own_query(
+        views.host,
+        views.budget,
+        views.heap,
+        Some(query),
+        object,
+        key,
+    ))
+    .await?;
+    Ok(step.map_resume(|next| Resume(Phase::Reflect(next))))
 }

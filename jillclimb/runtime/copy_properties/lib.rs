@@ -54,7 +54,7 @@ impl Cursor {
     {
         while let Some(key) = self.keys.next(host, budget, heap)? {
             if self.intercept {
-                return Ok(Next::Describe(key));
+                return Ok(Next::Inspect(key));
             }
             match heap.read_own(host, budget, self.source, key)? {
                 PropertyRead::Present(desc) if desc.enumerable => return Ok(Next::Read(key)),
@@ -128,7 +128,7 @@ impl Cursor {
     }
 
     /// Consume a guest reply while the current key list is protected.
-    /// A descriptor can authorize one read. An access resumes only its phase.
+    /// An enumerable property requires one read. An access resumes only its phase.
     async fn accept<H>(
         &mut self,
         host: &H,
@@ -153,9 +153,10 @@ impl Cursor {
                 pin!(self.capture(host, budget, heap, builder, count, value)).await?;
                 Ok(Input::Next)
             }
-            Pending::Descriptor(key) => {
-                if let Some(desc) = jillclimb_proxy_trap::descriptor(host, budget, heap, value)?
-                    && desc.enumerable
+            Pending::Attributes(key) => {
+                if let Some(attributes) =
+                    jillclimb_proxy_trap::attributes(host, budget, heap, value)?
+                    && attributes.enumerable
                 {
                     Ok(Input::Enumerable(key))
                 } else {
@@ -208,14 +209,14 @@ impl Cursor {
                             continue;
                         }
                         Next::Done(outcome) => break outcome,
-                        Next::Describe(key) => {
-                            return reflect(
+                        Next::Inspect(key) => {
+                            return jillclimb_proxy_trap::own_attributes(
                                 heap,
-                                ReflectMethod::GetOwnPropertyDescriptor,
-                                Arguments::Two([Value::Object(self.source), key.value()]),
+                                self.source,
+                                key,
                                 Resume {
                                     cursor: self,
-                                    pending: Pending::Descriptor(key),
+                                    pending: Pending::Attributes(key),
                                 },
                             );
                         }
@@ -311,7 +312,7 @@ enum Input {
 }
 
 enum Next {
-    Describe(PropertyKey),
+    Inspect(PropertyKey),
     Read(PropertyKey),
     Done(BuiltinStep),
 }
@@ -319,7 +320,7 @@ enum Next {
 #[derive(Clone, Copy, Debug)]
 enum Pending {
     List(KeyBuilder, usize),
-    Descriptor(PropertyKey),
+    Attributes(PropertyKey),
     Access(Phase, jillclimb_access_vm::Resume),
 }
 

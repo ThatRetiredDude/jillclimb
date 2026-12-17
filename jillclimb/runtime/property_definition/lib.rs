@@ -13,7 +13,6 @@ use jillclimb_coerce::{PropertyName, to_number};
 use jillclimb_descriptor_read::Read;
 use jillclimb_descriptor_value::{INVALID_ARRAY_LENGTH, is_array_length};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
-use jillclimb_intrinsic::ReflectMethod;
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_primitive::Hint;
 use jillclimb_property::{Change, Partial};
@@ -186,12 +185,7 @@ where
     H: HeapHost,
 {
     heap.check_value(value)?;
-    jillclimb_proxy_trap::reflect(
-        heap,
-        ReflectMethod::GetOwnPropertyDescriptor,
-        Arguments::Two([Value::Object(object), key.value()]),
-        Resume(Phase::Own(object, key, value)),
-    )
+    jillclimb_proxy_trap::own_attributes(heap, object, key, Resume(Phase::Own(object, key, value)))
 }
 
 pub async fn resume<H>(
@@ -211,7 +205,7 @@ where
     };
     match resume.0 {
         Phase::Own(object, key, assigned) => {
-            let own = jillclimb_proxy_trap::descriptor(host, budget, heap, value)?;
+            let own = jillclimb_proxy_trap::attributes(host, budget, heap, value)?;
             let Set::Define { descriptor, .. } = Set::receiver(object, assigned, own) else {
                 return Ok(Complete(Return(Value::Boolean(false))));
             };

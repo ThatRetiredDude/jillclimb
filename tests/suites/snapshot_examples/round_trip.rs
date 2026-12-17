@@ -1119,3 +1119,83 @@ fn checkpoint_construction_needs_only_cancellation() {
         assert_eq!(cancelled.calls.load(Ordering::Relaxed), 0);
     }
 }
+
+/// Flag-only property queries must not leave a private typed-array element
+/// in a descriptor or the integer store after its backing bytes are erased.
+#[test]
+fn private_typed_array_elements() {
+    const SECRET: u8 = 91;
+    // An intentional read checks that the marker is detectable in this format.
+    const READ: &str = "(globalThis.saved = Object.getOwnPropertyDescriptor(p, '0').value) > 0";
+    let policy = Policy::default();
+    let mut leaks = Vec::new();
+    for (view, marker) in [
+        ("BigUint64Array", Atom::U32(u32::from_ne_bytes([SECRET; 4]))),
+        ("Float64Array", Atom::U64(u64::from_ne_bytes([SECRET; 8]))),
+    ] {
+        for probe in [
+            READ,
+            "Object.keys(a).length === 1",
+            "Object.keys(p).length === 1",
+            "(() => { let n = 0; for (let k in a) n++; return n === 1; })()",
+            "(() => { let n = 0; for (let k in p) n++; return n === 1; })()",
+            "new Proxy(a, {get() {}})[0] === undefined",
+            "Reflect.ownKeys(new Proxy(a, {ownKeys() {return [];}})).length === 0",
+            "!Reflect.has(new Proxy(a, {has() {return false;}}), '0')",
+            "Reflect.deleteProperty(new Proxy(a, {deleteProperty() {return true;}}), '0')",
+            "Reflect.defineProperty(new Proxy(a, {defineProperty() {return true;}}), '0', {value: 2n})",
+            "Reflect.set(new Proxy(a, {set() {return true;}}), '0', 2n)",
+            "!Reflect.set(a, '0', 2n, Object.freeze({}))",
+            "!Reflect.set({0: 2n}, '0', 2n, new Proxy(a, {defineProperty() {return false;}}))",
+            "!Object.isFrozen(Object.preventExtensions(p))",
+            "!Object.isSealed(Object.preventExtensions(p))",
+            "a.__lookupGetter__('0') === undefined",
+            "p.__lookupSetter__('0') === undefined",
+            "a.propertyIsEnumerable('0')",
+            "Object.hasOwn(p, '0')",
+            "!Object.hasOwn(Object.assign({}, hidden), '0')",
+            "!Object.hasOwn(Object.defineProperties({}, hidden), '0')",
+            "!Object.hasOwn({...hidden}, '0')",
+            "Iterator.zipKeyed(hidden).next().done",
+        ] {
+            let script = format!(
+                r#"
+            const a = new {view}(1);
+            const bytes = new Uint8Array(a.buffer);
+            bytes.fill({SECRET});
+            const p = new Proxy(a, {{}});
+            const hidden = new Proxy(a, {{
+                getOwnPropertyDescriptor() {{ return {{ configurable: true }}; }}
+            }});
+            const result = {probe};
+            bytes.fill(0);
+            result
+        "#
+            );
+            let program =
+                run(compile(&Local, &script, CompileOptions::default(), &policy)).unwrap();
+            let realm = Realm::new(&Local, &policy);
+            assert_eq!(
+                run(realm.execute(&program)).unwrap(),
+                Value::Boolean(true),
+                "{view}: {probe}"
+            );
+            let mut bytes = Output::new(Encoding::Fixed);
+            realm.snapshot(&mut bytes).unwrap();
+            let mut input = bytes.input();
+            let mut retained = false;
+            while let Some(atom) = input.read().unwrap() {
+                if atom == marker {
+                    retained = true;
+                    break;
+                }
+            }
+            if probe == READ {
+                assert!(retained, "missing deliberately saved {view} element");
+            } else if retained {
+                leaks.push((view, probe));
+            }
+        }
+    }
+    assert!(leaks.is_empty(), "saved private values after {leaks:#?}");
+}

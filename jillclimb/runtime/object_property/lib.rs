@@ -11,7 +11,7 @@ use jillclimb_descriptor_value::{Exposure, requires_dispatch};
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_intrinsic::{ObjectMethod, ReflectMethod};
 use jillclimb_policy::{Budget, Fault, Resource};
-use jillclimb_property::{Change, Descriptor, Kind, Partial};
+use jillclimb_property::{AttributeKind, Attributes, Change, Descriptor, Partial};
 use jillclimb_proxy_trap::reflect;
 use jillclimb_to_object::to_object_in;
 use jillclimb_value::{ObjectId, PropertyKey, Value};
@@ -27,7 +27,8 @@ enum Phase {
     Key(Operation, jillclimb_text_primitive::Resume),
     Define(ObjectId, jillclimb_property_definition::Resume),
     Applied(Value),
-    Descriptor(Query, ObjectId, PropertyKey),
+    Describe,
+    Attributes(Query, ObjectId, PropertyKey),
     Parent(Query, PropertyKey),
 }
 
@@ -147,11 +148,19 @@ impl Query {
         let descriptor = match observation {
             Observation::Intercept(id) => {
                 let key = pin!(name.retain(host, budget, heap)).await?;
-                return reflect(
+                if matches!(self, Self::Describe) {
+                    return reflect(
+                        heap,
+                        ReflectMethod::GetOwnPropertyDescriptor,
+                        Arguments::Two([Value::Object(id), key.value()]),
+                        Resume(Phase::Describe),
+                    );
+                }
+                return jillclimb_proxy_trap::own_attributes(
                     heap,
-                    ReflectMethod::GetOwnPropertyDescriptor,
-                    Arguments::Two([Value::Object(id), key.value()]),
-                    Resume(Phase::Descriptor(self, id, key)),
+                    id,
+                    key,
+                    Resume(Phase::Attributes(self, id, key)),
                 );
             }
             Observation::Local(desc) => desc,
@@ -169,7 +178,7 @@ impl Query {
             .await?;
             return Ok(Complete(Return(Value::Object(id))));
         }
-        Ok(self.answer(descriptor))
+        Ok(self.answer(descriptor.map(Descriptor::attributes)))
     }
 
     fn inspect<H>(
@@ -204,16 +213,16 @@ impl Query {
         }
     }
 
-    fn answer(self, descriptor: Option<Descriptor>) -> CallStep<Resume> {
+    fn answer(self, attributes: Option<Attributes>) -> CallStep<Resume> {
         match self {
             Self::Describe => UNDEFINED,
             Self::Has { enumerable } => {
-                let present = descriptor.is_some_and(|desc| !enumerable || desc.enumerable);
+                let present = attributes.is_some_and(|own| !enumerable || own.enumerable);
                 Complete(Return(Value::Boolean(present)))
             }
             Self::Lookup { getter } => {
-                if let Some(desc) = descriptor
-                    && let Kind::Accessor { get, set } = desc.kind
+                if let Some(own) = attributes
+                    && let AttributeKind::Accessor { get, set } = own.kind
                 {
                     let function = if getter { get } else { set };
                     Complete(Return(function.map_or(Value::Undefined, Value::Object)))
@@ -365,12 +374,13 @@ where
                 Complete(Throw(Value::Object(error)))
             })
         }
-        Phase::Descriptor(query, id, key) => {
-            let descriptor = jillclimb_proxy_trap::descriptor(host, budget, heap, value)?;
-            if matches!(query, Query::Describe) {
-                return Ok(Complete(Return(value)));
-            }
-            if matches!(query, Query::Lookup { .. }) && descriptor.is_none() {
+        Phase::Describe => {
+            jillclimb_proxy_trap::descriptor(host, budget, heap, value)?;
+            Ok(Complete(Return(value)))
+        }
+        Phase::Attributes(query, id, key) => {
+            let attributes = jillclimb_proxy_trap::attributes(host, budget, heap, value)?;
+            if matches!(query, Query::Lookup { .. }) && attributes.is_none() {
                 return reflect(
                     heap,
                     ReflectMethod::GetPrototypeOf,
@@ -378,7 +388,7 @@ where
                     Resume(Phase::Parent(query, key)),
                 );
             }
-            Ok(query.answer(descriptor))
+            Ok(query.answer(attributes))
         }
         Phase::Parent(query, key) => {
             if matches!(value, Value::Null) {

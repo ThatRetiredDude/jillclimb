@@ -10,7 +10,7 @@ use jillclimb_heap::{Heap, HeapHost, Integrity};
 use jillclimb_intrinsic::ReflectMethod;
 use jillclimb_key_list::Array;
 use jillclimb_policy::{Budget, Fault};
-use jillclimb_property::{Change, Kind, Partial};
+use jillclimb_property::{AttributeKind, Change, Partial};
 use jillclimb_proxy_trap::reflect;
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
@@ -115,7 +115,7 @@ pub struct Resume(Phase);
 enum Phase {
     Status(ObjectId, Request),
     Keys(Plan),
-    Descriptor(Scan, PropertyKey),
+    Attributes(Scan, PropertyKey),
     Defined(Scan),
 }
 
@@ -154,11 +154,11 @@ impl Scan {
             // Sealing defines every listed key, even if it disappeared.
             return pin!(self.define(host, budget, heap, key, false)).await;
         }
-        reflect(
+        jillclimb_proxy_trap::own_attributes(
             heap,
-            ReflectMethod::GetOwnPropertyDescriptor,
-            Arguments::Two([target, key.value()]),
-            Resume(Phase::Descriptor(self, key)),
+            self.plan.id,
+            key,
+            Resume(Phase::Attributes(self, key)),
         )
     }
 
@@ -225,14 +225,14 @@ where
             plan,
             keys: Array::new(heap, value)?,
         },
-        Phase::Descriptor(scan, key) => {
-            if let Some(desc) = jillclimb_proxy_trap::descriptor(host, budget, heap, value)? {
+        Phase::Attributes(scan, key) => {
+            if let Some(attributes) = jillclimb_proxy_trap::attributes(host, budget, heap, value)? {
                 if !scan.plan.test {
-                    let data = matches!(desc.kind, Kind::Data { .. });
+                    let data = matches!(attributes.kind, AttributeKind::Data { .. });
                     return pin!(scan.define(host, budget, heap, key, data)).await;
                 }
-                let writable = matches!(desc.kind, Kind::Data { writable: true, .. });
-                if desc.configurable || (scan.plan.level == Integrity::Frozen && writable) {
+                let writable = matches!(attributes.kind, AttributeKind::Data { writable: true });
+                if attributes.configurable || (scan.plan.level == Integrity::Frozen && writable) {
                     return Ok(FALSE);
                 }
             }

@@ -7,7 +7,7 @@ use core::pin::pin;
 use jillclimb_call::{Arguments, BuiltinStep, CallStep};
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_policy::{Budget, Fault};
-use jillclimb_property::{Descriptor, Kind, Partial};
+use jillclimb_property::{AttributeKind, Attributes, Descriptor, Kind, Partial};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 pub use jillclimb_heap::{Selection, select, select_named};
@@ -83,9 +83,9 @@ impl Set {
 
     /// Finish a writable data assignment after the receiver's own property
     /// lookup. Its `[[DefineOwnProperty]]` decides whether creation is allowed.
-    pub fn receiver(object: ObjectId, value: Value, own: Option<Descriptor>) -> Self {
+    pub fn receiver(object: ObjectId, value: Value, own: Option<Attributes>) -> Self {
         match own.map(|d| d.kind) {
-            Some(Kind::Data { writable: true, .. }) => Self::Define {
+            Some(AttributeKind::Data { writable: true }) => Self::Define {
                 object,
                 descriptor: Partial::value(value),
                 create: false,
@@ -95,12 +95,9 @@ impl Set {
                 descriptor: Descriptor::data(value).into(),
                 create: true,
             },
-            Some(
-                Kind::Data {
-                    writable: false, ..
-                }
-                | Kind::Accessor { .. },
-            ) => Self::Reject,
+            Some(AttributeKind::Data { writable: false } | AttributeKind::Accessor { .. }) => {
+                Self::Reject
+            }
         }
     }
 }
@@ -223,7 +220,11 @@ where
     if current.is_none() && !heap.extensible(object)? {
         return Ok(Set::Reject);
     }
-    Ok(Set::receiver(object, value, current))
+    Ok(Set::receiver(
+        object,
+        value,
+        current.map(Descriptor::attributes),
+    ))
 }
 
 /// ECMA-262 `GetV`. A getter receives the original primitive or object.

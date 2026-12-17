@@ -6,15 +6,15 @@ use core::pin::pin;
 
 use jillclimb_call::BuiltinStep::{Error, Return, Throw};
 use jillclimb_call::CallStep::Complete;
-use jillclimb_call::{Arguments, CallStep, ErrorKind};
+use jillclimb_call::{Arguments, CallStep, ErrorKind, OwnQuery};
 use jillclimb_descriptor_read::Read;
 use jillclimb_descriptor_value::Exposure;
 use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind, ProxySlots};
 use jillclimb_intrinsic::ReflectMethod;
 use jillclimb_policy::{Budget, Fault};
-use jillclimb_property::{Change, Descriptor, Kind, Partial};
-use jillclimb_proxy_trap::{Method, reflect};
+use jillclimb_property::{Change, Element, Kind, Partial};
+use jillclimb_proxy_trap::{Current, Method, reflect};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 const TYPE_ERROR: CallStep<Resume> = Complete(Error(ErrorKind::Type));
@@ -23,14 +23,14 @@ const ABSENT: CallStep<Resume> = Complete(Return(Value::Undefined));
 /// The caller converts the key and any descriptor before checking revocation.
 #[derive(Clone, Copy, Debug)]
 pub enum Action {
-    Get,
+    Get(Option<OwnQuery>),
     Define(Partial),
 }
 
 impl Action {
     const fn method(self) -> ReflectMethod {
         match self {
-            Self::Get => ReflectMethod::GetOwnPropertyDescriptor,
+            Self::Get(_) => ReflectMethod::GetOwnPropertyDescriptor,
             Self::Define(_) => ReflectMethod::DefineProperty,
         }
     }
@@ -52,6 +52,9 @@ impl Action {
             Method::Invalid => return Ok(TYPE_ERROR),
             Method::Absent => {
                 let next = Resume(Phase::Forward);
+                if let Self::Get(Some(query)) = self {
+                    return jillclimb_proxy_trap::query(heap, query, slots.target, key, next);
+                }
                 return if let Self::Define(update) = self {
                     pin!(jillclimb_descriptor_value::request(
                         host,
@@ -109,7 +112,7 @@ impl Action {
         H: HeapHost,
     {
         let answer = match self {
-            Self::Get => match value {
+            Self::Get(_) => match value {
                 Value::Undefined => Answer::Absent,
                 Value::Object(id) => Answer::Reported(id),
                 Value::Null
@@ -129,14 +132,25 @@ impl Action {
             }
         };
         if jillclimb_descriptor_value::requires_dispatch(heap.kind(target)?) {
-            return reflect(
+            let query = match answer {
+                Answer::Reported(_)
+                | Answer::Defined(Partial {
+                    change: Change::Data { value: Some(_), .. },
+                    ..
+                }) => OwnQuery::FixedValue,
+                Answer::Absent | Answer::Defined(_) => OwnQuery::Attributes,
+            };
+            return jillclimb_proxy_trap::query(
                 heap,
-                ReflectMethod::GetOwnPropertyDescriptor,
-                Arguments::Two([Value::Object(target), key.value()]),
+                query,
+                target,
+                key,
                 Resume(Phase::Own(target, answer)),
             );
         }
-        let current = heap.own(host, budget, target, key)?;
+        let current = heap
+            .own(host, budget, target, key)?
+            .map(Current::Descriptor);
         pin!(answer.inspect(host, budget, heap, target, current)).await
     }
 }
@@ -150,7 +164,7 @@ enum Phase {
     Forward,
     Result(ObjectId, PropertyKey, Action),
     Own(ObjectId, Answer),
-    Extensible(Option<Descriptor>, Answer),
+    Extensible(Option<Current>, Answer),
     Attributes(Check, jillclimb_descriptor_read::Resume),
 }
 
@@ -168,7 +182,7 @@ impl Answer {
         budget: &mut Budget,
         heap: &mut Heap<H>,
         target: ObjectId,
-        current: Option<Descriptor>,
+        current: Option<Current>,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
         H: HeapHost,
@@ -177,7 +191,7 @@ impl Answer {
             let Some(descriptor) = current else {
                 return Ok(ABSENT);
             };
-            if !descriptor.configurable {
+            if !descriptor.attributes().configurable {
                 return pin!(Violation::HiddenFixed.reject(host, budget, heap)).await;
             }
         }
@@ -225,7 +239,7 @@ impl Answer {
 /// converting the reported object with `ToPropertyDescriptor`.
 #[derive(Clone, Copy, Debug)]
 struct Check {
-    current: Option<Descriptor>,
+    current: Option<Current>,
     extensible: bool,
 }
 
@@ -233,8 +247,34 @@ impl Check {
     /// Apply the shared compatibility rule first. A Proxy cannot report a
     /// stronger restriction until the trap has actually imposed it.
     fn conflict(self, update: Partial) -> Option<Conflict> {
+        let current = match self.current {
+            Some(Current::Element(Element::Mutable)) => {
+                return (update.configurable == Some(false)).then_some(Conflict::Configurable);
+            }
+            Some(Current::Element(Element::Immutable)) => {
+                // No value was proposed. A frozen indexed property may
+                // only reaffirm its existing data attributes.
+                let compatible = update.configurable != Some(true)
+                    && update.enumerable != Some(false)
+                    && matches!(
+                        update.change,
+                        Change::Generic
+                            | Change::Accessor {
+                                get: None,
+                                set: None
+                            }
+                            | Change::Data {
+                                value: None,
+                                writable: None | Some(false),
+                            }
+                    );
+                return (!compatible).then_some(Conflict::Incompatible);
+            }
+            Some(Current::Descriptor(desc)) => Some(desc),
+            None => None,
+        };
         let Ok(applied) =
-            update.apply::<Infallible>(self.current, self.extensible, |a, b| Ok(a.same_value(b)));
+            update.apply::<Infallible>(current, self.extensible, |a, b| Ok(a.same_value(b)));
         if applied.is_none() {
             return Some(if self.current.is_none() {
                 Conflict::NonExtensible
@@ -242,7 +282,7 @@ impl Check {
                 Conflict::Incompatible
             });
         }
-        let Some(current) = self.current else {
+        let Some(current) = current else {
             return (update.configurable == Some(false)).then_some(Conflict::Missing);
         };
         if current.configurable {
@@ -437,7 +477,7 @@ where
             pin!(action.result(host, budget, heap, target, key, value)).await
         }
         Phase::Own(target, answer) => {
-            let current = jillclimb_proxy_trap::descriptor(host, budget, heap, value)?;
+            let current = jillclimb_proxy_trap::current(host, budget, heap, value)?;
             pin!(answer.inspect(host, budget, heap, target, current)).await
         }
         Phase::Extensible(current, answer) => {

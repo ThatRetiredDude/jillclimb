@@ -24,6 +24,74 @@ impl Descriptor {
             },
         }
     }
+
+    pub const fn attributes(self) -> Attributes {
+        Attributes {
+            configurable: self.configurable,
+            enumerable: self.enumerable,
+            kind: match self.kind {
+                Kind::Data { writable, .. } => AttributeKind::Data { writable },
+                Kind::Accessor { get, set } => AttributeKind::Accessor { get, set },
+            },
+        }
+    }
+}
+
+/// A property query that cannot expose the stored data value.
+#[derive(Clone, Copy, Debug)]
+pub struct Attributes {
+    pub configurable: bool,
+    pub enumerable: bool,
+    pub kind: AttributeKind,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum AttributeKind {
+    Data {
+        writable: bool,
+    },
+    Accessor {
+        get: Option<ObjectId>,
+        set: Option<ObjectId>,
+    },
+}
+
+/// The only possible attributes of an in-bounds typed array element.
+#[derive(Clone, Copy, Debug)]
+pub enum Element {
+    Mutable,
+    Immutable,
+}
+
+impl Element {
+    pub const fn attributes(self) -> Attributes {
+        let writable = matches!(self, Self::Mutable);
+        Attributes {
+            configurable: writable,
+            enumerable: true,
+            kind: AttributeKind::Data { writable },
+        }
+    }
+
+    /// Private native completions use a boolean for indexed metadata.
+    /// A descriptor object and an absent property have disjoint encodings.
+    pub const fn reply(self) -> Value {
+        Value::Boolean(matches!(self, Self::Mutable))
+    }
+
+    pub const fn from_reply(value: Value) -> Option<Self> {
+        match value {
+            Value::Boolean(true) => Some(Self::Mutable),
+            Value::Boolean(false) => Some(Self::Immutable),
+            Value::Undefined
+            | Value::Null
+            | Value::Number(_)
+            | Value::String(_)
+            | Value::Object(_)
+            | Value::Symbol(_)
+            | Value::BigInt(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -61,11 +61,11 @@ impl Resume {
                     .commit_for_in(host, budget, scan.initial.iterator, empty)?;
                 return Ok(DONE);
             }
-            Request::Descriptor(name) => {
-                if let Some(descriptor) =
-                    jillclimb_proxy_trap::descriptor(host, budget, heap, value)?
+            Request::Attributes(name) => {
+                if let Some(attributes) =
+                    jillclimb_proxy_trap::attributes(host, budget, heap, value)?
                 {
-                    if descriptor.enumerable {
+                    if attributes.enumerable {
                         return pin!(scan.publish(host, budget, heap, name)).await;
                     }
                     pin!(
@@ -84,7 +84,7 @@ impl Resume {
 enum Request {
     Keys,
     Parent,
-    Descriptor(StringId),
+    Attributes(StringId),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -130,23 +130,27 @@ impl Scan {
     where
         H: HeapHost,
     {
-        let object = Value::Object(self.object);
-        let (method, args) = match request {
-            Request::Keys => (ReflectMethod::OwnKeys, Arguments::One(object)),
-            Request::Parent => (ReflectMethod::GetPrototypeOf, Arguments::One(object)),
-            Request::Descriptor(name) => (
-                ReflectMethod::GetOwnPropertyDescriptor,
-                Arguments::Two([object, Value::String(name)]),
-            ),
+        let resume = Resume {
+            scan: self,
+            request,
+        };
+        let method = match request {
+            Request::Keys => ReflectMethod::OwnKeys,
+            Request::Parent => ReflectMethod::GetPrototypeOf,
+            Request::Attributes(name) => {
+                return jillclimb_proxy_trap::own_attributes(
+                    heap,
+                    self.object,
+                    PropertyKey::String(name),
+                    resume,
+                );
+            }
         };
         jillclimb_proxy_trap::reflect(
             heap,
             method,
-            args,
-            Resume {
-                scan: self,
-                request,
-            },
+            Arguments::One(Value::Object(self.object)),
+            resume,
         )
     }
 
@@ -174,7 +178,7 @@ impl Scan {
                     continue 'keys;
                 }
             }
-            return self.request(heap, Request::Descriptor(name));
+            return self.request(heap, Request::Attributes(name));
         }
         self.request(heap, Request::Parent)
     }

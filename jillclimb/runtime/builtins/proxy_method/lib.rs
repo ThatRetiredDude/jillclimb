@@ -5,13 +5,13 @@ use core::pin::pin;
 
 use jillclimb_call::BuiltinStep::{Error, Return, Throw};
 use jillclimb_call::CallStep::Complete;
-use jillclimb_call::{Arguments, CallStep, ErrorKind};
+use jillclimb_call::{Arguments, CallStep, ErrorKind, OwnQuery};
 use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind, ProxySlots};
 use jillclimb_intrinsic::ReflectMethod;
 use jillclimb_policy::{Budget, Fault};
-use jillclimb_property::{Descriptor, Kind};
-use jillclimb_proxy_trap::{Method, reflect};
+use jillclimb_property::{Element, Kind};
+use jillclimb_proxy_trap::{Current, Method, reflect};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 use Decision::{Ready, Reject};
@@ -180,14 +180,24 @@ impl Request {
             }
         };
         if jillclimb_descriptor_value::requires_dispatch(heap.kind(target)?) {
-            return Ok(Ready(reflect(
+            let query = match check {
+                Own::Hidden(_) => OwnQuery::Attributes,
+                Own::Access(..) => OwnQuery::FixedValue,
+            };
+            return Ok(Ready(jillclimb_proxy_trap::query(
                 heap,
-                ReflectMethod::GetOwnPropertyDescriptor,
-                Arguments::Two([Value::Object(target), key.value()]),
+                query,
+                target,
+                key,
                 Resume(Phase::Own(target, check)),
             )?));
         }
-        check.finish(heap, target, heap.own(host, budget, target, key)?)
+        check.finish(
+            heap,
+            target,
+            heap.own(host, budget, target, key)?
+                .map(Current::Descriptor),
+        )
     }
 }
 
@@ -215,7 +225,7 @@ impl Own {
         self,
         heap: &Heap<H>,
         target: ObjectId,
-        descriptor: Option<Descriptor>,
+        descriptor: Option<Current>,
     ) -> Result<Decision, Fault<H::Error>>
     where
         H: HeapHost,
@@ -225,13 +235,16 @@ impl Own {
                 let Some(desc) = descriptor else {
                     return Ok(op.accept());
                 };
-                if !desc.configurable {
+                if !desc.attributes().configurable {
                     return Ok(Reject(Violation::HiddenFixed(op)));
                 }
                 Extensible::Open(op).read(heap, target)
             }
             Self::Access(op, value) => {
-                if let Some(desc) = descriptor
+                if matches!(descriptor, Some(Current::Element(Element::Immutable))) {
+                    return Err(Fault::InvalidState);
+                }
+                if let Some(Current::Descriptor(desc)) = descriptor
                     && !desc.configurable
                 {
                     match desc.kind {
@@ -495,7 +508,7 @@ where
         Phase::Own(target, check) => check.finish(
             heap,
             target,
-            jillclimb_proxy_trap::descriptor(host, budget, heap, value)?,
+            jillclimb_proxy_trap::current(host, budget, heap, value)?,
         )?,
         Phase::Extensible(target, check) => {
             let Value::Boolean(extensible) = value else {

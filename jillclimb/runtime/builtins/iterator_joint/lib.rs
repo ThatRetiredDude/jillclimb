@@ -389,7 +389,7 @@ impl Build {
                 let source = object(call.arg(0))?;
                 // Earlier getters may delete keys or alter enumerability.
                 if protected(heap.kind(source)?) {
-                    return Ok(Action::Read(Field::Descriptor(source, key)));
+                    return Ok(Action::Read(Field::Enumerability(source, key)));
                 }
                 match heap.read_own(host, budget, source, key)? {
                     PropertyRead::Uninitialized => {
@@ -450,9 +450,9 @@ impl Build {
                 Ok(Action::Reject(Rejection::Callable(value), None))
             }
             Field::OwnKeys(_) => Ok(Action::KeyList(Keys::Captured(Array::new(heap, value)?))),
-            Field::Descriptor(source, key) => {
-                if jillclimb_proxy_trap::descriptor(host, budget, heap, value)?
-                    .is_some_and(|d| d.enumerable)
+            Field::Enumerability(source, key) => {
+                if jillclimb_proxy_trap::attributes(host, budget, heap, value)?
+                    .is_some_and(|a| a.enumerable)
                 {
                     // The value in the reported descriptor need not match [[Get]].
                     Ok(Action::Read(Field::Input(source, key)))
@@ -584,7 +584,7 @@ enum Field {
     Padding(ObjectId),
     Method(ObjectId),
     OwnKeys(ObjectId),
-    Descriptor(ObjectId, PropertyKey),
+    Enumerability(ObjectId, PropertyKey),
     Input(ObjectId, PropertyKey),
     PadItem(ObjectId, PropertyKey),
 }
@@ -619,13 +619,8 @@ impl Field {
                     (),
                 );
             }
-            Self::Descriptor(source, key) => {
-                return jillclimb_proxy_trap::reflect(
-                    heap,
-                    ReflectMethod::GetOwnPropertyDescriptor,
-                    Arguments::Two([Value::Object(source), key.value()]),
-                    (),
-                );
+            Self::Enumerability(source, key) => {
+                return jillclimb_proxy_trap::own_attributes(heap, source, key, ());
             }
             Self::Method(source) => {
                 let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Iterator)?);

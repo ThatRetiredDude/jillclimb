@@ -15,6 +15,8 @@ use jillclimb_shared_wait::Agent;
 use jillclimb_value::Value;
 use jillclimb_view_access::Views;
 
+pub use jillclimb_view_reflect::own_query;
+
 macro_rules! invoke {
     ($output:ident, $kind:ident, $handler:expr) => {
         pin!(jillclimb_call::wrap(

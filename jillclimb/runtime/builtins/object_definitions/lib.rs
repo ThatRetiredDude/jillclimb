@@ -58,7 +58,7 @@ enum Next {
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
-    Descriptor(PropertyKey),
+    Enumerability(PropertyKey),
     Attributes,
     Read(jillclimb_descriptor_read::Resume),
     Define(jillclimb_property_definition::Resume),
@@ -119,9 +119,9 @@ impl Plan {
     {
         let progress = match returned {
             None => Progress::Collect(None),
-            Some((Phase::Descriptor(key), value)) => {
-                let desc = jillclimb_proxy_trap::descriptor(host, budget, heap, value)?;
-                if desc.is_some_and(|d| d.enumerable) {
+            Some((Phase::Enumerability(key), value)) => {
+                let own = jillclimb_proxy_trap::attributes(host, budget, heap, value)?;
+                if own.is_some_and(|a| a.enumerable) {
                     let step = reflect(
                         heap,
                         ReflectMethod::Get,
@@ -164,11 +164,11 @@ impl Plan {
                     break;
                 };
                 if requires_dispatch(heap.kind(self.source)?) {
-                    let step = reflect(
+                    let step = jillclimb_proxy_trap::own_attributes(
                         heap,
-                        ReflectMethod::GetOwnPropertyDescriptor,
-                        Arguments::Two([Value::Object(self.source), key.value()]),
-                        Resume(Next::Plan(*self, Phase::Descriptor(key))),
+                        self.source,
+                        key,
+                        Resume(Next::Plan(*self, Phase::Enumerability(key))),
                     )?;
                     return Ok(Some(step));
                 }

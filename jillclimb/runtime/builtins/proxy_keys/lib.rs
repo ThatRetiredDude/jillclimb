@@ -27,7 +27,7 @@ impl Resume {
             Phase::Lookup(_) | Phase::Forward | Phase::Result(_) | Phase::Length(..) => None,
             Phase::Element(read) => Some(read.builder.keys()),
             Phase::Extensible(report) | Phase::Target(report, _) => Some(report.list.keys()),
-            Phase::Descriptor(check, _) => Some(check.report.list.keys()),
+            Phase::Attributes(check, _) => Some(check.report.list.keys()),
         }
     }
 
@@ -51,7 +51,7 @@ enum Phase {
     Element(Read),
     Extensible(Report),
     Target(Report, bool),
-    Descriptor(Check, PropertyKey),
+    Attributes(Check, PropertyKey),
 }
 
 impl Phase {
@@ -109,9 +109,9 @@ impl Phase {
                 };
                 pin!(check.next(host, budget, heap)).await
             }
-            Self::Descriptor(mut check, key) => {
-                let descriptor = jillclimb_proxy_trap::descriptor(host, budget, heap, value)?;
-                let fixed = descriptor.is_some_and(|d| !d.configurable);
+            Self::Attributes(mut check, key) => {
+                let attributes = jillclimb_proxy_trap::attributes(host, budget, heap, value)?;
+                let fixed = attributes.is_some_and(|a| !a.configurable);
                 if (fixed || !check.extensible)
                     && !check.report.list.match_key(host, budget, heap, key)?
                 {
@@ -266,11 +266,11 @@ impl Check {
         // Read every descriptor even after discovering a mismatch. A nested
         // proxy's later descriptor trap may run guest code or throw.
         if let Some(key) = self.keys.next(host, budget, heap)? {
-            return reflect(
+            return jillclimb_proxy_trap::own_attributes(
                 heap,
-                ReflectMethod::GetOwnPropertyDescriptor,
-                Arguments::Two([Value::Object(self.report.target), key.value()]),
-                Resume(Phase::Descriptor(self, key)),
+                self.report.target,
+                key,
+                Resume(Phase::Attributes(self, key)),
             );
         }
         if let Some(message) = self.violation(host, budget, heap).await? {

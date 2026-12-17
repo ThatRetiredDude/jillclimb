@@ -9,7 +9,7 @@ use jillclimb_bigint_store::{BigIntHost, BigInts};
 use jillclimb_buffers::{BufferHost, Buffers};
 use jillclimb_builtin::{BuiltinHost, ClockHost, EntropyHost};
 use jillclimb_bytecode::{CallKind, FunctionId, FunctionKind, Instruction, Program, Register};
-use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, Source, WorkStep};
+use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, OwnQuery, Source, WorkStep};
 use jillclimb_collection::{CollectionAccess, Collections};
 use jillclimb_compile_permission::StringCompilationHost;
 use jillclimb_cursor::Cursor;
@@ -31,7 +31,7 @@ use jillclimb_policy::{Budget, Fault, Host, Stop};
 use jillclimb_programs::{CodeId, Pending, ProgramHost, Programs};
 use jillclimb_realm_permission::SecondaryRealmHost;
 use jillclimb_shared_wait::Agent;
-use jillclimb_value::{ObjectId, RealmId, Value};
+use jillclimb_value::{ObjectId, PropertyKey, RealmId, Value};
 use jillclimb_vm_dynamic::{Caller, Constructor, DynamicCompiler, Eval, FunctionCall, Outcome};
 
 // Each handler writes to the same slot. Borrow the successful step when
@@ -920,6 +920,37 @@ where
         }
         let args = match args {
             CallArgs::Ready(args) => args,
+            CallArgs::Own(query, values) => {
+                let [Value::Object(object), key] = values else {
+                    return Err(Fault::InvalidState);
+                };
+                let key = PropertyKey::from_value(key).ok_or(Fault::InvalidState)?;
+                let expected =
+                    Builtin::Reflect(jillclimb_intrinsic::ReflectMethod::GetOwnPropertyDescriptor);
+                if kind != ObjectKind::Builtin(expected) {
+                    return Err(Fault::InvalidState);
+                }
+                self.heap.enter_realm(self.heap.realm_of(target.callee)?)?;
+                pin!(entry.enter_native(
+                    host,
+                    stack,
+                    self.heap.realm(),
+                    &target,
+                    0,
+                    Arguments::Values(&[])
+                ))
+                .await?;
+                let step = pin!(jillclimb_view_vm::own_query(
+                    &mut self.views(stack.budget()),
+                    query,
+                    object,
+                    key,
+                ))
+                .await?;
+                return advance(host, stack, &step, |next| {
+                    Resume::Method(Method::Buffer(jillclimb_view_vm::Resume::Reflect(next)))
+                });
+            }
             CallArgs::Pending(args) => {
                 return pin!(self.stage(stack, entry, target, args)).await;
             }
@@ -2142,6 +2173,7 @@ impl Entry {
 
 pub enum CallArgs<'a> {
     Ready(Arguments<'a>),
+    Own(OwnQuery, [Value; 2]),
     Pending(PendingArgs),
 }
 
@@ -2154,6 +2186,9 @@ impl<'a> From<&'a Input> for CallArgs<'a> {
                 first: *first,
                 count: *count,
             },
+            Input::Native(Source::Values(jillclimb_call::Arguments::Own(query, values))) => {
+                return Self::Own(*query, *values);
+            }
             Input::Native(Source::Values(args)) => Arguments::Values(args.as_ref()),
             Input::Native(Source::Skip(skip)) => Arguments::Forward { skip: *skip },
             Input::Native(Source::ArrayLike(object)) => {

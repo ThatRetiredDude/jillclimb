@@ -7,7 +7,7 @@ use core::pin::pin;
 use jillclimb_access::{Get, Selection, Set};
 use jillclimb_call::BuiltinStep::{Error, Return, Throw};
 use jillclimb_call::CallStep::Complete;
-use jillclimb_call::{Arguments, Call, CallStep, ErrorKind, Source};
+use jillclimb_call::{Arguments, Call, CallStep, ErrorKind, OwnQuery, Source};
 use jillclimb_coerce::PropertyName;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind, PropertyRead, ProxySlots};
 use jillclimb_intrinsic::ReflectMethod;
@@ -406,34 +406,47 @@ where
         .map(|id| Complete(Return(Value::Object(id))));
     }
     let key = pin!(name.retain(host, budget, heap)).await?;
-    let kind = heap.kind(target)?;
     match query {
         Own::Delete => {
-            if let ObjectKind::Proxy { slots, .. } = kind {
+            if let ObjectKind::Proxy { slots, .. } = heap.kind(target)? {
                 return pin!(intercept(host, budget, heap, slots, Request::Delete(key))).await;
             }
             heap.delete(host, budget, target, key).map(boolean)
         }
-        Own::Describe => {
-            if let ObjectKind::Proxy { slots, .. } = kind {
-                return pin!(jillclimb_proxy_descriptor::begin(
-                    host,
-                    budget,
-                    heap,
-                    slots,
-                    key,
-                    jillclimb_proxy_descriptor::Action::Get
-                ))
-                .await
-                .map(|step| step.map_resume(|next| Resume(Phase::Describe(next))));
-            }
-            pin!(jillclimb_descriptor_value::get_own(
-                host, budget, heap, target, key
-            ))
-            .await
-            .map(Complete)
-        }
+        Own::Describe => pin!(own_query(host, budget, heap, None, target, key)).await,
     }
+}
+
+/// An explicit trap still performs `ToPropertyDescriptor`. Only an absent
+/// trap forwards the caller's demand to the next target.
+pub async fn own_query<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    query: Option<OwnQuery>,
+    target: ObjectId,
+    key: PropertyKey,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    if let ObjectKind::Proxy { slots, .. } = heap.kind(target)? {
+        return pin!(jillclimb_proxy_descriptor::begin(
+            host,
+            budget,
+            heap,
+            slots,
+            key,
+            jillclimb_proxy_descriptor::Action::Get(query),
+        ))
+        .await
+        .map(|step| step.map_resume(|next| Resume(Phase::Describe(next))));
+    }
+    pin!(jillclimb_descriptor_value::get_own(
+        host, budget, heap, target, key
+    ))
+    .await
+    .map(Complete)
 }
 
 async fn intercept<H>(

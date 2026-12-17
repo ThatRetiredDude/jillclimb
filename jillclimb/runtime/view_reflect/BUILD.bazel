@@ -18,6 +18,7 @@ interpreter_library(
         "//jillclimb/runtime/object_property",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/primitive",
+        "//jillclimb/runtime/property",
         "//jillclimb/runtime/property_definition",
         "//jillclimb/runtime/value",
         "//jillclimb/runtime/view_access",

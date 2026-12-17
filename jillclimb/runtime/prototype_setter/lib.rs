@@ -66,8 +66,10 @@ impl Resume {
         match (self.0, value) {
             (Next::Write, Value::Boolean(true)) => Ok(DONE),
             (Next::Write, Value::Boolean(false)) => Ok(TYPE),
-            (Next::Own(write), Value::Object(_)) => write.set(heap),
-            (Next::Own(write), Value::Undefined) => {
+            (Next::Own(write), value) => {
+                if jillclimb_proxy_trap::attributes(host, budget, heap, value)?.is_some() {
+                    return write.set(heap);
+                }
                 pin!(jillclimb_descriptor_value::request(
                     host,
                     budget,
@@ -169,12 +171,7 @@ where
         value: call.arg(0),
     };
     if jillclimb_descriptor_value::requires_dispatch(heap.kind(receiver)?) {
-        return jillclimb_proxy_trap::reflect(
-            heap,
-            ReflectMethod::GetOwnPropertyDescriptor,
-            Arguments::Two([call.receiver, key.value()]),
-            Resume(Next::Own(write)),
-        );
+        return jillclimb_proxy_trap::own_attributes(heap, receiver, key, Resume(Next::Own(write)));
     }
     if heap.own(host, budget, receiver, key)?.is_some() {
         return write.set(heap);

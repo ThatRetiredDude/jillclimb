@@ -4,12 +4,12 @@
 use core::pin::pin;
 
 use jillclimb_access::{Get, Selection};
-use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
+use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind, OwnQuery};
 use jillclimb_heap::{Batch, Heap, HeapHost, ObjectKind, PropertyRead, ProxySlots};
 use jillclimb_intrinsic::{Builtin, ReflectMethod};
 use jillclimb_length::Length;
 use jillclimb_policy::{Budget, Cancellation, Fault};
-use jillclimb_property::{Descriptor, Kind};
+use jillclimb_property::{Attributes, Descriptor, Element, Kind};
 use jillclimb_typed_index::Index;
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
@@ -21,6 +21,23 @@ pub enum Method {
     Absent,
     Trap(ObjectId),
     Invalid,
+}
+
+/// A configurable target imposes no value constraint. Other targets may
+/// require `SameValue` or checks on the presence of individual accessors.
+#[derive(Clone, Copy, Debug)]
+pub enum Current {
+    Element(Element),
+    Descriptor(Descriptor),
+}
+
+impl Current {
+    pub const fn attributes(self) -> Attributes {
+        match self {
+            Self::Element(element) => element.attributes(),
+            Self::Descriptor(desc) => desc.attributes(),
+        }
+    }
 }
 
 enum Read {
@@ -433,6 +450,69 @@ where
         args,
         resume,
     })
+}
+
+/// Request `[[GetOwnProperty]]` without materializing an indexed data value.
+pub fn own_attributes<H, R>(
+    heap: &Heap<H>,
+    target: ObjectId,
+    key: PropertyKey,
+    resume: R,
+) -> Result<CallStep<R>, Fault<H::Error>>
+where
+    H: HeapHost,
+    R: Copy,
+{
+    query(heap, OwnQuery::Attributes, target, key, resume)
+}
+
+/// The original Reflect function supplies the realm and the metered frame.
+/// `Arguments::Own` is private to native dispatch, even across nested proxies.
+pub fn query<H, R>(
+    heap: &Heap<H>,
+    query: OwnQuery,
+    target: ObjectId,
+    key: PropertyKey,
+    resume: R,
+) -> Result<CallStep<R>, Fault<H::Error>>
+where
+    H: HeapHost,
+    R: Copy,
+{
+    reflect(
+        heap,
+        ReflectMethod::GetOwnPropertyDescriptor,
+        Arguments::Own(query, [Value::Object(target), key.value()]),
+        resume,
+    )
+}
+
+pub fn current<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    value: Value,
+) -> Result<Option<Current>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    if let Some(element) = Element::from_reply(value) {
+        budget.check(host)?;
+        return Ok(Some(Current::Element(element)));
+    }
+    Ok(descriptor(host, budget, heap, value)?.map(Current::Descriptor))
+}
+
+pub fn attributes<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    value: Value,
+) -> Result<Option<Attributes>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    Ok(current(host, budget, heap, value)?.map(Current::attributes))
 }
 
 /// Decode only a fresh result from the original `Reflect.getOwnPropertyDescriptor`.

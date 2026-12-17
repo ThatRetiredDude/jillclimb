@@ -122,6 +122,13 @@ pub enum Source {
     Values(Arguments),
 }
 
+/// Only a proxy invariant can require comparing a frozen data value.
+#[derive(Clone, Copy, Debug)]
+pub enum OwnQuery {
+    Attributes,
+    FixedValue,
+}
+
 /// Fixed argument lists for abstract operations such as invoking a getter,
 /// a Promise executor or an array reduction callback.
 #[derive(Clone, Copy, Debug)]
@@ -129,6 +136,9 @@ pub enum Arguments {
     None,
     One(Value),
     Two([Value; 2]),
+    /// Private request on an already converted key. The query mode is
+    /// outside the value list so guest arguments cannot forge it.
+    Own(OwnQuery, [Value; 2]),
     Three([Value; 3]),
     Four([Value; 4]),
 }
@@ -138,7 +148,7 @@ impl AsRef<[Value]> for Arguments {
         match self {
             Self::None => &[],
             Self::One(value) => slice::from_ref(value),
-            Self::Two(values) => values,
+            Self::Two(values) | Self::Own(_, values) => values,
             Self::Three(values) => values,
             Self::Four(values) => values,
         }

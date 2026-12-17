@@ -357,3 +357,47 @@ fn descriptor_trap_resizes_target() {
             a.length === 2 && a[0] === 0 && a[1] === 3
     "]);
 }
+
+/// Even a flags-only query observes descriptor conversion once per key.
+/// A transparent outer proxy cannot bypass the inner handler.
+#[test]
+fn enumerable_trap_fields() {
+    cases(&[r"
+        const a = new Uint8Array([1, 2]);
+        const seen = [];
+        const p = new Proxy(a, {
+            getOwnPropertyDescriptor(t, k) {
+                seen.push(k);
+                return {
+                    configurable: true,
+                    enumerable: k === '0',
+                    get value() { seen.push('value'); return -1; }
+                };
+            }
+        });
+        Object.keys(new Proxy(p, {})).join() === '0' &&
+            seen.join() === '0,value,1,value'
+    "]);
+}
+
+/// A transparent inner proxy forwards the need to compare fixed values,
+/// including the difference between a signed `BigInt` and its unsigned bits.
+#[test]
+fn nested_immutable_trap_invariants() {
+    cases(&[r"
+        const a = new BigInt64Array(new BigInt64Array([-1n]).buffer.transferToImmutable());
+        const inner = new Proxy(a, {});
+        let value = -1n;
+        const outer = new Proxy(inner, {
+            get() { return value; },
+            defineProperty() { return true; },
+            getOwnPropertyDescriptor() { return {enumerable: true, value}; }
+        });
+        const match = outer[0] === -1n && Object.keys(outer).length === 1
+            && Reflect.defineProperty(outer, '0', {writable: false});
+        value = 18446744073709551615n;
+        function rejected(f) { try { f(); } catch(e) { return e instanceof TypeError; } }
+        match && rejected(() => outer[0]) && rejected(() => Object.keys(outer))
+            && rejected(() => Reflect.defineProperty(outer, '0', {writable: true}))
+    "]);
+}
