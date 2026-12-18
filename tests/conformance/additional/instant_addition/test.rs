@@ -29,11 +29,12 @@ impl Case<'_> {
             Operation::Subtract => ("subtract", "add"),
         };
         format!(
-            "{DRIVER}\n\
-             typeof Temporal === 'undefined' || typeof Temporal.Instant !== 'function' || \
-             typeof Temporal.Duration !== 'function' ? 'missing Temporal constructor' : \
-             arithmetic(new Temporal.Instant({}), new Temporal.Duration({}), '{method}', '{inverse}');",
-            self.epoch, self.fields,
+            include_str!("cases/script.js.in"),
+            self.epoch,
+            self.fields,
+            DRIVER = DRIVER,
+            method = method,
+            inverse = inverse
         )
     }
 
@@ -245,31 +246,35 @@ fn reject_spurious_matches() -> Result<()> {
     for (case, setup, kind) in [
         (
             &range,
-            "Temporal.Duration = function(){ throw new RangeError(); }",
+            include_str!("cases/reject_spurious_matches.js"),
             ErrorKind::Range,
         ),
         (
             &range,
-            "Temporal.Instant.prototype.add = function(){ throw new RangeError(); }",
+            include_str!("cases/reject_spurious_matches_2.js"),
             ErrorKind::Range,
         ),
         (
             &range,
-            "Temporal.Instant.prototype.add = function(){ throw new TypeError(); }",
+            include_str!("cases/reject_spurious_matches_3.js"),
             ErrorKind::Type,
         ),
         (
             &normal,
-            "Temporal.Instant.prototype.subtract = function(){ throw new RangeError(); }",
+            include_str!("cases/reject_spurious_matches_4.js"),
             ErrorKind::Range,
         ),
         (
             &normal,
-            "Temporal.Instant.prototype.add = function(){ return {toString(){ throw new RangeError(); }}; }",
+            include_str!("cases/reject_spurious_matches_5.js"),
             ErrorKind::Range,
         ),
     ] {
-        let result = subject.script(&format!("'use strict'; {setup};\n{}", case.script()));
+        let result = subject.script(&format!(
+            include_str!("cases/reject_spurious_matches.js.in"),
+            case.script(),
+            setup = setup
+        ));
         assert!(
             matches!(&result, Err(Error::Throw(Some(k), _)) if *k == kind),
             "{setup}: {result:?}"
@@ -277,7 +282,7 @@ fn reject_spurious_matches() -> Result<()> {
         assert!(!matches!(case.compare(result), Outcome::Pass(_)));
     }
     let source = format!(
-        "'use strict'; Temporal.Instant.prototype.equals = () => false;\n{}",
+        include_str!("cases/reject_spurious_matches_2.js.in"),
         normal.script()
     );
     let result = subject.script(&source);
@@ -286,7 +291,7 @@ fn reject_spurious_matches() -> Result<()> {
     );
     assert!(matches!(normal.compare(result), Outcome::Mismatch(_)));
     let source = format!(
-        "'use strict'; Temporal.Instant.prototype.add = undefined;\n{}",
+        include_str!("cases/reject_spurious_matches_3.js.in"),
         range.script()
     );
     assert!(matches!(

@@ -50,20 +50,12 @@ impl Check {
     fn probe(self) -> Option<&'static str> {
         match self {
             Self::Plain => None,
-            Self::Eval => Some("eval('/x/').exec('x')[0] === 'x'"),
+            Self::Eval => Some(include_str!("cases/regexp_eval.js")),
             // ECMA-262 22.2.6.8 reads flags. The old test expects global
             // alone to select iteration. Keep that conflict in the inventory.
-            Self::Match => Some(
-                "var calls = 0, result = {0: 1};
-                 var r = {global: true, exec() { return ++calls === 1 ? result : null; }};
-                 RegExp.prototype[Symbol.match].call(r, '') === result && calls === 1",
-            ),
-            Self::Source => Some(
-                "var d = Object.getOwnPropertyDescriptor(RegExp.prototype, 'source');
-                 d !== undefined && typeof d.get === 'function' &&
-                     typeof d.get.call === 'function' && d.get.call(/x/) === 'x'",
-            ),
-            Self::Unicode => Some("new RegExp('x', 'u').exec('x')[0] === 'x'"),
+            Self::Match => Some(include_str!("cases/match.js")),
+            Self::Source => Some(include_str!("cases/descriptor.js")),
+            Self::Unicode => Some(include_str!("cases/regexp_construct.js")),
         }
     }
 }
@@ -85,7 +77,7 @@ fn evaluate(subject: &Subject, source: &str, expected: usize, check: Check) -> O
             // assertions against the result of the current flags algorithm.
             const BEFORE: &str =
                 include_str!("vendor/jerryscript/match-assertions.js").trim_ascii_end();
-            const AFTER: &str = "assert(result.length === undefined);\nassert(typeof result[0] === \"number\");\nassert(result[0] === 3.14);";
+            const AFTER: &str = include_str!("cases/match_probe.raw.js");
             if source.matches(BEFORE).count() != 1 {
                 return Outcome::Mismatch(count);
             }
@@ -159,18 +151,21 @@ fn assertion_accounting() -> jillclimb_observations::Result<()> {
     let subject = Subject::new()?;
     let run = |source: &str| evaluate(&subject, source, 1, Check::Plain);
     assert!(matches!(
-        run("if (assert(true) !== true) throw 1"),
+        run(include_str!("cases/assertion_accounting.js")),
         Outcome::Pass(_)
     ));
-    for source in ["if (false) assert(true)", "assert(true); assert(true)"] {
+    for source in [
+        include_str!("cases/assertion_accounting_2.js"),
+        include_str!("cases/assertion_accounting_3.js"),
+    ] {
         assert!(matches!(run(source), Outcome::Ambiguous(_)), "{source}");
     }
     for source in [
-        "try { assert(false); } catch (_) {} assert(true)",
-        "assert(1)",
-        "assert()",
-        "assert(true, true)",
-        "assert(true); throw 1",
+        include_str!("cases/assertion_accounting_4.js"),
+        include_str!("cases/assertion_accounting_5.js"),
+        include_str!("cases/assertion_accounting_6.js"),
+        include_str!("cases/assertion_accounting_7.js"),
+        include_str!("cases/assertion_accounting_8.js"),
     ] {
         assert!(matches!(run(source), Outcome::Mismatch(_)), "{source}");
     }

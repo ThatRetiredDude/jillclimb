@@ -3,6 +3,10 @@ load("//tests/conformance/additional:suite.bzl", "additional_suite")
 additional_suite(
     name = "fast_float",
     src = "test.rs",
+    compile_data = glob([
+        "cases/*.js",
+        "cases/*.js.in",
+    ]),
     count = 119,
     digest = "e282972b9fbc1042c7d28563b7f61be4a1a8897328bb7e71c1bcc589fd3af7a4",
     fixtures = "@additional_fast_float",

@@ -17,6 +17,7 @@ host_library(
 host_test(
     name = "web_test",
     src = "test.rs",
+    compile_data = glob(["cases/*.js"]),
     deps = [":web"],
 )
 

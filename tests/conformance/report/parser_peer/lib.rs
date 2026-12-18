@@ -33,5 +33,11 @@ pub fn observe(id: &str, engine: Engine) -> Result<String> {
     let inputs = serde_json::to_string(&sources)?;
     let shell = matches!(engine, Engine::SpiderMonkey);
     let goal = if module.is_some() { "module" } else { "script" };
-    engine.run(&format!("{OBSERVE}\n({inputs}, {shell}, '{goal}');"))
+    engine.run(&format!(
+        include_str!("lib_cases/observe.js.in"),
+        OBSERVE = OBSERVE,
+        inputs = inputs,
+        shell = shell,
+        goal = goal
+    ))
 }

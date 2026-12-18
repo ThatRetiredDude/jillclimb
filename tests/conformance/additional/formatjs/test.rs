@@ -55,7 +55,11 @@ struct Group {
 impl Group {
     fn new(locale: &str, options: &str, checks: Vec<Check>) -> Self {
         Self {
-            setup: format!("var nf=new Intl.NumberFormat('{locale}',{{{options}}})"),
+            setup: format!(
+                include_str!("cases/number_format.js.in"),
+                locale = locale,
+                options = options
+            ),
             checks,
         }
     }
@@ -108,13 +112,23 @@ impl Check {
             ),
             Self::PercentParts(expression, expected) => {
                 let range = expected.iter().any(|part| part.source.is_some());
-                match parts(session, expression, "p.type==='percentSign'", range) {
+                match parts(
+                    session,
+                    expression,
+                    include_str!("cases/percent_sign.raw.js"),
+                    range,
+                ) {
                     Ok(actual) => compare(&actual, expected),
                     Err(error) => error,
                 }
             }
             Self::MinusSources(expression, expected) => {
-                match parts(session, expression, "p.type==='minusSign'", true) {
+                match parts(
+                    session,
+                    expression,
+                    include_str!("cases/minus_sign.raw.js"),
+                    true,
+                ) {
                     Ok(actual) => {
                         let sources: Option<Vec<_>> =
                             actual.into_iter().map(|p| p.source).collect();
@@ -163,7 +177,9 @@ fn parts(
     range: bool,
 ) -> Result<Vec<Part>, Outcome> {
     let query = format!(
-        "var selected={expression}.filter(p=>{filter}); Array.isArray(selected) ? selected.length : null"
+        include_str!("cases/select.js.in"),
+        expression = expression,
+        filter = filter
     );
     let observed = session.script(&query)?;
     // Every projection here contains at most two selected parts.
@@ -179,8 +195,8 @@ fn parts(
     };
     let mut result = Vec::new();
     for index in 0..count {
-        let p = format!("selected[{index}]");
-        let keys = text(session, &format!("JSON.stringify(Object.keys({p}).sort())"))?;
+        let p = format!(include_str!("cases/item.js.in"), index = index);
+        let keys = text(session, &format!(include_str!("cases/keys.js.in"), p = p))?;
         let expected = if range {
             r#"["source","type","value"]"#
         } else {
@@ -190,10 +206,13 @@ fn parts(
             return Err(Outcome::Mismatch(format!("{p} keys {keys:?}")));
         }
         result.push(Part {
-            kind: text(session, &format!("{p}.type"))?,
-            value: text(session, &format!("{p}.value"))?,
+            kind: text(session, &format!(include_str!("cases/kind.js.in"), p = p))?,
+            value: text(session, &format!(include_str!("cases/value.js.in"), p = p))?,
             source: if range {
-                Some(text(session, &format!("{p}.source"))?)
+                Some(text(
+                    session,
+                    &format!(include_str!("cases/part_source.js.in"), p = p),
+                )?)
             } else {
                 None
             },
@@ -229,8 +248,10 @@ fn affixes(
     };
     let collect = |name: &str| {
         let has_value = session.script(&format!(
-            "var formatted={name}.formatToParts({value}); Array.isArray(formatted) &&
-             formatted.some(p=>p.type==='{numeric}' && typeof p.value==='string' && p.value.length>0)"
+            include_str!("cases/formatted.js.in"),
+            name = name,
+            value = value,
+            numeric = numeric
         ))?;
         if !matches!(has_value, Observed::Boolean(true)) {
             return Err(Outcome::Ambiguous(format!(
@@ -240,7 +261,7 @@ fn affixes(
         parts(
             session,
             "formatted",
-            "['percentSign','plusSign','minusSign'].includes(p.type)",
+            include_str!("cases/sign_parts.raw.js"),
             false,
         )
     };
@@ -258,10 +279,10 @@ fn affixes(
     }
     for name in ["compact", "standard"] {
         let resolved = |script: &str| text(session, script).map_err(|e| e.with_detail(&detail));
-        let resolved_locale = resolved(&format!("var opts={name}.resolvedOptions(); opts.locale"))?;
-        let style = resolved("opts.style")?;
-        let notation = resolved("opts.notation")?;
-        let sign = resolved("opts.signDisplay")?;
+        let resolved_locale = resolved(&format!(include_str!("cases/options.js.in"), name = name))?;
+        let style = resolved(include_str!("cases/option_style.js"))?;
+        let notation = resolved(include_str!("cases/notation.js"))?;
+        let sign = resolved(include_str!("cases/sign_display.js"))?;
         detail.push_str(&format!(
             " {name}({resolved_locale:?},{style:?},{notation:?},{sign:?})"
         ));
@@ -372,16 +393,16 @@ fn notation(source: &str) -> jillclimb_observations::Result<Vec<(String, Case)>>
             &locale,
             PERCENT,
             vec![
-                Check::Text("nf.format(12.34)".into(), expected),
+                Check::Text(include_str!("cases/format.js").into(), expected),
                 Check::PercentParts(
-                    "nf.formatToParts(12.34)".into(),
+                    include_str!("cases/parts.raw.js").into(),
                     vec![Part {
                         kind,
                         value,
                         source: None,
                     }],
                 ),
-                Check::Text("nf.resolvedOptions().style".into(), style),
+                Check::Text(include_str!("cases/style.js").into(), style),
             ],
         );
         add(13, &format!("percent-{locale}"), &locale, 3, vec![group])?;
@@ -413,10 +434,16 @@ fn notation(source: &str) -> jillclimb_observations::Result<Vec<(String, Case)>>
             for mode in MODES {
                 groups.push(Group {
                     setup: format!(
-                        "var standard=new Intl.NumberFormat('{locale}',{{style:'percent',signDisplay:'{mode}'}});
-                         var compact=new Intl.NumberFormat('{locale}',{{{PERCENT},signDisplay:'{mode}'}})"
+                        include_str!("cases/standard.js.in"),
+                        locale = locale,
+                        mode = mode,
+                        PERCENT = PERCENT
                     ),
-                    checks: vec![Check::Affixes {value:value.into(), mode: mode.into(), locale:locale.clone()}],
+                    checks: vec![Check::Affixes {
+                        value: value.into(),
+                        mode: mode.into(),
+                        locale: locale.clone(),
+                    }],
                 });
             }
         }
@@ -428,7 +455,10 @@ fn notation(source: &str) -> jillclimb_observations::Result<Vec<(String, Case)>>
     let long = Group::new(
         "en",
         &format!("{currency},compactDisplay:'long'"),
-        vec![Check::Text("nf.format(-1234)".into(), expected)],
+        vec![Check::Text(
+            include_str!("cases/negative.raw.js").into(),
+            expected,
+        )],
     );
     add(57, "accounting-long", "", 1, vec![long])?;
 
@@ -439,7 +469,10 @@ fn notation(source: &str) -> jillclimb_observations::Result<Vec<(String, Case)>>
         let group = Group::new(
             "en",
             PERCENT,
-            vec![Check::Text(format!("nf.format('{value}')"), expected)],
+            vec![Check::Text(
+                format!(include_str!("cases/string.js.in"), value = value),
+                expected,
+            )],
         );
         add(72, &format!("round-{value}"), &value, 1, vec![group])?;
     }
@@ -454,7 +487,7 @@ fn notation(source: &str) -> jillclimb_observations::Result<Vec<(String, Case)>>
         let group = Group::new(
             "en",
             &format!("notation:'compact',useGrouping:{value}"),
-            vec![Check::Text("nf.format(1e21)".into(), expected)],
+            vec![Check::Text(include_str!("cases/large.js").into(), expected)],
         );
         let arg = value.trim_matches('\'');
         add(84, &format!("group-{arg}"), arg, 1, vec![group])?;
@@ -463,7 +496,7 @@ fn notation(source: &str) -> jillclimb_observations::Result<Vec<(String, Case)>>
     let range = |line, arguments| -> jillclimb_observations::Result<Check> {
         let [expected] = row(source, line)?;
         Ok(Check::Text(
-            format!("nf.formatRange({arguments})"),
+            format!(include_str!("cases/range.js.in"), arguments = arguments),
             expected,
         ))
     };
@@ -481,7 +514,7 @@ fn notation(source: &str) -> jillclimb_observations::Result<Vec<(String, Case)>>
         PERCENT,
         vec![
             range(95, "12,13")?,
-            Check::PercentParts("nf.formatRangeToParts(12,13)".into(), expected),
+            Check::PercentParts(include_str!("cases/range_parts.raw.js").into(), expected),
             range(102, "12,12")?,
         ],
     );
@@ -493,7 +526,7 @@ fn notation(source: &str) -> jillclimb_observations::Result<Vec<(String, Case)>>
             range(110, "-0.03,-0.02")?,
             range(111, "-0.03,0.02")?,
             Check::MinusSources(
-                "nf.formatRangeToParts(-0.03,-0.02)".into(),
+                include_str!("cases/negative_zero_range.raw.js").into(),
                 row::<2>(source, 117)?.into(),
             ),
         ],
@@ -535,7 +568,10 @@ fn overlap(subject: &Subject, root: &Path) -> jillclimb_observations::Result<()>
             }
             let mut checks = Vec::new();
             for ((_, arg), expected) in inputs.iter().zip(&row[1..]) {
-                checks.push(Check::Text(format!("nf.format({arg})"), expected.clone()));
+                checks.push(Check::Text(
+                    format!(include_str!("cases/argument.js.in"), arg = arg),
+                    expected.clone(),
+                ));
             }
             let options = if opts.is_empty() {
                 format!("signDisplay:'{mode}'")
@@ -670,30 +706,29 @@ fn malformed_guest_parts() {
     let run = subject.run(Grants::default(), |session| {
         for (source, range, bad_keys) in [
             (
-                "[{__proto__:{value:'%'},type:'percentSign',extra:1}]",
+                include_str!("cases/malformed_guest_parts.raw.js"),
                 false,
                 r#"["extra","type"]"#,
             ),
             (
-                "[{__proto__:{source:'endRange'},type:'percentSign',value:'%',extra:1}]",
+                include_str!("cases/malformed_guest_parts_2.raw.js"),
                 true,
                 r#"["extra","type","value"]"#,
             ),
         ] {
-            let result = parts(session, source, "p.type==='percentSign'", range);
+            let result = parts(session, source, include_str!("cases/percent_sign.raw.js"), range);
             let expected = format!("selected[0] keys {bad_keys:?}");
             assert!(
                 matches!(result, Err(Outcome::Mismatch(ref message)) if message == &expected),
                 "{result:?}"
             );
-            assert_eq!(text(session, "selected[0].value").unwrap(), "%");
+            assert_eq!(text(session, include_str!("cases/first_value.js")).unwrap(), "%");
             if range {
-                assert_eq!(text(session, "selected[0].source").unwrap(), "endRange");
+                assert_eq!(text(session, include_str!("cases/first_source.js")).unwrap(), "endRange");
             }
         }
         session.script(
-            "var standard={formatToParts:()=>[{type:'percentSign',value:'%'}]};
-             var compact={formatToParts:()=>[{type:'integer',value:'0'},{type:'percentSign',value:'%'}]}",
+            include_str!("cases/malformed_guest_parts_3.js"),
         )?;
         for (value, missing) in [
             ("0", "standard missing nonempty integer"),
@@ -707,7 +742,7 @@ fn malformed_guest_parts() {
             );
         }
         session.script(
-            "compact.formatToParts=()=>[{type:'integer',value:''},{type:'percentSign',value:'%'}]",
+            include_str!("cases/malformed_guest_parts_4.js"),
         )?;
         let result = affixes(session, "0", "never", "en");
         assert!(
@@ -727,15 +762,25 @@ fn check_region_on_both_formatters() {
     for (compact, standard) in [("en", "en-US"), ("en-US", "en")] {
         let run = subject.run(Grants::default(), |session| {
             session.script(&format!(
-                "var compact=new Intl.NumberFormat('{compact}',{{{PERCENT}}});
-                 var standard=new Intl.NumberFormat('{standard}',{{style:'percent'}})"
+                include_str!("cases/check_region_on_both_formatters.js.in"),
+                compact = compact,
+                PERCENT = PERCENT,
+                standard = standard
             ))?;
             assert_eq!(
-                text(session, "compact.resolvedOptions().locale").unwrap(),
+                text(
+                    session,
+                    include_str!("cases/check_region_on_both_formatters.js")
+                )
+                .unwrap(),
                 compact
             );
             assert_eq!(
-                text(session, "standard.resolvedOptions().locale").unwrap(),
+                text(
+                    session,
+                    include_str!("cases/check_region_on_both_formatters_2.js")
+                )
+                .unwrap(),
                 standard
             );
             let result = affixes(session, "0", "auto", "en-US");

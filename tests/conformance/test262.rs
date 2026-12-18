@@ -35,29 +35,28 @@ impl Shell {
             "staging/sm/expressions/constant-folded-labeled-statement.js"
             | "staging/sm/regress/regress-373843.js" => {
                 shell.grant = "disassemble";
-                shell.setup = "function disassemble(fn) { return $instructions(fn); }";
+                shell.setup = include_str!("test262_cases/disassemble.js");
                 shell.counted = Some("disassembly");
-                shell.check = "$checkAssertions(1);";
+                shell.check = include_str!("test262_cases/one_assertion.js");
             }
             "built-ins/Object/defineProperty/S15.2.3.6_A1.js" => {
                 shell.setup = include_str!("shell/form.js");
-                shell.check =
-                    "assert(f instanceof HTMLFormElement && !refused && f.foo === 'gotten');";
+                shell.check = include_str!("test262_cases/instance.js");
             }
             "staging/sm/async-functions/inner-caller.js"
             | "staging/explicit-resource-management/async-disposable-stack-disposed-getter.js" => {
                 shell.counted = Some("discarded-async-assertions");
-                shell.check = "$checkAssertions(2);";
+                shell.check = include_str!("test262_cases/two_assertions.js");
             }
             "staging/sm/TypedArray/slice-memcpy.js" => {
                 shell.grant = "share";
                 shell.setup = include_str!("shell/shared.js");
-                shell.check = "assert.sameValue(otherGlobal.getSharedObject(), null);";
+                shell.check = include_str!("test262_cases/cross_realm.js");
             }
             "staging/sm/regress/regress-642247.js" => {
                 shell.grant = "timeout";
-                shell.setup = "function timeout(...args) { return $guestTimeout(...args); }";
-                shell.check = "assert.sameValue(timeout(), 1);";
+                shell.setup = include_str!("test262_cases/timeout.js");
+                shell.check = include_str!("test262_cases/timeout_check.js");
             }
             _ => {}
         }
@@ -107,18 +106,30 @@ impl Probe {
             };
             let needle = needle.replace("\\n", "\n");
             let capture = match operation {
-                "prefix" => format!("globalThis.$rejected = {needle}"),
-                "expression" => format!("(globalThis.$rejected = {needle})"),
+                "prefix" => format!(
+                    include_str!("test262_cases/save_rejection.js.in"),
+                    needle = needle
+                ),
+                "expression" => format!(
+                    include_str!("test262_cases/save_expression.js.in"),
+                    needle = needle
+                ),
                 "await" => {
                     let expr = needle
                         .trim()
                         .strip_suffix(';')
                         .ok_or("expected a statement")?;
-                    format!(" await (globalThis.$rejected = {expr});")
+                    format!(
+                        include_str!("test262_cases/await_rejection.js.in"),
+                        expr = expr
+                    )
                 }
                 _ => return Err("unsupported rejection probe".into()),
             };
-            let check = format!("pending => pending.then(() => false, reason => ({check}));");
+            let check = format!(
+                include_str!("test262_cases/check_rejection.js.in"),
+                check = check
+            );
             if needle.is_empty()
                 || probes
                     .insert(
@@ -277,12 +288,12 @@ fn witness(path: &str, variant: &str, code: &str) -> Result<Option<(String, Stri
         // remove this control, its INVALID_TEST row and merged_corrections entry.
         ("annexB/language/function-code/block-decl-func-skip-arguments.js", "sloppy") => (
             "  }\n  assert.sameValue(arguments.toString(), \"[object Arguments]\");",
-            "  }\n  assert.sameValue(typeof arguments, 'function'); assert.sameValue(arguments(), undefined); $witnesses++;",
+            include_str!("test262_cases/witness.raw.js"),
             3,
         ),
         ("staging/sm/async-functions/inner-caller.js", "strict") => (
             "var inner = g();\n  assert.sameValue(inner, null);",
-            "let error; try { g(); } catch (e) { error = e; } assert.sameValue(error instanceof TypeError, true); $witnesses++;",
+            include_str!("test262_cases/witness_type_error.raw.js"),
             2,
         ),
         (
@@ -290,7 +301,7 @@ fn witness(path: &str, variant: &str, code: &str) -> Result<Option<(String, Stri
             "sloppy" | "strict",
         ) => (
             "stack.dispose();",
-            "assert(!('dispose' in stack)); stack.disposeAsync(); $witnesses++;",
+            include_str!("test262_cases/witness_dispose.raw.js"),
             1,
         ),
         (
@@ -298,7 +309,7 @@ fn witness(path: &str, variant: &str, code: &str) -> Result<Option<(String, Stri
             "sloppy" | "strict",
         ) => (
             "assert.sameValue(result.value, 1)",
-            "(assert.sameValue(result.done, true), assert.sameValue(result.value, undefined), $witnesses++)",
+            include_str!("test262_cases/witness_result.raw.js"),
             1,
         ),
         _ => return Ok(None),
@@ -450,12 +461,15 @@ fn execute(
         context.extend([b"module-empty".as_slice(), name.as_bytes()]);
     }
     if probe.is_some() {
-        context.extend([b"harness/marker.js".as_slice(), b"void '$rejected';"]);
+        context.extend([
+            b"harness/marker.js".as_slice(),
+            include_bytes!("test262_cases/marker.js"),
+        ]);
     }
     for &variant in meta.variants() {
         let strict;
         let code = if variant == "strict" {
-            strict = format!("\"use strict\";\n{source}");
+            strict = format!(include_str!("test262_cases/strict.js.in"), source = source);
             &strict
         } else {
             source

@@ -4,6 +4,7 @@ host_library(
     name = "support",
     testonly = True,
     src = "lib.rs",
+    compile_data = glob(["lib_cases/*.js.in"]),
     visibility = ["//tests/conformance:__pkg__"],
     deps = [
         "//jillclimb",
@@ -15,6 +16,10 @@ host_test(
     name = "support_test",
     size = "small",
     src = "test.rs",
+    compile_data = glob([
+        "cases/*.js",
+        "cases/*.js.in",
+    ]),
     deps = [
         ":support",
         "//jillclimb",

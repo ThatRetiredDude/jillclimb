@@ -1,0 +1,1 @@
+ } catch (e) { if (!(e instanceof TypeError)) throw e; write('TypeError'); }

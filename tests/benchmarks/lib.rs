@@ -183,7 +183,7 @@ impl Suite {
         }
         assert!(!files.is_empty());
         let mut assets = Vec::new();
-        let mut source = String::from("function benchmarkBytes(key) { switch(key) {\n");
+        let mut source = String::from(include_str!("lib_cases/assets.raw.js"));
         for &(key, path) in files {
             let bytes = self.read_bytes(path);
             let bytes = if path.ends_with(".z") {
@@ -191,10 +191,17 @@ impl Suite {
             } else {
                 bytes
             };
-            writeln!(source, "case {key:?}: {{ const a = new Uint8Array({}); __asset({}, a.buffer); return a; }}", bytes.len(), assets.len()).unwrap();
+            writeln!(
+                source,
+                include_str!("lib_cases/asset.js.in"),
+                bytes.len(),
+                assets.len(),
+                key = key
+            )
+            .unwrap();
             assets.push(bytes);
         }
-        source.push_str("default: throw 'missing asset ' + key; } }\n");
+        source.push_str(include_str!("lib_cases/unknown_asset.raw.js"));
         source.push_str(script);
         self.record(name, &source, &assets, note);
     }

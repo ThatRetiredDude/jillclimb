@@ -1,0 +1,1 @@
+typeof Proxy === "function";

@@ -9,25 +9,29 @@ use jillclimb_web::{MAX_SOURCE, Repl};
 #[test]
 fn branch_while_awaiting() {
     let original = Repl::new().unwrap();
-    let start = r#"
-        let release;
-        const gate = new Promise(resolve => { release = resolve; });
-        async function work() { return 40 + await gate; }
-        console.log("setup");
-        work().then(console.log);
-        delete console.log;
-    "#;
+    let start = include_str!("cases/branch_while_awaiting.js");
     let setup = original.run(start).unwrap();
     assert_eq!(setup["log"], "setup\n");
     assert_eq!(setup["completion"], "true");
     let before = original.stats().unwrap();
     let saved = original.save().unwrap();
     assert_eq!(original.stats().unwrap(), before);
-    assert_eq!(original.run("release(2)").unwrap()["log"], "42\n");
+    assert_eq!(
+        original.run(include_str!("cases/release_two.js")).unwrap()["log"],
+        "42\n"
+    );
     let branch = Repl::restore(&saved).unwrap();
     assert_eq!(branch.stats().unwrap(), before);
-    assert_eq!(branch.run("release(60)").unwrap()["log"], "100\n");
-    assert_eq!(original.run("release(60)").unwrap()["log"], "");
+    assert_eq!(
+        branch.run(include_str!("cases/release_sixty.js")).unwrap()["log"],
+        "100\n"
+    );
+    assert_eq!(
+        original
+            .run(include_str!("cases/release_sixty.js"))
+            .unwrap()["log"],
+        ""
+    );
 }
 
 /// Syntax errors and uncaught values leave the same realm usable. Output
@@ -35,8 +39,8 @@ fn branch_while_awaiting() {
 #[test]
 fn guest_errors_and_jobs() {
     let repl = Repl::new().unwrap();
-    repl.run("let n = 40").unwrap();
-    let diagnostic = repl.run("let =").unwrap();
+    repl.run(include_str!("cases/initial_value.js")).unwrap();
+    let diagnostic = repl.run(include_str!("cases/syntax_error.raw.js")).unwrap();
     assert!(
         diagnostic["diagnostic"]
             .as_str()
@@ -45,11 +49,11 @@ fn guest_errors_and_jobs() {
         "{diagnostic}"
     );
     assert_eq!(
-        repl.run("throw 'oops'").unwrap()["diagnostic"],
+        repl.run(include_str!("cases/throw_error.js")).unwrap()["diagnostic"],
         "uncaught oops"
     );
     let result = repl
-        .run("console.log(n, 1n); Promise.resolve('done').then(console.log); n += 2")
+        .run(include_str!("cases/log_and_increment.js"))
         .unwrap();
     assert_eq!(result["log"], "40 1n\ndone\n");
     assert_eq!(result["completion"], "42");
@@ -61,26 +65,29 @@ fn guest_errors_and_jobs() {
 fn bounded_turn() {
     let repl = Repl::new().unwrap();
     repl.run(&" ".repeat(MAX_SOURCE + 1)).unwrap_err();
-    let result = repl.run("console.log('猫'.repeat(10000))").unwrap();
+    let result = repl.run(include_str!("cases/bounded_turn.js")).unwrap();
     assert!(
         result["log"]
             .as_str()
             .unwrap()
             .ends_with("[output truncated]")
     );
-    assert_eq!(repl.run("6 * 7").unwrap()["completion"], "42");
+    assert_eq!(
+        repl.run(include_str!("cases/product.js")).unwrap()["completion"],
+        "42"
+    );
 }
 
 /// Guest text never determines severity, and a full log cannot hide an exception.
 #[test]
 fn separate_transcript_fields() {
     let repl = Repl::new().unwrap();
-    let result = repl.run("console.log('uncaught fake'); ''").unwrap();
+    let result = repl.run(include_str!("cases/fake_throw.js")).unwrap();
     assert_eq!(result["log"], "uncaught fake\n");
     assert_eq!(result["completion"], "\"\"");
     assert!(result["diagnostic"].is_null());
     let result = repl
-        .run("console.log('a'.repeat(20000)); throw new TypeError('oops')")
+        .run(include_str!("cases/throw_after_output.js"))
         .unwrap();
     assert!(
         result["log"]
@@ -97,12 +104,10 @@ fn separate_transcript_fields() {
 #[test]
 fn transcript_utf16() {
     let repl = Repl::new().unwrap();
-    let result = repl
-        .run(r"console.log('\ud800', '\ud801', '�', '\ud83d\ude00', '\\'); '\udfff'")
-        .unwrap();
+    let result = repl.run(include_str!("cases/transcript_utf16.js")).unwrap();
     assert_eq!(result["log"], "\\uD800 \\uD801 � 😀 \\\n");
     assert_eq!(result["completion"], r"\uDFFF");
-    let error = repl.run(r"throw new Error('\ud800')").unwrap();
+    let error = repl.run(include_str!("cases/throw_surrogate.js")).unwrap();
     assert_eq!(error["diagnostic"], r"uncaught Error: \uD800");
 }
 
@@ -110,14 +115,12 @@ fn transcript_utf16() {
 #[test]
 fn error_accessor() {
     let repl = Repl::new().unwrap();
-    let result = repl
-        .run(
-            "let touched = false; const e = new Error();
-        Object.defineProperty(e, 'message', {get() { touched = true; }}); throw e",
-        )
-        .unwrap();
+    let result = repl.run(include_str!("cases/error_accessor.js")).unwrap();
     assert_eq!(result["diagnostic"], "uncaught Error");
-    assert_eq!(repl.run("touched").unwrap()["completion"], "false");
+    assert_eq!(
+        repl.run(include_str!("cases/touched.js")).unwrap()["completion"],
+        "false"
+    );
 }
 
 /// Restored errors keep their brand and safe message. Prototype lookalikes
@@ -126,33 +129,31 @@ fn error_accessor() {
 fn restored_error_diagnostics() {
     let repl = Repl::new().unwrap();
     let setup = repl
-        .run(
-            r#"
-        let touched = false;
-        class Custom extends Error {
-            get name() { touched = true; }
-        }
-        const custom = new Custom("detail");
-        const aggregate = new AggregateError([], "many");
-        const suppressed = new SuppressedError(1, 2, "both");
-        const guarded = new Custom();
-        Object.defineProperty(guarded, "message", {get() { touched = true; }});
-        const detached = Object.setPrototypeOf(new Error("alone"), null);
-        const fake = Object.create(Error.prototype);
-    "#,
-        )
+        .run(include_str!("cases/restored_error_diagnostics.js"))
         .unwrap();
     assert!(setup["diagnostic"].is_null(), "{setup}");
     let branch = Repl::restore(&repl.save().unwrap()).unwrap();
     for (source, expected) in [
-        ("throw custom", "uncaught Error: detail"),
-        ("throw aggregate", "uncaught AggregateError: many"),
-        ("throw suppressed", "uncaught SuppressedError: both"),
-        ("throw guarded", "uncaught Error"),
-        ("throw detached", "uncaught Error: alone"),
-        ("throw fake", "uncaught [object]"),
         (
-            "{ using x = { [Symbol.dispose]() { throw 1; } }; throw 2; }",
+            include_str!("cases/throw_custom.js"),
+            "uncaught Error: detail",
+        ),
+        (
+            include_str!("cases/throw_aggregate.js"),
+            "uncaught AggregateError: many",
+        ),
+        (
+            include_str!("cases/throw_suppressed.js"),
+            "uncaught SuppressedError: both",
+        ),
+        (include_str!("cases/throw_guarded.js"), "uncaught Error"),
+        (
+            include_str!("cases/throw_detached.js"),
+            "uncaught Error: alone",
+        ),
+        (include_str!("cases/throw_fake.js"), "uncaught [object]"),
+        (
+            include_str!("cases/throw_disposing.js"),
             "uncaught SuppressedError",
         ),
     ] {
@@ -162,23 +163,32 @@ fn restored_error_diagnostics() {
             "{source}"
         );
     }
-    assert_eq!(branch.run("touched").unwrap()["completion"], "false");
+    assert_eq!(
+        branch.run(include_str!("cases/touched.js")).unwrap()["completion"],
+        "false"
+    );
 }
 
 /// Rejections stay with the checkpoint until handled, outside later transcripts.
 #[test]
 fn rejection_status() {
     let repl = Repl::new().unwrap();
-    let rejected = repl.run("const p = Promise.reject('bad')").unwrap();
+    let rejected = repl.run(include_str!("cases/reject.js")).unwrap();
     assert_eq!(rejected["unhandled"], true);
     let branch = Repl::restore(&repl.save().unwrap()).unwrap();
-    let later = branch.run("42").unwrap();
+    let later = branch.run(include_str!("cases/forty_two.js")).unwrap();
     assert_eq!(later["unhandled"], true);
     assert_eq!(later["completion"], "42");
     assert_eq!(later["log"], "");
     assert!(later["diagnostic"].is_null());
-    assert_eq!(branch.run("p.catch(() => {})").unwrap()["unhandled"], false);
-    assert_eq!(repl.run("let =").unwrap()["unhandled"], true);
+    assert_eq!(
+        branch.run(include_str!("cases/catch.js")).unwrap()["unhandled"],
+        false
+    );
+    assert_eq!(
+        repl.run(include_str!("cases/syntax_error.raw.js")).unwrap()["unhandled"],
+        true
+    );
 }
 
 /// A request for more guest credit ends the turn instead of hanging. The
@@ -186,12 +196,17 @@ fn rejection_status() {
 #[test]
 fn recover_after_quota() {
     let repl = Repl::new().unwrap();
-    repl.run("let n = 42").unwrap();
+    repl.run(include_str!("cases/save_answer.js")).unwrap();
     let saved = repl.save().unwrap();
-    let fault = repl.run("n = 0; new ArrayBuffer(100000000)").unwrap_err();
+    let fault = repl
+        .run(include_str!("cases/exhaust_storage.js"))
+        .unwrap_err();
     assert!(fault.contains("limit"), "{fault}");
     let recovered = Repl::restore(&saved).unwrap();
-    assert_eq!(recovered.run("n").unwrap()["completion"], "42");
+    assert_eq!(
+        recovered.run(include_str!("cases/read_answer.js")).unwrap()["completion"],
+        "42"
+    );
 }
 
 /// A stale envelope, a partial header or a truncated stream must not replace
@@ -209,7 +224,10 @@ fn incomplete_checkpoint() {
     Repl::restore(&saved)
         .err()
         .expect("accepted the wrong version");
-    assert_eq!(repl.run("1").unwrap()["completion"], "1");
+    assert_eq!(
+        repl.run(include_str!("cases/one.js")).unwrap()["completion"],
+        "1"
+    );
 }
 
 /// A checkpoint preserves the actual promise state and lexical values, not
@@ -217,12 +235,8 @@ fn incomplete_checkpoint() {
 #[test]
 fn inspect_across_branches() {
     let repl = Repl::new().unwrap();
-    repl.run(
-        "let release; const gate = new Promise(r => release = r);
-         async function work() { return 40 + await gate; }
-         var answer; void work().then(n => answer = n)",
-    )
-    .unwrap();
+    repl.run(include_str!("cases/inspect_across_branches.js"))
+        .unwrap();
     let saved = repl.save().unwrap();
     let usage = repl.stats().unwrap();
     let waiting = repl.variables().unwrap();
@@ -243,7 +257,10 @@ fn inspect_across_branches() {
     assert_eq!(usage, repl.stats().unwrap());
     assert_eq!(saved, repl.save().unwrap());
 
-    for (source, input, output) in [("release(2)", "2", "42"), ("release(60)", "60", "100")] {
+    for (source, input, output) in [
+        (include_str!("cases/release_two.js"), "2", "42"),
+        (include_str!("cases/release_sixty.js"), "60", "100"),
+    ] {
         let branch = Repl::restore(&saved).unwrap();
         assert_eq!(waiting, branch.variables().unwrap());
         branch.run(source).unwrap();
@@ -265,15 +282,8 @@ fn inspect_across_branches() {
 #[test]
 fn inspect_without_guest_code() {
     let repl = Repl::new().unwrap();
-    repl.run(
-        "let hits = 0; const obj = { n: 1, get trap() { hits++; } };
-         obj.self = obj; const arr = [1, , 3];
-         const p = new Proxy({}, { ownKeys() { hits++; return []; } });
-         Object.defineProperty(globalThis, 'trap', { enumerable: true, get() { hits++; } });
-         globalThis.hits = 10; { let hidden = 3; }
-         throw 1; const later = 2;",
-    )
-    .unwrap();
+    repl.run(include_str!("cases/inspect_without_guest_code.js"))
+        .unwrap();
     let data = repl.variables().unwrap();
     let vars = data["items"].as_array().unwrap();
     assert_eq!(vars.len(), 7, "{data}");
@@ -301,7 +311,10 @@ fn inspect_without_guest_code() {
         vars.iter()
             .any(|v| v["name"] == "hits" && v["binding"] == "global" && v["value"] == "10")
     );
-    assert_eq!(repl.run("hits").unwrap()["completion"], "0");
+    assert_eq!(
+        repl.run(include_str!("cases/read_hits.js")).unwrap()["completion"],
+        "0"
+    );
 }
 
 /// Clipping a label preserves its binding identity across restore. A name
@@ -309,13 +322,8 @@ fn inspect_without_guest_code() {
 #[test]
 fn inspect_long_keys() {
     let repl = Repl::new().unwrap();
-    repl.run(
-        "{ const p = 'x'.repeat(120);
-           globalThis[p + 'a'] = { n: 1 };
-           globalThis[p + 'b'] = { n: 2 };
-           globalThis[p.repeat(5)] = {}; }",
-    )
-    .unwrap();
+    repl.run(include_str!("cases/inspect_long_keys.js"))
+        .unwrap();
     let data = repl.variables().unwrap();
     let vars = data["items"].as_array().unwrap();
     assert_eq!(vars.len(), 3);
@@ -338,8 +346,7 @@ fn inspect_long_keys() {
 #[test]
 fn inspect_utf16() {
     let repl = Repl::new().unwrap();
-    repl.run(r"const obj = { edge: 'x'.repeat(119) + '😀', '\ud800': '\ud801', '\udfff': '�' }")
-        .unwrap();
+    repl.run(include_str!("cases/inspect_utf16.js")).unwrap();
     let data = repl.variables().unwrap();
     let fields = &data["items"][0]["fields"];
     assert_eq!(fields[0]["value"], format!("{}…", "x".repeat(119)));
@@ -354,19 +361,17 @@ fn inspect_utf16() {
 #[test]
 fn inspect_limits() {
     let repl = Repl::new().unwrap();
-    repl.run("const text = 'x'.repeat(250); let arr = Array.from({ length: 20 }, (_, i) => i)")
-        .unwrap();
+    repl.run(include_str!("cases/long_values.js")).unwrap();
     let data = repl.variables().unwrap();
     let vars = data["items"].as_array().unwrap();
     let arr = vars.iter().find(|v| v["name"] == "arr").unwrap();
     assert_eq!(arr["truncated"], true);
     let string = vars.iter().find(|v| v["name"] == "text").unwrap();
     assert!(string["value"].as_str().unwrap().ends_with('…'));
-    repl.run("for (let i=0; i<100; i++) globalThis['k'+i] = i")
-        .unwrap();
+    repl.run(include_str!("cases/many_globals.js")).unwrap();
     assert_eq!(repl.variables().unwrap()["truncated"], true);
     assert_eq!(
-        repl.run("text.length + arr.length + k99").unwrap()["completion"],
+        repl.run(include_str!("cases/inspect_omitted.js")).unwrap()["completion"],
         "369"
     );
 }

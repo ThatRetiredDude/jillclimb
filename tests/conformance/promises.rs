@@ -39,7 +39,9 @@ fn run() -> Result<()> {
         let module = fs::read_to_string(root.join("helpers").join(format!("{helper}.js")))?;
         writeln!(
             source,
-            "(function(exports) {{\n{module}\n}})(modules['./helpers/{helper}'] = {{}});"
+            include_str!("promises_cases/export.js.in"),
+            module = module,
+            helper = helper
         )?;
     }
 
@@ -47,11 +49,20 @@ fn run() -> Result<()> {
     for (section, count) in SECTIONS {
         source.truncate(prefix);
         let module = fs::read_to_string(root.join(format!("{section}.js")))?;
-        writeln!(source, "(function() {{\n{module}\n}})();")?;
+        writeln!(
+            source,
+            include_str!("promises_cases/module.js.in"),
+            module = module
+        )?;
         let start = source.len();
         for number in 1..=count {
             source.truncate(start);
-            writeln!(source, "startPromiseTest({number}, {count});")?;
+            writeln!(
+                source,
+                include_str!("promises_cases/start.js.in"),
+                number = number,
+                count = count
+            )?;
             let id = format!("{section}/{number:03}");
             suite.submit("promises", &[source.as_bytes()], id, "ok promises")?;
         }

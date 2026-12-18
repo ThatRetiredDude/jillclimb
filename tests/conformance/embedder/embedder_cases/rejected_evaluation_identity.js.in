@@ -1,0 +1,1 @@
+const reason = new RangeError(); print('Test262:AsyncTestComplete'); {body}

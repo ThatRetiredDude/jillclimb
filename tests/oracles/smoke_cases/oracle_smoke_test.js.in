@@ -1,0 +1,7 @@
+let x = {state};
+         for (let i = 0; i < {steps}; ++i) {{
+             x ^= x << 13;
+             x ^= x >>> 17;
+             x ^= x << 5;
+             console.log(x >>> 0);
+         }}

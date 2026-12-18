@@ -1,0 +1,4 @@
+{prefix}
+const self = globalThis;
+{}
+const nobleModules = 

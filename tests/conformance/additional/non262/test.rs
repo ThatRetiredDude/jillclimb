@@ -12,24 +12,7 @@ use jillclimb_subject::{Grants, Observed, Subject};
 // Match metadata outside the indexed elements is deliberately irrelevant.
 // The only reportCompare calls here are completion sentinels. Refuse any
 // other signature instead of approximating the legacy numeric tolerance.
-const SHELL: &str = r#"
-var reported = false;
-function assertEq(actual, expected) {
-    assert(!reported && Object.is(actual, expected));
-}
-function assertEqArray(actual, expected) {
-    var n = actual.length;
-    assertEq(n, expected.length);
-    for (var i = 0; i < n; i++) assertEq(actual[i], expected[i]);
-}
-function reportCompare(expected, actual, description) {
-    assert(!reported && Object.is(expected, actual) &&
-           ((expected === true && description === undefined) ||
-            (Object.is(expected, 0) && description === "ok")));
-    reported = true;
-    print(" PASSED! " + (description === undefined ? "" : description));
-}
-"#;
+const SHELL: &str = include_str!("cases/shell.js");
 
 const FINISH: &str = " PASSED! \n";
 const SCRIPTS: [(&str, Checks); 4] = [
@@ -47,7 +30,7 @@ const SCRIPTS: [(&str, Checks); 4] = [
         Checks {
             assertions: 8,
             output: " PASSED! ok\n",
-            skip_if: Some("!this.hasOwnProperty(\"Intl\")"),
+            skip_if: Some(include_str!("cases/scripts.raw.js")),
             dispute: None,
         },
     ),
@@ -59,7 +42,7 @@ const SCRIPTS: [(&str, Checks); 4] = [
             // row checks two arrays, each with a length and one element.
             assertions: 2994 * 2 * 2,
             output: "1135377: Implement RegExp unicode flag -- ignoreCase flag.\n PASSED! \n",
-            skip_if: Some("!this.hasOwnProperty('Intl')"),
+            skip_if: Some(include_str!("cases/scripts_2.raw.js")),
             dispute: None,
         },
     ),
@@ -99,7 +82,9 @@ impl Checks {
             session.install_assert()?;
             session.script(SHELL)?;
             session.script(source)?;
-            Ok(Completion::Reported(session.script("reported")?))
+            Ok(Completion::Reported(
+                session.script(include_str!("cases/reported.js"))?,
+            ))
         });
         let detail = format!(
             "assertions including report {}/{}, output {}",
@@ -162,18 +147,18 @@ fn shell_controls() -> Result<()> {
         skip_if: None,
         dispute: None,
     };
-    let good = "var a = [NaN]; a.index = 42; assertEqArray(a, [NaN]); reportCompare(true, true)";
+    let good = include_str!("cases/shell_controls.js");
     assert!(matches!(checks.run(&subject, good), Outcome::Pass(_)));
     for source in [
-        "assertEqArray([0], [-0]); reportCompare(true, true)",
-        "assertEqArray([1], ['1']); reportCompare(true, true)",
-        "assertEqArray([], [1]); reportCompare(true, true)",
-        "assertEqArray([0], [0]); reportCompare(false, false)",
-        "assertEqArray([0], [0]); reportCompare(0, 0, 'ok')",
-        "if (false) assertEqArray([0], [0]); reportCompare(true, true)",
-        "assertEqArray([0], [0]); assertEq(1, 1); print(' PASSED! ')",
-        "assertEqArray([0], [0]); reportCompare(true, true); print('extra')",
-        "assertEqArray([0], [0]); reportCompare(true, true); throw 1",
+        include_str!("cases/shell_controls_2.js"),
+        include_str!("cases/shell_controls_3.js"),
+        include_str!("cases/shell_controls_4.js"),
+        include_str!("cases/shell_controls_5.js"),
+        include_str!("cases/shell_controls_6.js"),
+        include_str!("cases/shell_controls_7.js"),
+        include_str!("cases/shell_controls_8.js"),
+        include_str!("cases/shell_controls_9.js"),
+        include_str!("cases/shell_controls_10.js"),
     ] {
         assert!(
             matches!(checks.run(&subject, source), Outcome::Mismatch(_)),
@@ -181,7 +166,7 @@ fn shell_controls() -> Result<()> {
         );
     }
     let skipped = Checks {
-        skip_if: Some("true"),
+        skip_if: Some(include_str!("cases/skip.raw.js")),
         ..checks
     };
     assert!(matches!(

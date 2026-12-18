@@ -1,0 +1,1 @@
+Object.hasOwn(c,{i}) ? c[{i}] : undefined

@@ -3,6 +3,7 @@ load("//tests/conformance/additional:suite.bzl", "additional_suite")
 additional_suite(
     name = "double_conversion",
     src = "test.rs",
+    compile_data = glob(["cases/*.js"]),
     count = 300000,
     digest = "a38699547ace4035aeb4d7dc90ff3e46a5ef544635e99302fe8e786adcfdf194",
     fixtures = "@additional_double_conversion",

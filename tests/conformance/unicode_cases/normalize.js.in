@@ -1,0 +1,10 @@
+const s = '{text}';
+            const breaks = {breaks:?};
+            const segmenter = new Intl.Segmenter('und', {{granularity: '{kind}'}});
+            let i = 0;
+            for (const part of segmenter.segment(s)) {{
+                if (part.index !== breaks[i] ||
+                    part.segment !== s.slice(breaks[i], breaks[i + 1])) throw new Error();
+                i++;
+            }}
+            if (i !== breaks.length - 1) throw new Error();

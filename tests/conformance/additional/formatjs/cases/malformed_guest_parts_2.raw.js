@@ -1,0 +1,1 @@
+[{__proto__:{source:'endRange'},type:'percentSign',value:'%',extra:1}]

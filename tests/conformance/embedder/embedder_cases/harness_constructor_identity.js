@@ -1,0 +1,1 @@
+throw "Test262Error";

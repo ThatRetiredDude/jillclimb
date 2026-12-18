@@ -1,0 +1,1 @@
+testFail('x', '', {ecmaVersion: 13})

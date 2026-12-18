@@ -167,7 +167,7 @@ fn decode_key(encoded: &str) -> Result<String> {
 
 fn observe(subject: &Subject, literal: &str) -> std::result::Result<Reading, Outcome> {
     // Even an empty input or line comment must fill the expression position.
-    let source = format!("(\n{literal}\n);");
+    let source = format!(include_str!("cases/literal.js.in"), literal = literal);
     let parsed = match subject.parse(&source, CompileOptions::default()) {
         Ok(tree) => {
             let Some(nodes) = tree.nodes() else {
@@ -229,12 +229,12 @@ fn profile() -> Result<()> {
     let mut missing = None;
     for probe in [
         "/./dgimsuy",
-        r"/[[a-z]--[e]]/v",
-        r"/[\p{ASCII}&&\p{Letter}]/v",
-        r"/(?<=a)(?<Ω>b)\k<Ω>/u",
-        "/(?<x>a)|(?<x>b)/",
-        "/(?i-ms:a)/",
-        r"/\a/",
+        include_str!("cases/profile.raw.js"),
+        include_str!("cases/profile_2.raw.js"),
+        include_str!("cases/profile_3.raw.js"),
+        include_str!("cases/profile_4.raw.js"),
+        include_str!("cases/profile_5.raw.js"),
+        include_str!("cases/profile_6.raw.js"),
     ] {
         let observed = observe(&subject, probe);
         if observed != Ok(Reading::Literal) {
@@ -266,11 +266,27 @@ fn projection_preserves_spelling() -> Result<()> {
 #[test]
 fn requires_a_complete_literal() -> Result<()> {
     let subject = Subject::new()?;
-    assert_eq!(observe(&subject, r"/a\/b/u"), Ok(Reading::Literal));
-    for invalid in ["", "//", "/* */", "/a/uv", "/(/"] {
+    assert_eq!(
+        observe(
+            &subject,
+            include_str!("cases/requires_a_complete_literal.raw.js")
+        ),
+        Ok(Reading::Literal)
+    );
+    for invalid in [
+        "",
+        include_str!("cases/requires_a_complete_literal_2.raw.js"),
+        include_str!("cases/requires_a_complete_literal_3.raw.js"),
+        include_str!("cases/requires_a_complete_literal_4.raw.js"),
+        include_str!("cases/requires_a_complete_literal_5.raw.js"),
+    ] {
         assert!(matches!(observe(&subject, invalid), Ok(Reading::Syntax(_))));
     }
-    for other in ["1", "/a/, /b/", "/a/ // trailing text"] {
+    for other in [
+        include_str!("cases/requires_a_complete_literal_6.raw.js"),
+        include_str!("cases/requires_a_complete_literal_7.raw.js"),
+        include_str!("cases/requires_a_complete_literal_8.raw.js"),
+    ] {
         assert!(matches!(
             observe(&subject, other),
             Err(Outcome::Ambiguous(_))

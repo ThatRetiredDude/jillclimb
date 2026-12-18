@@ -143,26 +143,70 @@ fn project(go: &str) -> Result<Vec<(String, Case)>> {
             };
             match (table, extra) {
                 ("divisionSignsTests", [quo, rem, _, _]) | ("quoTests", [quo, rem]) => {
-                    emit("Quo", format!("{x} / {y}"), quo);
-                    emit("Rem", format!("{x} % {y}"), rem);
+                    emit(
+                        "Quo",
+                        format!(include_str!("cases/quotient.js.in"), x = x, y = y),
+                        quo,
+                    );
+                    emit(
+                        "Rem",
+                        format!(include_str!("cases/remainder.js.in"), x = x, y = y),
+                        rem,
+                    );
                 }
                 ("rshTests" | "lshTests", [answer]) => {
                     if table == "rshTests" {
-                        emit("Rsh", format!("{x} >> {y}"), answer);
+                        emit(
+                            "Rsh",
+                            format!(include_str!("cases/right.js.in"), x = x, y = y),
+                            answer,
+                        );
                     } else {
-                        emit("Lsh", format!("{x} << {y}"), answer);
+                        emit(
+                            "Lsh",
+                            format!(include_str!("cases/left.js.in"), x = x, y = y),
+                            answer,
+                        );
                     }
-                    emit("LshRsh", format!("({x} << {y}) >> {y}"), left);
+                    emit(
+                        "LshRsh",
+                        format!(include_str!("cases/round_trip.js.in"), x = x, y = y),
+                        left,
+                    );
                 }
                 ("bitwiseTests", [and, or, xor, and_not]) => {
-                    emit("And", format!("{x} & {y}"), and);
-                    emit("AndNot", format!("{x} & ~{y}"), and_not);
-                    emit("Or", format!("{x} | {y}"), or);
-                    emit("Xor", format!("{x} ^ {y}"), xor);
+                    emit(
+                        "And",
+                        format!(include_str!("cases/and.js.in"), x = x, y = y),
+                        and,
+                    );
+                    emit(
+                        "AndNot",
+                        format!(include_str!("cases/and_not.js.in"), x = x, y = y),
+                        and_not,
+                    );
+                    emit(
+                        "Or",
+                        format!(include_str!("cases/or.js.in"), x = x, y = y),
+                        or,
+                    );
+                    emit(
+                        "Xor",
+                        format!(include_str!("cases/xor.js.in"), x = x, y = y),
+                        xor,
+                    );
                 }
                 ("notTests", []) => {
-                    emit("Not", format!("~{x}"), right);
-                    emit("NotNot", format!("~~{x}"), left);
+                    emit(
+                        "Not",
+                        format!(include_str!("cases/not.js.in"), x = x),
+                        right,
+                    );
+                    emit(
+                        "NotNot",
+                        format!(include_str!("cases/not_not.js.in"), x = x),
+                        left,
+                    );
                 }
                 _ => return Err(format!("wrong shape for {table} row {index}").into()),
             }
@@ -219,7 +263,7 @@ fn exact_magnitude() -> Result<()> {
     assert_eq!(value.words, [1, 0, 1]);
     assert_eq!(value.hex(), "-0x10000000000000001");
     let case = Case {
-        source: "-0x10000000000000001n".into(),
+        source: include_str!("cases/large_negative.js").into(),
         expected: value.observed(),
     };
     let subject = Subject::new()?;
@@ -245,7 +289,7 @@ fn exact_magnitude() -> Result<()> {
 #[test]
 fn zero_and_refusal() -> Result<()> {
     let case = Case {
-        source: "-0n".into(),
+        source: include_str!("cases/negative_zero.js").into(),
         expected: Integer::parse("-0")?.observed(),
     };
     let subject = Subject::new()?;
@@ -254,7 +298,7 @@ fn zero_and_refusal() -> Result<()> {
         Outcome::Pass(_)
     ));
     assert!(matches!(
-        case.check(subject.script("0")),
+        case.check(subject.script(include_str!("cases/zero.js"))),
         Outcome::Mismatch(_)
     ));
     let negative = Observed::BigInt {

@@ -31,13 +31,13 @@ impl Action {
     // operation on a compatible input before accepting a negative assertion.
     fn prerequisite(&self) -> Option<&'static str> {
         if self.source.contains("getOrInsertComputed") {
-            Some("Map.prototype.getOrInsertComputed.call(new Map(), 'x', () => 1) === 1")
+            Some(include_str!("cases/get_or_insert.js"))
         } else if self.source == "let map = Map()" {
-            Some("new Map().size === 0")
+            Some(include_str!("cases/empty_map.js"))
         } else if self.source.starts_with("RegExp.escape(") {
-            Some(r"RegExp.escape('a') === '\\x61'")
+            Some(include_str!("cases/escape.js"))
         } else if self.source.starts_with("search.value.call(") {
-            Some("search.value.call(/x/, 'ax') === 1")
+            Some(include_str!("cases/search.js"))
         } else {
             None
         }
@@ -95,7 +95,9 @@ impl Action {
                 }
                 // Use the original branded throw. Do not wrap or reevaluate
                 // the tested script, or accept an ordinary object's name.
-                let Observed::Object(getter) = session.script("(e => e.message)")? else {
+                let Observed::Object(getter) =
+                    session.script(include_str!("cases/error_message.js"))?
+                else {
                     return Ok(Step::Stop(Outcome::Unsupported(
                         "missing diagnostic reader".into(),
                     )));
@@ -536,33 +538,30 @@ fn typed_comparisons() {
 fn native_error_controls() -> Result<()> {
     let subject = Subject::new()?;
     for (body, expected) in [
+        (include_str!("cases/native_error_controls.js"), "pass"),
+        (include_str!("cases/native_error_controls_2.js"), "mismatch"),
         (
-            "if (s === 'ax') return 1; throw new TypeError('proof');",
-            "pass",
+            include_str!("cases/native_error_controls_3.js"),
+            "unsupported",
         ),
-        (
-            "if (s === 'ax') return 1; throw new TypeError('other');",
-            "mismatch",
-        ),
-        ("throw new TypeError('proof');", "unsupported"),
-        ("throw new Error('proof');", "mismatch"),
-        ("throw {name:'TypeError',message:'proof'};", "mismatch"),
-        ("return 1;", "mismatch"),
+        (include_str!("cases/native_error_controls_4.js"), "mismatch"),
+        (include_str!("cases/native_error_controls_5.js"), "mismatch"),
+        (include_str!("cases/native_error_controls_6.js"), "mismatch"),
     ] {
         let actions = [
             Action {
                 ordinal: 1,
-                source: format!("var search = {{value: function(s) {{ {body} }}}};"),
+                source: format!(include_str!("cases/search_method.js.in"), body = body),
                 expected: Expected::Run,
             },
             Action {
                 ordinal: 2,
-                source: "search.value.call(null)".into(),
+                source: include_str!("cases/null_receiver.js").into(),
                 expected: Expected::Native(ErrorKind::Type, "proof".into()),
             },
             Action {
                 ordinal: 3,
-                source: "search.value('ax')".into(),
+                source: include_str!("cases/search_ax.js").into(),
                 expected: Expected::Number(1),
             },
         ];
@@ -593,29 +592,96 @@ fn literal_error_controls() -> Result<()> {
         "Invalid regular expression literal: Invalid atom character at line 1, col 1";
     const QUANT: &str = "Invalid regular expression literal: Invalid quantifier at line 1, col 1";
     let subject = Subject::new()?;
-    let valid = subject.script(r"/\]/u.test(']') && /c\{/u.test('c{')")?;
+    let valid = subject.script(include_str!("cases/escaped.js"))?;
     assert!(matches!(valid, Observed::Boolean(true)));
-    let thrown = format!("throw new SyntaxError('{ATOM}');");
+    let thrown = format!(include_str!("cases/throw_syntax.js.in"), ATOM = ATOM);
     for (source, expected, result) in [
-        ("/]/u", ATOM, "pass"),
-        ("/b{/u", QUANT, "pass"),
-        ("/=x{/u", QUANT, "pass"),
-        ("/b{7,3}/", QUANT, "pass"),
-        ("/b{/u", ATOM, "mismatch"),
-        ("/]/u", QUANT, "mismatch"),
-        (" /]/u", ATOM, "mismatch"),
-        ("\r\n/]/u", ATOM, "mismatch"),
-        ("/]/", ATOM, "mismatch"),
-        ("/b{/", QUANT, "mismatch"),
-        ("/x/ww", ATOM, "unsupported"),
-        (r"/\1/u", QUANT, "unsupported"),
-        ("/^+/u", QUANT, "unsupported"),
-        ("/{3}/", ATOM, "unsupported"),
-        ("let a; let a;", ATOM, "unsupported"),
-        ("new RegExp(']', 'u')", ATOM, "mismatch"),
+        (
+            include_str!("cases/literal_error_controls.raw.js"),
+            ATOM,
+            "pass",
+        ),
+        (
+            include_str!("cases/literal_error_controls_2.raw.js"),
+            QUANT,
+            "pass",
+        ),
+        (
+            include_str!("cases/literal_error_controls_3.raw.js"),
+            QUANT,
+            "pass",
+        ),
+        (
+            include_str!("cases/literal_error_controls_4.raw.js"),
+            QUANT,
+            "pass",
+        ),
+        (
+            include_str!("cases/literal_error_controls_2.raw.js"),
+            ATOM,
+            "mismatch",
+        ),
+        (
+            include_str!("cases/literal_error_controls.raw.js"),
+            QUANT,
+            "mismatch",
+        ),
+        (
+            include_str!("cases/literal_error_controls_5.raw.js"),
+            ATOM,
+            "mismatch",
+        ),
+        (
+            &format!(
+                include_str!("cases/literal_error_controls_6.js.in"),
+                cr = '\r'
+            ),
+            ATOM,
+            "mismatch",
+        ),
+        (
+            include_str!("cases/literal_error_controls_7.raw.js"),
+            ATOM,
+            "mismatch",
+        ),
+        (
+            include_str!("cases/literal_error_controls_8.raw.js"),
+            QUANT,
+            "mismatch",
+        ),
+        (
+            include_str!("cases/literal_error_controls_9.raw.js"),
+            ATOM,
+            "unsupported",
+        ),
+        (
+            include_str!("cases/literal_error_controls_10.raw.js"),
+            QUANT,
+            "unsupported",
+        ),
+        (
+            include_str!("cases/literal_error_controls_11.raw.js"),
+            QUANT,
+            "unsupported",
+        ),
+        (
+            include_str!("cases/literal_error_controls_12.raw.js"),
+            ATOM,
+            "unsupported",
+        ),
+        (
+            include_str!("cases/literal_error_controls_13.raw.js"),
+            ATOM,
+            "unsupported",
+        ),
+        (
+            include_str!("cases/literal_error_controls_14.raw.js"),
+            ATOM,
+            "mismatch",
+        ),
         (thrown.as_str(), ATOM, "mismatch"),
         (
-            "// /\r\n/*a\u{2028}b\u{2029}c\rd\ne */\t/*🧪é*/ /]/u",
+            &format!(include_str!("cases/mixed_terminators.js.in"), cr = '\r'),
             "Invalid regular expression literal: Invalid atom character at line 6, col 13",
             "pass",
         ),
@@ -645,7 +711,10 @@ fn literal_error_controls() -> Result<()> {
     let limited = Subject::with_parse_work(4096)?;
     let oversized = Action {
         ordinal: 1,
-        source: format!("/]/u;{}", " ".repeat(4096)),
+        source: format!(
+            include_str!("cases/literal_error_controls.js.in"),
+            " ".repeat(4096)
+        ),
         expected: Expected::Native(ErrorKind::Syntax, ATOM.into()),
     };
     assert!(matches!(
@@ -663,17 +732,17 @@ fn literal_failure_keeps_the_sequence() -> Result<()> {
     let actions = [
         Action {
             ordinal: 1,
-            source: "var n = 7;".into(),
+            source: include_str!("cases/set_n.js").into(),
             expected: Expected::Run,
         },
         Action {
             ordinal: 2,
-            source: "n++; /q{/u".into(),
+            source: include_str!("cases/invalid_quantifier.raw.js").into(),
             expected: Expected::Native(ErrorKind::Syntax, "wrong".into()),
         },
         Action {
             ordinal: 3,
-            source: "n".into(),
+            source: include_str!("cases/read_n.js").into(),
             expected: Expected::Number(7),
         },
     ];
@@ -690,8 +759,8 @@ fn literal_failure_keeps_the_sequence() -> Result<()> {
 fn earlier_promise_failure_withholds_diagnostic_credit() -> Result<()> {
     let subject = Subject::new()?;
     for (script, terminal) in [
-        ("Promise.reject(1)", "UnhandledRejection"),
-        ("Promise.resolve().then(() => { throw 2; })", "ReadyJob"),
+        (include_str!("cases/reject.js"), "UnhandledRejection"),
+        (include_str!("cases/late_throw.js"), "ReadyJob"),
     ] {
         let actions = [
             Action {
@@ -701,7 +770,7 @@ fn earlier_promise_failure_withholds_diagnostic_credit() -> Result<()> {
             },
             Action {
                 ordinal: 2,
-                source: "/]/u".into(),
+                source: include_str!("cases/literal_error_controls.raw.js").into(),
                 expected: Expected::Native(
                     ErrorKind::Syntax,
                     "Invalid regular expression literal: Invalid atom character at line 1, col 1"
@@ -710,7 +779,10 @@ fn earlier_promise_failure_withholds_diagnostic_credit() -> Result<()> {
             },
             Action {
                 ordinal: 3,
-                source: "/m{/u".into(),
+                source: include_str!(
+                    "cases/earlier_promise_failure_withholds_diagnostic_credit.raw.js"
+                )
+                .into(),
                 expected: Expected::Native(
                     ErrorKind::Syntax,
                     "Invalid regular expression literal: Invalid quantifier at line 1, col 1"

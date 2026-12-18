@@ -258,7 +258,10 @@ impl<'a> Identity<'a> {
             None => ("globalThis".to_owned(), path),
         };
         format!(
-            "{owner} !== undefined && typeof Object.getOwnPropertyDescriptor({owner}, '{key}')?.{field} === 'function'"
+            include_str!("lib_cases/owner.js.in"),
+            owner = owner,
+            key = key,
+            field = field
         )
     }
 }
@@ -395,7 +398,11 @@ pub fn skipped_checks_with(
     } else {
         return Ok(None);
     };
-    let probe = format!("{prefix}\nif ({condition}) true; else false;");
+    let probe = format!(
+        include_str!("lib_cases/prerequisite.js.in"),
+        prefix = prefix,
+        condition = condition
+    );
     let realm = probe_realm()?;
     if boolean_probe(&host, &realm, &policy, &probe)? {
         Ok(None)
@@ -777,15 +784,21 @@ fn language_probe(
     };
     let expression = match probe {
         LanguageProbe::Lookup => format!(
-            "typeof C?.supportedLocalesOf === 'function' ?
-             C.supportedLocalesOf('{language}', {options}).join(',') : undefined"
+            include_str!("lib_cases/supported_locales.js.in"),
+            language = language,
+            options = options
         ),
         LanguageProbe::Resolve => format!(
-            "typeof C?.prototype?.resolvedOptions === 'function' ?
-             new C('{language}', {options}).resolvedOptions().locale : undefined"
+            include_str!("lib_cases/resolved_options.js.in"),
+            language = language,
+            options = options
         ),
     };
-    let source = format!("let C = globalThis.Intl?.{name}; {expression}");
+    let source = format!(
+        include_str!("lib_cases/locale.js.in"),
+        name = name,
+        expression = expression
+    );
     let policy = conformance_policy();
     let host = Probe(Deadline::default());
     let realm = Realm::new(&host, &policy);

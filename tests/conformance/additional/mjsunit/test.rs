@@ -77,10 +77,9 @@ impl Script {
                 }
                 // Never award credit for this control. Check the exact
                 // current names and retain every other original assertion.
-                control = self.source.replace(
-                    OLD,
-                    "assertSame(16, Object.getOwnPropertyNames(iteratorPrototype).length)",
-                );
+                control = self
+                    .source
+                    .replace(OLD, include_str!("cases/iterator_keys.raw.js"));
                 replay_source = &control;
                 None
             }
@@ -108,7 +107,7 @@ impl Script {
             session.script(AUDIT)?;
             session.script(replay_source)?;
             stage = "assertion count";
-            let actual = session.script("mjsunitCount()")?;
+            let actual = session.script(include_str!("cases/count.js"))?;
             let detail = format!("{actual:?}, expected {}", self.assertions);
             if matches!(actual, Observed::Number(n) if n == f64::from(self.assertions)) {
                 Ok(Outcome::Pass(detail))
@@ -142,22 +141,10 @@ impl Prerequisite {
     fn witness(&self) -> Option<&'static str> {
         match self {
             Self::Language => None,
-            Self::Dynamic => Some("eval('6 * 7') === 42"),
-            Self::IteratorPrototype => Some(
-                "Object.getOwnPropertyNames(Iterator.prototype).sort().join(',') ===
-                 'chunks,constructor,drop,every,filter,find,flatMap,forEach,includes,join,map,reduce,some,take,toArray,windows'",
-            ),
-            Self::GeneratorThrow => Some(
-                "(() => {
-                    const g = (function* () {})();
-                    try { g.throw(23); } catch (e) { return e === 23; }
-                    return false;
-                })()",
-            ),
-            Self::TypedFrom => Some(
-                "typeof Uint8Array.from === 'function' &&
-                    Uint8Array.from(new Uint8Array([7]))[0] === 7",
-            ),
+            Self::Dynamic => Some(include_str!("cases/eval.js")),
+            Self::IteratorPrototype => Some(include_str!("cases/properties.js")),
+            Self::GeneratorThrow => Some(include_str!("cases/generator.js")),
+            Self::TypedFrom => Some(include_str!("cases/uint8.js")),
         }
     }
 }
@@ -191,7 +178,7 @@ fn skipped_and_swallowed_assertions() -> Result<()> {
     let helper = fs::read_to_string(upstream()?.join("test/mjsunit/mjsunit.js"))?;
     let subject = Subject::new()?;
     let mut script = Script {
-        source: "assertArrayEquals([1, 2], [1, 2]);".into(),
+        source: include_str!("cases/skipped_and_swallowed_assertions.js").into(),
         assertions: 1,
         prerequisite: Prerequisite::Language,
     };
@@ -200,9 +187,9 @@ fn skipped_and_swallowed_assertions() -> Result<()> {
         Outcome::Pass(_)
     ));
     for source in [
-        "if (false) assertTrue(true)",
-        "assertThrows(() => assertSame(1, 2))",
-        "try { assertEquals(1, 2) } catch (_) {} assertTrue(true)",
+        include_str!("cases/skipped_and_swallowed_assertions_2.js"),
+        include_str!("cases/skipped_and_swallowed_assertions_3.js"),
+        include_str!("cases/skipped_and_swallowed_assertions_4.js"),
     ] {
         script.source = source.into();
         assert!(matches!(

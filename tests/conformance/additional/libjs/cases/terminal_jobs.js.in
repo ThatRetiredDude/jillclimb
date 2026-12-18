@@ -1,0 +1,1 @@
+{prefix}Promise.resolve().then(() => {{ {late} }}); }});

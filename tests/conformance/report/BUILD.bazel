@@ -71,7 +71,7 @@ host_test(
     size = "large",
     timeout = "eternal",
     src = "compare.rs",
-    compile_data = ["test262.raw.js"],
+    compile_data = ["test262.raw.js"] + glob(["compare_cases/*.js.in"]),
     data = _INPUTS.values() + [
         "@additional_chakra//:files",
         "@additional_jerry//:files",

@@ -1,0 +1,1 @@
+['percentSign','plusSign','minusSign'].includes(p.type)

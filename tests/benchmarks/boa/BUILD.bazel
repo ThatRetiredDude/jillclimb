@@ -5,6 +5,10 @@ benchmark_test(
     size = "large",
     src = "test.rs",
     args = ["--nocapture"],
+    compile_data = glob([
+        "cases/*.js",
+        "cases/*.js.in",
+    ]),
     data = [
         "@benchmark_boa//:files",
         "@benchmark_boa//:manifest.tsv",

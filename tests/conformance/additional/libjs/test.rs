@@ -129,34 +129,18 @@ impl Script {
         if let Some(intrinsic) = self.path.strip_prefix("builtins/Iterator/") {
             let method = intrinsic.strip_suffix(".js")?;
             if method == "Iterator.prototype.@@toStringTag" {
-                return Some(
-                    "typeof Iterator === 'function' && Symbol.toStringTag in Iterator.prototype"
-                        .into(),
-                );
+                return Some(include_str!("cases/iterator.js").into());
             }
             return Some(format!(
-                "typeof Iterator === 'function' && typeof {method} === 'function'"
+                include_str!("cases/iterator_methods.js.in"),
+                method = method
             ));
         }
         match self.path {
-            "builtins/Proxy/iterate-over-proxy.js" => Some(
-                r"
-                (() => {
-                    let reads = 0, keys = '';
-                    const proxy = new Proxy([123], { getOwnPropertyDescriptor(t, k) {
-                        ++reads;
-                        return Object.getOwnPropertyDescriptor(t, k);
-                    }});
-                    for (const k in proxy) keys += k;
-                    return reads > 0 && keys === '0';
-                })()"
-                    .into(),
-            ),
-            "builtins/Proxy/Proxy.revocable.js" => {
-                Some("typeof Proxy === 'function' && typeof Proxy.revocable === 'function'".into())
-            }
+            "builtins/Proxy/iterate-over-proxy.js" => Some(include_str!("cases/getters.js").into()),
+            "builtins/Proxy/Proxy.revocable.js" => Some(include_str!("cases/proxy.js").into()),
             path if path.starts_with("builtins/Proxy/") => {
-                Some("typeof Proxy === 'function'".into())
+                Some(include_str!("cases/proxy_construct.js").into())
             }
             _ => None,
         }
@@ -241,63 +225,34 @@ fn extra_probe(guard: &str) -> Result<Option<&'static str>> {
     let probe = match guard {
         "-" => return Ok(None),
         "jobs" => {
-            r"(() => {
-            let count = 0;
-            Promise.resolve().then(() => ++count).then(() => ++count);
-            runQueuedPromiseJobs();
-            return count === 2;
-        })()"
+            include_str!("cases/jobs.js")
         }
         "jobs+detach" => {
-            r"(() => {
-                const bytes = new ArrayBuffer(1);
-                Promise.resolve().then(() => detachArrayBuffer(bytes));
-                runQueuedPromiseJobs();
-                return bytes.detached;
-            })()"
+            include_str!("cases/detach.js")
         }
         "InternalError" => {
-            "new InternalError() instanceof Error && !(new RangeError() instanceof InternalError)"
+            include_str!("cases/internal_error.js")
         }
         "computed access" => {
-            r"(() => {
-            const sentinel = {};
-            const key = { toString() { throw sentinel; } };
-            try { 'foo'[key]; } catch (e) { return e === sentinel; }
-            return false;
-        })()"
+            include_str!("cases/sentinel.js")
         }
         "computed definition" => {
-            r"(() => {
-            const sentinel = {};
-            const key = { toString() { throw sentinel; } };
-            try { ({[key]: 1}); } catch (e) { return e === sentinel; }
-            return false;
-        })()"
+            include_str!("cases/sentinel_methods.js")
         }
-        "chunks" => "[1].values().chunks(1).next().value[0] === 1",
-        "windows" => "[1].values().windows(1).next().value[0] === 1",
+        "chunks" => include_str!("cases/chunks.js"),
+        "windows" => include_str!("cases/windows.js"),
         "iterator tag setter" => {
-            "typeof Object.getOwnPropertyDescriptor(Iterator.prototype, Symbol.toStringTag).set === 'function'"
+            include_str!("cases/descriptor.js")
         }
         "iterator constructor setter" => {
-            "typeof Object.getOwnPropertyDescriptor(Iterator.prototype, 'constructor').set === 'function'"
+            include_str!("cases/descriptor_methods.js")
         }
         "Iterator.from wrapper" => {
-            r"(() => {
-            const it = Iterator.from({ next() { return { value: 1, done: false }; } });
-            const proto = Object.getPrototypeOf(it);
-            return typeof proto.next === 'function' && typeof proto.return === 'function' &&
-                proto.next.call(it).value === 1 && proto.return.call(it).done === true;
-        })()"
+            include_str!("cases/iterator_helpers.js")
         }
-        "Map" => "typeof Map === 'function' && new Map([[1, 2]]).get(1) === 2",
+        "Map" => include_str!("cases/map.js"),
         "generator.throw" => {
-            r"(() => {
-            function* probe() { try { yield 1; } catch (e) { return e; } }
-            const g = probe();
-            return typeof g.throw === 'function' && g.next().value === 1 && g.throw(2).value === 2;
-        })()"
+            include_str!("cases/producer.js")
         }
         _ => return Err(format!("unrecognized LibJS prerequisite {guard:?}").into()),
     };
@@ -319,7 +274,7 @@ fn setup(subject: &Subject, root: &Path) -> Result<Code> {
     let (helpers, mut rest) = definitions
         .split_once("class Expector {")
         .ok_or("missing Expector class")?;
-    let mut source = format!("var describe, test, expect;\n{helpers}class Expector {{");
+    let mut source = format!(include_str!("cases/scope.js.in"), helpers = helpers);
     for name in METHODS {
         let start = rest
             .find(&format!("\n        {name}("))
@@ -372,25 +327,7 @@ fn matcher_controls() -> Result<()> {
     let setup = setup(&subject, &root)?;
     let mut script = Script {
         path: "controls",
-        source: r"
-            describe('controls', () => {
-                test('valid', () => {
-                    expect(NaN).toBe(NaN);
-                    expect(-0).not.toBe(0);
-                    expect({x: [1]}).toEqual({x: [1]});
-                    expect(() => { throw new TypeError('a message'); }).toThrowWithMessage(TypeError, 'message');
-                });
-                test('skipped', () => { if (false) expect(1).toBe(1); });
-                test('swallowed', () => { try { expect(1).toBe(2); } catch {} });
-                test('missing', () => { try { expect(1).unknown(); } catch {} });
-                test('wrong', () => expect([1]).toEqual([2]));
-                test('absent', () => expect({}).not.toHaveGetterProperty('key'));
-                test('class', () => expect(() => { throw new RangeError('msg'); }).toThrowWithMessage(TypeError, 'msg'));
-                test('text', () => expect(() => { throw new TypeError('wrong'); }).toThrowWithMessage(TypeError, 'msg'));
-                test('no throw', () => expect(() => {}).toThrowWithMessage(TypeError, 'msg'));
-                test('prerequisite', () => expect(() => ({}).absent()).toThrow(TypeError));
-            });
-        ".into(),
+        source: include_str!("cases/controls.js").into(),
         tests: Vec::new(),
     };
     for name in [
@@ -409,7 +346,7 @@ fn matcher_controls() -> Result<()> {
             name,
             suite: "controls",
             matches: if name == "valid" { 4 } else { 1 },
-            extra: (name == "prerequisite").then_some("typeof ({}).absent === 'function'"),
+            extra: (name == "prerequisite").then_some(include_str!("cases/absent.js")),
         });
     }
     let outcomes = script.evaluate(&subject, &setup);
@@ -483,35 +420,42 @@ fn terminal_jobs() -> Result<()> {
             extra: None,
         }],
     };
-    let prefix = "test('one', () => { let saved = expect(1); saved.toBe(1); ";
+    let prefix = include_str!("cases/terminal_jobs.raw.js");
     for late in [
-        "throw 1;",
-        "print('extra');",
-        "test('late', () => expect(0).toBe(0));",
-        "try { expect(1).toBe(2); } catch {}",
-        "try { saved.toBe(2); } catch {}",
-        "print = () => {}; try { saved.toHaveGetterProperty('x'); } catch {}",
-        "expect(1);",
+        include_str!("cases/terminal_jobs_2.js"),
+        include_str!("cases/terminal_jobs_3.js"),
+        include_str!("cases/terminal_jobs_4.js"),
+        include_str!("cases/terminal_jobs_5.js"),
+        include_str!("cases/terminal_jobs_6.js"),
+        include_str!("cases/terminal_jobs_7.js"),
+        include_str!("cases/terminal_jobs_8.js"),
     ] {
-        script.source = format!("{prefix}Promise.resolve().then(() => {{ {late} }}); }});");
+        script.source = format!(
+            include_str!("cases/terminal_jobs.js.in"),
+            prefix = prefix,
+            late = late
+        );
         let outcomes = script.evaluate(&subject, &setup);
         assert!(
             matches!(outcomes.as_slice(), [Outcome::Ambiguous(_)]),
             "{late} yielded {outcomes:?}"
         );
     }
-    script.source =
-        "Promise.resolve().then(() => test('one', () => { expect(1).toBe(1); }));".into();
+    script.source = include_str!("cases/terminal_jobs_9.js").into();
     assert!(matches!(
         script.evaluate(&subject, &setup).as_slice(),
         [Outcome::Ambiguous(_)]
     ));
     for unobserved in [
-        "new Promise(() => {})",
-        "({ get then() { throw 1; } })",
-        "() => 42",
+        include_str!("cases/terminal_jobs_10.js"),
+        include_str!("cases/terminal_jobs_11.js"),
+        include_str!("cases/terminal_jobs_12.js"),
     ] {
-        script.source = format!("{prefix}return {unobserved}; }});");
+        script.source = format!(
+            include_str!("cases/terminal_jobs_2.js.in"),
+            prefix = prefix,
+            unobserved = unobserved
+        );
         let outcomes = script.evaluate(&subject, &setup);
         assert!(
             matches!(outcomes.as_slice(), [Outcome::Ambiguous(detail)]
@@ -519,7 +463,7 @@ fn terminal_jobs() -> Result<()> {
             "unexpected callback completion {outcomes:?}"
         );
     }
-    script.source = format!("{prefix}Promise.resolve().then(() => 1); return null; }});");
+    script.source = format!(include_str!("cases/terminal_jobs_3.js.in"), prefix = prefix);
     assert!(matches!(
         script.evaluate(&subject, &setup).as_slice(),
         [Outcome::Pass(_)]
@@ -529,7 +473,7 @@ fn terminal_jobs() -> Result<()> {
         script.evaluate(&subject, &setup).as_slice(),
         [Outcome::Pass(_)]
     ));
-    script.tests[0].extra = Some("typeof ungrantedShellHelper === 'function'");
+    script.tests[0].extra = Some(include_str!("cases/terminal_jobs_13.js"));
     assert!(matches!(
         script.evaluate(&subject, &setup).as_slice(),
         [Outcome::Unsupported(_)]

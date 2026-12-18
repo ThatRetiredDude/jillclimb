@@ -56,5 +56,9 @@ pub fn script(profile: &str, id: &str) -> Result<Option<String>> {
     };
     let input =
         json!({ "profile": profile, "source": source, "helper": helper, "baseline": baseline });
-    Ok(Some(format!("{OBSERVE}\n({input});")))
+    Ok(Some(format!(
+        include_str!("lib_cases/observe.js.in"),
+        OBSERVE = OBSERVE,
+        input = input
+    )))
 }

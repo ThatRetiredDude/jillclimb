@@ -1,0 +1,1 @@
+typeof ungrantedShellHelper === "function";

@@ -1,0 +1,1 @@
+(Array.prototype[0] = 'one', [, 'other'])

@@ -1,0 +1,2 @@
+typeof C?.prototype?.resolvedOptions === 'function' ?
+             new C('{language}', {options}).resolvedOptions().locale : undefined

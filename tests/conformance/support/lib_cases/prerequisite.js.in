@@ -1,0 +1,2 @@
+{prefix}
+if ({condition}) true; else false;

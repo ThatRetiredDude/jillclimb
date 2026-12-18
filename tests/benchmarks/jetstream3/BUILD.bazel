@@ -5,7 +5,10 @@ benchmark_test(
     size = "enormous",
     src = "test.rs",
     args = ["--nocapture"],
-    compile_data = ["cases.tsv"],
+    compile_data = ["cases.tsv"] + glob([
+        "cases/*.js",
+        "cases/*.js.in",
+    ]),
     data = [
         "@benchmark_jetstream3//:files",
         "@benchmark_jetstream3//:manifest.tsv",

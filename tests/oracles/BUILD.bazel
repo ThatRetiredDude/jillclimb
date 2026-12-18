@@ -9,6 +9,7 @@ _SMOKE_ENGINES = dict(
 host_test(
     name = "smoke_test",
     src = "smoke_test.rs",
+    compile_data = glob(["smoke_cases/*.js.in"]),
     data = _SMOKE_ENGINES.values(),
     env = {name: "$(rootpath %s)" % target for name, target in _SMOKE_ENGINES.items()},
     target_compatible_with = PLATFORMS,

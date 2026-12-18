@@ -1,0 +1,3 @@
+const s = '\u{{{point:X}}}';
+                if (s.normalize('NFC') !== s || s.normalize('NFD') !== s ||
+                    s.normalize('NFKC') !== s || s.normalize('NFKD') !== s) throw new Error();

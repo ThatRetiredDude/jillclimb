@@ -1,0 +1,4 @@
+var seen = 0;
+             function assert(value) {{ seen++; if (!value) throw 1; }}
+             assert(true);
+             if ({condition}) {{ for (var item of [0]) {{ assert(item); }} }}

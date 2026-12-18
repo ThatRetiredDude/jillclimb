@@ -57,7 +57,7 @@ impl Engine {
         }
         fs::write(
             &path,
-            format!("globalThis.print ??= console.log.bind(console);\n{script}"),
+            format!(include_str!("lib_cases/print.js.in"), script = script),
         )?;
         let output = fs::File::create(&log)?;
         let status = command

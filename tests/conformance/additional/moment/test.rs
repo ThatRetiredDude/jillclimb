@@ -248,22 +248,7 @@ fn inventory() -> Result<Vec<(String, Transition)>> {
 // four Number observations and keep nanosecond precision in the result.
 fn probe(zone: &str) -> String {
     assert!(zone_name(zone));
-    format!(
-        r"(function(ms) {{
-            if (typeof Temporal === 'undefined' || typeof Temporal.Instant !== 'function' ||
-                typeof Temporal.Instant.fromEpochMilliseconds !== 'function' ||
-                typeof Temporal.Instant.prototype.toZonedDateTimeISO !== 'function')
-                return null;
-            var z = Temporal.Instant.fromEpochMilliseconds(ms).toZonedDateTimeISO('{zone}');
-            var h = z.hour, m = z.minute, s = z.second, n = z.offsetNanoseconds;
-            if (h === undefined || m === undefined || s === undefined || n === undefined)
-                return null;
-            if (typeof h !== 'number' || typeof m !== 'number' ||
-                typeof s !== 'number' || typeof n !== 'number')
-                return typeof h + '/' + typeof m + '/' + typeof s + '/' + typeof n;
-            return h + '/' + m + '/' + s + '/' + n;
-        }})"
-    )
+    format!(include_str!("cases/offset.js.in"), zone = zone)
 }
 
 fn evaluate(subject: &Subject, rows: &[Transition]) -> Vec<Outcome> {

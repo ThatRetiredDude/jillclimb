@@ -1,0 +1,1 @@
+[{__proto__:{value:'%'},type:'percentSign',extra:1}]

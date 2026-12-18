@@ -1,0 +1,1 @@
+function Test262Error(){}; Promise.reject(1);

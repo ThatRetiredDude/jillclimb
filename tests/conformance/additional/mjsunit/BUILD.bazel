@@ -7,7 +7,7 @@ additional_suite(
     compile_data = [
         "audit.js",
         "controls.js",
-    ],
+    ] + glob(["cases/*.js"]),
     count = 22,
     digest = "941d1f002e96ff7c0dbfdb901e9541f8bb063b5152577cff7c2400c90695af63",
     exceptions = {

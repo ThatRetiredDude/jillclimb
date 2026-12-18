@@ -20,6 +20,10 @@ host_library(
     name = "benchmarks",
     testonly = True,
     src = "lib.rs",
+    compile_data = glob([
+        "lib_cases/*.js",
+        "lib_cases/*.js.in",
+    ]),
     visibility = ["//tests/benchmarks:__subpackages__"],
     deps = [
         "//extensions/wasm",
@@ -45,6 +49,11 @@ test_suite(
 benchmark_test(
     name = "runner_test",
     src = "test.rs",
+    compile_data = glob([
+        "cases/*.js",
+        "cases/*.js.in",
+        "cases/*.wat",
+    ]),
     data = ["@benchmark_boa//:manifest.tsv"],
     env = {"MANIFEST": "$(rootpath @benchmark_boa//:manifest.tsv)"},
     deps = [

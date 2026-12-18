@@ -1,0 +1,1 @@
+pending => pending.then(() => false, reason => ({check}));

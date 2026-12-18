@@ -1,0 +1,4 @@
+const methods = {{ Array: [{names}] }};
+         for (var key in methods) for (var name of methods[key]) {{
+           assert.throws(TypeError, function() {{ Array.prototype[name].call(null); }});
+         }}

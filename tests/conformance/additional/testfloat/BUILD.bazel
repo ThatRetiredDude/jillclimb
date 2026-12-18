@@ -31,6 +31,7 @@ genrule(
 additional_suite(
     name = "testfloat",
     src = "test.rs",
+    compile_data = glob(["cases/*.js"]),
     count = 139392,
     digest = "c9753fa31d7872eb7dbe53d3d7effe9a3276c597fd68bb3ca3a5eb634e09b6da",
     fixtures = "@additional_testfloat",

@@ -1,0 +1,1 @@
+(await b.validate(), true);

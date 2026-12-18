@@ -69,19 +69,7 @@ const CASES: &[(&str, usize)] = &[
     ("tag/toString.tentative.any.js", 2),
 ];
 
-const REPORT: &str = r#"
-var wasmResult;
-add_completion_callback((tests, status) => {
-    const errors = [];
-    if (status.status !== status.OK)
-        errors.push("harness error " + status.status + " " + status.message);
-    for (const t of tests) {
-        if (t.status !== t.PASS)
-            errors.push(t.status + " " + t.name + " " + t.message);
-    }
-    wasmResult = errors.length ? errors.join("\n") : String(tests.length);
-});
-"#;
+const REPORT: &str = include_str!("api_cases/result.js");
 
 type Programs = BTreeMap<String, Program<Vec<u8>>>;
 
@@ -107,7 +95,7 @@ fn script(spec: &Path, name: &str, cache: &mut Programs) -> Result<usize, String
     };
     let read =
         |path: &Path| fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()));
-    execute("var self = globalThis;".into())?;
+    execute(include_str!("api_cases/global.js").into())?;
     execute(read(&spec.join("harness/testharness.js"))?)?;
     execute(REPORT.into())?;
 
@@ -133,13 +121,13 @@ fn script(spec: &Path, name: &str, cache: &mut Programs) -> Result<usize, String
     // This upstream script calls nulls without importing it. Supply the
     // same helper as table/grow.any.js, leaving both tests unchanged.
     if name == "table/grow-memory64.any.js" {
-        execute("function nulls(n) { return Array(n).fill(null); }".into())?;
+        execute(include_str!("api_cases/nulls.js").into())?;
     }
     execute(text)?;
     // The WPT shell environment detects registration completion in its first
     // promise job, so only begin draining jobs after loading the final script.
     while run(realm.run_next_job()).map_err(|e| format!("promise job: {e:?}"))? {}
-    let Value::String(id) = execute("wasmResult".into())? else {
+    let Value::String(id) = execute(include_str!("api_cases/read_result.js").into())? else {
         return Err("WPT completion callback did not run".into());
     };
     let result = realm.with_string(id, String::from_utf16_lossy).unwrap();

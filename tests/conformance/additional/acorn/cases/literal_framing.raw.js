@@ -1,0 +1,1 @@
+test(`${x}`, {}, {ecmaVersion: 13})

@@ -3,7 +3,7 @@ load("//tests/conformance/additional:suite.bzl", "additional_suite")
 additional_suite(
     name = "moment",
     src = "test.rs",
-    compile_data = ["vendor/moment-timezone/utc.js"],
+    compile_data = ["vendor/moment-timezone/utc.js"] + glob(["cases/*.js.in"]),
     count = 431870,
     digest = "58310518f0924f840243a36139c619fef938424730440ce5e800dc067e5955d8",
     fixtures = "@additional_moment",

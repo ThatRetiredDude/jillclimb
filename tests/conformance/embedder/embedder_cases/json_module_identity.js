@@ -1,0 +1,10 @@
+import text from "./data.json" with { type: "text" };
+import * as first from "./data.json" with { type: "json" };
+import * as again from "./data.json" with { "ty\u0070e": "js\u006fn" };
+import other from "./other.json" with { type: "json" };
+import { shared } from "./forward.js";
+if (text !== "{\"__proto__\": [1]}" || first !== again) throw 1;
+if (first.default !== shared || shared === other) throw 2;
+if (Object.getPrototypeOf(shared) !== Object.prototype) throw 3;
+shared.__proto__[0] = 42;
+if (again.default.__proto__[0] !== 42 || other.__proto__[0] !== 1) throw 4;

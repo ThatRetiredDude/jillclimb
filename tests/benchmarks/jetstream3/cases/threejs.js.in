@@ -1,0 +1,8 @@
+{reset}
+            initialize();
+            const sample = particles[0];
+            const x = sample.position.x + sample.velocity.x;
+            const y = sample.position.y + sample.velocity.y;
+            new Benchmark().runIteration(0);
+            particles.length === 8000 && sample.position.x === x &&
+            sample.position.y === y && renderer.info.render.calls > 0;

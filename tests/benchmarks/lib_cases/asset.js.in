@@ -1,0 +1,1 @@
+case {key:?}: {{ const a = new Uint8Array({}); __asset({}, a.buffer); return a; }}

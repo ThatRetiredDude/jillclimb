@@ -1,0 +1,1 @@
+try {{ new ArrayBuffer({length}) }} catch (_) {{ throw new TypeError() }}

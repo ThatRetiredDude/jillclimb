@@ -1,0 +1,1 @@
+test("export class C {}", {}, {ecmaVersion: 13, sourceType: "module"})

@@ -13,13 +13,9 @@ fn oracle_smoke_test() {
     let mut state = 0x57a9_0b6d_u32;
     let steps = 12;
     let program = format!(
-        "let x = {state};
-         for (let i = 0; i < {steps}; ++i) {{
-             x ^= x << 13;
-             x ^= x >>> 17;
-             x ^= x << 5;
-             console.log(x >>> 0);
-         }}"
+        include_str!("smoke_cases/oracle_smoke_test.js.in"),
+        state = state,
+        steps = steps
     );
     let mut expected = String::new();
     for _ in 0..steps {

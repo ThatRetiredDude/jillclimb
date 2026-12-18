@@ -1,0 +1,2 @@
+{DRIVER}
+typeof Temporal === 'undefined' || typeof Temporal.Instant !== 'function' || typeof Temporal.Duration !== 'function' ? 'missing Temporal constructor' : arithmetic(new Temporal.Instant({}), new Temporal.Duration({}), '{method}', '{inverse}');

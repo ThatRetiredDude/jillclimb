@@ -1,0 +1,3 @@
+function stepPromiseTest() {
+  return "pass";
+}

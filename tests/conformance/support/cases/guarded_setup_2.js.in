@@ -1,0 +1,3 @@
+var wanted = ['{locale}'];
+         var sorter = new Intl.Collator(wanted, {{ localeMatcher: 'lookup' }});
+         if (wanted.indexOf(sorter.resolvedOptions().locale) !== -1) {{ assert(true); }}

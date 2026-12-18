@@ -3,6 +3,10 @@ load("//tests/conformance/additional:suite.bzl", "additional_suite")
 additional_suite(
     name = "jsc",
     src = "test.rs",
+    compile_data = glob([
+        "cases/*.js",
+        "cases/*.js.in",
+    ]),
     count = 53,
     digest = "6e39d3d5834a77ee2ced27e324dfca93198e65d04e4eeaecc65f5a18a5bae996",
     fixtures = "@additional_jsc",

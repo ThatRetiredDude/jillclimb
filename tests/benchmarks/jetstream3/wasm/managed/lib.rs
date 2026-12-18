@@ -72,14 +72,14 @@ pub fn run(suite: &mut Suite, case: &str) {
             "Dart",
             "Dart/build".to_owned(),
             DART,
-            "dartComplete()",
+            include_str!("lib_cases/dart.raw.js"),
             "100 frames with local Dart module, all five final reports required",
         ),
         "Kotlin-compose-wasm" => (
             "Kotlin-compose",
             "Kotlin-compose/build".to_owned(),
             KOTLIN,
-            "composeComplete()",
+            include_str!("lib_cases/compose.raw.js"),
             "local Compose and Skiko modules, all seven workloads and frame counts checked",
         ),
         "dotnet-aot-wasm" | "dotnet-interp-wasm" => {
@@ -95,7 +95,7 @@ pub fn run(suite: &mut Suite, case: &str) {
                 "wasm/dotnet",
                 format!("wasm/dotnet/build-{flavor}/wwwroot/_framework"),
                 DOTNET,
-                "!!b.exports.Interop",
+                include_str!("lib_cases/interop.raw.js"),
                 "local .NET modules, await the upstream managed task including RayTracer",
             )
         }
@@ -104,7 +104,13 @@ pub fn run(suite: &mut Suite, case: &str) {
     let mut paths = Vec::new();
     for (key, file) in preloads {
         let path = format!("{assets}/{file}");
-        writeln!(script, "\nJetStream.preload.{key} = '{file}';").unwrap();
+        writeln!(
+            script,
+            include_str!("lib_cases/preload.js.in"),
+            key = key,
+            file = file
+        )
+        .unwrap();
         if matches!(file.rsplit('.').next(), Some("mjs" | "js")) {
             script.push_str(&module(file, &suite.read(&path)));
         } else {
@@ -112,7 +118,7 @@ pub fn run(suite: &mut Suite, case: &str) {
         }
     }
     script.push_str(&suite.read(&format!("{driver}/benchmark.js")));
-    writeln!(script, "\nrunManaged(b => {result})").unwrap();
+    writeln!(script, include_str!("lib_cases/run.js.in"), result = result).unwrap();
     let buffers: Vec<_> = paths
         .iter()
         .map(|(key, path)| (*key, path.as_str()))
@@ -153,6 +159,9 @@ fn module(file: &str, source: &str) -> String {
         .to_owned()
     };
     format!(
-        "modules['{file}'] = async () => {{ 'use strict'; const moduleMeta = {{url:'{file}'}};\n{body}\nreturn {{{exports}}}; }};\n"
+        include_str!("lib_cases/load_module.js.in"),
+        file = file,
+        body = body,
+        exports = exports
     )
 }

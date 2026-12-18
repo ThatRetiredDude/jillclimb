@@ -68,13 +68,11 @@ impl<'a> Case<'a> {
 
     fn evaluate(&self, subject: &Subject) -> Outcome {
         let options = format!(
-            "new Intl.PluralRules('{}', {{type:'{}'}}).resolvedOptions()",
+            include_str!("cases/plural_rules.js.in"),
             self.locale, self.kind
         );
         let run = subject.run(Grants::default(), |session| {
-            match session
-                .script("typeof Intl !== 'undefined' && typeof Intl.PluralRules === 'function'")?
-            {
+            match session.script(include_str!("cases/available.js"))? {
                 Observed::Boolean(true) => self.inspect(session, &options),
                 Observed::Boolean(false) => {
                     Ok(Outcome::Unsupported("Intl.PluralRules unavailable".into()))
@@ -94,19 +92,20 @@ impl<'a> Case<'a> {
         options: &str,
     ) -> Result<Outcome, jillclimb_subject::Error> {
         let locale = session.script(&format!(
-            "var o = {options}; var c = o.pluralCategories; o.locale"
+            include_str!("cases/categories.js.in"),
+            options = options
         ))?;
-        let kind = session.script("o.type")?;
+        let kind = session.script(include_str!("cases/type.js"))?;
         let (Observed::String(locale_text), Observed::String(kind_text)) = (&locale, &kind) else {
             return Ok(Outcome::Mismatch(format!(
                 "locale={locale:?} type={kind:?}"
             )));
         };
-        let array = session.script("Array.isArray(c)")?;
+        let array = session.script(include_str!("cases/is_array.js"))?;
         if !matches!(array, Observed::Boolean(true)) {
             return Ok(Outcome::Mismatch(format!("Array.isArray {array:?}")));
         }
-        let length = session.script("c.length")?;
+        let length = session.script(include_str!("cases/length.js"))?;
         let Some(count) =
             (1_u32..=6).find(|&n| matches!(length, Observed::Number(v) if v == f64::from(n)))
         else {
@@ -116,7 +115,7 @@ impl<'a> Case<'a> {
         };
         let mut actual = Vec::new();
         for i in 0..count {
-            let value = session.script(&format!("Object.hasOwn(c,{i}) ? c[{i}] : undefined"))?;
+            let value = session.script(&format!(include_str!("cases/category.js.in"), i = i))?;
             let Some(name) = ORDER.into_iter().find(|s| equal(&value, s)) else {
                 return Ok(Outcome::Mismatch(format!(
                     "invalid category at {i} in array of length {count}, {value:?}"
@@ -180,13 +179,18 @@ fn rejects_false_matches() {
         categories: vec!["one", "other"],
     };
     let check = |locale, kind, names| {
-        let options = format!("{{locale:'{locale}',type:'{kind}',pluralCategories:{names}}}");
+        let options = format!(
+            include_str!("cases/options.js.in"),
+            locale = locale,
+            kind = kind,
+            names = names
+        );
         subject
             .run(Grants::default(), |s| case.inspect(s, &options))
             .result
             .unwrap()
     };
-    let correct = "['one','other']";
+    let correct = include_str!("cases/rejects_false_matches.raw.js");
     assert!(matches!(check("en", "cardinal", correct), Outcome::Pass(_)));
     assert!(matches!(
         check("fr", "cardinal", correct),
@@ -197,14 +201,32 @@ fn rejects_false_matches() {
         Outcome::Mismatch(_)
     ));
     for (names, reason) in [
-        ("['other','one']", "available=true ordered=false"),
-        ("['other']", "available=false ordered=true"),
-        ("['one','one']", "available=false ordered=false"),
-        ("['one','few','other']", "available=false ordered=true"),
-        ("'one,other'", "Array.isArray"),
-        ("[new String('one'),'other']", "invalid category at 0"),
         (
-            "(Array.prototype[0] = 'one', [, 'other'])",
+            include_str!("cases/rejects_false_matches_2.raw.js"),
+            "available=true ordered=false",
+        ),
+        (
+            include_str!("cases/rejects_false_matches_3.raw.js"),
+            "available=false ordered=true",
+        ),
+        (
+            include_str!("cases/rejects_false_matches_4.raw.js"),
+            "available=false ordered=false",
+        ),
+        (
+            include_str!("cases/rejects_false_matches_5.raw.js"),
+            "available=false ordered=true",
+        ),
+        (
+            include_str!("cases/rejects_false_matches_6.raw.js"),
+            "Array.isArray",
+        ),
+        (
+            include_str!("cases/rejects_false_matches_7.raw.js"),
+            "invalid category at 0",
+        ),
+        (
+            include_str!("cases/rejects_false_matches_8.raw.js"),
             "invalid category at 0",
         ),
     ] {

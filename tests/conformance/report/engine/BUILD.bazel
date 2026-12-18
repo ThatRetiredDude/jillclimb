@@ -4,6 +4,7 @@ host_library(
     name = "engine",
     testonly = True,
     src = "lib.rs",
+    compile_data = glob(["lib_cases/*.js.in"]),
     visibility = ["//tests/conformance/report:__subpackages__"],
     deps = ["@crates//anyhow"],
 )

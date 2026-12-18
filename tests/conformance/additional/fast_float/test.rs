@@ -43,7 +43,7 @@ impl Case<'_> {
             Operation::Decimal(bits) | Operation::Prefix(bits) => {
                 let prefix;
                 let source = if matches!(self.operation, Operation::Prefix(_)) {
-                    prefix = format!("parseFloat(\"{}\")", self.input);
+                    prefix = format!(include_str!("cases/parse_float.js.in"), self.input);
                     &prefix
                 } else {
                     self.input
@@ -410,27 +410,28 @@ fn observation_controls() -> Result<()> {
         goal: Goal::Script,
     };
     assert!(matches!(
-        reject(&subject, "1", options),
+        reject(&subject, include_str!("cases/one.js"), options),
         Outcome::Mismatch(_)
     ));
     let wrong = Case {
-        input: "-0",
+        input: include_str!("cases/negative_zero.js"),
         strict: true,
         operation: Operation::Decimal(0),
         note: "-",
         offset: "-",
     };
     assert!(matches!(wrong.evaluate(&subject), Outcome::Mismatch(_)));
-    let tree = subject.parse("-e5", options)?;
+    let input = include_str!("cases/negative_identifier.raw.js");
+    let tree = subject.parse(input, options)?;
     let nodes = tree.nodes().ok_or("missing tree")?;
-    assert!(matches_tree(nodes, "-e5", true, Kind::Identifier));
-    assert!(!matches_tree(nodes, "-e5", false, Kind::Identifier));
-    assert!(!matches_tree(nodes, "-e5", true, Kind::Number));
+    assert!(matches_tree(nodes, input, true, Kind::Identifier));
+    assert!(!matches_tree(nodes, input, false, Kind::Identifier));
+    assert!(!matches_tree(nodes, input, true, Kind::Number));
     let mut changed = nodes.to_vec();
     changed[1].token = nodes[0].token;
-    assert!(!matches_tree(&changed, "-e5", true, Kind::Identifier));
+    assert!(!matches_tree(&changed, input, true, Kind::Identifier));
     changed[1] = nodes[1];
     changed[0].parent = None;
-    assert!(!matches_tree(&changed, "-e5", true, Kind::Identifier));
+    assert!(!matches_tree(&changed, input, true, Kind::Identifier));
     Ok(())
 }

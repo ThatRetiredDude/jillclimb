@@ -1,0 +1,1 @@
+JetStream.preload.{key} = JetStream.resources['./{path}'] = '{key}';

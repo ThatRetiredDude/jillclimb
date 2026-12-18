@@ -4,23 +4,9 @@
 
 use jillclimb_benchmarks::Suite;
 
-const SHELL: &str = r#"
-function print() {}
-globalThis.console = {log: print, error: print, warn: print, debug: print};
-globalThis.performance = {now: Date.now};
-globalThis.Module = {preRun: [], postRun: [], noInitialRun: true, print, printErr: print};
-globalThis.JetStream = {preload: {wasmBinary: "binary"}, getBinary: benchmarkBytes};
-"#;
+const SHELL: &str = include_str!("lib_cases/shell.js");
 
-const ITERATION: &str = r#"
-;(async () => {
-    const bench = new Benchmark();
-    await bench.init();
-    await bench.runIteration(0);
-    if (bench.validate) bench.validate(1);
-    return true;
-})().catch(e => { throw String(e); })
-"#;
+const ITERATION: &str = include_str!("lib_cases/iteration.raw.js");
 
 /// Assemble the pinned scripts in `JetStream` loading order.
 ///
@@ -65,16 +51,13 @@ pub fn run(suite: &mut Suite, case: &str) {
         // SQLite's driver installs the VFS configuration before loading the glue.
         source.push_str(&suite.read("utils/polyfills/fast-text-encoding/1.0.3/text.js"));
         source.push('\n');
-        check_status(
-            &mut driver,
-            r#"wasm.xCall("wasm_main", argv.length, wasm.scopedAllocMainArgv(argv))"#,
-        );
+        check_status(&mut driver, include_str!("lib_cases/wasm_main.raw.js"));
         source.push_str(&driver);
         source.push('\n');
         source.push_str(&glue);
     } else {
         if case == "tsf-wasm" {
-            check_status(&mut driver, "Module._runIteration(50)");
+            check_status(&mut driver, include_str!("lib_cases/run_iteration.raw.js"));
         }
         source.push_str(&glue);
         source.push('\n');
@@ -89,6 +72,6 @@ fn check_status(driver: &mut String, call: &str) {
     assert_eq!(driver.matches(call).count(), 1);
     *driver = driver.replace(
         call,
-        &format!("if ({call} !== 0) throw Error('benchmark failed')"),
+        &format!(include_str!("lib_cases/check_result.js.in"), call = call),
     );
 }

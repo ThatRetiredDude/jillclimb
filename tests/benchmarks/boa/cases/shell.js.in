@@ -1,0 +1,11 @@
+
+            var ok = true;
+            var tests = BenchmarkSuite.suites[0].benchmarks;
+            for (var i = 0; i < tests.length; i++) {{
+                tests[i].Setup();
+                {setup}
+                tests[i].run();
+                tests[i].TearDown();
+            }}
+            ok && BenchmarkSuite.suites.length === 1 && i === {count};
+        

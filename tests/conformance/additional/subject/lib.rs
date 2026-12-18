@@ -39,20 +39,7 @@ const MAX_OUTPUT_UNITS: usize = 1 << 20;
 
 // Convert each argument in the guest, including observable object coercions.
 // Some shells emit a complete line and others publish each argument.
-const PRINTER: &str = r#"
-(function (send, streaming) {
-    return function print() {
-        var line = "";
-        for (var i = 0; i < arguments.length; i++) {
-            var value = arguments[i];
-            var text = typeof value === "string" ? value : `${value}`;
-            if (i !== 0) text = " " + text;
-            if (streaming) send(text, false);
-            else line = i === 0 ? text : line + text;
-        }
-        send(line, true);
-    };
-})"#;
+const PRINTER: &str = include_str!("lib_cases/printer.raw.js");
 
 /// Immutable, verified code can be reused across fresh sessions.
 pub type Code = Program<Vec<u8>>;
@@ -356,7 +343,11 @@ impl Session<'_> {
             service: WRITE,
         };
         self.outcome(run(self.realm.install(None, "print", binding)))?;
-        match self.script(&format!("print = {PRINTER}(print, {streaming});")) {
+        match self.script(&format!(
+            include_str!("lib_cases/install_print.js.in"),
+            PRINTER = PRINTER,
+            streaming = streaming
+        )) {
             Ok(Observed::Object(_)) => Ok(()),
             Ok(_) => Err(Error::Setup("missing print wrapper".into())),
             Err(error @ (Error::Syntax(_) | Error::Throw(_, _))) => {

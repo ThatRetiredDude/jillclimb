@@ -1,0 +1,1 @@
+var nf=new Intl.NumberFormat('{locale}',{{{options}}})

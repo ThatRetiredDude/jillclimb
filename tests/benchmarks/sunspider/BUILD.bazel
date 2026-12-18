@@ -5,6 +5,7 @@ benchmark_test(
     size = "large",
     src = "test.rs",
     args = ["--nocapture"],
+    compile_data = glob(["cases/*.js"]),
     data = [
         "@benchmark_sunspider//:files",
         "@benchmark_sunspider//:manifest.tsv",

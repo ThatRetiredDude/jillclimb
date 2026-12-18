@@ -1,0 +1,1 @@
+this.absent && this.Array

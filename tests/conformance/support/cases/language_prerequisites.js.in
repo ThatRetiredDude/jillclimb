@@ -1,0 +1,5 @@
+const opt = {{localeMatcher: 'lookup'}};
+             if ({service} === Intl.DisplayNames) opt.type = 'language';
+             const found = {service}.supportedLocalesOf(['{tag}'], opt);
+             const actual = new {service}('{tag}', opt).resolvedOptions().locale;
+             found.join(',') + '|' + actual

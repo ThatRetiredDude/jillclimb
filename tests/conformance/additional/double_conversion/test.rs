@@ -152,9 +152,9 @@ fn binary64_formatting() -> Result<()> {
     jillclimb_observations::run_batches(cases, 100, |batch| {
         let (shortest, fixed, precision) = programs.get_or_init(|| {
             (
-                compile("x => x.toString()"),
-                compile("(x, n) => x.toFixed(n)"),
-                compile("(x, n) => x.toPrecision(n)"),
+                compile(include_str!("cases/shortest.js")),
+                compile(include_str!("cases/fixed.js")),
+                compile(include_str!("cases/precision.js")),
             )
         });
         let mut outcomes = Vec::with_capacity(batch.len());

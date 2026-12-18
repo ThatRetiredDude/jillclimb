@@ -28,6 +28,7 @@ host_library(
     name = "wasm",
     testonly = True,
     src = "core.rs",
+    compile_data = glob(["core_cases/*.wat"]),
     visibility = ["//tests/suites/willclimb:__pkg__"],
     deps = [
         "//tests/suites/wasm_host",

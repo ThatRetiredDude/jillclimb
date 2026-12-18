@@ -1,0 +1,1 @@
+{owner} !== undefined && typeof Object.getOwnPropertyDescriptor({owner}, '{key}')?.{field} === 'function'

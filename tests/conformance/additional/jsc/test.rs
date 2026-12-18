@@ -14,11 +14,7 @@ const MANIFEST: &str = "8bc7f0e5f1193d79ccf1b41dc29960cca5fe4fae02f3efe10014f063
 // Source/JavaScriptCore/jsc.cpp:651-663 installs this non-enumerable
 // property. Options.cpp disables baseline JIT; OptionsList.h sets the
 // warmup threshold to 500, so the optional clamp does not lower 100.
-const LOOPS: &str = r#"
-Object.defineProperty(globalThis, "testLoopCount",
-    {value: 100, writable: true, configurable: true});
-testLoopCount === 100
-"#;
+const LOOPS: &str = include_str!("cases/loops.js");
 
 struct Script {
     source: String,
@@ -34,32 +30,29 @@ impl Script {
             | "destructuring-assignment-require-object-coercible-params.js"
             | "destructuring-assignment-syntax.js"
             | "destructuring-for-in-of.js"
-            | "destructuring-object-class-static.js" => Some("eval('6 * 7') === 42"),
+            | "destructuring-object-class-static.js" => Some(include_str!("cases/eval.js")),
             "for-statement-head-destructuring-declaration-requires-initializer.js" => {
-                Some("new Function('for (let [x] = [42]; ; ) return x')() === 42")
+                Some(include_str!("cases/syntax.js"))
             }
             _ => None,
         };
         let print = match name {
-            "regexp-backreference-backtrack-interpreter.js" => {
-                Some(r"testNumber === 3 && /(b)\1/.exec('bb')[1] === 'b'")
-            }
-            "regexp-backreference-dangling-surrogate.js" => Some("testNumber === 7"),
-            "regexp-lookbehind-greedy-backreference.js" => Some("errors === 0"),
+            "regexp-backreference-backtrack-interpreter.js" => Some(include_str!("cases/third.js")),
+            "regexp-backreference-dangling-surrogate.js" => Some(include_str!("cases/seventh.js")),
+            "regexp-lookbehind-greedy-backreference.js" => Some(include_str!("cases/no_errors.js")),
             _ => None,
         };
         let progress = match name {
             n if n.starts_with("destructuring-evaluation-order-") => {
-                Some("log.length > 0 && log.length === logExpected.length")
+                Some(include_str!("cases/log.js"))
             }
             "regexp-noncapturing-group-backreference-count.js" => {
-                Some(r"new RegExp('(?i:a)', 'u').test('A') && new RegExp('(?i:a)', 'v').test('A')")
+                Some(include_str!("cases/modifiers.js"))
             }
             // Upstream checks survival, without asserting a specific match.
-            "yarr-jit-backreference-partially-captured-subpattern.js" => Some(
-                r"r instanceof RegExp && 'cc'.match(/(c)\1/)[1] === 'c'
-                    && 'cc'.replace(/(c)\1/, '$1') === 'c' && /(c)\1/.exec('cc')[1] === 'c'",
-            ),
+            "yarr-jit-backreference-partially-captured-subpattern.js" => {
+                Some(include_str!("cases/regexp.js"))
+            }
             _ => eval.or(print),
         };
         let witness = if name == "destructuring-class-in-constructor-exception.js" {
@@ -72,9 +65,7 @@ impl Script {
                     "catch (__e) { if (__phase === 1 && __e instanceof TypeError) __phase = 2;",
                     1,
                 );
-            Some(format!(
-                "let [...__items] = [9]; let __phase = 0;\n{marked}\n__phase === 2 && __items[0] === 9"
-            ))
+            Some(format!(include_str!("cases/items.js.in"), marked = marked))
         } else {
             None
         };
@@ -169,12 +160,15 @@ fn exceptions_and_diagnostics() -> Result<()> {
         script.grants.print = true;
         script.observe(&subject)
     };
-    assert!(matches!(check("if (false) print()"), Outcome::Pass(_)));
+    assert!(matches!(
+        check(include_str!("cases/exceptions_and_diagnostics.js")),
+        Outcome::Pass(_)
+    ));
     for source in [
-        "if (true) throw new Error('failed')",
-        "try { throw 'wrong' } catch (e) { if (e !== 'right') throw e }",
-        "print()",
-        "try { print('bad'); throw 0 } catch (e) {}",
+        include_str!("cases/exceptions_and_diagnostics_2.js"),
+        include_str!("cases/exceptions_and_diagnostics_3.js"),
+        include_str!("cases/exceptions_and_diagnostics_4.js"),
+        include_str!("cases/exceptions_and_diagnostics_5.js"),
     ] {
         let result = check(source);
         assert!(matches!(result, Outcome::Mismatch(_)), "{result:?}");
@@ -188,11 +182,14 @@ fn progress() -> Result<()> {
     let subject = Subject::new()?;
     let check = |source: &str| {
         let mut script = Script::new("", source.to_owned());
-        script.progress = Some("completed === 100");
+        script.progress = Some(include_str!("cases/progress.js"));
         script.observe(&subject)
     };
-    let loop_body = "var completed = 0; while (completed < testLoopCount) completed++";
+    let loop_body = include_str!("cases/progress_2.js");
     assert!(matches!(check(loop_body), Outcome::Pass(_)));
-    assert!(matches!(check("var completed = 0"), Outcome::Ambiguous(_)));
+    assert!(matches!(
+        check(include_str!("cases/progress_3.js")),
+        Outcome::Ambiguous(_)
+    ));
     Ok(())
 }

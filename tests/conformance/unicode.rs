@@ -50,7 +50,7 @@ fn normalization(suite: &mut Ordered) -> Result<()> {
         }
 
         // Use the file's one-based column numbering in the 20 UAX #15 equations.
-        let mut script = String::from("const c = [null");
+        let mut script = String::from(include_str!("unicode_cases/prefix.raw.js"));
         for column in columns {
             script.push_str(", '");
             for hex in column.split_whitespace() {
@@ -58,16 +58,7 @@ fn normalization(suite: &mut Ordered) -> Result<()> {
             }
             script.push('\'');
         }
-        script.push_str(
-            "];
-            for (let i = 1; i <= 5; i++) {
-                const s = c[i];
-                if (s.normalize('NFC') !== c[i <= 3 ? 2 : 4] ||
-                    s.normalize('NFD') !== c[i <= 3 ? 3 : 5] ||
-                    s.normalize('NFKC') !== c[4] ||
-                    s.normalize('NFKD') !== c[5]) throw new Error();
-            }",
-        );
+        script.push_str(include_str!("unicode_cases/check.raw.js"));
         let id = format!("row/{}", index + 1);
         suite.submit("script", &[script.as_bytes()], id, "ok")?;
     }
@@ -97,11 +88,7 @@ fn identities(suite: &mut Ordered, listed: &BTreeSet<u32>) -> Result<()> {
             if listed.contains(&point) {
                 continue;
             }
-            let script = format!(
-                "const s = '\\u{{{point:X}}}';
-                if (s.normalize('NFC') !== s || s.normalize('NFD') !== s ||
-                    s.normalize('NFKC') !== s || s.normalize('NFKD') !== s) throw new Error();"
-            );
+            let script = format!(include_str!("unicode_cases/identity.js.in"), point = point);
             let id = format!("identity/U+{point:04X}");
             suite.submit("script", &[script.as_bytes()], id, "ok")?;
         }
@@ -138,16 +125,10 @@ fn segmentation(suite: &mut Suite, kind: &str) -> Result<()> {
             return Err(format!("missing end boundary in {row}").into());
         }
         let script = format!(
-            "const s = '{text}';
-            const breaks = {breaks:?};
-            const segmenter = new Intl.Segmenter('und', {{granularity: '{kind}'}});
-            let i = 0;
-            for (const part of segmenter.segment(s)) {{
-                if (part.index !== breaks[i] ||
-                    part.segment !== s.slice(breaks[i], breaks[i + 1])) throw new Error();
-                i++;
-            }}
-            if (i !== breaks.length - 1) throw new Error();"
+            include_str!("unicode_cases/normalize.js.in"),
+            text = text,
+            breaks = breaks,
+            kind = kind
         );
         probe(suite, &format!("{kind}/{}", index + 1), &script)?;
     }

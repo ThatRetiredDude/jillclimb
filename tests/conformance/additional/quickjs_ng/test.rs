@@ -65,7 +65,11 @@ impl Goal<'_> {
         if helper.matches(HELPER).count() != 1 {
             return Err(Error::Setup("expected exactly one assertion helper".into()));
         }
-        let counted = helper.replacen(HELPER, &format!("{HELPER}\n    replayCalls++;"), 1);
+        let counted = helper.replacen(
+            HELPER,
+            &format!(include_str!("cases/replay.js.in"), HELPER = HELPER),
+            1,
+        );
         let (goal, root) = match self {
             Self::Script => (self, counted.as_str()),
             Self::Module { exports, .. } => (
@@ -76,8 +80,8 @@ impl Goal<'_> {
                 source,
             ),
         };
-        session.script("var replayCalls = 0;")?;
-        let probe = format!("{root}\nassert(0, 1, 'end of replay');");
+        session.script(include_str!("cases/replay.js"))?;
+        let probe = format!(include_str!("cases/replay_2.js.in"), root = root);
         let thrown = match goal.execute(session, &probe) {
             Err(Error::Throw(Some(ErrorKind::Error), Observed::Object(error))) => error,
             Err(other) => return Err(other),
@@ -87,7 +91,7 @@ impl Goal<'_> {
                 )));
             }
         };
-        let Observed::Object(reader) = session.script("(e => e.message)")? else {
+        let Observed::Object(reader) = session.script(include_str!("cases/message.js"))? else {
             return Ok(Outcome::Ambiguous("missing diagnostic reader".into()));
         };
         let message = session.call_object(&reader, &thrown)?;
@@ -97,7 +101,7 @@ impl Goal<'_> {
                 "unexpected Error diagnostic {message:?}"
             )));
         }
-        let count = session.script("replayCalls")?;
+        let count = session.script(include_str!("cases/count.js"))?;
         if !matches!(count, Observed::Number(n) if n == f64::from(checks) + 1.0) {
             return Ok(Outcome::Ambiguous(format!(
                 "replay observed {count:?} calls including the final probe, expected {checks} plus one"
@@ -161,18 +165,44 @@ fn script_controls() -> jillclimb_observations::Result<()> {
         .split_once("/*---")
         .ok_or("missing script helper")?;
     let goal = Goal::Script;
-    let source = format!("{helper}\nassert(eval('6 * 7'), 42);");
+    let source = format!(include_str!("cases/script_controls.js.in"), helper = helper);
     let outcome = goal.observe(&engine, &source, 1);
     assert!(matches!(outcome, Outcome::Pass(_)), "{outcome:?}");
-    let failed = goal.observe(&engine, &format!("{helper}\nassert(false);"), 1);
+    let failed = goal.observe(
+        &engine,
+        &format!(
+            include_str!("cases/script_controls_2.js.in"),
+            helper = helper
+        ),
+        1,
+    );
     assert!(matches!(failed, Outcome::Mismatch(_)), "{failed:?}");
-    let skipped = goal.observe(&engine, &format!("{helper}\nif (false) assert(true);"), 1);
+    let skipped = goal.observe(
+        &engine,
+        &format!(
+            include_str!("cases/script_controls_3.js.in"),
+            helper = helper
+        ),
+        1,
+    );
     assert!(matches!(skipped, Outcome::Ambiguous(_)), "{skipped:?}");
-    let wrong = format!("{HELPER} if (!actual) throw TypeError('{FAILURE}'); }} assert(true);");
+    let wrong = format!(
+        include_str!("cases/script_controls_4.js.in"),
+        HELPER = HELPER,
+        FAILURE = FAILURE
+    );
     let wrong = goal.observe(&engine, &wrong, 1);
     assert!(matches!(wrong, Outcome::Mismatch(_)), "{wrong:?}");
-    for body in ["", "if (!actual) throw Error('other');"] {
-        let outcome = goal.observe(&engine, &format!("{HELPER}{body}}} assert(true);"), 1);
+    for body in ["", include_str!("cases/script_controls.js")] {
+        let outcome = goal.observe(
+            &engine,
+            &format!(
+                include_str!("cases/script_controls_5.js.in"),
+                HELPER = HELPER,
+                body = body
+            ),
+            1,
+        );
         assert!(matches!(outcome, Outcome::Ambiguous(_)), "{outcome:?}");
     }
     Ok(())
@@ -188,7 +218,7 @@ fn module_controls() -> jillclimb_observations::Result<()> {
         helper: &helper,
         exports: None,
     };
-    let source = "import { assert, assertThrows } from './assert.js'; assertThrows(SyntaxError, () => { throw new SyntaxError() });";
+    let source = include_str!("cases/module_controls.js");
     let outcome = goal.observe(&engine, source, 2);
     assert!(matches!(outcome, Outcome::Pass(_)), "{outcome:?}");
     let wrong = goal.observe(

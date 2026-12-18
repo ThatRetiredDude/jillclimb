@@ -369,7 +369,7 @@ fn main() -> io::Result<()> {
             let policy = conformance_policy();
             let program = run(compile(
                 &Local,
-                "1 + 2 * 3;",
+                include_str!("main_cases/add_product.js"),
                 CompileOptions::default(),
                 &policy,
             ))
@@ -733,7 +733,7 @@ fn listing(program: &Program<Vec<u8>>) -> Option<String> {
         Some(())
     }
 
-    let mut setup = String::from("const $instructions = (() => { const images = new Map();");
+    let mut setup = String::from(include_str!("main_cases/instructions_prefix.raw.js"));
     let source = program.source()?;
     let mut seen = std::collections::BTreeSet::new();
     for i in 0..program.sections().functions {
@@ -775,7 +775,7 @@ fn listing(program: &Program<Vec<u8>>) -> Option<String> {
         quoted(&mut setup, &code)?;
         setup.push_str(");");
     }
-    setup.push_str("return fn => { const key = Function.prototype.toString.call(fn); if (!images.has(key)) throw new TypeError('Unknown function'); return images.get(key); }; })();");
+    setup.push_str(include_str!("main_cases/instructions_suffix.raw.js"));
     Some(setup)
 }
 
@@ -1077,11 +1077,16 @@ fn promises(
         other => return other,
     }
     let options = CompileOptions::default();
-    let step = match run(compile(services, "stepPromiseTest();", options, policy)) {
+    let step = match run(compile(
+        services,
+        include_str!("main_cases/promise_step.js"),
+        options,
+        policy,
+    )) {
         Ok(program) => program,
         Err(error) => return Reply::compilation(error),
     };
-    let check = "failed === false && completed === true && timers.length === 0;";
+    let check = include_str!("main_cases/completed.js");
     let finish = match run(compile(services, check, options, policy)) {
         Ok(program) => program,
         Err(error) => return Reply::compilation(error),

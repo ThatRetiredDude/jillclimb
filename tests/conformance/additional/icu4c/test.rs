@@ -81,9 +81,18 @@ fn extract(source: &str) -> Result<Vec<(String, Case)>, &'static str> {
                     return Err("missing ICU casing field");
                 };
                 let script = if locale.is_empty() {
-                    format!(r#""{input}".to{method}()"#)
+                    format!(
+                        include_str!("cases/default_case.js.in"),
+                        input = input,
+                        method = method
+                    )
                 } else {
-                    format!(r#""{input}".toLocale{method}("{locale}")"#)
+                    format!(
+                        include_str!("cases/locale_case.js.in"),
+                        input = input,
+                        method = method,
+                        locale = locale
+                    )
                 };
                 let expected = output.encode_utf16().collect();
                 cases.push((format!("{name}/{index}"), Case { script, expected }));
@@ -141,9 +150,9 @@ fn inputs() -> jillclimb_observations::Result<()> {
 fn wrong_results() -> jillclimb_observations::Result<()> {
     let subject = Subject::new()?;
     for (script, expected) in [
-        ("'I'.toLowerCase()", "ı"),
-        ("'a'", "a𐐭"),
-        ("undefined", "undefined"),
+        (include_str!("cases/lower.js"), "ı"),
+        (include_str!("cases/a.js"), "a𐐭"),
+        (include_str!("cases/undefined.js"), "undefined"),
     ] {
         let case = Case {
             script: script.to_owned(),

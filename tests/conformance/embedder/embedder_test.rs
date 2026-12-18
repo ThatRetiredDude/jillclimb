@@ -60,40 +60,72 @@ fn shared_language_behavior() {
 fn postlude_only_vetoes() {
     let check =
         |mode, code, post| request_parts(mode, &[code, "a.js", "default", "postlude", post]);
-    let done = "print('Test262:AsyncTestComplete')";
+    let done = include_str!("embedder_cases/complete.js");
     assert_eq!(
         check(
             "script",
-            "let n = 0; Promise.resolve().then(() => n++)",
-            "if (n !== 1) throw 0"
+            include_str!("embedder_cases/postlude_only_vetoes.js"),
+            include_str!("embedder_cases/check_n.js")
         ),
         "ok\n"
     );
     assert_eq!(
-        check("script", "let p = Promise.reject(1)", "p.catch(() => {})"),
+        check(
+            "script",
+            include_str!("embedder_cases/reject_into_p.js"),
+            include_str!("embedder_cases/handle_p.js")
+        ),
         "unsupported\n"
     );
     assert_eq!(
         check(
             "script",
-            "throw new RangeError()",
-            "throw new SyntaxError()"
+            include_str!("embedder_cases/throw_range.js"),
+            include_str!("embedder_cases/throw_syntax.js")
         ),
         "throw RangeError\n"
     );
     assert_eq!(
-        check("script", "0", "throw new TypeError()"),
+        check(
+            "script",
+            include_str!("embedder_cases/zero.js"),
+            include_str!("embedder_cases/throw_type.js")
+        ),
         "unsupported\n"
     );
-    assert_eq!(check("script", "0", "Promise.reject(1)"), "unsupported\n");
-    assert_eq!(check("async-script", "0", done), "failure\n");
+    assert_eq!(
+        check(
+            "script",
+            include_str!("embedder_cases/zero.js"),
+            include_str!("embedder_cases/reject.js")
+        ),
+        "unsupported\n"
+    );
+    assert_eq!(
+        check("async-script", include_str!("embedder_cases/zero.js"), done),
+        "failure\n"
+    );
     assert_eq!(check("async-script", done, done), "failure\n");
     for fields in [
-        ["postlude", "0", "postlude", "1"],
+        [
+            "postlude",
+            include_str!("embedder_cases/zero.js"),
+            "postlude",
+            include_str!("embedder_cases/one_literal.js"),
+        ],
         ["shell", "share", "shell", "timeout"],
-        ["shell", "undeclared", "postlude", "0"],
+        [
+            "shell",
+            "undeclared",
+            "postlude",
+            include_str!("embedder_cases/zero.js"),
+        ],
     ] {
-        let mut parts = vec!["/*", "a.js", "default"];
+        let mut parts = vec![
+            include_str!("embedder_cases/open_comment.raw.js"),
+            "a.js",
+            "default",
+        ];
         parts.extend(fields);
         assert!(!send(&frame("script", &parts)).status.success());
     }
@@ -104,15 +136,20 @@ fn postlude_only_vetoes() {
 #[test]
 fn compiled_listings() {
     let run = |code| request_parts("script", &[code, "a.js", "default", "shell", "disassemble"]);
-    let source = r#"
-        let a = () => {tag: 3 + 6;}, b = function() { return "a\\b"; };
-        if (!$instructions(a).includes('Int8 9') || $instructions(b).includes('Int8 9') ||
-            !$instructions(b).includes('a\\\\b')) throw 0;
-    "#;
+    let source = include_str!("embedder_cases/compiled_listings.js");
     assert_eq!(run(source), "ok\n");
-    assert_eq!(run("let a = () => 1, b = () => 1;"), "unsupported\n");
-    assert_eq!(run("$instructions(Math.abs)"), "throw TypeError\n");
-    assert_eq!(raw("$instructions()"), "throw ReferenceError\n");
+    assert_eq!(
+        run(include_str!("embedder_cases/compiled_listings_2.js")),
+        "unsupported\n"
+    );
+    assert_eq!(
+        run(include_str!("embedder_cases/native_instructions.js")),
+        "throw TypeError\n"
+    );
+    assert_eq!(
+        raw(include_str!("embedder_cases/no_instructions.js")),
+        "throw ReferenceError\n"
+    );
 }
 
 /// A guest timer can cancel its request. Shell grants do not leak
@@ -121,15 +158,18 @@ fn compiled_listings() {
 fn shell_capabilities() {
     let mut frames = frame(
         "script",
-        &["$guestTimeout(0)", "a.js", "default", "shell", "timeout"],
+        &[
+            include_str!("embedder_cases/timeout.js"),
+            "a.js",
+            "default",
+            "shell",
+            "timeout",
+        ],
     );
     frames.extend(frame(
         "script",
         &[
-            "const a = new SharedArrayBuffer(1), b = new SharedArrayBuffer(1);\
-         const x = new Uint8Array(a), y = new Uint8Array(b); x[0] = 7;\
-         $share(a); $share(a, b); if (y[0] !== 7) throw 1;\
-         y[0]++; if (x[0] !== 8 || typeof $guestTimeout !== 'undefined') throw 2;",
+            include_str!("embedder_cases/shell_capabilities.js"),
             "a.js",
             "default",
             "shell",
@@ -139,7 +179,7 @@ fn shell_capabilities() {
     frames.extend(frame(
         "script",
         &[
-            "if (typeof $share !== 'undefined' || typeof $guestTimeout !== 'undefined') throw 1",
+            include_str!("embedder_cases/shell_capabilities_2.js"),
             "a.js",
             "default",
         ],
@@ -175,9 +215,18 @@ fn example() {
 /// A script can pass only if compilation and execution both succeed.
 #[test]
 fn script() {
-    assert_eq!(request("script", "1 +\n2 * 3"), "ok\n");
-    assert_eq!(request("script", "/*"), "parse SyntaxError\n");
-    assert_ne!(request("script", "throw 1;"), "ok\n");
+    assert_eq!(
+        request("script", include_str!("embedder_cases/script.js")),
+        "ok\n"
+    );
+    assert_eq!(
+        request("script", include_str!("embedder_cases/open_comment.raw.js")),
+        "parse SyntaxError\n"
+    );
+    assert_ne!(
+        request("script", include_str!("embedder_cases/throw_one.js")),
+        "ok\n"
+    );
 }
 
 /// Only the test source can produce a parse verdict. Invalid or throwing
@@ -190,66 +239,122 @@ fn test_phases() {
             &[source, "probe.js", "default", "harness/helper.js", helper],
         )
     };
-    assert_eq!(context("script", "1;", "2;"), "ok\n");
-    assert_eq!(context("script", "/*", "2;"), "parse SyntaxError\n");
-    assert_eq!(context("module", "/*", "2;"), "parse SyntaxError\n");
-    assert_eq!(context("script", "1;", "/*"), "unsupported\n");
-    assert_eq!(context("script", "1;", "throw 2;"), "unsupported\n");
-    assert_ne!(context("script", "throw 1;", "2;"), "ok\n");
-    assert_ne!(context("async-script", "1;", "2;"), "ok\n");
+    assert_eq!(
+        context(
+            "script",
+            include_str!("embedder_cases/one.js"),
+            include_str!("embedder_cases/two.js")
+        ),
+        "ok\n"
+    );
+    assert_eq!(
+        context(
+            "script",
+            include_str!("embedder_cases/open_comment.raw.js"),
+            include_str!("embedder_cases/two.js")
+        ),
+        "parse SyntaxError\n"
+    );
+    assert_eq!(
+        context(
+            "module",
+            include_str!("embedder_cases/open_comment.raw.js"),
+            include_str!("embedder_cases/two.js")
+        ),
+        "parse SyntaxError\n"
+    );
+    assert_eq!(
+        context(
+            "script",
+            include_str!("embedder_cases/one.js"),
+            include_str!("embedder_cases/open_comment.raw.js")
+        ),
+        "unsupported\n"
+    );
+    assert_eq!(
+        context(
+            "script",
+            include_str!("embedder_cases/one.js"),
+            include_str!("embedder_cases/throw_two.js")
+        ),
+        "unsupported\n"
+    );
+    assert_ne!(
+        context(
+            "script",
+            include_str!("embedder_cases/throw_one.js"),
+            include_str!("embedder_cases/two.js")
+        ),
+        "ok\n"
+    );
+    assert_ne!(
+        context(
+            "async-script",
+            include_str!("embedder_cases/one.js"),
+            include_str!("embedder_cases/two.js")
+        ),
+        "ok\n"
+    );
 }
 
 /// Only the prelude's own constructor and prototype identify its
 /// ordinary runtime errors. Forged names and getters cannot supply it.
 #[test]
 fn harness_constructor_identity() {
-    let helper = "function Test262Error(message) { this.message = message }";
+    let helper = include_str!("embedder_cases/install_test262_error.js");
     let context = |mode, source, helper| {
         request_parts(
             mode,
             &[source, "a.js", "default", "harness/helper.js", helper],
         )
     };
-    let subject = "throw new Test262Error('expected')";
+    let subject = include_str!("embedder_cases/test262_error.js");
     for mode in ["script", "module"] {
         assert_eq!(context(mode, subject, helper), "throw Test262Error\n");
         assert_eq!(
-            context(mode, "throw new TypeError()", helper),
+            context(mode, include_str!("embedder_cases/throw_type.js"), helper),
             "throw TypeError\n"
         );
-        assert_eq!(context(mode, "/*", helper), "parse SyntaxError\n");
+        assert_eq!(
+            context(
+                mode,
+                include_str!("embedder_cases/open_comment.raw.js"),
+                helper
+            ),
+            "parse SyntaxError\n"
+        );
         assert_eq!(
             context(
                 mode,
                 subject,
-                "function Test262Error(){}; throw new Test262Error()"
+                include_str!("embedder_cases/empty_test262_error.raw.js")
             ),
             "unsupported\n"
         );
     }
     assert_eq!(
-        raw("function Test262Error(){}; throw new Test262Error()"),
+        raw(include_str!("embedder_cases/empty_test262_error.raw.js")),
         "failure\n"
     );
     for source in [
-        "throw 'Test262Error'",
-        "throw { name: 'Test262Error' }",
-        "throw { constructor: Test262Error }",
-        "throw new (function Test262Error() {})()",
-        "Test262Error = function Test262Error(){}; throw new Test262Error()",
-        "Object.defineProperty(Test262Error, 'name', {value:'Other'}); throw new Test262Error()",
-        "Test262Error.prototype = { constructor: Test262Error }; throw new Test262Error()",
-        "Test262Error.prototype.constructor = Error; throw new Test262Error()",
-        "Object.defineProperty(Test262Error.prototype, 'constructor', {get(){return Test262Error}}); throw new Test262Error()",
-        "let o = new Test262Error(); Object.defineProperty(o, 'constructor', {get(){return Test262Error}}); throw o",
-        "throw new Proxy(new Test262Error(), {})",
+        include_str!("embedder_cases/harness_constructor_identity.js"),
+        include_str!("embedder_cases/harness_constructor_identity_2.js"),
+        include_str!("embedder_cases/harness_constructor_identity_3.js"),
+        include_str!("embedder_cases/harness_constructor_identity_4.js"),
+        include_str!("embedder_cases/harness_constructor_identity_5.js"),
+        include_str!("embedder_cases/harness_constructor_identity_6.js"),
+        include_str!("embedder_cases/harness_constructor_identity_7.js"),
+        include_str!("embedder_cases/harness_constructor_identity_8.js"),
+        include_str!("embedder_cases/harness_constructor_identity_9.js"),
+        include_str!("embedder_cases/harness_constructor_identity_10.js"),
+        include_str!("embedder_cases/harness_constructor_identity_11.js"),
     ] {
         assert_eq!(context("script", source, helper), "failure\n", "{source}");
     }
     assert_eq!(
         context(
             "async-script",
-            "print('Test262:AsyncTestFailure:x'); throw new Test262Error()",
+            include_str!("embedder_cases/harness_constructor_identity_12.js"),
             helper
         ),
         "failure\n"
@@ -268,23 +373,35 @@ fn standalone_modules() {
                 "root.js",
                 "default",
                 "harness/globals.js",
-                "let local = 3; function read() { return local; }",
+                include_str!("embedder_cases/standalone_modules.js"),
                 "./irrelevant.js",
-                "/*",
+                include_str!("embedder_cases/open_comment.raw.js"),
             ],
         )
     };
     assert_eq!(
-        module("export let local = 4; if (this !== undefined || read() !== 3) throw 1;"),
+        module(include_str!("embedder_cases/standalone_modules_2.js")),
         "ok\n"
     );
-    assert_eq!(module("with ({}) {}"), "parse SyntaxError\n");
-    assert_eq!(module("export const x = 1; x = 2;"), "throw TypeError\n");
-    assert_eq!(module("import './absent.js'; throw 1;"), "unsupported\n");
-    let asynchronous = |source| request_parts("async-module", &[source, "root.js", "default"]);
-    assert_eq!(asynchronous("export default 1;"), "failure\n");
     assert_eq!(
-        asynchronous("Promise.resolve().then(function(){print('Test262:AsyncTestComplete')});"),
+        module(include_str!("embedder_cases/with_object.js")),
+        "parse SyntaxError\n"
+    );
+    assert_eq!(
+        module(include_str!("embedder_cases/standalone_modules_3.js")),
+        "throw TypeError\n"
+    );
+    assert_eq!(
+        module(include_str!("embedder_cases/standalone_modules_4.js")),
+        "unsupported\n"
+    );
+    let asynchronous = |source| request_parts("async-module", &[source, "root.js", "default"]);
+    assert_eq!(
+        asynchronous(include_str!("embedder_cases/default_one.js")),
+        "failure\n"
+    );
+    assert_eq!(
+        asynchronous(include_str!("embedder_cases/standalone_modules_5.js")),
         "ok\n"
     );
 }
@@ -293,12 +410,7 @@ fn standalone_modules() {
 /// specifier and a cycle back to the root. Observe live exported cells.
 #[test]
 fn module_graph() {
-    let source = r"
-        import {count, increment} from './\u0062.js';
-        export function initial() { return 40; }
-        if (count !== 40) throw 1;
-        increment();
-        if (count !== 41) throw 2;";
+    let source = include_str!("embedder_cases/module_graph.js");
     assert_eq!(
         request_parts(
             "module",
@@ -307,10 +419,9 @@ fn module_graph() {
                 "root.js",
                 "default",
                 "./b.js",
-                "export * from './c.js';",
+                include_str!("embedder_cases/module_graph_2.js"),
                 "./c.js",
-                "import {initial} from './root.js'; export let count = initial();
-             export function increment() { count++; }",
+                include_str!("embedder_cases/module_graph_3.js"),
             ]
         ),
         "ok\n"
@@ -321,25 +432,8 @@ fn module_graph() {
 /// ten million units of work. Replay also exercises the cached helper.
 #[test]
 fn module_and_jobs_inherit_upstream_fuel() {
-    let helper = r"
-        function resize(value) {
-            const b = new ArrayBuffer(1, {maxByteLength: 1048576});
-            const view = new Uint8Array(b);
-            view[0] = value;
-            for (let i = 0; i < 13; i++) {
-                b.resize(1048576);
-                b.resize(1);
-            }
-            return view[0];
-        }
-        var first = resize(1);";
-    let root = r"
-        import {second} from './dep.js';
-        const third = $262.createRealm().evalScript('(' + resize + ')(3)');
-        const last = await Promise.resolve().then(() => resize(4));
-        if (first !== 1 || second !== 2 || third !== 3 || last !== 4)
-            throw new RangeError();
-        print('Test262:AsyncTestComplete');";
+    let helper = include_str!("embedder_cases/module_and_jobs_inherit_upstream_fuel.js");
+    let root = include_str!("embedder_cases/module_and_jobs_inherit_upstream_fuel_2.js");
     let case = frame(
         "async-module",
         &[
@@ -349,7 +443,7 @@ fn module_and_jobs_inherit_upstream_fuel() {
             "harness/resize.js",
             helper,
             "./dep.js",
-            "export const second = resize(2);",
+            include_str!("embedder_cases/module_and_jobs_inherit_upstream_fuel_3.js"),
         ],
     );
     let result = send(&case.repeat(2));
@@ -363,23 +457,18 @@ fn module_and_jobs_inherit_upstream_fuel() {
 #[test]
 fn imports_and_derived_realms_inherit_permissive_limits() {
     let mut dependency = " ".repeat(1_048_577);
-    dependency.push_str(
-        r"export function allocate() {
-            return $262.createRealm().evalScript('new ArrayBuffer(67108865).byteLength');
-        }",
-    );
-    let root = r"
-        import {allocate} from './dep.js';
-        const bytes = await Promise.resolve().then(allocate);
-        if (bytes !== 67108865) throw new RangeError();
-        print('Test262:AsyncTestComplete');";
+    dependency.push_str(include_str!(
+        "embedder_cases/imports_and_derived_realms_inherit_permissive_limits.js"
+    ));
+    let root =
+        include_str!("embedder_cases/imports_and_derived_realms_inherit_permissive_limits_2.js");
     let mut cases = frame(
         "async-module",
         &[root, "root.js", "default", "./dep.js", &dependency],
     );
     cases.extend(frame(
         "module",
-        &["import './dep.js';", "root.js", "default"],
+        &[include_str!("embedder_cases/dep.js"), "root.js", "default"],
     ));
     let result = send(&cases);
     assert!(result.status.success());
@@ -392,19 +481,28 @@ fn imports_and_derived_realms_inherit_permissive_limits() {
 #[test]
 fn static_attributes_preserve_phase_and_capability() {
     for (source, expected) in [
-        ("import './dep.js' with {};", "ok\n"),
         (
-            "import './dep.js' with {extra:''};",
+            include_str!("embedder_cases/static_attributes_preserve_phase_and_capability.js"),
+            "ok\n",
+        ),
+        (
+            include_str!("embedder_cases/static_attributes_preserve_phase_and_capability_2.js"),
             "resolution SyntaxError\n",
         ),
         (
-            "import './dep.js' with {a:'', a:''};",
+            include_str!("embedder_cases/static_attributes_preserve_phase_and_capability_3.raw.js"),
             "parse SyntaxError\n",
         ),
-        ("import './dep.js' with {type:'text'};", "ok\n"),
-        ("import './dep.js' with {type:'bytes'};", "unsupported\n"),
         (
-            "import './data.json' with {type:'json'};",
+            include_str!("embedder_cases/static_attributes_preserve_phase_and_capability_4.js"),
+            "ok\n",
+        ),
+        (
+            include_str!("embedder_cases/static_attributes_preserve_phase_and_capability_5.js"),
+            "unsupported\n",
+        ),
+        (
+            include_str!("embedder_cases/static_attributes_preserve_phase_and_capability_6.js"),
             "resolution SyntaxError\n",
         ),
     ] {
@@ -432,16 +530,25 @@ fn static_attributes_preserve_phase_and_capability() {
 fn empty_bare_modules_are_explicit() {
     for (body, expected) in [
         (
-            "const a = await import(''); if (a !== await import('') || a === await import('x') || Object.keys(a).length) throw 1;",
+            include_str!("embedder_cases/empty_bare_modules_are_explicit.js"),
             "ok\n",
         ),
-        ("await import('./x');", "unsupported\n"),
-        ("await import('y');", "unsupported\n"),
         (
-            "await import('x', {with: {type: 'text'}});",
+            include_str!("embedder_cases/empty_bare_modules_are_explicit_2.js"),
             "unsupported\n",
         ),
-        ("await import('x'); Promise.reject(1);", "unsupported\n"),
+        (
+            include_str!("embedder_cases/empty_bare_modules_are_explicit_3.js"),
+            "unsupported\n",
+        ),
+        (
+            include_str!("embedder_cases/empty_bare_modules_are_explicit_4.js"),
+            "unsupported\n",
+        ),
+        (
+            include_str!("embedder_cases/empty_bare_modules_are_explicit_5.js"),
+            "unsupported\n",
+        ),
     ] {
         assert_eq!(
             request_parts(
@@ -467,24 +574,36 @@ fn empty_bare_modules_are_explicit() {
 fn conflict_controls() {
     let check =
         |source, replay| request_parts("witness", &[source, "a.js", replay, "1", "default"]);
-    let rejected = "Promise.reject(1)";
-    let replay = "var $witnesses = 0; Promise.resolve().then(() => ++$witnesses);";
+    let rejected = include_str!("embedder_cases/reject.js");
+    let replay = include_str!("embedder_cases/conflict_controls.js");
     assert_eq!(
         check(rejected, replay),
         "verified single unhandled rejection\n"
     );
     assert_eq!(
-        check("Promise.reject(1); Promise.reject(2);", replay),
+        check(
+            include_str!("embedder_cases/conflict_controls_2.js"),
+            replay
+        ),
         "verified multiple unhandled rejections\n"
     );
-    assert_eq!(check("0", replay), "ok\n");
-    assert_eq!(check("throw new TypeError();", replay), "throw TypeError\n");
+    assert_eq!(
+        check(include_str!("embedder_cases/zero.js"), replay),
+        "ok\n"
+    );
+    assert_eq!(
+        check(
+            include_str!("embedder_cases/throw_type_terminated.js"),
+            replay
+        ),
+        "throw TypeError\n"
+    );
     for failed in [
-        "0",
-        "var $witnesses = 2;",
-        "var $witnesses = 1; throw 0;",
-        "var $witnesses = 1; Promise.reject(1);",
-        "/*",
+        include_str!("embedder_cases/zero.js"),
+        include_str!("embedder_cases/conflict_controls_3.js"),
+        include_str!("embedder_cases/conflict_controls_4.js"),
+        include_str!("embedder_cases/conflict_controls_5.js"),
+        include_str!("embedder_cases/open_comment.raw.js"),
     ] {
         let result = check(rejected, failed);
         assert!(!result.starts_with("verified") && !result.starts_with("ok"));
@@ -500,9 +619,9 @@ fn conflict_controls() {
 /// assertion or an absent completion signal must veto the witness.
 #[test]
 fn rejection_witnesses_do_not_hide_failures() {
-    let original = "Promise.reject(1);";
-    let capture = "globalThis.$rejected = Promise.reject(1);";
-    let check = "p => p.then(() => false, reason => reason === 1)";
+    let original = include_str!("embedder_cases/reject_terminated.js");
+    let capture = include_str!("embedder_cases/rejection_witnesses_do_not_hide_failures.js");
+    let check = include_str!("embedder_cases/rejection_witnesses_do_not_hide_failures_2.js");
     let run = |mode, source, replay| {
         request_parts(
             mode,
@@ -513,29 +632,44 @@ fn rejection_witnesses_do_not_hide_failures() {
                 check,
                 "default",
                 "harness/marker.js",
-                "void '$rejected';",
+                include_str!("embedder_cases/rejection_marker.js"),
             ],
         )
     };
     let verified = "ok checked-rejection\n";
     assert_eq!(run("rejection", original, capture), verified);
     for (source, replay) in [
-        ("Promise.reject(1); Promise.reject(1)", capture),
-        ("Promise.resolve(1)", capture),
-        ("Promise.reject(2)", capture),
-        ("Promise.reject(1); throw 1", capture),
         (
-            original,
-            "Promise.reject(1); globalThis.$rejected = Promise.resolve(1)",
+            include_str!("embedder_cases/rejection_witnesses_do_not_hide_failures_3.js"),
+            capture,
+        ),
+        (
+            include_str!("embedder_cases/rejection_witnesses_do_not_hide_failures_4.js"),
+            capture,
+        ),
+        (
+            include_str!("embedder_cases/rejection_witnesses_do_not_hide_failures_5.js"),
+            capture,
+        ),
+        (
+            include_str!("embedder_cases/rejection_witnesses_do_not_hide_failures_6.js"),
+            capture,
         ),
         (
             original,
-            "Promise.resolve(1); globalThis.$rejected = Promise.reject(1)",
+            include_str!("embedder_cases/rejection_witnesses_do_not_hide_failures_7.js"),
         ),
-        (original, "globalThis.$rejected = Promise.reject(2)"),
         (
             original,
-            "globalThis.$rejected = Promise.reject(1); Promise.reject(1)",
+            include_str!("embedder_cases/rejection_witnesses_do_not_hide_failures_8.js"),
+        ),
+        (
+            original,
+            include_str!("embedder_cases/rejection_witnesses_do_not_hide_failures_9.js"),
+        ),
+        (
+            original,
+            include_str!("embedder_cases/rejection_witnesses_do_not_hide_failures_10.js"),
         ),
     ] {
         assert_ne!(run("rejection", source, replay), verified);
@@ -547,15 +681,8 @@ fn rejection_witnesses_do_not_hide_failures() {
 /// Repeated requests for one type retain the same namespace and value.
 #[test]
 fn module_identity_includes_type() {
-    let file = "globalThis.ran = 1; export default 23;";
-    let source = "
-        import * as a from './dep.js' with {type:'text'};
-        import * as b from './dep.js' with {'t\\u0079pe':'te\\u0078t'};
-        import * as c from './other.js' with {type:'text'};
-        import * as js from './dep.js';
-        if (a !== b || a === c || a === js || a.default !== c.default ||
-            a.default !== 'globalThis.ran = 1; export default 23;' ||
-            js.default !== 23 || globalThis.ran !== 1) throw 1;";
+    let file = include_str!("embedder_cases/module_identity_includes_type.raw.js");
+    let source = include_str!("embedder_cases/module_identity_includes_type_2.js");
     assert_eq!(
         request_parts(
             "module",
@@ -571,8 +698,7 @@ fn module_identity_includes_type() {
         ),
         "ok\n"
     );
-    let source = "import value from './root.js' with {type:'text'}; globalThis.once = true;
-                  if (!value.startsWith('import value') || !value.endsWith('throw 1;')) throw 1;";
+    let source = include_str!("embedder_cases/module_identity_includes_type_3.raw.js");
     assert_eq!(
         request_parts("module", &[source, "root.js", "default"]),
         "ok\n"
@@ -584,18 +710,7 @@ fn module_identity_includes_type() {
 #[test]
 fn json_module_identity() {
     let data = r#"{"__proto__": [1]}"#;
-    let source = r#"
-        import text from './data.json' with {type:'text'};
-        import * as first from './data.json' with {type:'json'};
-        import * as again from './data.json' with {'ty\u0070e':'js\u006fn'};
-        import other from './other.json' with {type:'json'};
-        import {shared} from './forward.js';
-        if (text !== '{"__proto__": [1]}' || first !== again) throw 1;
-        if (first.default !== shared || shared === other) throw 2;
-        if (Object.getPrototypeOf(shared) !== Object.prototype) throw 3;
-        shared.__proto__[0] = 42;
-        if (again.default.__proto__[0] !== 42 || other.__proto__[0] !== 1) throw 4;
-    "#;
+    let source = include_str!("embedder_cases/json_module_identity.js");
     assert_eq!(
         request_parts(
             "module",
@@ -608,7 +723,7 @@ fn json_module_identity() {
                 "./other.json",
                 data,
                 "./forward.js",
-                "export { default as shared } from './data.json' with {type:'json'};",
+                include_str!("embedder_cases/json_module_identity_2.js"),
             ],
         ),
         "ok\n"
@@ -620,25 +735,40 @@ fn json_module_identity() {
 #[test]
 fn json_requires_explicit_fixture_and_type() {
     for (source, expected) in [
-        ("import './data.json';", "unsupported\n"),
-        ("import './data.json' with {type:'JSON'};", "unsupported\n"),
         (
-            "import './data.json' with {type:'json\\0'};",
+            include_str!("embedder_cases/json_requires_explicit_fixture_and_type.js"),
             "unsupported\n",
         ),
-        ("import './dep.js' with {type:'json'};", "unsupported\n"),
         (
-            "import './private.json' with {type:'json'};",
+            include_str!("embedder_cases/json_requires_explicit_fixture_and_type_2.js"),
             "unsupported\n",
         ),
-        ("import './root.json' with {type:'json'};", "unsupported\n"),
-        ("import '../data.json' with {type:'json'};", "unsupported\n"),
         (
-            "import './data.json' with {type:'json',extra:''};",
+            include_str!("embedder_cases/json_requires_explicit_fixture_and_type_3.js"),
+            "unsupported\n",
+        ),
+        (
+            include_str!("embedder_cases/json_requires_explicit_fixture_and_type_4.js"),
+            "unsupported\n",
+        ),
+        (
+            include_str!("embedder_cases/json_requires_explicit_fixture_and_type_5.js"),
+            "unsupported\n",
+        ),
+        (
+            include_str!("embedder_cases/json_requires_explicit_fixture_and_type_6.js"),
+            "unsupported\n",
+        ),
+        (
+            include_str!("embedder_cases/json_requires_explicit_fixture_and_type_7.js"),
+            "unsupported\n",
+        ),
+        (
+            include_str!("embedder_cases/json_requires_explicit_fixture_and_type_8.js"),
             "resolution SyntaxError\n",
         ),
         (
-            "import {x} from './data.json' with {type:'json'};",
+            include_str!("embedder_cases/json_requires_explicit_fixture_and_type_9.js"),
             "resolution SyntaxError\n",
         ),
     ] {
@@ -661,7 +791,7 @@ fn json_requires_explicit_fixture_and_type() {
     let mut invalid = frame(
         "module",
         &[
-            "import './data.json' with {type:'json'};",
+            include_str!("embedder_cases/static_attributes_preserve_phase_and_capability_6.js"),
             "root.js",
             "default",
             "./data.json",
@@ -686,31 +816,46 @@ fn static_text_requires_a_matching_grant() {
     };
     assert_eq!(
         run(
-            r#"import value from './dep.js' with {type:'text'};
-               if (value !== '";globalThis.ran=1;//\r\n\0🐈\\' || globalThis.ran) throw 1;"#,
+            include_str!("embedder_cases/static_text_requires_a_matching_grant.js"),
             "\";globalThis.ran=1;//\r\n\0🐈\\",
         ),
         "ok\n"
     );
     for (source, expected) in [
-        ("import './missing.js' with {type:'text'};", "unsupported\n"),
-        ("import './dep.js' with {type:'Text'};", "unsupported\n"),
-        ("import './dep.js' with {type:'text\\0'};", "unsupported\n"),
         (
-            "import './dep.js' with {type:'text', extra:''};",
+            include_str!("embedder_cases/static_text_requires_a_matching_grant_2.js"),
+            "unsupported\n",
+        ),
+        (
+            include_str!("embedder_cases/static_text_requires_a_matching_grant_3.js"),
+            "unsupported\n",
+        ),
+        (
+            include_str!("embedder_cases/static_text_requires_a_matching_grant_4.js"),
+            "unsupported\n",
+        ),
+        (
+            include_str!("embedder_cases/static_text_requires_a_matching_grant_5.js"),
             "resolution SyntaxError\n",
         ),
         (
-            "import {named} from './dep.js' with {type:'text'};",
+            include_str!("embedder_cases/static_text_requires_a_matching_grant_6.js"),
             "resolution SyntaxError\n",
         ),
     ] {
-        assert_eq!(run(source, "export const named = 1;"), expected, "{source}");
+        assert_eq!(
+            run(
+                source,
+                include_str!("embedder_cases/static_text_requires_a_matching_grant_7.js")
+            ),
+            expected,
+            "{source}"
+        );
     }
     let mut invalid = frame(
         "module",
         &[
-            "import './dep.js' with {type:'text'};",
+            include_str!("embedder_cases/static_attributes_preserve_phase_and_capability_4.js"),
             "root.js",
             "default",
             "./dep.js",
@@ -733,25 +878,60 @@ fn module_phases() {
             &[subject, "root.js", "default", "./dep.js", dependency],
         )
     };
-    let imports = "import {item} from './dep.js';";
-    assert_eq!(module("import", "/*"), "parse SyntaxError\n");
-    assert_eq!(module(imports, "/*"), "resolution SyntaxError\n");
-    assert_eq!(module(imports, "throw 1;"), "resolution SyntaxError\n");
+    let imports = include_str!("embedder_cases/module_phases.js");
     assert_eq!(
-        module(imports, "export const item = 1; item = 2;"),
+        module(
+            include_str!("embedder_cases/incomplete_import.raw.js"),
+            include_str!("embedder_cases/open_comment.raw.js")
+        ),
+        "parse SyntaxError\n"
+    );
+    assert_eq!(
+        module(imports, include_str!("embedder_cases/open_comment.raw.js")),
+        "resolution SyntaxError\n"
+    );
+    assert_eq!(
+        module(imports, include_str!("embedder_cases/throw_one.js")),
+        "resolution SyntaxError\n"
+    );
+    assert_eq!(
+        module(imports, include_str!("embedder_cases/module_phases_2.js")),
         "throw TypeError\n"
     );
-    assert_eq!(module("import './absent.js';", "/*"), "unsupported\n");
-    assert_eq!(module("import '../dep.js';", "/*"), "unsupported\n");
+    assert_eq!(
+        module(
+            include_str!("embedder_cases/module_phases_3.js"),
+            include_str!("embedder_cases/open_comment.raw.js")
+        ),
+        "unsupported\n"
+    );
+    assert_eq!(
+        module(
+            include_str!("embedder_cases/module_phases_4.js"),
+            include_str!("embedder_cases/open_comment.raw.js")
+        ),
+        "unsupported\n"
+    );
     assert_eq!(
         request_parts(
             "module",
-            &["import './a.json';", "root.js", "default", "./a.json", "/*"]
+            &[
+                include_str!("embedder_cases/module_phases_5.js"),
+                "root.js",
+                "default",
+                "./a.json",
+                "/*"
+            ]
         ),
         "unsupported\n"
     );
     for files in [
-        ["./dep.js", "", "./dep.js", "/*"],
+        [
+            "./dep.js",
+            "",
+            "./dep.js",
+            include_str!("embedder_cases/open_comment.raw.js"),
+        ],
         ["./root.js", "", "./dep.js", ""],
     ] {
         let mut parts = vec![imports, "root.js", "default"];
@@ -766,12 +946,8 @@ fn module_phases() {
 /// reuse a key, while byte-identical modules with different names stay distinct.
 #[test]
 fn fixture_identities() {
-    let source = r"
-        import {id as first} from './é.js';
-        import {id as again} from './\u00e9.js';
-        import {id as second} from './e\u0301.js';
-        if (first !== again || first === second) throw new Error();";
-    let dependency = "export const id = {};";
+    let source = include_str!("embedder_cases/fixture_identities.js");
+    let dependency = include_str!("embedder_cases/fixture_identities_2.js");
     assert_eq!(
         request_parts(
             "module",
@@ -794,14 +970,31 @@ fn fixture_identities() {
 #[test]
 fn fixture_frame_validation() {
     for mode in ["script", "module"] {
-        let mut bytes = frame(mode, &["42;", "root.js", "default", "./unused.js", "x"]);
+        let mut bytes = frame(
+            mode,
+            &[
+                include_str!("embedder_cases/answer.js"),
+                "root.js",
+                "default",
+                "./unused.js",
+                include_str!("embedder_cases/x.raw.js"),
+            ],
+        );
         *bytes.last_mut().unwrap() = 0xff;
         let result = send(&bytes);
         assert!(result.status.success());
         assert_eq!(result.stdout, b"ok\n");
         let bytes = frame(
             mode,
-            &["/*", "root.js", "default", "./a.js", "", "./a.js", ""],
+            &[
+                include_str!("embedder_cases/open_comment.raw.js"),
+                "root.js",
+                "default",
+                "./a.js",
+                "",
+                "./a.js",
+                "",
+            ],
         );
         let result = send(&bytes);
         assert!(!result.status.success());
@@ -813,16 +1006,7 @@ fn fixture_frame_validation() {
 /// bindings. The dependency body runs only once in either root goal.
 #[test]
 fn dynamic_fixture_identity() {
-    let source = r"
-        globalThis.count = 0;
-        Promise.all([import('./a.js'), import('./\u0061.js')]).then(pair => {
-            if (pair[0] !== pair[1] || count !== 1) throw new Error();
-            return import('./a.js').then(third => {
-                pair[0].advance();
-                if (third === pair[0] && third.value === 42 && count === 1)
-                    print('Test262:AsyncTestComplete');
-            });
-        });";
+    let source = include_str!("embedder_cases/dynamic_fixture_identity.js");
     for mode in ["async-script", "async-module"] {
         assert_eq!(
             request_parts(
@@ -832,11 +1016,11 @@ fn dynamic_fixture_identity() {
                     "root.js",
                     "default",
                     "./a.js",
-                    "export {value, advance} from './b.js';",
+                    include_str!("embedder_cases/dynamic_fixture_identity_2.js"),
                     "./b.js",
-                    "globalThis.count++; export let value = 41; export function advance(){ value++ }",
+                    include_str!("embedder_cases/dynamic_fixture_identity_3.js"),
                     "./unused.js",
-                    "/*",
+                    include_str!("embedder_cases/open_comment.raw.js"),
                 ]
             ),
             "ok\n"
@@ -848,12 +1032,21 @@ fn dynamic_fixture_identity() {
 /// Early success, a guest throw and byte-identical referrers cannot hide it.
 #[test]
 fn dynamic_overlap() {
-    for dependency in ["import './c.js';", "import('./c.js');"] {
+    for dependency in [
+        include_str!("embedder_cases/dynamic_overlap.js"),
+        include_str!("embedder_cases/dynamic_overlap_2.js"),
+    ] {
         for (finish, expected) in [
-            ("print('Test262:AsyncTestComplete')", "ok\n"),
-            ("throw new TypeError()", "throw TypeError\n"),
+            (include_str!("embedder_cases/complete.js"), "ok\n"),
+            (
+                include_str!("embedder_cases/throw_type.js"),
+                "throw TypeError\n",
+            ),
         ] {
-            let source = format!("import('./a.js'); import('./b.js'); {finish}");
+            let source = format!(
+                include_str!("embedder_cases/dynamic_overlap.js.in"),
+                finish = finish
+            );
             assert_eq!(
                 request_parts(
                     "async-script",
@@ -866,7 +1059,7 @@ fn dynamic_overlap() {
                         "./b.js",
                         dependency,
                         "./c.js",
-                        "if (globalThis.ran) throw 17; globalThis.ran = true;",
+                        include_str!("embedder_cases/dynamic_overlap_3.js"),
                     ]
                 ),
                 expected,
@@ -875,14 +1068,21 @@ fn dynamic_overlap() {
         }
     }
     assert_eq!(
-        request_parts("module", &["import('./root.js')", "root.js", "default"],),
+        request_parts(
+            "module",
+            &[
+                include_str!("embedder_cases/dynamic_overlap_4.js"),
+                "root.js",
+                "default"
+            ],
+        ),
         "ok\n"
     );
     assert_eq!(
         request_parts(
             "script",
             &[
-                "import('./missing.js'); throw new TypeError()",
+                include_str!("embedder_cases/dynamic_overlap_5.js"),
                 "root.js",
                 "default",
                 "./granted.js",
@@ -897,11 +1097,8 @@ fn dynamic_overlap() {
 /// Repeat grants to the same importing source preserve namespace identity.
 #[test]
 fn distinct_named_images() {
-    let source = "
-        Promise.all([import('./a.js'), import('./b.js'), import('./a.js')]).then(([a,b,c]) => {
-            if (a !== b && a === c && a.x !== b.x) print('Test262:AsyncTestComplete');
-        });";
-    let module = "export const x = {};";
+    let source = include_str!("embedder_cases/distinct_named_images.js");
+    let module = include_str!("embedder_cases/distinct_named_images_2.js");
     assert_eq!(
         request_parts(
             "async-script",
@@ -917,12 +1114,12 @@ fn distinct_named_images() {
 /// or program from the preceding request cannot answer a new import.
 #[test]
 fn dynamic_grant_lifetime() {
-    let subject = "import('./dep.js').then(m => {
-        if (m.value === 42) print('Test262:AsyncTestComplete');
-        else print('Test262:AsyncTestFailure:wrong value');
-    })";
+    let subject = include_str!("embedder_cases/dynamic_grant_lifetime.js");
     let mut frames = Vec::new();
-    for dependency in ["export let value = 42;", "export let value = 41;"] {
+    for dependency in [
+        include_str!("embedder_cases/dynamic_grant_lifetime_2.js"),
+        include_str!("embedder_cases/dynamic_grant_lifetime_3.js"),
+    ] {
         frames.extend(frame(
             "async-script",
             &[subject, "root.js", "default", "./dep.js", dependency],
@@ -938,31 +1135,33 @@ fn dynamic_grant_lifetime() {
 /// child closure cannot borrow the caller's grant or hide a denial.
 #[test]
 fn fixture_grants_follow_defining_realm() {
-    let primary = r"
-        const child = $262.createRealm();
-        child.global.load = () => import('./dep.js');
-        Promise.all([child.evalScript('load()'), import('./dep.js')]).then(pair => {
-            if (pair[0] === pair[1] && pair[0].owner === $262)
-                print('Test262:AsyncTestComplete');
-            else print('Test262:AsyncTestFailure:wrong owner');
-        });";
-    let foreign = r#"
-        const load = $262.createRealm().evalScript("() => import('./dep.js')");
-        print('Test262:AsyncTestComplete');
-        Promise.resolve().then(load);"#;
+    let primary = include_str!("embedder_cases/fixture_grants_follow_defining_realm.js");
+    let foreign = include_str!("embedder_cases/fixture_grants_follow_defining_realm_2.js");
     for mode in ["async-script", "async-module"] {
         let mut frames = Vec::new();
         for (source, file) in [
-            (primary, "export const owner = $262;"),
-            (primary, "export const owner = null;"),
-            (foreign, "export const owner = $262;"),
+            (
+                primary,
+                include_str!("embedder_cases/fixture_grants_follow_defining_realm_3.js"),
+            ),
+            (
+                primary,
+                include_str!("embedder_cases/fixture_grants_follow_defining_realm_4.js"),
+            ),
+            (
+                foreign,
+                include_str!("embedder_cases/fixture_grants_follow_defining_realm_3.js"),
+            ),
         ] {
             frames.extend(frame(
                 mode,
                 &[source, "root.js", "default", "./dep.js", file],
             ));
         }
-        frames.extend(frame("script", &["import('./dep.js');"]));
+        frames.extend(frame(
+            "script",
+            &[include_str!("embedder_cases/dynamic_dep.js")],
+        ));
         let output = send(&frames);
         assert!(output.status.success());
         assert_eq!(output.stdout, b"ok\nfailure\nunsupported\nunsupported\n");
@@ -975,14 +1174,22 @@ fn fixture_grants_follow_defining_realm() {
 #[test]
 fn dynamic_fixture_errors() {
     for (dependency, kind) in [
-        ("/*", "SyntaxError"),
-        ("import {absent} from './ok.js';", "SyntaxError"),
-        ("throw new RangeError();", "RangeError"),
+        (
+            include_str!("embedder_cases/open_comment.raw.js"),
+            "SyntaxError",
+        ),
+        (
+            include_str!("embedder_cases/dynamic_fixture_errors.js"),
+            "SyntaxError",
+        ),
+        (
+            include_str!("embedder_cases/dynamic_fixture_errors_2.js"),
+            "RangeError",
+        ),
     ] {
         let subject = format!(
-            "import('./dep.js').catch(e => {{
-                 if (e.constructor === {kind}) print('Test262:AsyncTestComplete');
-             }});"
+            include_str!("embedder_cases/dynamic_fixture_errors.js.in"),
+            kind = kind
         );
         assert_eq!(
             request_parts(
@@ -1010,8 +1217,8 @@ fn dynamic_fixture_denials() {
         r"./\ud800.js",
     ] {
         let source = format!(
-            "import('{name}').catch(() => print('Test262:AsyncTestComplete'));
-             print('Test262:AsyncTestComplete');"
+            include_str!("embedder_cases/dynamic_fixture_denials.js.in"),
+            name = name
         );
         assert_eq!(
             request_parts(
@@ -1021,13 +1228,13 @@ fn dynamic_fixture_denials() {
                     "root.js",
                     "default",
                     "./dep.js",
-                    "1;",
+                    include_str!("embedder_cases/one.js"),
                     "./file.json",
-                    "1;",
+                    include_str!("embedder_cases/one.js"),
                     "./data.txt",
-                    "1;",
+                    include_str!("embedder_cases/one.js"),
                     "./\u{fffd}.js",
-                    "1;",
+                    include_str!("embedder_cases/one.js"),
                 ]
             ),
             "unsupported\n",
@@ -1037,7 +1244,7 @@ fn dynamic_fixture_denials() {
     let mut invalid = frame(
         "async-script",
         &[
-            "import('./dep.js').catch(() => print('Test262:AsyncTestComplete'));",
+            include_str!("embedder_cases/dynamic_fixture_denials.js"),
             "root.js",
             "default",
             "./dep.js",
@@ -1058,7 +1265,7 @@ fn closed_directory(mode: &str, source: &str) -> String {
             "root.js",
             "default",
             "./dep.js",
-            "export const value = 23;",
+            include_str!("embedder_cases/closed_directory.js"),
             "module-directory",
             "dep.js\0private.js\0root.js",
         ],
@@ -1069,27 +1276,9 @@ fn closed_directory(mode: &str, source: &str) -> String {
 /// Resolving a granted fixture still requires the original module bytes.
 #[test]
 fn absent_dynamic_script() {
-    let source = r"
-        let done = false;
-        import('./missing-1_2.js').then(
-            () => { throw new Error(); },
-            e => {
-                if (!done || !(e instanceof TypeError)) throw new Error();
-                return import('./dep.js');
-            }
-        ).then(m => {
-            if (m.value !== 23) throw new Error();
-            print('Test262:AsyncTestComplete');
-        });
-        done = true;
-    ";
+    let source = include_str!("embedder_cases/absent_dynamic_script.js");
     assert_eq!(closed_directory("async-script", source), "ok\n");
-    let source = r"
-        let caught = false;
-        try { await import('./other.js'); }
-        catch (e) { caught = e instanceof TypeError; }
-        if (!caught) throw new Error();
-    ";
+    let source = include_str!("embedder_cases/absent_dynamic_script_2.js");
     assert_eq!(closed_directory("module", source), "ok\n");
 }
 
@@ -1112,8 +1301,10 @@ fn directory_preserves_denials() {
         r"./\u0000.js",
         r"./\ud800.js",
     ] {
-        let source =
-            format!("import('{name}').catch(() => {{}}); print('Test262:AsyncTestComplete');");
+        let source = format!(
+            include_str!("embedder_cases/directory_preserves_denials.js.in"),
+            name = name
+        );
         assert_eq!(
             closed_directory("async-script", &source),
             "unsupported\n",
@@ -1121,7 +1312,7 @@ fn directory_preserves_denials() {
         );
     }
     assert_eq!(
-        closed_directory("module", "import './missing.js';"),
+        closed_directory("module", include_str!("embedder_cases/missing.js")),
         "unsupported\n"
     );
 }
@@ -1131,25 +1322,29 @@ fn directory_preserves_denials() {
 #[test]
 fn absent_script_completion_checks() {
     for (mode, source, expected) in [
-        ("script", "import('./missing.js');", "unsupported\n"),
         (
             "script",
-            "import('./missing.js'); throw new TypeError();",
+            include_str!("embedder_cases/dynamic_missing.js"),
+            "unsupported\n",
+        ),
+        (
+            "script",
+            include_str!("embedder_cases/absent_script_completion_checks.js"),
             "unsupported\n",
         ),
         (
             "async-script",
-            "import('./missing.js').catch(() => {});",
+            include_str!("embedder_cases/absent_script_completion_checks_2.js"),
             "failure\n",
         ),
         (
             "async-script",
-            "import('./missing.js').catch(e => { print('Test262:AsyncTestComplete'); if (!(e instanceof SyntaxError)) throw 42; });",
+            include_str!("embedder_cases/absent_script_completion_checks_3.js"),
             "unsupported\n",
         ),
         (
             "async-script",
-            "import('./missing.js').catch(() => print('Test262:AsyncTestComplete')); print('Test262:AsyncTestComplete');",
+            include_str!("embedder_cases/absent_script_completion_checks_4.js"),
             "failure\n",
         ),
     ] {
@@ -1162,7 +1357,7 @@ fn absent_script_completion_checks() {
 #[test]
 fn invalid_closed_directory() {
     let args = [
-        "let ; =",
+        include_str!("embedder_cases/invalid_declaration.raw.js"),
         "root.js",
         "default",
         "./dep.js",
@@ -1196,13 +1391,13 @@ fn invalid_closed_directory() {
 #[test]
 fn prelude_fixture_grant() {
     let parts = [
-        "throw new TypeError();",
+        include_str!("embedder_cases/throw_type_terminated.js"),
         "root.js",
         "default",
         "harness/prelude.js",
-        "import('./dep.js');",
+        include_str!("embedder_cases/dynamic_dep.js"),
         "./dep.js",
-        "throw new TypeError();",
+        include_str!("embedder_cases/throw_type_terminated.js"),
     ];
     for mode in ["script", "module"] {
         assert_eq!(request_parts(mode, &parts), "unsupported\n");
@@ -1213,20 +1408,12 @@ fn prelude_fixture_grant() {
 /// Success and inverted checks must replay in separate fresh requests.
 #[test]
 fn request_clock() {
-    let probe = "const start = Date.now();
-        const next = new Date().getTime();
-        const child = $262.createRealm().evalScript('Date.now()');
-        import('./clock.js').then(m => {
-            const end = Date.now();
-            if (start === 0 && next === 1 && child === 2 && m.time === 3 && end === 4)
-                print('Test262:AsyncTestComplete');
-            else print('Test262:AsyncTestFailure:unexpected time');
-        });";
+    let probe = include_str!("embedder_cases/request_clock.js");
     let mut frames = Vec::new();
     for mode in ["async-module", "async-script"] {
         for fixture in [
-            "export const time = Date.now()",
-            "export const time = -Date.now()",
+            include_str!("embedder_cases/request_clock_2.js"),
+            include_str!("embedder_cases/request_clock_3.js"),
         ] {
             frames.extend(frame(
                 mode,
@@ -1244,9 +1431,14 @@ fn request_clock() {
 /// A changed script under the same filename must never use the old code.
 #[test]
 fn helper_identity() {
-    let subject = "if (x !== 1) throw 1; x = 9;";
+    let subject = include_str!("embedder_cases/helper_identity.js");
     let mut requests = Vec::new();
-    for helper in ["let x = 1;", "let x = 1;", "throw 2;", "let x = 1;"] {
+    for helper in [
+        include_str!("embedder_cases/helper_identity_2.js"),
+        include_str!("embedder_cases/helper_identity_2.js"),
+        include_str!("embedder_cases/throw_two.js"),
+        include_str!("embedder_cases/helper_identity_2.js"),
+    ] {
         requests.extend(frame(
             "script",
             &[subject, "a.js", "default", "harness/helper.js", helper],
@@ -1263,18 +1455,15 @@ fn helper_identity() {
 fn hidden_constructor() {
     let module = |source| request_parts("module", &[source, "x.js", "default"]);
     assert_eq!(
-        module(
-            "
-        if ('AbstractModuleSource' in globalThis) throw 1;
-        let source = $262.AbstractModuleSource;
-        if (typeof source !== 'function' || source.prototype.constructor !== source) throw 2;
-    "
-        ),
+        module(include_str!("embedder_cases/hidden_constructor.js")),
         "ok\n"
     );
-    assert_eq!(module("$262.AbstractModuleSource()"), "throw TypeError\n");
     assert_eq!(
-        module("new $262.AbstractModuleSource()"),
+        module(include_str!("embedder_cases/hidden_constructor_2.js")),
+        "throw TypeError\n"
+    );
+    assert_eq!(
+        module(include_str!("embedder_cases/hidden_constructor_3.js")),
         "throw TypeError\n"
     );
 }
@@ -1283,11 +1472,7 @@ fn hidden_constructor() {
 /// object, including strict identity, nullish handling and method dispatch.
 #[test]
 fn web_host_object() {
-    let source = "
-        let object = $262.IsHTMLDDA;
-        if (object === undefined || object === null || object !== (object ?? 1)) throw 1;
-        if (object || typeof object !== 'undefined' || !(object == null)) throw 2;
-        if (object() !== null || object('') !== null || object?.() !== null) throw 3;";
+    let source = include_str!("embedder_cases/web_host_object.js");
     assert_eq!(
         request_parts("script", &[source, "x.js", "default"]),
         "ok\n"
@@ -1296,7 +1481,7 @@ fn web_host_object() {
         request_parts(
             "script",
             &[
-                "if ($262.IsHTMLDDA !== undefined) throw 1;",
+                include_str!("embedder_cases/web_host_object_2.js"),
                 "x.js",
                 "default"
             ]
@@ -1309,12 +1494,9 @@ fn web_host_object() {
 /// even inside a guest catch block.
 #[test]
 fn host_bindings() {
+    assert_eq!(raw(include_str!("embedder_cases/host_bindings.js")), "ok\n");
     assert_eq!(
-        raw("if ($262.global !== globalThis || typeof print !== 'function') throw 1;"),
-        "ok\n"
-    );
-    assert_eq!(
-        raw("try { $262.agent.start(''); } catch (e) {}"),
+        raw(include_str!("embedder_cases/host_bindings_2.js")),
         "unsupported\n"
     );
 }
@@ -1324,17 +1506,23 @@ fn host_bindings() {
 #[test]
 fn generated_source() {
     assert_eq!(
-        raw(
-            "var x = 7; function f(x) { return eval('x') + Function('return x')(); }
-             if (f(5) !== 12) throw 1;"
-        ),
+        raw(include_str!("embedder_cases/generated_source.js")),
         "ok\n"
     );
-    assert_eq!(raw("eval('/*')"), "throw SyntaxError\n");
-    assert_eq!(raw("Function('/*')"), "throw SyntaxError\n");
-    assert_eq!(raw("eval('1';"), "parse SyntaxError\n");
     assert_eq!(
-        raw("try { eval('$262.agent.start(1)') } catch(e) {}"),
+        raw(include_str!("embedder_cases/generated_source_2.js")),
+        "throw SyntaxError\n"
+    );
+    assert_eq!(
+        raw(include_str!("embedder_cases/generated_source_3.js")),
+        "throw SyntaxError\n"
+    );
+    assert_eq!(
+        raw(include_str!("embedder_cases/generated_source_4.raw.js")),
+        "parse SyntaxError\n"
+    );
+    assert_eq!(
+        raw(include_str!("embedder_cases/generated_source_5.js")),
         "unsupported\n"
     );
 }
@@ -1343,17 +1531,18 @@ fn generated_source() {
 /// Declarations persist and a syntax error is thrown into the calling script.
 #[test]
 fn host_script() {
+    assert_eq!(raw(include_str!("embedder_cases/host_script.js")), "ok\n");
     assert_eq!(
-        raw("let x = 7;
-            function f(x) { return $262.evalScript('let y = x; y'); }
-            if (f(9) !== 7 || y !== 7) throw 1;"),
-        "ok\n"
+        raw(include_str!("embedder_cases/host_script_2.js")),
+        "throw SyntaxError\n"
     );
-    assert_eq!(raw("$262.evalScript('/*')"), "throw SyntaxError\n");
-    assert_eq!(raw("$262.evalScript(7)"), "throw TypeError\n");
-    assert_eq!(raw("$262.gc()"), "ok\n");
     assert_eq!(
-        raw("try { $262.evalScript('$262.agent.getReport()') } catch(e) {}"),
+        raw(include_str!("embedder_cases/host_script_3.js")),
+        "throw TypeError\n"
+    );
+    assert_eq!(raw(include_str!("embedder_cases/host_script_4.js")), "ok\n");
+    assert_eq!(
+        raw(include_str!("embedder_cases/host_script_5.js")),
         "unsupported\n"
     );
 }
@@ -1362,28 +1551,7 @@ fn host_script() {
 /// any prelude or state from the realm that created them.
 #[test]
 fn secondary_realms() {
-    let code = "
-        let other = $262.createRealm();
-        if (other.global.$262 !== other || other.global.Object === Object) throw 1;
-        if (other.global.secret !== undefined || typeof other.global.print !== 'function') throw 2;
-        if (typeof other.AbstractModuleSource !== 'function' ||
-            other.AbstractModuleSource === $262.AbstractModuleSource ||
-            'AbstractModuleSource' in other.global) throw 3;
-        if (other.IsHTMLDDA === $262.IsHTMLDDA || other.IsHTMLDDA() !== null) throw 4;
-        let evaluate = other.evalScript;
-        if (evaluate.call($262, 'var secret = 23; this;') !== other.global) throw 5;
-        if (other.global.secret !== 23 || secret !== 7) throw 6;
-        let third = evaluate('$262.createRealm()');
-        if (third.global.secret !== undefined || third.global.Object === other.global.Object) throw 7;
-        if (third.evalScript('globalThis.$262') !== third) throw 8;
-        try { evaluate('/*'); throw 9; } catch (e) {
-            if (e.constructor !== other.global.SyntaxError) throw 10;
-        }
-        for (const key of ['$262', 'print']) {
-            let d = Object.getOwnPropertyDescriptor(other.global, key);
-            if (!d.writable || !d.configurable || d.enumerable) throw 11;
-        }
-        if ($262.evalScript.call(other, 'this') !== globalThis) throw 12;";
+    let code = include_str!("embedder_cases/secondary_realms.js");
     for mode in ["script", "module"] {
         assert_eq!(
             request_parts(
@@ -1393,7 +1561,7 @@ fn secondary_realms() {
                     "r.js",
                     "default",
                     "harness/helper.js",
-                    "var secret = 7"
+                    include_str!("embedder_cases/secondary_realms_2.js")
                 ]
             ),
             "ok\n"
@@ -1408,15 +1576,14 @@ fn secondary_authority() {
     let mut bytes = frame(
         "script",
         &[
-            "try { $262.createRealm().evalScript('$262.agent.start()') } catch (e) {}
-             throw new TypeError()",
+            include_str!("embedder_cases/secondary_authority.js"),
             "r.js",
             "default",
         ],
     );
     bytes.extend(frame(
         "script",
-        &["if ('$262' in globalThis || 'print' in globalThis) throw 1"],
+        &[include_str!("embedder_cases/secondary_authority_2.js")],
     ));
     let result = send(&bytes);
     assert!(result.status.success());
@@ -1427,8 +1594,11 @@ fn secondary_authority() {
 /// test. Duplicating a signal across realms is still an error.
 #[test]
 fn print_across_realms() {
-    let done = "$262.createRealm().global.print('Test262:AsyncTestComplete');";
-    let duplicate = format!("{done} print('Test262:AsyncTestComplete')");
+    let done = include_str!("embedder_cases/print_across_realms.js");
+    let duplicate = format!(
+        include_str!("embedder_cases/print_across_realms.js.in"),
+        done = done
+    );
     let mut bytes = Vec::new();
     for code in [done, &duplicate, ""] {
         bytes.extend(frame("async-script", &[code, "r.js", "default"]));
@@ -1443,17 +1613,19 @@ fn print_across_realms() {
 #[test]
 fn host_detachment() {
     assert_eq!(
-        raw("let a = new ArrayBuffer(4); let b = a;
-            $262.detachArrayBuffer(a); if (b.byteLength !== 0) throw 1;"),
+        raw(include_str!("embedder_cases/host_detachment.js")),
         "ok\n"
     );
     for expr in [
-        "{}",
-        "new ArrayBuffer(4), undefined",
-        "new SharedArrayBuffer(4)",
+        include_str!("embedder_cases/empty_object.js"),
+        include_str!("embedder_cases/host_detachment_2.raw.js"),
+        include_str!("embedder_cases/host_detachment_3.raw.js"),
     ] {
         assert_eq!(
-            raw(&format!("$262.detachArrayBuffer({expr});")),
+            raw(&format!(
+                include_str!("embedder_cases/host_detachment.js.in"),
+                expr = expr
+            )),
             "throw TypeError\n"
         );
     }
@@ -1463,23 +1635,32 @@ fn host_detachment() {
 /// drained reaction. Neither another request nor a prelude may supply it.
 #[test]
 fn async_signal() {
-    let done = "print('Test262:AsyncTestComplete');";
-    let fail = "print('Test262:AsyncTestFailure:Error: failed');";
+    let done = include_str!("embedder_cases/async_signal.js");
+    let fail = include_str!("embedder_cases/async_signal_2.js");
     let mode = "async-script";
     let mut requests = Vec::new();
     for source in [
-        &format!("Promise.resolve(1).then(function(){{{done}}});"),
-        "1;",
+        &format!(
+            include_str!("embedder_cases/async_signal.js.in"),
+            done = done
+        ),
+        include_str!("embedder_cases/one.js"),
         &format!("{done}{fail}"),
         &format!("{fail}{done}"),
         &format!("{done}{done}"),
-        "print('Test262:AsyncTestComplete!');",
+        include_str!("embedder_cases/async_signal_3.js"),
     ] {
         requests.extend(frame(mode, &[source, "a.js", "default"]));
     }
     requests.extend(frame(
         mode,
-        &["1;", "a.js", "default", "harness/bad.js", done],
+        &[
+            include_str!("embedder_cases/one.js"),
+            "a.js",
+            "default",
+            "harness/bad.js",
+            done,
+        ],
     ));
     let output = send(&requests);
     assert!(output.status.success());
@@ -1493,13 +1674,13 @@ fn async_signal() {
 /// unavailable agent cannot report any phase of a negative test.
 #[test]
 fn contradictory_observations() {
-    let failed = "print('Test262:AsyncTestFailure:assertion'); throw new TypeError()";
+    let failed = include_str!("embedder_cases/contradictory_observations.js");
     for mode in ["async-script", "async-module"] {
         assert_eq!(
             request_parts(mode, &[failed, "a.js", "default"]),
             "failure\n"
         );
-        let denied = "print('Test262:AsyncTestFailure:assertion'); $262.agent.start('')";
+        let denied = include_str!("embedder_cases/contradictory_observations_2.js");
         assert_eq!(
             request_parts(mode, &[denied, "a.js", "default"]),
             "unsupported\n"
@@ -1507,7 +1688,14 @@ fn contradictory_observations() {
     }
     for mode in ["script", "module"] {
         assert_eq!(
-            request_parts(mode, &["/*", "a.js", "true"]),
+            request_parts(
+                mode,
+                &[
+                    include_str!("embedder_cases/open_comment.raw.js"),
+                    "a.js",
+                    "true"
+                ]
+            ),
             if mode == "module" {
                 "unsupported\n"
             } else {
@@ -1515,7 +1703,14 @@ fn contradictory_observations() {
             }
         );
         assert_eq!(
-            request_parts(mode, &["/*", "a.js", "false"]),
+            request_parts(
+                mode,
+                &[
+                    include_str!("embedder_cases/open_comment.raw.js"),
+                    "a.js",
+                    "false"
+                ]
+            ),
             "parse SyntaxError\n"
         );
     }
@@ -1531,24 +1726,39 @@ fn detached_subject_rejections() {
     let mut ordinal = 2;
     for mode in ["script", "async-script", "module", "async-module"] {
         let done = if mode.starts_with("async-") {
-            "print('Test262:AsyncTestComplete');"
+            include_str!("embedder_cases/async_signal.js")
         } else {
             ""
         };
         for (body, handled) in [
-            ("Promise.reject('private');", false),
-            ("void (async function() { await 1; throw 2 })();", false),
-            ("Promise.reject(3).then(() => 4);", false),
             (
-                "var p = $262.createRealm().global.Promise.reject(4); Object.setPrototypeOf(p, null);",
+                include_str!("embedder_cases/detached_subject_rejections.js"),
                 false,
             ),
-            ("Promise.reject(3).then(() => 4).catch(() => {});", true),
             (
-                "var p = Promise.reject(5); Promise.resolve().then(() => p.catch(() => {}));",
+                include_str!("embedder_cases/detached_subject_rejections_2.js"),
+                false,
+            ),
+            (
+                include_str!("embedder_cases/detached_subject_rejections_3.js"),
+                false,
+            ),
+            (
+                include_str!("embedder_cases/detached_subject_rejections_4.js"),
+                false,
+            ),
+            (
+                include_str!("embedder_cases/detached_subject_rejections_5.js"),
                 true,
             ),
-            ("new Promise(() => {});", true),
+            (
+                include_str!("embedder_cases/detached_subject_rejections_6.js"),
+                true,
+            ),
+            (
+                include_str!("embedder_cases/detached_subject_rejections_7.js"),
+                true,
+            ),
         ] {
             let source = format!("{body} {done}");
             bytes.extend(frame(mode, &[&source, "a.js", "default"]));
@@ -1576,9 +1786,9 @@ fn rejection_beside_guest_error() {
     for mode in ["async-script", "async-module"] {
         let mut bytes = Vec::new();
         for code in [
-            "Promise.resolve().then(() => { throw 1 }); throw new TypeError()",
-            "let p = Promise.reject(2); Promise.resolve().then(() => p.catch(() => {})); throw new TypeError()",
-            "Promise.resolve().then(() => print('Test262:AsyncTestFailure:assertion')); throw new TypeError()",
+            include_str!("embedder_cases/rejection_beside_guest_error.js"),
+            include_str!("embedder_cases/rejection_beside_guest_error_2.js"),
+            include_str!("embedder_cases/rejection_beside_guest_error_3.js"),
         ] {
             bytes.extend(frame(mode, &[code, "root.js", "default"]));
         }
@@ -1595,9 +1805,9 @@ fn rejection_beside_guest_error() {
 fn helper_rejection_and_error_phases() {
     let mut bytes = Vec::new();
     for code in [
-        "/*",
-        "import {item} from './dep.js';",
-        "throw new Test262Error()",
+        include_str!("embedder_cases/open_comment.raw.js"),
+        include_str!("embedder_cases/module_phases.js"),
+        include_str!("embedder_cases/helper_rejection_and_error_phases.js"),
     ] {
         bytes.extend(frame(
             "module",
@@ -1606,9 +1816,9 @@ fn helper_rejection_and_error_phases() {
                 "root.js",
                 "default",
                 "./dep.js",
-                "/*",
+                include_str!("embedder_cases/open_comment.raw.js"),
                 "harness/helper.js",
-                "function Test262Error(){}; Promise.reject(1);",
+                include_str!("embedder_cases/helper_rejection_and_error_phases_2.raw.js"),
             ],
         ));
     }
@@ -1625,7 +1835,11 @@ fn helper_rejection_and_error_phases() {
 /// diagnostics. A missing completion remains a failure on every worker.
 #[test]
 fn global_request_ordinals() {
-    let requests = frame("async-script", &["1;", "a.js", "default"]).repeat(2);
+    let requests = frame(
+        "async-script",
+        &[include_str!("embedder_cases/one.js"), "a.js", "default"],
+    )
+    .repeat(2);
     let output = send_lane(&requests, &["3", "4"]);
     assert!(output.status.success());
     assert_eq!(output.stdout, b"failure\nfailure\n");
@@ -1670,9 +1884,13 @@ fn supervised_receipts() {
         .unwrap();
     let mut requests = frame(
         "script",
-        &["print('crash'); throw new TypeError()", "a.js", "default"],
+        &[
+            include_str!("embedder_cases/supervised_receipts.js"),
+            "a.js",
+            "default",
+        ],
     );
-    requests.extend(frame("script", &["1 + 2"]));
+    requests.extend(frame("script", &[include_str!("embedder_cases/add.js")]));
     child.stdin.take().unwrap().write_all(&requests).unwrap();
     let result = child.wait_with_output().unwrap();
     assert!(result.status.success());
@@ -1691,8 +1909,10 @@ fn supervised_storage_refusal() {
     let limits = Workers::new(1).unwrap();
     assert!(limits.bytes() <= 256 * 1024 * 1024);
     let length = limits.bytes().checked_add(1).unwrap();
-    let source =
-        format!("try {{ new ArrayBuffer({length}) }} catch (_) {{ throw new TypeError() }}");
+    let source = format!(
+        include_str!("embedder_cases/supervised_storage_refusal.js.in"),
+        length = length
+    );
     let mut child = limits
         .command(embedder().get_program())
         .arg("--conformance-worker")
@@ -1716,10 +1936,10 @@ fn supervised_storage_refusal() {
 #[test]
 fn promise_completion() {
     for source in [
-        "1;",
-        "function stepPromiseTest() { return 'pass'; }",
-        "let completed = false, failed = false, timers = []; function stepPromiseTest() { return 'pass'; }",
-        "let completed = true, failed = true, timers = []; function stepPromiseTest() { return 'pass'; }",
+        include_str!("embedder_cases/one.js"),
+        include_str!("embedder_cases/promise_completion.js"),
+        include_str!("embedder_cases/promise_completion_2.js"),
+        include_str!("embedder_cases/promise_completion_3.js"),
     ] {
         assert_ne!(request("promises", source), "ok promises\n");
     }
@@ -1729,25 +1949,9 @@ fn promise_completion() {
 /// the final hook. A late failure invalidates a tentative pass.
 #[test]
 fn reaction_order() {
-    let source = "
-        let failed = false, completed = false, timers = [], stage = 0;
-        Promise.resolve(1).then(function(n) { stage = n });
-        function stepPromiseTest() {
-            if (stage === 1) {
-                stage = 0;
-                Promise.resolve(2).then(function(n) { stage = n });
-                return 'pending';
-            }
-            completed = stage === 2;
-            return 'pass';
-        }";
+    let source = include_str!("embedder_cases/reaction_order.js");
     assert_eq!(request("promises", source), "ok promises\n");
-    let late = "
-        let failed = false, completed = true, timers = [];
-        function stepPromiseTest() {
-            Promise.resolve(1).then(function() { failed = true });
-            return 'pass';
-        }";
+    let late = include_str!("embedder_cases/reaction_order_2.js");
     assert_eq!(request("promises", late), "failure\n");
 }
 
@@ -1760,39 +1964,128 @@ fn parse_comparison() {
         assert!(reply.starts_with("ok "), "{code}: {reply}");
         reply
     };
-    let baseline = parse("1 + 2 * 3");
-    assert_eq!(baseline, parse("(1) + /*...*/ ((2.0) * 3);"));
-    assert_eq!(parse("'a'"), parse(r#""\x61""#));
-    for code in ["(1 + 2) * 3", "1 + 2 / 3", "1 + 2 * 4", "1 + 3 * 2"] {
+    let baseline = parse(include_str!("embedder_cases/sum_product.raw.js"));
+    assert_eq!(
+        baseline,
+        parse(include_str!("embedder_cases/grouped_product.raw.js"))
+    );
+    assert_eq!(
+        parse(include_str!("embedder_cases/quoted_a.raw.js")),
+        parse(include_str!("embedder_cases/escaped_a.raw.js"))
+    );
+    for code in [
+        include_str!("embedder_cases/grouped_sum.raw.js"),
+        include_str!("embedder_cases/sum_quotient.raw.js"),
+        include_str!("embedder_cases/other_operand.raw.js"),
+        include_str!("embedder_cases/swapped_operands.raw.js"),
+    ] {
         assert_ne!(baseline, parse(code));
     }
-    assert_ne!(parse("1 - (2 - 3)"), parse("1 - 2 - 3"));
-    assert_ne!(parse(r"'\uD800'"), parse(r"'\uD801'"));
-    assert_eq!(parse("x,y,z"), parse("(x,y),z"));
-    assert_ne!(parse("x,y,z"), parse("x,(y,z)"));
-    assert_ne!(parse("f((x,y,z))"), parse("f((x,y),z)"));
-    assert_ne!(parse("x"), parse("y"));
-    assert_eq!(parse("({x: 3})"), parse("({'x': 3})"));
-    assert_eq!(parse("({1.0: 3})"), parse("({'1': 3})"));
-    assert_ne!(parse("({1.0: 3})"), parse("({'1.0': 3})"));
-    assert_ne!(parse("({x: 3})"), parse("({y: 3})"));
-    assert_ne!(parse("({x: 3})"), parse("({[x]: 3})"));
-    let field = parse("class C { x = 5; }");
-    assert_eq!(field, parse("class C { 'x' = 5; }"));
-    assert_eq!(parse("class C { 1.0; }"), parse("class C { '1'; }"));
-    assert_ne!(field, parse("class C { [x] = 5; }"));
-    assert_ne!(field, parse("class C { static x = 5; }"));
-    assert_ne!(field, parse("class C { x = '5'; }"));
-    let setter = parse("({__proto__: null})");
-    assert_eq!(setter, parse("({'__proto__': null})"));
-    assert_ne!(setter, parse("({['__proto__']: null})"));
-    assert_ne!(setter, parse("({__proto__})"));
-    assert_ne!(setter, parse("({set __proto__(p) {}})"));
-    assert_ne!(parse("x.y"), parse("x[y]"));
-    assert_ne!(parse("x?.y.z"), parse("(x?.y).z"));
-    assert_ne!(parse("new f()"), parse("f()"));
-    assert_ne!(parse("'use strict'"), parse("('use strict')"));
-    assert_eq!(request("parse-script", "/*"), "parse SyntaxError\n");
+    assert_ne!(
+        parse(include_str!("embedder_cases/grouped_difference.raw.js")),
+        parse(include_str!("embedder_cases/difference.raw.js"))
+    );
+    assert_ne!(
+        parse(include_str!("embedder_cases/high_surrogate.raw.js")),
+        parse(include_str!("embedder_cases/other_high_surrogate.raw.js"))
+    );
+    assert_eq!(
+        parse(include_str!("embedder_cases/sequence.raw.js")),
+        parse(include_str!("embedder_cases/left_sequence.raw.js"))
+    );
+    assert_ne!(
+        parse(include_str!("embedder_cases/sequence.raw.js")),
+        parse(include_str!("embedder_cases/right_sequence.raw.js"))
+    );
+    assert_ne!(
+        parse(include_str!("embedder_cases/sequence_argument.raw.js")),
+        parse(include_str!("embedder_cases/two_arguments.raw.js"))
+    );
+    assert_ne!(
+        parse(include_str!("embedder_cases/x.raw.js")),
+        parse(include_str!("embedder_cases/y.raw.js"))
+    );
+    assert_eq!(
+        parse(include_str!("embedder_cases/literal_key.raw.js")),
+        parse(include_str!("embedder_cases/quoted_key.raw.js"))
+    );
+    assert_eq!(
+        parse(include_str!("embedder_cases/numeric_key.raw.js")),
+        parse(include_str!("embedder_cases/quoted_integer_key.raw.js"))
+    );
+    assert_ne!(
+        parse(include_str!("embedder_cases/numeric_key.raw.js")),
+        parse(include_str!("embedder_cases/quoted_decimal_key.raw.js"))
+    );
+    assert_ne!(
+        parse(include_str!("embedder_cases/literal_key.raw.js")),
+        parse(include_str!("embedder_cases/other_key.raw.js"))
+    );
+    assert_ne!(
+        parse(include_str!("embedder_cases/literal_key.raw.js")),
+        parse(include_str!("embedder_cases/computed_key.raw.js"))
+    );
+    let field = parse(include_str!("embedder_cases/literal_field.raw.js"));
+    assert_eq!(
+        field,
+        parse(include_str!("embedder_cases/quoted_field.raw.js"))
+    );
+    assert_eq!(
+        parse(include_str!("embedder_cases/numeric_field.raw.js")),
+        parse(include_str!("embedder_cases/quoted_integer_field.raw.js"))
+    );
+    assert_ne!(
+        field,
+        parse(include_str!("embedder_cases/computed_field.raw.js"))
+    );
+    assert_ne!(
+        field,
+        parse(include_str!("embedder_cases/static_field.raw.js"))
+    );
+    assert_ne!(
+        field,
+        parse(include_str!("embedder_cases/string_initializer.raw.js"))
+    );
+    let setter = parse(include_str!("embedder_cases/proto_setter.raw.js"));
+    assert_eq!(
+        setter,
+        parse(include_str!("embedder_cases/quoted_proto.raw.js"))
+    );
+    assert_ne!(
+        setter,
+        parse(include_str!("embedder_cases/computed_proto.raw.js"))
+    );
+    assert_ne!(
+        setter,
+        parse(include_str!("embedder_cases/shorthand_proto.raw.js"))
+    );
+    assert_ne!(
+        setter,
+        parse(include_str!("embedder_cases/proto_accessor.raw.js"))
+    );
+    assert_ne!(
+        parse(include_str!("embedder_cases/member.raw.js")),
+        parse(include_str!("embedder_cases/indexed_member.raw.js"))
+    );
+    assert_ne!(
+        parse(include_str!("embedder_cases/optional_chain.raw.js")),
+        parse(include_str!("embedder_cases/grouped_optional.raw.js"))
+    );
+    assert_ne!(
+        parse(include_str!("embedder_cases/construct.raw.js")),
+        parse(include_str!("embedder_cases/call.raw.js"))
+    );
+    assert_ne!(
+        parse(include_str!("embedder_cases/strict.raw.js")),
+        parse(include_str!("embedder_cases/grouped_directive.raw.js"))
+    );
+    assert_eq!(
+        request(
+            "parse-script",
+            include_str!("embedder_cases/open_comment.raw.js")
+        ),
+        "parse SyntaxError\n"
+    );
 }
 
 /// Embedded newlines and invalid UTF-8 must not move a request boundary.
@@ -1848,52 +2141,62 @@ fn invalid_parts() {
 /// already signaled success. Async tests also need a completion signal.
 #[test]
 fn module_completion() {
-    let completed = "print('Test262:AsyncTestComplete');";
+    let completed = include_str!("embedder_cases/async_signal.js");
     for mode in ["module", "async-module"] {
         let evaluate = |source| request_parts(mode, &[source, "m.js", "default"]);
-        let subject = format!("await 42; {completed}");
+        let subject = format!(
+            include_str!("embedder_cases/module_completion.js.in"),
+            completed = completed
+        );
         assert_eq!(evaluate(&subject), "ok\n");
-        let pending = format!("{completed} await new Promise(() => {{}});");
+        let pending = format!(
+            include_str!("embedder_cases/module_completion_2.js.in"),
+            completed = completed
+        );
         let output = send(&frame(mode, &[&pending, "m.js", "default"]));
         assert!(output.status.success());
         assert_eq!(output.stdout, b"failure\n");
         assert!(String::from_utf8_lossy(&output.stderr).contains("missing module completion"));
-        let rejected = format!("{completed} await Promise.reject(new RangeError());");
+        let rejected = format!(
+            include_str!("embedder_cases/module_completion_3.js.in"),
+            completed = completed
+        );
         assert_eq!(evaluate(&rejected), "throw RangeError\n");
     }
-    let source = ["await 1;", "m.js", "default"];
+    let source = [
+        include_str!("embedder_cases/module_completion.js"),
+        "m.js",
+        "default",
+    ];
     assert_eq!(request_parts("module", &source), "ok\n");
     assert_eq!(request_parts("async-module", &source), "failure\n");
-    let failed = "print('Test262:AsyncTestFailure:bad'); await 42; throw new RangeError();";
+    let failed = include_str!("embedder_cases/module_completion_2.js");
     assert_eq!(
         request_parts("async-module", &[failed, "m.js", "default"]),
         "failure\n"
     );
-    assert_eq!(raw("new Promise(() => {});"), "ok\n");
+    assert_eq!(
+        raw(include_str!(
+            "embedder_cases/detached_subject_rejections_7.js"
+        )),
+        "ok\n"
+    );
 }
 
 /// The root's ready jobs advance in FIFO order after linking, and a
 /// rejection after resumption keeps its runtime phase and original value.
 #[test]
 fn module_job_order() {
-    let source = "
-        import {trace} from './dep.js';
-        Promise.resolve().then(() => trace.push('before'));
-        await 1;
-        trace.push('middle');
-        Promise.resolve().then(() => trace.push('after'));
-        await 2;
-        if (trace.join('|') !== 'dep|before|middle|after') throw new Error();
-        print('Test262:AsyncTestComplete');";
+    let source = include_str!("embedder_cases/module_job_order.js");
     let parts = [
         source,
         "root.js",
         "default",
         "./dep.js",
-        "export const trace = ['dep'];",
+        include_str!("embedder_cases/module_job_order_2.js"),
     ];
     assert_eq!(request_parts("async-module", &parts), "ok\n");
-    let thrown = "await 0; throw new Test262Error();";
+    let thrown = include_str!("embedder_cases/module_job_order_3.js");
     assert_eq!(
         request_parts(
             "module",
@@ -1902,7 +2205,7 @@ fn module_job_order() {
                 "root.js",
                 "default",
                 "harness/e.js",
-                "function Test262Error() {}"
+                include_str!("embedder_cases/module_job_order_4.js")
             ]
         ),
         "throw Test262Error\n"
@@ -1916,14 +2219,15 @@ fn rejected_evaluation_identity() {
     for mode in ["module", "async-module"] {
         let mut bytes = Vec::new();
         for body in [
-            "await 0; throw reason;",
-            "Promise.reject(reason); await 0; throw reason;",
-            "await 0; Promise.resolve().then(() => { throw reason }); throw reason;",
-            "let p = Promise.reject(reason); Promise.resolve().then(() => p.catch(() => {})); await 0; throw reason;",
-            "await 0; Promise.reject(reason);",
+            include_str!("embedder_cases/rejected_evaluation_identity.js"),
+            include_str!("embedder_cases/rejected_evaluation_identity_2.js"),
+            include_str!("embedder_cases/rejected_evaluation_identity_3.js"),
+            include_str!("embedder_cases/rejected_evaluation_identity_4.js"),
+            include_str!("embedder_cases/rejected_evaluation_identity_5.js"),
         ] {
             let subject = format!(
-                "const reason = new RangeError(); print('Test262:AsyncTestComplete'); {body}"
+                include_str!("embedder_cases/rejected_evaluation_identity.js.in"),
+                body = body
             );
             bytes.extend(frame(mode, &[&subject, "root.js", "default"]));
         }
@@ -1942,9 +2246,7 @@ fn rejected_evaluation_identity() {
 #[test]
 fn immediate_throw_precedes_job_mutation() {
     for mode in ["script", "module"] {
-        let subject = "let reason = new TypeError();
-            Promise.resolve().then(() => Object.setPrototypeOf(reason, RangeError.prototype));
-            throw reason;";
+        let subject = include_str!("embedder_cases/immediate_throw_precedes_job_mutation.js");
         assert_eq!(
             request_parts(mode, &[subject, "root.js", "default"]),
             "throw TypeError\n"
@@ -1959,13 +2261,13 @@ fn dynamic_fixture_rejection() {
     for mode in ["script", "module"] {
         let mut bytes = Vec::new();
         for dependency in [
-            "Promise.reject(4); export const value = 1;",
-            "let p = Promise.reject(4); Promise.resolve().then(() => p.catch(() => {})); export const value = 1;",
+            include_str!("embedder_cases/dynamic_fixture_rejection.js"),
+            include_str!("embedder_cases/dynamic_fixture_rejection_2.js"),
         ] {
             bytes.extend(frame(
                 mode,
                 &[
-                    "import('./dep.js');",
+                    include_str!("embedder_cases/dynamic_dep.js"),
                     "root.js",
                     "default",
                     "./dep.js",
@@ -1987,7 +2289,7 @@ fn dynamic_fixture_rejection() {
 /// exceptions never satisfy a parent negative, even after leaving.
 #[test]
 fn agent_grant_is_local() {
-    let source = "$262.agent.start('$262.agent.leaving()')";
+    let source = include_str!("embedder_cases/agent_grant_is_local.js");
     let grant = |code: &str| {
         request_parts(
             "script",
@@ -1997,12 +2299,13 @@ fn agent_grant_is_local() {
     assert_eq!(grant(source), "ok\n");
     assert_eq!(raw(source), "unsupported\n");
     assert_eq!(
-        grant("$262.agent.start('$262.agent.leaving(); throw new TypeError()')"),
+        grant(include_str!("embedder_cases/agent_grant_is_local_2.js")),
         "failure\n",
     );
     for (reaction, expected) in [("", "failure\n"), (".catch(() => {})", "throw TypeError\n")] {
         let source = format!(
-            "$262.agent.start('Promise.reject(7){reaction}; $262.agent.leaving()'); throw new TypeError()"
+            include_str!("embedder_cases/agent_grant_is_local.js.in"),
+            reaction = reaction
         );
         assert_eq!(grant(&source), expected);
     }
@@ -2011,8 +2314,7 @@ fn agent_grant_is_local() {
 /// Synchronous suspension is independent of the grant to spawn workers.
 #[test]
 fn blocking_permission() {
-    let wait =
-        "if (Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,2) !== 'timed-out') throw 1";
+    let wait = include_str!("embedder_cases/blocking_permission.js");
     assert_eq!(request_parts("script", &[wait, "x.js", "true"]), "ok\n");
     assert_eq!(
         request_parts("script", &[wait, "x.js", "false"]),
@@ -2026,7 +2328,14 @@ fn blocking_permission() {
         "throw TypeError\n"
     );
     assert_eq!(
-        request_parts("script", &["$262.agent.start('')", "x.js", "true"]),
+        request_parts(
+            "script",
+            &[
+                include_str!("embedder_cases/blocking_permission_2.js"),
+                "x.js",
+                "true"
+            ]
+        ),
         "unsupported\n"
     );
 }
@@ -2037,11 +2346,14 @@ fn blocking_permission() {
 fn agent_parent_finishes_jobs() {
     let mut bytes = Vec::new();
     for code in [
-        "setTimeout(() => { Promise.reject(9) }, 1); throw new TypeError()",
-        "const p = Promise.reject(8); setTimeout(() => { p.catch(() => {}) }, 1); throw new TypeError()",
-        "setTimeout(() => { Promise.reject(7) }, 1);",
+        include_str!("embedder_cases/agent_parent_finishes_jobs.js"),
+        include_str!("embedder_cases/agent_parent_finishes_jobs_2.js"),
+        include_str!("embedder_cases/agent_parent_finishes_jobs_3.js"),
     ] {
-        let source = format!("$262.agent.start('$262.agent.leaving()'); {code}");
+        let source = format!(
+            include_str!("embedder_cases/agent_parent_finishes_jobs.js.in"),
+            code = code
+        );
         bytes.extend(frame(
             "script",
             &[&source, "a.js", "default", "harness/atomicsHelper.js", ""],
@@ -2066,8 +2378,17 @@ fn fixtures_decline_suspended_agents() {
     let mut bytes = Vec::new();
     let mut expected = String::new();
     for mode in ["script", "async-script", "module", "async-module"] {
-        for source in ["/*", "throw new RangeError()"] {
-            let mut fields = vec![source, "root.js", "true", "./dep.js", "export default 1"];
+        for source in [
+            include_str!("embedder_cases/open_comment.raw.js"),
+            include_str!("embedder_cases/throw_range.js"),
+        ] {
+            let mut fields = vec![
+                source,
+                "root.js",
+                "true",
+                "./dep.js",
+                include_str!("embedder_cases/default_export.js"),
+            ];
             bytes.extend(frame(mode, &fields));
             fields[2] = "false";
             fields.extend(["harness/atomicsHelper.js", ""]);
@@ -2078,11 +2399,11 @@ fn fixtures_decline_suspended_agents() {
     bytes.extend(frame(
         "module",
         &[
-            "import n from './dep.js'; if (n !== 1) throw 0",
+            include_str!("embedder_cases/fixtures_decline_suspended_agents.js"),
             "root.js",
             "false",
             "./dep.js",
-            "export default 1",
+            include_str!("embedder_cases/default_export.js"),
         ],
     ));
     expected.push_str("ok\n");
@@ -2097,9 +2418,13 @@ fn fixtures_decline_suspended_agents() {
 #[test]
 fn join_failure_retains_parent_completion() {
     let mut bytes = Vec::new();
-    for end in ["", "throw new RangeError('private detail');"] {
+    for end in [
+        "",
+        include_str!("embedder_cases/join_failure_retains_parent_completion.js"),
+    ] {
         let source = format!(
-            "$262.agent.start('$262.agent.receiveBroadcast(() => $262.agent.leaving())'); {end}"
+            include_str!("embedder_cases/join_failure_retains_parent_completion.js.in"),
+            end = end
         );
         bytes.extend(frame(
             "script",
@@ -2114,7 +2439,11 @@ fn join_failure_retains_parent_completion() {
     }
     bytes.extend(frame(
         "script",
-        &["throw new TypeError();", "root.js", "default"],
+        &[
+            include_str!("embedder_cases/throw_type_terminated.js"),
+            "root.js",
+            "default",
+        ],
     ));
     let output = send(&bytes);
     assert!(output.status.success());
@@ -2130,20 +2459,7 @@ fn join_failure_retains_parent_completion() {
 /// enumerable entries once and reject unknown keys before loading.
 #[test]
 fn dynamic_module_types() {
-    let source = r"
-        let seen = 0;
-        const attrs = {get type() { ++seen; return 'json' }};
-        const p = import('./a.json', {with: attrs});
-        if (seen !== 1) throw 1;
-        const q = import('./a.json', {with: {type: 'text'}});
-        const r = import('./a.json', {with: {type: 'json'}});
-        const bad = import('./a.json', {with: {other: 'json'}}).then(
-            () => { throw 2; }, e => { if (!(e instanceof TypeError)) throw 3; });
-        Promise.all([p,q,r,bad]).then(([a,b,c]) => {
-            if (a !== c || a === b || a.default !== 17 || b.default !== '17')
-                throw 4;
-            print('Test262:AsyncTestComplete');
-        });";
+    let source = include_str!("embedder_cases/dynamic_module_types.js");
     assert_eq!(
         request_parts(
             "async-script",

@@ -1,0 +1,1 @@
+typeof Iterator === 'function' && typeof {method} === 'function'

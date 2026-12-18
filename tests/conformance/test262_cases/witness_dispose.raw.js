@@ -1,0 +1,1 @@
+assert(!('dispose' in stack)); stack.disposeAsync(); $witnesses++;

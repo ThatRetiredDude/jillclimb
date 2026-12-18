@@ -1,0 +1,8 @@
+;{scheduling}
+(async function() {{
+        const b = new Benchmark({{iterationCount: 1, expectedCacheCommentCount: 21222}});
+        await b.init();
+        if (b.prepareForNextIteration) await b.prepareForNextIteration();
+        {iteration}
+        return {check};
+    }})()

@@ -13,12 +13,14 @@ use jillclimb_support::{Support, frontmatter_lines, skipped_checks, skipped_chec
 /// It cannot prove that a dormant assertion executed.
 #[test]
 fn granted_prerequisites() -> Result<(), Box<dyn Error>> {
-    let body = "if (typeof timeout == 'function') { assert.sameValue(timeout(), 1); }";
-    let setup = "function timeout() { return 1; }";
+    let body = include_str!("cases/timeout_check.js");
+    let setup = include_str!("cases/timeout.js");
     assert!(skipped_checks(body, &[])?.is_some());
-    assert!(skipped_checks_with(body, &[], "const timeout = 1;")?.is_some());
+    assert!(skipped_checks_with(body, &[], include_str!("cases/timeout_constant.js"))?.is_some());
     assert!(skipped_checks_with(body, &[], setup)?.is_none());
-    assert!(skipped_checks_with("function f() { assert.sameValue(0, 1); }", &[], setup)?.is_some());
+    assert!(
+        skipped_checks_with(include_str!("cases/inactive_assertion.js"), &[], setup)?.is_some()
+    );
     Ok(())
 }
 
@@ -76,12 +78,7 @@ fn declared_prerequisites() -> Result<(), Box<dyn Error>> {
 #[test]
 fn non_constructor() -> Result<(), Box<dyn Error>> {
     let support = Support::probe(io::sink(), io::sink())?;
-    let source = "
-        try { new ({}).absent(); throw 1 } catch(e) { if (!(e instanceof TypeError)) throw e }
-        try { new Object.keys(); throw 2 } catch(e) { if (!(e instanceof TypeError)) throw e }
-        try { new Iterator.concat(); throw 3 } catch(e) { if (!(e instanceof TypeError)) throw e }
-        typeof Iterator.concat === 'function';
-    ";
+    let source = include_str!("cases/non_constructor.js");
     let policy = Policy::default();
     let realm = Realm::new(&Local, &policy);
     let code = run(compile(&Local, source, CompileOptions::default(), &policy))?;
@@ -135,12 +132,15 @@ fn line_breaks() {
 #[test]
 fn guarded_assertions() -> Result<(), Box<dyn Error>> {
     for condition in [
-        "typeof absent === \"function\"",
-        "typeof absent != 'undefined'",
-        "typeof absent == 'function'",
-        "typeof Intl !== 'object'",
+        include_str!("cases/guarded_assertions.raw.js"),
+        include_str!("cases/guarded_assertions_2.raw.js"),
+        include_str!("cases/guarded_assertions_3.raw.js"),
+        include_str!("cases/guarded_assertions_4.raw.js"),
     ] {
-        let subject = format!("if ({condition})\n{{ assert.sameValue(0, 1); }}");
+        let subject = format!(
+            include_str!("cases/guarded_assertions.js.in"),
+            condition = condition
+        );
         let policy = Policy::default();
         let realm = Realm::new(&Local, &policy);
         let code = run(compile(
@@ -156,13 +156,13 @@ fn guarded_assertions() -> Result<(), Box<dyn Error>> {
         );
     }
     for subject in [
-        "if (typeof Math === 'object') { assert(true); }",
-        "if (typeof Object != 'undefined') { assert(true); }",
-        "if (typeof absent !== 'object') { assert(true); }",
-        "if (typeof absent === 'function') { assert(false); } else { assert(true); }",
-        "if (typeof absent === 'function') { assert(false); } assert(true);",
-        "if (typeof absent === 'function') { throw 'assert'; }",
-        "if (typeof absent === 'function' || true) { assert(true); }",
+        include_str!("cases/guarded_assertions_5.js"),
+        include_str!("cases/guarded_assertions_6.js"),
+        include_str!("cases/guarded_assertions_7.js"),
+        include_str!("cases/guarded_assertions_8.js"),
+        include_str!("cases/guarded_assertions_9.js"),
+        include_str!("cases/guarded_assertions_10.js"),
+        include_str!("cases/guarded_assertions_11.js"),
     ] {
         assert_eq!(skipped_checks(subject, &[])?, None, "{subject}");
     }
@@ -174,12 +174,13 @@ fn guarded_assertions() -> Result<(), Box<dyn Error>> {
 #[test]
 fn partially_guarded_assertions() -> Result<(), Box<dyn Error>> {
     let policy = Policy::default();
-    for condition in ["this.absent && this.Array", "this.Array && this.absent"] {
+    for condition in [
+        include_str!("cases/absent_first.raw.js"),
+        include_str!("cases/absent_last.raw.js"),
+    ] {
         let source = format!(
-            "var seen = 0;
-             function assert(value) {{ seen++; if (!value) throw 1; }}
-             assert(true);
-             if ({condition}) {{ for (var item of [0]) {{ assert(item); }} }}"
+            include_str!("cases/partially_guarded_assertions.js.in"),
+            condition = condition
         );
         for strict in [false, true] {
             let options = CompileOptions {
@@ -189,7 +190,12 @@ fn partially_guarded_assertions() -> Result<(), Box<dyn Error>> {
             let realm = Realm::new(&Local, &policy);
             let code = run(compile(&Local, &source, options, &policy))?;
             run(realm.execute(&code))?;
-            let read = run(compile(&Local, "seen", options, &policy))?;
+            let read = run(compile(
+                &Local,
+                include_str!("cases/seen.js"),
+                options,
+                &policy,
+            ))?;
             assert_eq!(run(realm.execute(&read))?, Value::Number(1.0));
         }
         assert_eq!(
@@ -198,7 +204,7 @@ fn partially_guarded_assertions() -> Result<(), Box<dyn Error>> {
         );
     }
     // The separate probe executes neither the setup nor the guarded block.
-    let source = "setup(); if (this.absent /* note */ && this.Array) { assert.sameValue(1, 2); }";
+    let source = include_str!("cases/partially_guarded_assertions.js");
     assert_eq!(
         skipped_checks(source, &[])?,
         Some("guard[this.absent && this.Array]".into())
@@ -212,20 +218,20 @@ fn partially_guarded_assertions() -> Result<(), Box<dyn Error>> {
 #[test]
 fn unrelated_member_checks() -> Result<(), Box<dyn Error>> {
     for source in [
-        "if (this.Object && this.Array) { assert(true); }",
-        "if (this.absent && this.Array) { /* assert(false) */ }",
-        "if (this.absent && this.Array) { use(assert); }",
-        "if (this.absent && this.Array) { () => assert(false); }",
-        "if (this.absent && this.Array) { if (false) assert(false); }",
-        "if (this.absent && this.Array) { assert(false); } else { assert(true); }",
-        "if (this.absent && this.Array) { assert(false); } assert(true);",
-        "if (!this.absent && this.Array) { assert(true); }",
-        "if (this.absent || this.Array) { assert(true); }",
-        "if (this[choose()] && this.Array) { assert(true); }",
-        "(function () { if (this.absent && this.Array) { assert(true); } })();",
-        "var absent = true; if (this.absent && this.Array) { assert(true); }",
-        "this.absent = true; if (this.absent && this.Array) { assert(true); }",
-        "globalThis['absent'] = true; if (this.absent && this.Array) { assert(true); }",
+        include_str!("cases/unrelated_member_checks.js"),
+        include_str!("cases/unrelated_member_checks_2.js"),
+        include_str!("cases/unrelated_member_checks_3.js"),
+        include_str!("cases/unrelated_member_checks_4.js"),
+        include_str!("cases/unrelated_member_checks_5.js"),
+        include_str!("cases/unrelated_member_checks_6.js"),
+        include_str!("cases/unrelated_member_checks_7.js"),
+        include_str!("cases/unrelated_member_checks_8.js"),
+        include_str!("cases/unrelated_member_checks_9.js"),
+        include_str!("cases/unrelated_member_checks_10.js"),
+        include_str!("cases/unrelated_member_checks_11.js"),
+        include_str!("cases/unrelated_member_checks_12.js"),
+        include_str!("cases/unrelated_member_checks_13.js"),
+        include_str!("cases/unrelated_member_checks_14.js"),
     ] {
         assert_eq!(skipped_checks(source, &[])?, None, "{source}");
     }
@@ -236,29 +242,39 @@ fn unrelated_member_checks() -> Result<(), Box<dyn Error>> {
 /// resolution and stop probing an absent global before any suffix.
 #[test]
 fn guarded_setup() -> Result<(), Box<dyn Error>> {
-    let setup = "function helper() { throw 1; }";
+    let setup = include_str!("cases/guarded_setup.js");
     let guarded = |name| {
-        format!("{setup} if (typeof {name} != 'undefined' && helper()) {{ assert(false); }}")
+        format!(
+            include_str!("cases/guarded_setup.js.in"),
+            setup = setup,
+            name = name
+        )
     };
     assert!(skipped_checks(&guarded("absent"), &[])?.is_some());
     assert_eq!(skipped_checks(&guarded("Object"), &[])?, None);
     assert_eq!(skipped_checks(&guarded("helper"), &[])?, None);
 
-    let membership = |locale| {
-        format!(
-            "var wanted = ['{locale}'];
-         var sorter = new Intl.Collator(wanted, {{ localeMatcher: 'lookup' }});
-         if (wanted.indexOf(sorter.resolvedOptions().locale) !== -1) {{ assert(true); }}"
-        )
-    };
+    let membership = |locale| format!(include_str!("cases/guarded_setup_2.js.in"), locale = locale);
     assert!(skipped_checks(&membership("qaa"), &[])?.is_some());
     assert_eq!(skipped_checks(&membership("en"), &[])?, None);
     assert_eq!(
-        skipped_checks(&format!("{} assert(true);", membership("qaa")), &[])?,
+        skipped_checks(
+            &format!(
+                include_str!("cases/guarded_setup_3.js.in"),
+                membership("qaa")
+            ),
+            &[]
+        )?,
         None
     );
     assert_eq!(
-        skipped_checks(&format!("var x = fail(); {}", membership("qaa")), &[])?,
+        skipped_checks(
+            &format!(
+                include_str!("cases/guarded_setup_4.js.in"),
+                membership("qaa")
+            ),
+            &[]
+        )?,
         None
     );
     Ok(())
@@ -270,10 +286,8 @@ fn guarded_setup() -> Result<(), Box<dyn Error>> {
 fn receiver_prerequisites() -> Result<(), Box<dyn Error>> {
     let subject = |names| {
         format!(
-            "const methods = {{ Array: [{names}] }};
-         for (var key in methods) for (var name of methods[key]) {{
-           assert.throws(TypeError, function() {{ Array.prototype[name].call(null); }});
-         }}"
+            include_str!("cases/receiver_prerequisites.js.in"),
+            names = names
         )
     };
     assert_eq!(skipped_checks(&subject("'map'"), &[])?, None);
@@ -286,8 +300,7 @@ fn receiver_prerequisites() -> Result<(), Box<dyn Error>> {
         skipped_checks(&subject("'hasOwnProperty'"), &[])?.as_deref(),
         Some("Array.prototype.hasOwnProperty")
     );
-    let unrelated = "var unused = {Array:['missing']};
-                     assert.throws(TypeError, function(){ Array.prototype['missing'].call(null); });";
+    let unrelated = include_str!("cases/receiver_prerequisites.js");
     assert_eq!(skipped_checks(unrelated, &[])?, None);
     assert_eq!(skipped_checks(&subject("\"'absent'\""), &[])?, None);
     Ok(())
@@ -297,8 +310,8 @@ fn receiver_prerequisites() -> Result<(), Box<dyn Error>> {
 /// assertion to a synchronous script. Keep real invocations and handlers.
 #[test]
 fn unobserved_assertions() -> Result<(), Box<dyn Error>> {
-    let inert = "var root = this; function check() { assert.sameValue(root, 0); }";
-    let ignored = "(async function () { assert(false); })();";
+    let inert = include_str!("cases/unobserved_assertions.js");
+    let ignored = include_str!("cases/unobserved_assertions_2.js");
     assert_eq!(
         skipped_checks(inert, &[])?.as_deref(),
         Some("uninvoked-assertions")
@@ -310,18 +323,18 @@ fn unobserved_assertions() -> Result<(), Box<dyn Error>> {
     assert_eq!(skipped_checks(ignored, &["async"])?, None);
     assert_eq!(skipped_checks(ignored, &["module"])?, None);
     assert_eq!(
-        skipped_checks("(async () => { assert(false); })()", &[])?.as_deref(),
+        skipped_checks(include_str!("cases/unobserved_assertions_3.js"), &[])?.as_deref(),
         Some("discarded-async-assertions")
     );
     for subject in [
-        "function f() { return 'assert(false)'; }",
-        "function f() { pass(assert); }",
-        "function f() { assert(false); } f();",
-        "var result = f(); function f() { assert(false); }",
-        "(function () { assert(false); })();",
-        "(async function () { assert(false); })().catch(report);",
-        "assert(true); (async function () { assert(false); })();",
-        "function f() {} if (Object.keys(f).length) { assert(false); }",
+        include_str!("cases/unobserved_assertions_4.js"),
+        include_str!("cases/unobserved_assertions_5.js"),
+        include_str!("cases/unobserved_assertions_6.js"),
+        include_str!("cases/unobserved_assertions_7.js"),
+        include_str!("cases/unobserved_assertions_8.js"),
+        include_str!("cases/unobserved_assertions_9.js"),
+        include_str!("cases/unobserved_assertions_10.js"),
+        include_str!("cases/unobserved_assertions_11.js"),
     ] {
         assert_eq!(skipped_checks(subject, &[])?, None, "{subject}");
     }
@@ -340,11 +353,9 @@ fn language_prerequisites() -> Result<(), Box<dyn Error>> {
     let policy = Policy::default();
     let direct = |service: &str, tag: &str| -> Result<String, Box<dyn Error>> {
         let source = format!(
-            "const opt = {{localeMatcher: 'lookup'}};
-             if ({service} === Intl.DisplayNames) opt.type = 'language';
-             const found = {service}.supportedLocalesOf(['{tag}'], opt);
-             const actual = new {service}('{tag}', opt).resolvedOptions().locale;
-             found.join(',') + '|' + actual"
+            include_str!("cases/language_prerequisites.js.in"),
+            service = service,
+            tag = tag
         );
         let realm = Realm::new(&Local, &policy);
         let code = run(compile(&Local, &source, CompileOptions::default(), &policy))?;

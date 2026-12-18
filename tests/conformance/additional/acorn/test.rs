@@ -14,12 +14,7 @@ const FILE: &str = "tests-class-features-2022.js";
 
 // Require evidence of class syntax support before crediting a syntax error.
 // The unresolved base and the throw are intentional. No program may run.
-const VALID: &str = "throw 0; class C extends Base {
-    #x; static #y; field = this.#x; [this.#x];
-    get #g() {} set #g(x) {}
-    static { this.#y = 1; }
-    #m(obj) { super.prop; return #x in obj; }
-}";
+const VALID: &str = include_str!("cases/valid.js");
 
 struct Registration<'a> {
     source: String,
@@ -227,11 +222,11 @@ fn literal_framing() -> Result<()> {
     assert_eq!(literal(r#""\\u0041\n𩸽""#)?.0, "\\u0041\n𩸽");
     assert_eq!(literal("`a\nb`")?.0, "a\nb");
     for input in [
-        "test(`${x}`, {}, {ecmaVersion: 13})",
-        "test('x' + 'y', {}, {ecmaVersion: 13})",
-        "test('x', {}, {})",
-        "test('x', {}, {ecmaVersion: 13, allowSuperOutsideMethod: true})",
-        "testFail('x', '', {ecmaVersion: 13})",
+        include_str!("cases/literal_framing.raw.js"),
+        include_str!("cases/literal_framing_2.raw.js"),
+        include_str!("cases/literal_framing_3.raw.js"),
+        include_str!("cases/literal_framing_4.raw.js"),
+        include_str!("cases/literal_framing_5.raw.js"),
     ] {
         assert!(registration(input).is_err());
     }
@@ -250,7 +245,7 @@ fn verdict_controls() -> Result<()> {
         reject: true,
     };
     assert!(matches!(case.evaluate(&subject), Outcome::Mismatch(_)));
-    case.source = "class C { #p; #p }".into();
+    case.source = include_str!("cases/verdict_controls.raw.js").into();
     assert!(matches!(case.evaluate(&subject), Outcome::Pass(_)));
     case.reject = false;
     assert!(matches!(case.evaluate(&subject), Outcome::Mismatch(_)));
@@ -266,9 +261,8 @@ fn verdict_controls() -> Result<()> {
 #[test]
 fn module_goal() -> Result<()> {
     let subject = Subject::new()?;
-    let (module, _) =
-        registration(r#"test("export class C {}", {}, {ecmaVersion: 13, sourceType: "module"})"#)?;
-    let (script, _) = registration(r#"test("export class C {}", {}, {ecmaVersion: 13})"#)?;
+    let (module, _) = registration(include_str!("cases/module.raw.js"))?;
+    let (script, _) = registration(include_str!("cases/script.raw.js"))?;
     assert!(matches!(module.evaluate(&subject), Outcome::Pass(_)));
     assert!(matches!(script.evaluate(&subject), Outcome::Mismatch(_)));
     Ok(())

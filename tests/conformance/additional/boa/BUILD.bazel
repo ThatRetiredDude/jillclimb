@@ -4,6 +4,10 @@ additional_suite(
     name = "boa",
     size = "medium",
     src = "test.rs",
+    compile_data = glob([
+        "cases/*.js",
+        "cases/*.js.in",
+    ]),
     count = 39,
     digest = "fb6b95645f90ef8a84d8fc6adf3c66c1a603fce57f5f884e51d5c8d6a1f1b940",
     fixtures = "@additional_boa",

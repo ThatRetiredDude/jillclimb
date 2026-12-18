@@ -1,0 +1,2 @@
+typeof C?.supportedLocalesOf === 'function' ?
+             C.supportedLocalesOf('{language}', {options}).join(',') : undefined

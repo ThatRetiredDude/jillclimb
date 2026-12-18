@@ -62,6 +62,10 @@ suite(
 suite(
     name = "normalization",
     src = "unicode.rs",
+    compile_data = glob([
+        "unicode_cases/*.js",
+        "unicode_cases/*.js.in",
+    ]),
     count = 302330,
     digest = "77f55aa4ce83fb3c",
     known_failures = KNOWN_FAILURES["normalization"],
@@ -89,7 +93,7 @@ suite(
 suite(
     name = "promises",
     src = "promises.rs",
-    compile_data = ["promises.js"],
+    compile_data = ["promises.js"] + glob(["promises_cases/*.js.in"]),
     count = 872,
     data = ["@promises_data//:suite"],
     digest = "ef9211914b2467bc",
@@ -102,6 +106,10 @@ suite(
 suite(
     name = "segmentation",
     src = "unicode.rs",
+    compile_data = glob([
+        "unicode_cases/*.js",
+        "unicode_cases/*.js.in",
+    ]),
     count = 3222,
     digest = "c45395fc7403f8a5",
     known_failures = KNOWN_FAILURES["segmentation"],
@@ -117,7 +125,10 @@ suite(
 suite(
     name = "test262",
     src = "test262.rs",
-    compile_data = ["vendor/test262/rejection_probes.tsv"] + glob(["shell/*.js"]),
+    compile_data = ["vendor/test262/rejection_probes.tsv"] + glob(["shell/*.js"]) + glob([
+        "test262_cases/*.js",
+        "test262_cases/*.js.in",
+    ]),
     count = 103415,
     data = ["@test262_data//:suite"],
     digest = "8fa2c42469ecaf58",

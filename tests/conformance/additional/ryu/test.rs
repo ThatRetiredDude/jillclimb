@@ -198,7 +198,10 @@ fn profile() -> jillclimb_observations::Result<()> {
     jillclimb_observations::run(Case::inventory(&input), |case| {
         match projection.get_or_init(|| {
             subject
-                .compile("(n => n.toString())", CompileOptions::default())
+                .compile(
+                    include_str!("cases/to_string.js"),
+                    CompileOptions::default(),
+                )
                 .map_err(Outcome::from)
         }) {
             Ok(code) => case.evaluate(&subject, code),
@@ -221,10 +224,14 @@ fn typed_results() {
         case.evaluate(&subject, &code)
     };
     assert!(matches!(
-        evaluate("(n => (1/n).toString())"),
+        evaluate(include_str!("cases/typed_results.js")),
         Outcome::Pass(_)
     ));
-    for wrong in ["(n => 1/n)", "(n => 'Infinity')", "(n => {})"] {
+    for wrong in [
+        include_str!("cases/typed_results_2.js"),
+        include_str!("cases/typed_results_3.js"),
+        include_str!("cases/typed_results_4.js"),
+    ] {
         assert!(matches!(evaluate(wrong), Outcome::Mismatch(_)));
     }
 }

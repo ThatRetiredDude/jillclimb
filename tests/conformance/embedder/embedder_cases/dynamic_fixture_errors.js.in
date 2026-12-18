@@ -1,0 +1,3 @@
+import('./dep.js').catch(e => {{
+                 if (e.constructor === {kind}) print('Test262:AsyncTestComplete');
+             }});

@@ -1,0 +1,12 @@
+{reset}
+            const ed = nobleModules(1);
+            const sign = ed.sign;
+            let checks = 0;
+            ed.sign = async function (message, key) {{
+                const signature = await sign(message, key);
+                if (ed.utils.bytesToHex(signature) !==
+                    'fdb61073aa81f7bebe0b0a799b4bebd31c0cd9f1019628a481cb082dd280a55a9b28fe09dd532d59243b98b761304e6d87779874089d721ef4065622c796c001') throw 1;
+                ++checks;
+                return signature;
+            }};
+            new Benchmark().runIteration(0).then(() => checks === 20);

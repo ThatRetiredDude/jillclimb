@@ -1,0 +1,1 @@
+return fn => { const key = Function.prototype.toString.call(fn); if (!images.has(key)) throw new TypeError('Unknown function'); return images.get(key); }; })();

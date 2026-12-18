@@ -1,0 +1,1 @@
+/[\p{ASCII}&&\p{Letter}]/v

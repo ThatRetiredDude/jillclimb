@@ -1,0 +1,1 @@
+let error; try { g(); } catch (e) { error = e; } assert.sameValue(error instanceof TypeError, true); $witnesses++;

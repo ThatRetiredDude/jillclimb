@@ -105,8 +105,7 @@ impl Script {
         // All three BigInt >>> assertions expect TypeError. Check that the
         // constructor and the Number operation work in a separate fresh realm.
         if guard_shift && matches!(outcome, Outcome::Pass(_)) {
-            let probe = "typeof BigInt === 'function' && BigInt(-1) === -1n && \
-                         BigInt(10) === 10n && (-1 >>> 10) === 4194303";
+            let probe = include_str!("cases/evaluate.js");
             outcome = match subject.script(probe) {
                 Ok(Observed::Boolean(true)) => outcome.with_detail("shift prerequisite=true"),
                 Ok(value) => Outcome::Unsupported(format!("shift prerequisite={value:?}")),
@@ -303,11 +302,13 @@ fn invalid_directives() {
 #[test]
 fn throw_after_output() -> jillclimb_observations::Result<()> {
     let subject = Subject::new()?;
-    let source =
-        "// RUN: %hermes %s | %FileCheck --match-full-lines %s\n// CHECK: ok 12\nprint('ok', 12);";
+    let source = include_str!("cases/throw_after_output.raw.js");
     let script = Script::parse(source.into())?;
     assert!(matches!(script.evaluate(&subject, false), Outcome::Pass(_)));
-    let script = Script::parse(format!("{source}\nthrow 1;"))?;
+    let script = Script::parse(format!(
+        include_str!("cases/throw_after_output.js.in"),
+        source = source
+    ))?;
     assert!(
         matches!(script.evaluate(&subject, false), Outcome::Mismatch(detail) if detail.contains("ok 12"))
     );

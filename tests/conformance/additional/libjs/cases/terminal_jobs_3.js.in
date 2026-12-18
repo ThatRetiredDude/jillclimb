@@ -1,0 +1,1 @@
+{prefix}Promise.resolve().then(() => 1); return null; }});

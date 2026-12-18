@@ -1,0 +1,2 @@
+'use strict'; Temporal.Instant.prototype.add = undefined;
+{}

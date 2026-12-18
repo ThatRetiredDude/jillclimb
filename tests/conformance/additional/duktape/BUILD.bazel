@@ -6,6 +6,7 @@ additional_suite(
     # Unoptimized JSON stress tests can approach the large test timeout.
     size = "enormous",
     src = "test.rs",
+    compile_data = glob(["cases/*.js"]),
     count = 42,
     digest = "7ebc5dfffdf6de2f265143634e57def941b1ebf13f311013bb5636f1a63845e2",
     exceptions = {

@@ -1,0 +1,3 @@
+let [...__items] = [9]; let __phase = 0;
+{marked}
+__phase === 2 && __items[0] === 9

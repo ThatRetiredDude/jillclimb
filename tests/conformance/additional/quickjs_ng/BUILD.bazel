@@ -3,6 +3,10 @@ load("//tests/conformance/additional:suite.bzl", "additional_suite")
 additional_suite(
     name = "quickjs_ng",
     src = "test.rs",
+    compile_data = glob([
+        "cases/*.js",
+        "cases/*.js.in",
+    ]),
     count = 4,
     digest = "68d4d7da553167c4711cae13380227e7a00099ecc63135303c471d21cbc1f82c",
     fixtures = "@additional_quickjs_ng",

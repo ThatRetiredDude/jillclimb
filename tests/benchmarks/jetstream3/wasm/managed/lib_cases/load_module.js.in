@@ -1,0 +1,3 @@
+modules['{file}'] = async () => {{ 'use strict'; const moduleMeta = {{url:'{file}'}};
+{body}
+return {{{exports}}}; }};

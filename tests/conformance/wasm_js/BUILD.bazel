@@ -12,6 +12,7 @@ host_test(
     size = "large",
     src = "api.rs",
     args = ["--nocapture"],
+    compile_data = glob(["api_cases/*.js"]),
     data = [
         "@wasm_spec//:LICENSE",
         "@wasm_spec//:js_api",

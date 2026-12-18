@@ -15,13 +15,13 @@ fn sunspider() {
         // dates or total lengths after all email and ZIP code validations.
         let check = match name {
             "date-format-tofte" => {
-                "shortFormat === '2008-05-01' && longFormat === 'Thursday, May 01, 2008 5:31:22 PM'"
+                include_str!("cases/short_time.js")
             }
             "date-format-xparb" => {
-                "shortFormat === '2017-09-05' && longFormat === 'Tuesday, September 05, 2017 7:43:48 AM'"
+                include_str!("cases/short_date.js")
             }
-            "string-validate-input" => "endResult.length === 462000",
-            _ => "true",
+            "string-validate-input" => include_str!("cases/end_result.js"),
+            _ => include_str!("cases/complete.js"),
         };
         let file = format!("{ROOT}/{name}.js");
         suite.run(name, &[&file], "", check);

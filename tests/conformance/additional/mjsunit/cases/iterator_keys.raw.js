@@ -1,0 +1,1 @@
+assertSame(16, Object.getOwnPropertyNames(iteratorPrototype).length)

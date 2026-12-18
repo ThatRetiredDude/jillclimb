@@ -1,0 +1,1 @@
+standard.resolvedOptions().locale;

@@ -21,9 +21,9 @@ use jillclimb_observations::{Outcome, Result, Sha256, call_batch, run_batches};
 use jillclimb_subject::{Code, CompileOptions, Observed, Subject};
 
 const OPERATIONS: [(&str, &str); 3] = [
-    ("f64_add", "(a, b) => a + b"),
-    ("f64_mul", "(a, b) => a * b"),
-    ("f64_div", "(a, b) => a / b"),
+    ("f64_add", include_str!("cases/add.js")),
+    ("f64_mul", include_str!("cases/multiply.js")),
+    ("f64_div", include_str!("cases/divide.js")),
 ];
 // genCases_f64_ab_init uses 6 * (22 * 4)^2 for level 1.
 const LINES: usize = 46_464;
@@ -153,7 +153,12 @@ fn frozen_record_framing() {
 #[test]
 fn numeric_completion_is_required() -> Result<()> {
     let subject = Subject::new()?;
-    for source in ["false", "() => {}", "() => { throw 0 }", "() => 0"] {
+    for source in [
+        include_str!("cases/not_callable.js"),
+        include_str!("cases/numeric_completion_is_required.js"),
+        include_str!("cases/numeric_completion_is_required_2.js"),
+        include_str!("cases/numeric_completion_is_required_3.js"),
+    ] {
         let code = subject.compile(source, CompileOptions::default())?;
         let row = Row {
             source,

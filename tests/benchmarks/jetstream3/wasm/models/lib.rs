@@ -32,35 +32,10 @@ const BERT: &[(&str, &str)] = &[
         "transformersjs/build/models/Xenova/distilbert-base-uncased-finetuned-sst-2-english/tokenizer_config.json",
     ),
 ];
-const PRELOAD: &str = "
-globalThis.self = globalThis;
-globalThis.console = {log() {}, warn() {}, error() {}, debug() {}, info() {}};
-const timeOrigin = Date.now();
-globalThis.performance = {timeOrigin, now() { return Date.now() - timeOrigin; }};
-function print() {}
-var Module = {};
-const JetStream = {getBinary: benchmarkBytes, preload: {}, resources: {}};
-";
-const RUN: &str = "
-;(async () => {
-    const b = new Benchmark();
-    await b.init();
-    await b.runIteration();
-";
+const PRELOAD: &str = include_str!("lib_cases/preload.js");
+const RUN: &str = include_str!("lib_cases/run.raw.js");
 // A missing callback would silently skip the upstream pixel checksum.
-const VIDEO: &str = "
-    let checked = false;
-    Object.defineProperty(globalThis, 'updateVideo', {
-        configurable: true,
-        set(validateFrame) {
-            Object.defineProperty(globalThis, 'updateVideo', {
-                value(frame) { validateFrame(frame); checked = true; }
-            });
-        }
-    });
-    b.validate();
-    return checked;
-";
+const VIDEO: &str = include_str!("lib_cases/video.js");
 
 /// Initialize and run the selected workload, including its upstream checks.
 ///
@@ -90,7 +65,7 @@ pub fn run(suite: &mut Suite, case: &str) {
                 "wasmBinary",
                 "wasm/j2cl-box2d/build/Box2dBenchmark_j2wasm_binary.wasm",
             )],
-            "return typeof b.wasmInstanceExports.runFixedCount === 'function';",
+            include_str!("lib_cases/fixed_count.js"),
             "upstream runFixedCount(5) completed without trapping (no result exported)",
         ),
         "transformersjs-bert-wasm" => (
@@ -100,7 +75,7 @@ pub fn run(suite: &mut Suite, case: &str) {
                 "transformersjs/task-bert.js",
             ],
             BERT,
-            "b.validate(); return b.output.every(result => Number.isFinite(result.score));",
+            include_str!("lib_cases/validate.js"),
             "local module loaders, one single-threaded inference and upstream sentiment checks",
         ),
         _ => panic!("unknown workload {case}"),
@@ -109,7 +84,9 @@ pub fn run(suite: &mut Suite, case: &str) {
     for (key, path) in files {
         writeln!(
             source,
-            "JetStream.preload.{key} = JetStream.resources['./{path}'] = '{key}';"
+            include_str!("lib_cases/preload.js.in"),
+            key = key,
+            path = path
         )
         .unwrap();
     }
@@ -122,14 +99,14 @@ pub fn run(suite: &mut Suite, case: &str) {
     }
     source.push_str(RUN);
     source.push_str(validate);
-    source.push_str("\n})().catch(e => { throw String(e); });");
+    source.push_str(include_str!("lib_cases/catch.raw.js"));
     suite.run_wasm(case, &source, files, note);
 }
 
 // Provide only the two imports requested by the shell task. Keep both bundles
 // lazy and strict, with the same scoped bindings as their module forms.
 fn modules(suite: &Suite, source: &mut String) {
-    source.push_str("JetStream.dynamicImport = async function(key) { 'use strict';\n");
+    source.push_str(include_str!("lib_cases/dynamic_import.raw.js"));
     for (key, path, exports, result) in [
         (
             "transformersJsModule",
@@ -146,7 +123,9 @@ fn modules(suite: &Suite, source: &mut String) {
     ] {
         writeln!(
             source,
-            "if (key === '{key}') return (() => {{ const moduleMeta = {{url: './{path}'}};"
+            include_str!("lib_cases/start_module.js.in"),
+            key = key,
+            path = path
         )
         .unwrap();
         let bundle = suite.read(path);
@@ -155,7 +134,12 @@ fn modules(suite: &Suite, source: &mut String) {
             "import(/*webpackIgnore:true*/e)",
             "JetStream.dynamicImport(e)",
         ));
-        writeln!(source, "\nreturn {result}; }})();").unwrap();
+        writeln!(
+            source,
+            include_str!("lib_cases/return_result.js.in"),
+            result = result
+        )
+        .unwrap();
     }
-    source.push_str("throw Error('Unexpected module: ' + key); };\n");
+    source.push_str(include_str!("lib_cases/unexpected_module.raw.js"));
 }

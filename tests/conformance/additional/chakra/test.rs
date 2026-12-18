@@ -13,21 +13,9 @@ use std::fs;
 use jillclimb_observations::{Outcome, Result, Sha256};
 use jillclimb_subject::{Error, ErrorKind, Grants, Observed, Subject};
 
-const SHELL: &str = "var WScript = { Echo: print, Arguments: [] }, console = { log: print };";
-const LOAD_SCRIPT: &str = r"
-    WScript.LoadScript = function (source, mode) {
-        if (typeof source !== 'string' || mode !== 'samethread') throw new TypeError();
-        const child = $newRealm();
-        if (child === globalThis || child.Array === Array) throw new Error();
-        child.$evalScript(source);
-        return child;
-    };
-";
-const SHIFT_STATE: &str = r"
-    Array.isArray(arr) && arr.length === 10 && !Object.hasOwn(arr, 0) &&
-    arr[0] === 'hello world' && arr[1] === 123 && arr[9] === 'p9' &&
-    Object.getOwnPropertyDescriptor(Object.prototype, '0').set === undefined
-";
+const SHELL: &str = include_str!("cases/shell.js");
+const LOAD_SCRIPT: &str = include_str!("cases/load_script.js");
+const SHIFT_STATE: &str = include_str!("cases/shift_state.js");
 
 struct Script {
     source: String,
@@ -79,7 +67,7 @@ impl Script {
                 } else if matches!(self.requirement, Requirement::SpliceApply) {
                     // A missing apply could itself produce the expected TypeError
                     // when these scripts try to replace a non-writable element.
-                    match subject.script("Array.prototype.splice.apply([7], [0,1])[0] === 7") {
+                    match subject.script(include_str!("cases/splice.js")) {
                         Ok(Observed::Boolean(true)) => Outcome::Pass(normal),
                         probe @ (Ok(_) | Err(Error::Throw(..))) => {
                             Outcome::Unsupported(format!("{normal}, splice.apply probe {probe:?}"))
@@ -252,22 +240,14 @@ fn profile() -> Result<()> {
 fn load_script() -> Result<()> {
     let subject = Subject::new()?;
     let script = Script {
-        source: r#"
-            const child = WScript.LoadScript("'use strict'; let x = 6; var y = 7;", 'samethread');
-            WScript.Echo(child.eval("x * y"), child.y, typeof x, typeof y);
-            const other = WScript.LoadScript("", 'samethread');
-            WScript.Echo(other.Array !== child.Array, other.eval('typeof x'));
-            try { WScript.LoadScript("", 'otherthread'); }
-            catch (e) { WScript.Echo(e instanceof TypeError); }
-        "#
-        .into(),
+        source: include_str!("cases/load_script_2.js").into(),
         expected: "42 7 undefined undefined\ntrue undefined\ntrue\n".into(),
         requirement: Requirement::SameThreadRealm,
     };
     let outcome = script.run(&subject, "");
     assert!(matches!(outcome, Outcome::Pass(_)), "{outcome:?}");
     let run = subject.run(Grants::default(), |session| {
-        session.script("typeof $newRealm === 'undefined'")
+        session.script(include_str!("cases/private_realm.js"))
     });
     assert!(matches!(run.result, Ok(Observed::Boolean(true))));
     Ok(())
@@ -277,18 +257,7 @@ fn load_script() -> Result<()> {
 #[test]
 fn echo() -> Result<()> {
     let script = Script {
-        source: r#"
-            WScript.Echo();
-            print(undefined, null, [1,2], "x\0y");
-            console.log("before", {
-                valueOf: function () { return 1; },
-                toString: function () { print("nested"); return "end"; }
-            });
-            try {
-                print("prefix", { toString: function () { throw 42; } });
-            } catch (n) { WScript.Echo(n); }
-        "#
-        .into(),
+        source: include_str!("cases/echo.js").into(),
         expected: "\r\nundefined null 1,2 xy\nbeforenested\n end\nprefix42\r\r\n".into(),
         requirement: Requirement::None,
     };
@@ -302,11 +271,11 @@ fn echo() -> Result<()> {
 fn incomplete_or_different_output() -> Result<()> {
     let subject = Subject::new()?;
     for (source, expected) in [
-        ("print('ok'); throw 1", "ok\n"),
-        ("print('ok')", "ok\n\n"),
-        ("print('ok')", "ok"),
-        ("print('a\\rb')", "ab\n"),
-        ("print(' x ')", "x\n"),
+        (include_str!("cases/print_then_throw.js"), "ok\n"),
+        (include_str!("cases/print_ok.js"), "ok\n\n"),
+        (include_str!("cases/print_ok.js"), "ok"),
+        (include_str!("cases/carriage_return.js"), "ab\n"),
+        (include_str!("cases/padded.js"), "x\n"),
     ] {
         let script = Script {
             source: source.into(),
@@ -329,7 +298,7 @@ fn inherited_writes_after_shift() -> Result<()> {
     let (_, tail) = script
         .split_once("write(\"Test case 9\");")
         .ok_or("missing case 9")?;
-    let mut source = String::from("function write(value) { print(value); }\n");
+    let mut source = String::from(include_str!("cases/write.js"));
     let mut guard = false;
     let mut operations = 0;
     for line in tail.lines() {
@@ -337,9 +306,7 @@ fn inherited_writes_after_shift() -> Result<()> {
         if guard && line.starts_with("arr.") {
             source.push_str("try { ");
             source.push_str(line);
-            source.push_str(
-                " } catch (e) { if (!(e instanceof TypeError)) throw e; write('TypeError'); }",
-            );
+            source.push_str(include_str!("cases/catch_type_error.raw.js"));
             operations += 1;
         } else {
             source.push_str(line);

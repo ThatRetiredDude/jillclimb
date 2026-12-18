@@ -117,7 +117,7 @@ impl Script {
     fn confirm(&self, subject: &Subject) -> Outcome {
         let check = match self.guard {
             Guard::None => return Outcome::Pass("completed".into()),
-            Guard::Parse => "JSON.parse('17') === 17",
+            Guard::Parse => include_str!("cases/parse.js"),
             Guard::Count(parsed, serialized) => return self.count(subject, parsed, serialized),
         };
         match subject.script(check) {
@@ -133,17 +133,12 @@ impl Script {
         // Each JSON operation in these three scripts takes exactly one
         // argument. Count completed calls without changing their result.
         let replay = subject.run(Grants { print: true }, |realm| {
-            realm.script(
-                r#"
-                var parsed = 0, serialized = 0;
-                (function (parse, stringify) {
-                    JSON.parse = function (s) { var v = parse(s); parsed++; return v; };
-                    JSON.stringify = function (s) { var v = stringify(s); serialized++; return v; };
-                })(JSON.parse, JSON.stringify);
-            "#,
-            )?;
+            realm.script(include_str!("cases/replay.js"))?;
             realm.script(&self.source)?;
-            Ok((realm.script("parsed")?, realm.script("serialized")?))
+            Ok((
+                realm.script(include_str!("cases/parsed.js"))?,
+                realm.script(include_str!("cases/serialized.js"))?,
+            ))
         });
         let detail = format!("counted replay stdout={}", transcript(&replay.output));
         let observed = match replay.result {
@@ -249,7 +244,7 @@ fn profile() -> Result<()> {
 /// across empty blocks. Preserve original offsets of executable statements.
 #[test]
 fn framing() -> Result<()> {
-    let source = "/*---\ncustom: true\n---*/\n/*===\n===*/\nprint('a');\n/*===\n a \n\n===*/\n";
+    let source = include_str!("cases/custom_expectation.raw.js");
     let script = Script::read("fixture", source)?;
     assert_eq!(script.expected, " a \n\n");
     assert_eq!(script.blocks, 2);
@@ -259,12 +254,12 @@ fn framing() -> Result<()> {
     assert_eq!(script.source.lines().count(), source.lines().count());
     assert!(!script.source.contains("custom") && !script.source.contains(" a "));
     for raw in [
-        "print();\n",
-        "/*===\n===*/\n",
-        "/*===\n",
-        "/*===\n/*===\n===*/\nprint();\n",
-        "/*===\nx\n===*/\n/*---\nskip: true\n---*/\nprint();\n",
-        "/*===\nx\n===*/\nprint(); //>x\n",
+        include_str!("cases/framing.raw.js"),
+        include_str!("cases/framing_2.raw.js"),
+        include_str!("cases/framing_3.raw.js"),
+        include_str!("cases/framing_4.raw.js"),
+        include_str!("cases/framing_5.raw.js"),
+        include_str!("cases/framing_6.raw.js"),
     ] {
         assert!(Script::read("fixture", raw).is_err());
     }
@@ -276,10 +271,7 @@ fn framing() -> Result<()> {
 #[test]
 fn negative_controls() -> Result<()> {
     let subject = Subject::new()?;
-    let mut script = Script::read(
-        "fixture",
-        "/*===\n a \n\nb\n===*/\nprint(' a '); print(); print('b');\n",
-    )?;
+    let mut script = Script::read("fixture", include_str!("cases/negative_controls.raw.js"))?;
     assert!(matches!(script.evaluate(&subject), Outcome::Pass(_)));
     for wrong in [" a \nb\n", "a\n\nb\n", "b\n\n a \n", " a \n\nb\n\n"] {
         script.expected = wrong.into();
@@ -287,14 +279,14 @@ fn negative_controls() -> Result<()> {
     }
     let mut stress = Script::read(
         "dec-string",
-        "/*===\n===*/\nJSON.parse(JSON.stringify('x'));\n",
+        include_str!("cases/negative_controls_2.raw.js"),
     )?;
     assert!(matches!(stress.evaluate(&subject), Outcome::Ambiguous(_)));
     stress.guard = Guard::Count(1, 1);
     assert!(matches!(stress.evaluate(&subject), Outcome::Pass(_)));
-    stress.source = "if(false)JSON.parse(JSON.stringify('x'));".into();
+    stress.source = include_str!("cases/negative_controls_3.js").into();
     assert!(matches!(stress.evaluate(&subject), Outcome::Ambiguous(_)));
-    stress.source = "throw new RangeError()".into();
+    stress.source = include_str!("cases/negative_controls_4.js").into();
     assert!(matches!(stress.evaluate(&subject), Outcome::Mismatch(_)));
     let limited = Subject::with_parse_work(4096)?;
     stress.source = " ".repeat(4097);

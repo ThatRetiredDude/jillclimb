@@ -1,0 +1,1 @@
+var selected={expression}.filter(p=>{filter}); Array.isArray(selected) ? selected.length : null

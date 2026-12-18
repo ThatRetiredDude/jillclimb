@@ -1,0 +1,2 @@
+var standard=new Intl.NumberFormat('{locale}',{{style:'percent',signDisplay:'{mode}'}});
+                         var compact=new Intl.NumberFormat('{locale}',{{{PERCENT},signDisplay:'{mode}'}})

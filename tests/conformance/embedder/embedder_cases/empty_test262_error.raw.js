@@ -1,0 +1,1 @@
+function Test262Error(){}; throw new Test262Error()

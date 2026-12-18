@@ -4,6 +4,10 @@ load("//tests/conformance/additional:suite.bzl", "additional_suite")
 additional_suite(
     name = "hermes",
     src = "test.rs",
+    compile_data = glob([
+        "cases/*.js",
+        "cases/*.js.in",
+    ]),
     count = 38,
     digest = "2712119f5852d4fc1de168bcdd4aa9be17f65547c358e9e3c9938d28d7eb6031",
     exceptions = {

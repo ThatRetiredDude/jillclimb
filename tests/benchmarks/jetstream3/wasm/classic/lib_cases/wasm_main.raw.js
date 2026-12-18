@@ -1,0 +1,1 @@
+wasm.xCall("wasm_main", argv.length, wasm.scopedAllocMainArgv(argv))

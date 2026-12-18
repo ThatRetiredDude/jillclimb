@@ -94,7 +94,11 @@ fn test262(id: &str) -> Result<String> {
         "path": env::current_dir()?.join(&path), "name": path.file_name().and_then(|s| s.to_str()),
         "fixtures": fixtures,
     });
-    Ok(format!("{TEST262}\n({input});"))
+    Ok(format!(
+        include_str!("compare_cases/observe.js.in"),
+        TEST262 = TEST262,
+        input = input
+    ))
 }
 
 fn observe(label: &str, id: &str, engine: Engine) -> Result<String> {

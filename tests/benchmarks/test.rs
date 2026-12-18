@@ -9,14 +9,7 @@ use jillclimb_benchmarks::Suite;
 /// A plain sample keeps its fixed clock and accepts deep calls, JSON and eval.
 #[test]
 fn unbounded_sample() {
-    let source = r#"
-        function depth(n) { return n === 0 ? 0 : 1 + depth(n - 1); }
-        const calls = 1025, containers = 1025, grammar = 8193;
-        const nested = "[".repeat(containers) + "0" + "]".repeat(containers);
-        Date.now() === Date.UTC(2020, 0, 1) && typeof WebAssembly === "undefined" &&
-            depth(calls) === calls && Array.isArray(JSON.parse(nested)) &&
-            eval("(".repeat(grammar) + "1" + ")".repeat(grammar)) === 1
-    "#;
+    let source = include_str!("cases/depth.js");
     jillclimb_benchmarks::profile(source, &[]).unwrap();
 }
 
@@ -24,36 +17,39 @@ fn unbounded_sample() {
 #[test]
 fn only_successful_runs_have_execution_metrics() {
     let mut suite = Suite::new("controls", 12);
-    let ready = "Promise.resolve().then(() => true)";
+    let ready = include_str!("cases/fulfilled.js");
     suite.run("ready", &[], "", ready);
     for (name, source) in [
-        ("syntax", "if ("),
-        ("wrong", "false"),
-        ("unhandled", "Promise.reject(1); true"),
-        ("rejected", "Promise.reject(1)"),
-        ("pending", "new Promise(() => {})"),
+        ("syntax", include_str!("cases/incomplete_if.raw.js")),
+        ("wrong", include_str!("cases/wrong.js")),
+        ("unhandled", include_str!("cases/unhandled.js")),
+        ("rejected", include_str!("cases/rejected.js")),
+        ("pending", include_str!("cases/pending.js")),
     ] {
         suite.run(name, &[], "", source);
     }
-    suite.run("thrown", &[], "", "throw 1");
+    suite.run("thrown", &[], "", include_str!("cases/throw.js"));
     suite.run("repeated", &[], "", ready);
 
     // A JS-only result or a module that was merely instantiated must never
     // produce Wasm metrics. Exercise the binary handoff and both profile dumps.
     let tmp = PathBuf::from(std::env::var_os("TEST_TMPDIR").unwrap());
-    let binary =
-        jillclimb_wasm_host::wat(r#"(module (func (export "answer") (result i32) i32.const 42))"#);
+    let binary = jillclimb_wasm_host::wat(include_str!("cases/export.wat"));
     std::fs::write(tmp.join("answer.wasm"), binary).unwrap();
     let manifest = tmp.join("control.tsv");
     std::fs::write(&manifest, "answer.wasm\ttest\n").unwrap();
     suite.add_manifest(manifest);
     let files = &[("guest", "answer.wasm")];
-    let instance =
-        "const guest = new WebAssembly.Instance(new WebAssembly.Module(benchmarkBytes('guest')));";
-    let wasm = format!("{instance} guest.exports.answer() === 42");
+    let instance = include_str!("cases/instance.js");
+    let wasm = format!(include_str!("cases/invoke.js.in"), instance = instance);
     suite.run_wasm("answer", &wasm, files, "");
-    suite.run_wasm("no-module", "true", files, "");
-    suite.run_wasm("no-call", &format!("{instance} true"), files, "");
+    suite.run_wasm("no-module", include_str!("cases/no_module.js"), files, "");
+    suite.run_wasm(
+        "no-call",
+        &format!(include_str!("cases/no_call.js.in"), instance = instance),
+        files,
+        "",
+    );
     suite.run_wasm("answer-again", &wasm, files, "");
 
     let dir = PathBuf::from(std::env::var_os("TEST_UNDECLARED_OUTPUTS_DIR").unwrap());

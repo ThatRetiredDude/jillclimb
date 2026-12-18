@@ -1,0 +1,1 @@
+(assert.sameValue(result.done, true), assert.sameValue(result.value, undefined), $witnesses++)

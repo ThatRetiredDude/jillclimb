@@ -1,0 +1,14 @@
+(function(ms) {{
+            if (typeof Temporal === 'undefined' || typeof Temporal.Instant !== 'function' ||
+                typeof Temporal.Instant.fromEpochMilliseconds !== 'function' ||
+                typeof Temporal.Instant.prototype.toZonedDateTimeISO !== 'function')
+                return null;
+            var z = Temporal.Instant.fromEpochMilliseconds(ms).toZonedDateTimeISO('{zone}');
+            var h = z.hour, m = z.minute, s = z.second, n = z.offsetNanoseconds;
+            if (h === undefined || m === undefined || s === undefined || n === undefined)
+                return null;
+            if (typeof h !== 'number' || typeof m !== 'number' ||
+                typeof s !== 'number' || typeof n !== 'number')
+                return typeof h + '/' + typeof m + '/' + typeof s + '/' + typeof n;
+            return h + '/' + m + '/' + s + '/' + n;
+        }})

@@ -33,8 +33,9 @@ impl Locale {
             None => String::new(),
         };
         let source = format!(
-            "Intl.Locale.prototype.toString.call(new Intl.Locale('{}'){suffix})",
-            self.input
+            include_str!("cases/locale.js.in"),
+            self.input,
+            suffix = suffix
         );
         Outcome::compare(
             subject.script(&source),
@@ -209,12 +210,15 @@ fn negative_controls() -> Result<()> {
     }
     let s = Subject::new()?;
     let expected = Observed::String("en".encode_utf16().collect());
-    let wrong = Outcome::compare(s.script("new Intl.Locale('fr').toString()"), &expected);
+    let wrong = Outcome::compare(
+        s.script(include_str!("cases/negative_controls.js")),
+        &expected,
+    );
     assert!(matches!(wrong, Outcome::Mismatch(_)));
     for source in [
-        "let Intl = {}; new Intl.Locale('en').toString()",
-        "Intl.Locale.prototype.toString.call('en')",
-        "Intl.Locale.prototype.toString.call(Object.create(Intl.Locale.prototype))",
+        include_str!("cases/negative_controls_2.js"),
+        include_str!("cases/negative_controls_3.js"),
+        include_str!("cases/negative_controls_4.js"),
     ] {
         let result = s.script(source);
         assert!(

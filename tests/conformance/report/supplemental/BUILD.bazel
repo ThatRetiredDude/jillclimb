@@ -4,7 +4,7 @@ host_library(
     name = "supplemental",
     testonly = True,
     src = "lib.rs",
-    compile_data = ["observe.raw.js"],
+    compile_data = ["observe.raw.js"] + glob(["lib_cases/*.js.in"]),
     visibility = ["//tests/conformance/report:__subpackages__"],
     deps = [
         "@crates//anyhow",

@@ -1,0 +1,1 @@
+globalThis.ran = 1; export default 23;
