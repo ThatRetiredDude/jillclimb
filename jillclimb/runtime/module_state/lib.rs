@@ -477,18 +477,20 @@ impl<H: ModuleStateHost> Modules<H> {
     where
         W: Writer,
     {
-        out.size(self.len)?;
+        out.begin("modules")?;
+        out.named_size("count", self.len)?;
         if self.len == 0 {
-            return Ok(());
+            return out.end();
         }
-        out.size(self.slots.capacity())?;
+        out.named_size("capacity", self.slots.capacity())?;
         for slot in self.records()? {
+            out.begin("module_record")?;
             match slot.record {
                 Record::Empty => return Err(SnapshotError::Invalid),
                 Record::Edge { row, target, .. } => {
-                    out.u8(5)?;
-                    out.u32(row)?;
-                    out.u32(target.0)?;
+                    out.named_u8("kind", 5)?;
+                    out.named_u32("row", row)?;
+                    out.named_u32("target", target.0)?;
                 }
                 Record::Module(node) => {
                     let tag = match node.stage {
@@ -498,23 +500,27 @@ impl<H: ModuleStateHost> Modules<H> {
                         Stage::Done => 3,
                         Stage::Failed(_) => 4,
                     };
-                    out.u8(if node.role == Role::Dependency {
-                        tag | 8
-                    } else {
-                        tag
-                    })?;
-                    out.u32(node.code.0)?;
-                    out.u32(node.cycle.0)?;
+                    out.named_u8(
+                        "kind",
+                        if node.role == Role::Dependency {
+                            tag | 8
+                        } else {
+                            tag
+                        },
+                    )?;
+                    out.named_u32("code", node.code.0)?;
+                    out.named_u32("cycle", node.cycle.0)?;
                     if let Stage::Failed(reason) = node.stage {
-                        out.value(reason)?;
+                        out.named_value("reason", reason)?;
                     }
                 }
             }
+            out.end()?;
         }
         for position in 0..self.visited {
-            out.u32(self.visited(position)?.code.0)?;
+            out.named_u32("visited_code", self.visited(position)?.code.0)?;
         }
-        Ok(())
+        out.end()
     }
 
     pub async fn read_snapshot<R>(
@@ -525,11 +531,13 @@ impl<H: ModuleStateHost> Modules<H> {
     where
         R: Reader,
     {
-        let len = input.size()?;
+        input.begin("modules")?;
+        let len = input.named_size("count")?;
         if len == 0 {
+            input.end()?;
             return Ok(Self::new());
         }
-        let capacity = input.size()?;
+        let capacity = input.named_size("capacity")?;
         if capacity < len {
             return Err(SnapshotError::Invalid);
         }
@@ -549,28 +557,30 @@ impl<H: ModuleStateHost> Modules<H> {
         let mut active = 0usize;
         let mut visited = 0usize;
         for slot in slots.write()?.get_mut(..len).ok_or(Fault::Capacity)? {
-            let tag = input.u8()?;
-            let a = input.u32()?;
-            let b = input.u32()?;
+            input.begin("module_record")?;
+            let tag = input.named_u8("kind")?;
             slot.record = if tag == 5 {
+                let row = input.named_u32("row")?;
+                let target = CodeId(input.named_u32("target")?);
                 Record::Edge {
                     code: owner.ok_or(SnapshotError::Invalid)?,
-                    row: a,
-                    target: CodeId(b),
+                    row,
+                    target,
                 }
             } else {
+                let code = CodeId(input.named_u32("code")?);
+                let cycle = CodeId(input.named_u32("cycle")?);
                 let stage = match tag & !8 {
                     0 => Stage::Linked,
                     1 => Stage::Waiting,
                     2 => Stage::Running,
                     3 => Stage::Done,
-                    4 => Stage::Failed(input.value()?),
+                    4 => Stage::Failed(input.named_value("reason")?),
                     _ => return Err(SnapshotError::Invalid),
                 };
-                if owner.is_some_and(|code| code.0 >= a) {
+                if owner.is_some_and(|previous| previous.0 >= code.0) {
                     return Err(SnapshotError::Invalid);
                 }
-                let code = CodeId(a);
                 owner = Some(code);
                 active = active
                     .checked_add(usize::from(stage.pending()))
@@ -580,7 +590,7 @@ impl<H: ModuleStateHost> Modules<H> {
                 }
                 Record::Module(Node {
                     code,
-                    cycle: CodeId(b),
+                    cycle,
                     order: None,
                     role: if tag & 8 == 0 {
                         Role::Entry
@@ -590,6 +600,7 @@ impl<H: ModuleStateHost> Modules<H> {
                     stage,
                 })
             };
+            input.end()?;
         }
         let mut result = Self {
             slots,
@@ -600,7 +611,7 @@ impl<H: ModuleStateHost> Modules<H> {
         // Each started module must occur exactly once. Rebuild the
         // reverse index from checked IDs rather than trusting offsets.
         for _ in 0..visited {
-            let code = CodeId(input.u32()?);
+            let code = CodeId(input.named_u32("visited_code")?);
             let (at, node) = result
                 .find(code, || input.check())?
                 .ok_or(SnapshotError::Invalid)?;
@@ -609,6 +620,7 @@ impl<H: ModuleStateHost> Modules<H> {
             }
             result.visit(at, node)?;
         }
+        input.end()?;
         // A private evaluation may suppress a rejection only if it belongs
         // to an importer. Every discovery edge points down the DFS order.
         for index in (0..len).rev() {

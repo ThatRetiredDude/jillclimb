@@ -891,14 +891,14 @@ fn captured_reaction_realm() {
         heap.set_kind(id, ObjectKind::Promise(promise)).unwrap();
 
         let mut tape = Tape::default();
-        let mut out = Encoder::new(&host, &mut tape, &budget, 1).unwrap();
+        let mut out = Encoder::realm(&host, &mut tape, &budget, 0).unwrap();
         write_snapshot(&mut out, &heap, &jobs).unwrap();
         let checkpoint = out.finish().unwrap();
         assert_eq!(tape.0[3], Atom::U8(255));
         assert_eq!(tape.0[4], Atom::U32(realm.index()));
         assert_eq!(tape.0[10], Atom::U32(foreign.index()));
         let mut restore = |mut tape: Tape| {
-            let (mut input, mut budget) = Decoder::new(&host, &mut tape, &checkpoint, &policy, 1)?;
+            let (mut input, mut budget) = Decoder::realm(&host, &mut tape, &checkpoint, &policy)?;
             let jobs = ready(read_snapshot(
                 &host,
                 &mut budget,
@@ -907,7 +907,7 @@ fn captured_reaction_realm() {
                 0,
                 jillclimb_job_snapshot::Links {
                     valid_bigint: |_| false,
-                    resolve: |_| Ok(None),
+                    resolve: |_| panic!("legacy jobs cannot name a source"),
                 },
                 |_, _, _| Ok(false),
             ));
@@ -935,7 +935,83 @@ fn captured_reaction_realm() {
         let mut omitted = tape.clone();
         omitted.0.drain(3..=4);
         assert!(matches!(restore(omitted), Err(SnapshotError::Invalid)));
+        let mut forged = tape.clone();
+        forged.0[0] = Atom::U32(32);
+        forged.0[5] = Atom::U8(254);
+        assert!(matches!(restore(forged), Err(SnapshotError::Invalid)));
         assert_eq!(restore(tape).unwrap().peek().unwrap(), jobs.peek().unwrap());
+    }
+}
+
+/// A handlerless reaction checks the old captured realm before adopting
+/// the forward callback's realm. Neither version accepts the other's link.
+#[test]
+fn forwarding_realm_migration() {
+    let host = Store::default();
+    let policy = Policy::default();
+    let mut budget = Budget::new(&policy);
+    let mut heap = Heap::new();
+    let slots = 2 * Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + 4;
+    ready(heap.reserve(&host, &mut budget, slots, 0)).unwrap();
+    heap.initialize_roots(&host, &mut budget).unwrap();
+    let global = heap
+        .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    heap.install_intrinsic(Intrinsic::Global, global).unwrap();
+    let id = heap
+        .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let mut batch = heap.batch();
+    let foreign = batch
+        .append_roots(&host, &mut budget, NonZeroU32::MIN)
+        .unwrap();
+    let func = ObjectKind::Builtin(Builtin::Promise(PromiseMethod::Constructor));
+    let callback = batch.create_object(&host, &mut budget, func, None).unwrap();
+    batch.commit();
+    let reactions = Reactions::Then {
+        fulfilled: None,
+        rejected: None,
+        capability: Callbacks {
+            resolve: callback,
+            reject: callback,
+        },
+    };
+    for version in [29, 30] {
+        for captured in [RealmId::PRIMARY, foreign] {
+            let mut jobs = Jobs::new();
+            let mut budget = Budget::new(&policy);
+            let mut promise = Promise::completed(id, Err(Value::Undefined));
+            ready(jobs.reserve(&host, &mut budget)).unwrap();
+            jobs.then(&host, &mut budget, &mut promise, reactions, captured)
+                .unwrap();
+            heap.set_kind(id, ObjectKind::Promise(promise)).unwrap();
+            let mut tape = Tape::default();
+            let mut out = Encoder::new(&host, &mut tape, &budget, version).unwrap();
+            write_snapshot(&mut out, &heap, &jobs).unwrap();
+            let checkpoint = out.finish().unwrap();
+            let (mut input, mut budget) =
+                Decoder::realm(&host, &mut tape, &checkpoint, &policy).unwrap();
+            let result = ready(read_snapshot(
+                &host,
+                &mut budget,
+                &mut input,
+                &mut heap,
+                0,
+                jillclimb_job_snapshot::Links {
+                    valid_bigint: |_| false,
+                    resolve: |_| unreachable!(),
+                },
+                |_, _, _| Ok(false),
+            ));
+            if (version == 29) == (captured == RealmId::PRIMARY) {
+                let queued = result.unwrap().peek().unwrap().unwrap();
+                assert_eq!(queued.context.realm, foreign);
+                assert_eq!(queued.context.source, None);
+                input.finish().unwrap();
+            } else {
+                assert!(matches!(result, Err(SnapshotError::Invalid)));
+            }
+        }
     }
 }
 

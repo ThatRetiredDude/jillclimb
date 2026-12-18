@@ -165,17 +165,20 @@ impl Buffer {
         H: Host,
         W: Writer,
     {
-        out.u8(match self.kind {
-            Kind::Ordinary => 0,
-            Kind::Shared => 1,
-            Kind::Detached => 2,
-            Kind::Immutable => 3,
-            Kind::Protected => 4,
-        })?;
-        out.size(self.length)?;
-        out.flag(self.maximum.is_some())?;
+        out.named_u8(
+            "buffer_kind",
+            match self.kind {
+                Kind::Ordinary => 0,
+                Kind::Shared => 1,
+                Kind::Detached => 2,
+                Kind::Immutable => 3,
+                Kind::Protected => 4,
+            },
+        )?;
+        out.named_size("byte_length", self.length)?;
+        out.named_flag("has_maximum", self.maximum.is_some())?;
         if let Some(maximum) = self.maximum {
-            out.size(maximum)?;
+            out.named_size("maximum", maximum)?;
         }
         Ok(())
     }
@@ -189,7 +192,7 @@ impl Buffer {
         H: Host,
         R: Reader,
     {
-        let kind = match input.u8()? {
+        let kind = match input.named_u8("buffer_kind")? {
             0 => Kind::Ordinary,
             1 => Kind::Shared,
             2 => Kind::Detached,
@@ -197,12 +200,12 @@ impl Buffer {
             4 => Kind::Protected,
             _ => return Err(SnapshotError::Invalid),
         };
-        let length = input.size()?;
-        let maximum = if input.flag()? {
+        let length = input.named_size("byte_length")?;
+        let maximum = if input.named_flag("has_maximum")? {
             if matches!(kind, Kind::Immutable | Kind::Protected) {
                 return Err(SnapshotError::Invalid);
             }
-            Some(input.size()?)
+            Some(input.named_size("maximum")?)
         } else {
             None
         };
@@ -336,7 +339,10 @@ impl TypedArray {
             .iter()
             .position(|&element| element == self.element)
             .ok_or(SnapshotError::Invalid)?;
-        out.u8(u8::try_from(tag).map_err(|_| SnapshotError::Invalid)?)?;
+        out.named_u8(
+            "element_type",
+            u8::try_from(tag).map_err(|_| SnapshotError::Invalid)?,
+        )?;
         self.view.write_snapshot(out)
     }
 
@@ -349,7 +355,7 @@ impl TypedArray {
         H: Host,
         R: Reader,
     {
-        let tag = usize::from(input.u8()?);
+        let tag = usize::from(input.named_u8("element_type")?);
         let element = *ELEMENTS.get(tag).ok_or(SnapshotError::Invalid)?;
         let view = DataView::read_snapshot(input)?;
         if !view.offset.is_multiple_of(element.size())
@@ -445,10 +451,10 @@ impl DataView {
         H: Host,
         W: Writer,
     {
-        out.size(self.offset)?;
-        out.flag(self.end.is_some())?;
+        out.named_size("byte_offset", self.offset)?;
+        out.named_flag("has_end", self.end.is_some())?;
         if let Some(end) = self.end {
-            out.size(end)?;
+            out.named_size("byte_end", end)?;
         }
         Ok(())
     }
@@ -461,9 +467,9 @@ impl DataView {
         H: Host,
         R: Reader,
     {
-        let offset = input.size()?;
-        let end = if input.flag()? {
-            Some(input.size()?)
+        let offset = input.named_size("byte_offset")?;
+        let end = if input.named_flag("has_end")? {
+            Some(input.named_size("byte_end")?)
         } else {
             None
         };

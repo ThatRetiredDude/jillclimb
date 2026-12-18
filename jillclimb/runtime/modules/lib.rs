@@ -278,7 +278,7 @@ where
                 module.program.module_entry(ModuleEntryId(row)),
                 Some(ModuleEntry::Request { .. })
             ) {
-                return Err(SnapshotError::Invalid);
+                return Err(input.missing_import_graph());
             }
         }
     }

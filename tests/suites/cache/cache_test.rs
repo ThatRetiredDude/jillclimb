@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 
 use jillclimb::bytecode::{
     BYTECODE_VERSION, BytecodeError, Constant, ConstantId, Cursor, Declaration, Function,
-    FunctionId, FunctionKind, Instruction, Layout, ModuleEntry, Register, Sections, Target, Text,
+    FunctionId, FunctionKind, Instruction, Layout, ModuleEntry, OLDEST_BYTECODE_VERSION,
+    ObjectCheck, Register, Sections, Target, Text,
 };
 use jillclimb::{
     Budget, CacheError, CacheHeader, CacheReader, CacheRecord, CacheRecordError, Capability,
@@ -373,13 +374,18 @@ fn module_records() {
     assert_eq!(error.to_string(), "invalid bytecode module declaration");
 }
 
-/// Callers must match the version, exact options and source bytes. Checking
+/// Callers must use a supported version, exact options and source bytes. Checking
 /// the source length alone would admit the same-size replacement below.
 #[test]
 fn compatibility() {
     let h = header("1");
     let mut changed = h;
-    for version in [0, BYTECODE_VERSION - 1, BYTECODE_VERSION + 1, u32::MAX] {
+    for version in [
+        0,
+        OLDEST_BYTECODE_VERSION - 1,
+        BYTECODE_VERSION + 1,
+        u32::MAX,
+    ] {
         changed.version = version;
         let error = reject("1", &[CacheRecord::Header(changed)]);
         assert_eq!(error, CacheError::Version);
@@ -411,6 +417,147 @@ fn compatibility() {
                 &[CacheRecord::Header(h), CacheRecord::Source(source), RETURN]
             ),
             CacheError::Source
+        );
+    }
+}
+
+/// Each historical step costs one unit per instruction on import only.
+/// The first step must not run without credit or bypass source verification.
+#[test]
+fn migration_budget() {
+    let source = include_str!("cache_cases/migration_budget.js");
+    let other = include_str!("cache_cases/migration_budget_other.js");
+    assert_eq!(source.len(), other.len());
+    let mut h = header(source);
+    h.layout.instructions = 3;
+    for version in OLDEST_BYTECODE_VERSION..=BYTECODE_VERSION {
+        h.version = version;
+        let records = [
+            CacheRecord::Header(h),
+            CacheRecord::Source(source.as_bytes()),
+            CacheRecord::Instruction(Instruction::NewObject { dst: Register(0) }),
+            CacheRecord::Instruction(Instruction::RequireObject {
+                src: Register(0),
+                kind: ObjectCheck::Object,
+            }),
+            RETURN,
+        ];
+        assert_eq!(reject(other, &records), CacheError::Source);
+        let migration = 3 * usize::try_from(BYTECODE_VERSION - version).unwrap();
+        let work = 1 + source.len() + migration + 4;
+        for limit in [0, work - 1, work, usize::MAX] {
+            let mut policy = Policy::permissive();
+            policy.set(Resource::VerifyWork, Limit::Finite(limit));
+            let mut budget = Budget::new(&policy);
+            let mut tape = Tape::new(&records);
+            let imported = run(import_with_budget(
+                &Local,
+                &mut budget,
+                source,
+                h.options,
+                &mut tape,
+            ));
+            if limit < work {
+                assert_eq!(
+                    imported.err(),
+                    Some(CacheError::Fault(Fault::Exhausted(Resource::VerifyWork)))
+                );
+                assert!(tape.reads <= 1);
+                assert_eq!(budget.used(Resource::MemoryBytes), 0);
+                continue;
+            }
+            let program = imported.unwrap();
+            assert_eq!(budget.used(Resource::VerifyWork), work);
+            assert_eq!(program.verify_work(), 4);
+            let Some(CacheRecord::Header(upgraded)) = export_cache(&program).next_record().unwrap()
+            else {
+                panic!("missing cache header");
+            };
+            assert_eq!(
+                upgraded,
+                CacheHeader {
+                    version: BYTECODE_VERSION,
+                    ..h
+                }
+            );
+        }
+    }
+}
+
+/// Typed caches must reject the v24 constructor tag before reading the body.
+#[test]
+fn historical_constructor_tag() {
+    let mut h = header("");
+    h.layout.instructions = 2;
+    h.sections.functions = 1;
+    for version in OLDEST_BYTECODE_VERSION..24 {
+        h.version = version;
+        let records = [
+            CacheRecord::Header(h),
+            CacheRecord::Function(Function {
+                kind: FunctionKind::DefaultBase,
+                strict: true,
+                entry: Target(1),
+                registers: 1,
+                length: 0,
+                name: None,
+                source_start: 0,
+                source_end: 0,
+            }),
+        ];
+        assert_eq!(
+            reject("", &records),
+            CacheError::Fault(Fault::Bytecode(BytecodeError::Encoding))
+        );
+    }
+}
+
+/// A v21 instruction cannot use v22 diagnostic selectors, even in dead
+/// code. Passing migration must still run the ordinary operand verifier.
+#[test]
+fn historical_instructions() {
+    let mut h = header("");
+    h.layout.instructions = 3;
+    let src = Register(0);
+    for version in OLDEST_BYTECODE_VERSION..22 {
+        h.version = version;
+        let malformed = |op| {
+            reject(
+                "",
+                &[
+                    CacheRecord::Header(h),
+                    RETURN,
+                    CacheRecord::Instruction(op),
+                    RETURN,
+                ],
+            )
+        };
+        for op in [
+            Instruction::RequireObject {
+                src,
+                kind: ObjectCheck::Iterator,
+            },
+            Instruction::RequireCoercible {
+                src,
+                property: ConstantId(0),
+            },
+            Instruction::PatternNext {
+                src,
+                start: 0,
+                end: 1,
+            },
+        ] {
+            assert_eq!(
+                malformed(op),
+                CacheError::Fault(Fault::Bytecode(BytecodeError::Encoding))
+            );
+        }
+        assert_eq!(
+            malformed(Instruction::RequireObject {
+                src: Register(1),
+                kind: ObjectCheck::Object
+            }),
+            CacheError::Fault(Fault::Bytecode(BytecodeError::Operand))
         );
     }
 }
@@ -1114,8 +1261,8 @@ fn restore_service_alias(source: &str, capability: Capability, first: f64, secon
     }
 }
 
-/// Earlier caches cannot activate the dormant object-scope instruction or
-/// claim strict read-site facts. Reject even records after a return.
+/// Caches before the supported range cannot activate a dormant object-scope
+/// instruction or claim strict read-site facts. Reject even records after a return.
 #[test]
 fn name_read_history() {
     let dst = Register(0);
@@ -1127,7 +1274,7 @@ fn name_read_history() {
         instructions: 2,
     };
     info.sections.text_units = 1;
-    for version in 1..BYTECODE_VERSION {
+    for version in 1..OLDEST_BYTECODE_VERSION {
         info.version = version;
         for op in [
             Instruction::EnterWith { object: dst },

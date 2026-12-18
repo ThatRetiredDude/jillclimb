@@ -22,8 +22,17 @@ substitutions unchanged. Preserve wording required by the specs or Test262.
 
 ## Build
 
-- Install the pinned tools with `mise install --locked`. Build and test with
-  Bazel using the project's Rust rules.
+Install the pinned tools with `mise install --locked`. Prefer, in order:
+
+1. Bazel actions that run as part of `bazel build //...` or `bazel test //...`.
+2. Bazel actions on targets tagged `manual` for opt-in work.
+3. `bazel run` for work that cannot reasonably run as a build or test action.
+4. Standalone scripts or inline `mise` tasks as a last resort.
+
+Declare all tools, inputs, and outputs for Bazel actions. Prefer `mise` tasks
+that only select Bazel targets and flags.
+
+- Use the project's Bazel rules for building Rust.
 - Build rules and macros must never choose behavior based on the caller's
   package or target name.
 - Pin Rust dependencies in Starlark. Refresh generated locks with
@@ -102,15 +111,8 @@ crates.io dependencies. Prefer pure Rust dependencies.
 
 ### Persistence
 
-- Version bytecode and snapshots. Bump the bytecode version when its format or
-  semantics change. Verify caches against the exact source and options.
-- Test round trips in the current version. Explicitly reject other versions.
-  Generate any future migrations from declarations beside the persisted types.
-  Keep hand-written conversion tables and serialization frameworks out of the
-  interpreters.
-- Support snapshots between top-level executions. The host chooses the encoding.
-  Save and restore preserve spent fuel and charge no guest fuel. A round trip
-  preserves guest behavior subject to the receiving host's limits and grants.
+Follow [snapshot versioning](.agents/skills/snapshot-versioning/SKILL.md) when
+changing bytecode, caches or runtime snapshots.
 
 ## Testing
 

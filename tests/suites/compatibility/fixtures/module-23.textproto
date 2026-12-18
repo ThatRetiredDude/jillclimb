@@ -1,0 +1,54 @@
+# proto-file: snapshot.proto
+# proto-message: jillclimb.fixture.Fixture
+checkpoint {
+  logical_bytes: 468
+  memory_bytes: 418
+}
+stream_sha256: "e211bf7bfbdde82cc033ae96366937f742675296da56298e48301009e0219c3a"
+
+standalone {
+  version: 1
+  program {
+    bytecode_version: 23
+    source_format: MODULE
+    strict: false
+    source_bytes: 109
+    registers: 1
+    constant_count: 15
+    instruction_count: 2
+    text_units: 23
+    function_count: 0
+    module_entry_count: 10
+    verification_work: 94
+    payload {
+      source_line: "import 'first' with {x:'a',y:'b'}; import 'second' with {x:'c'}; export {x as z}; var y; var x; var x; var x;"
+      constant { id: 0 text: "y" }
+      constant { id: 1 text: "x" }
+      constant { id: 2 text: "x" }
+      constant { id: 3 text: "x" }
+      constant { id: 4 text: "first" }
+      constant { id: 5 text: "x" }
+      constant { id: 6 text: "a" }
+      constant { id: 7 text: "y" }
+      constant { id: 8 text: "b" }
+      constant { id: 9 text: "second" }
+      constant { id: 10 text: "x" }
+      constant { id: 11 text: "c" }
+      constant { id: 12 text: "x" }
+      constant { id: 13 text: "z" }
+      constant { id: 14 special: UNDEFINED }
+      module_entry { id: 0 opcode: "Binding" name: 0 kind: "Var" }
+      module_entry { id: 1 opcode: "Binding" name: 1 kind: "Var" }
+      module_entry { id: 2 opcode: "Binding" name: 2 kind: "Var" }
+      module_entry { id: 3 opcode: "Binding" name: 2 kind: "Var" }
+      module_entry { id: 4 opcode: "Request" specifier: 4 }
+      module_entry { id: 5 opcode: "Attribute" key: 5 value: 6 }
+      module_entry { id: 6 opcode: "Attribute" key: 7 value: 8 }
+      module_entry { id: 7 opcode: "Request" specifier: 9 }
+      module_entry { id: 8 opcode: "Attribute" key: 10 value: 11 }
+      module_entry { id: 9 opcode: "Export" local: 12 exported: 13 }
+      instruction { pc: 0 opcode: "LoadConstant" dst: 0 constant: 14 }
+      instruction { pc: 1 opcode: "Return" src: 0 }
+    }
+  }
+}

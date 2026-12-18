@@ -9,6 +9,7 @@ use core::pin::pin;
 
 use jillclimb_image_snapshot::Header;
 use jillclimb_patches::{PendingWrites, RecordWrites, Site};
+use jillclimb_pattern_verify::LegacyWork;
 use jillclimb_policy::{Budget, Cancellation, Fault, Host, Limit, Reservation, Resource, Stop};
 use jillclimb_records::Encoding;
 use jillclimb_sections::Image;
@@ -23,10 +24,13 @@ pub use jillclimb_patches::Forward;
 pub use jillclimb_records::{
     BinaryOp, CallKind, Condition, Constant, ConstantId, Cursor, Declaration, Function, FunctionId,
     FunctionKind, FunctionShape, ImportPhase, Instruction, Limbs, MethodKind, ModuleEntry,
-    ModuleEntryId, ObjectCheck, PrivateMethodKind, Register, Target, Text, UnaryOp,
+    ModuleEntryId, ObjectCheck, PrivateMethodKind, RecordLayout, Register, SelectorLayout, Target,
+    Text, UnaryOp,
 };
 pub use jillclimb_regexp_host::{PatternAccess, PatternHost, PatternSlot};
-pub use jillclimb_sections::{BYTECODE_VERSION, CompileOptions, Goal, Layout, Sections};
+pub use jillclimb_sections::{
+    BYTECODE_VERSION, CompileOptions, Goal, Layout, OLDEST_BYTECODE_VERSION, Sections,
+};
 pub use jillclimb_utf16::{SourceEncoding, SourceText};
 pub use jillclimb_validation::accepts_private_method;
 pub use jillclimb_verification_storage::{VerificationAccess, VerificationHost};
@@ -93,7 +97,7 @@ impl<B: AsRef<[u8]>> Program<B> {
         jillclimb_image_snapshot::write(encoder, self.options, &self.image, self.buffer.as_ref())
     }
 
-    /// Restore a current code image, checking its size and every instruction.
+    /// Upgrade a saved code image, checking its size and every instruction.
     /// The embedder authenticates the image and its compilation identity.
     pub async fn read_snapshot<'a, H, R>(
         host: &H,
@@ -115,6 +119,7 @@ impl<B: AsRef<[u8]>> Program<B> {
         let payload = buffer.as_mut();
         header.read_payload(host, &mut memory, decoder, payload)?;
         let mut verification = header.verifier(host, &memory)?;
+        let mut legacy = HistoricalWork::new((header.upgrade.steps() != 0).then_some(header.work));
         let options = header.options;
         let mut image = header.image;
         let highest_handler_end = match pin!(verify_image(
@@ -123,6 +128,7 @@ impl<B: AsRef<[u8]>> Program<B> {
             &mut image,
             payload,
             options,
+            &mut legacy,
         ))
         .await
         {
@@ -132,7 +138,11 @@ impl<B: AsRef<[u8]>> Program<B> {
             Err(error) => return Err(error.into()),
             Ok(end) => end,
         };
-        if image.work != header.work {
+        let (early, late) = legacy.totals(image.work);
+        if !header
+            .upgrade
+            .accepts_work(header.work, image.work, early, late)
+        {
             return Err(Fault::Bytecode(BytecodeError::WorkMismatch).into());
         }
         confirm_view(
@@ -659,6 +669,7 @@ impl<H: ImageAccess> Builder<H> {
             &mut image,
             payload,
             self.options,
+            &mut HistoricalWork::new(None),
         ))
         .await?;
         confirm_view(
@@ -848,12 +859,63 @@ impl Patch<'_> {
     }
 }
 
+/// Reconstruct the old charges from the indexed passes, not by repeating
+/// quadratic scans. The verified program always retains the current cost.
+struct HistoricalWork {
+    patterns: Option<LegacyWork>,
+    modules: Option<usize>,
+    indexed_modules: usize,
+}
+
+impl HistoricalWork {
+    fn new(saved: Option<usize>) -> Self {
+        Self {
+            patterns: saved.map(LegacyWork::new),
+            modules: saved.map(|_| 0),
+            indexed_modules: 0,
+        }
+    }
+
+    fn link<H>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        image: &Image,
+        bytes: &[u8],
+        slots: &mut [VerificationSlot],
+    ) -> Result<(), Fault<Infallible>>
+    where
+        H: Cancellation,
+    {
+        let before = budget.used(Resource::VerifyWork);
+        jillclimb_module_rows::link(host, budget, image, bytes, slots, &mut self.modules)?;
+        self.indexed_modules = budget
+            .used(Resource::VerifyWork)
+            .checked_sub(before)
+            .ok_or(Fault::Overflow)?;
+        Ok(())
+    }
+
+    fn totals(self, current: usize) -> (Option<usize>, Option<usize>) {
+        let (Some(patterns), Some(modules)) = (self.patterns, self.modules) else {
+            return (None, None);
+        };
+        let common = current
+            .checked_sub(self.indexed_modules)
+            .and_then(|work| work.checked_sub(patterns.current))
+            .and_then(|work| work.checked_add(modules));
+        let total = |charge: Option<usize>| common?.checked_add(charge?);
+        (total(patterns.early), total(patterns.late))
+    }
+}
+
 async fn verify_image<H>(
     host: &H,
     budget: &mut Budget,
     image: &mut Image,
     bytes: &[u8],
     options: CompileOptions,
+    legacy: &mut HistoricalWork,
 ) -> Result<Target, Fault<H::VerificationError>>
 where
     H: CodeVerifier,
@@ -875,7 +937,8 @@ where
         0 => 0,
         1 | 2 => {
             let mut inline = [VerificationSlot::default(); 2];
-            jillclimb_module_rows::link(host, budget, image, bytes, &mut inline)
+            legacy
+                .link(host, budget, image, bytes, &mut inline)
                 .map_err(Fault::widen)?;
             0
         }
@@ -909,7 +972,7 @@ where
                 return Err(Fault::Capacity);
             }
             if module_rows != 0 {
-                jillclimb_module_rows::link(host, &mut scratch, image, bytes, view)?;
+                legacy.link(host, &mut scratch, image, bytes, view)?;
             }
             if depths != 0 {
                 let flow = view.get_mut(..depths).ok_or(Fault::Capacity)?;
@@ -930,7 +993,12 @@ where
     }
     if let Some(maximum) = analysis.pattern_units {
         pin!(jillclimb_pattern_verify::check(
-            host, budget, image, bytes, maximum
+            host,
+            budget,
+            image,
+            bytes,
+            maximum,
+            &mut legacy.patterns
         ))
         .await?;
     }

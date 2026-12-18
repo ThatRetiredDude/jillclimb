@@ -23,26 +23,26 @@ where
         Slots::PlainYearMonth(d, _) => (5, Some(d), None),
         Slots::PlainMonthDay(d, _) => (6, Some(d), None),
     };
-    out.u8(tag)?;
+    out.named_u8("temporal_kind", tag)?;
     if let Some(date) = date {
-        out.u32(date.epoch_days().cast_unsigned())?;
+        out.named_u32("epoch_days", date.epoch_days().cast_unsigned())?;
     }
     if let Some(time) = time {
-        out.u64(time.nanoseconds().cast_unsigned())?;
+        out.named_u64("nanoseconds", time.nanoseconds().cast_unsigned())?;
     }
     if let Some(calendar) = slots.calendar() {
-        out.u8(calendar.token())?;
+        out.named_u8("calendar_token", calendar.token())?;
     }
     if let Slots::ZonedDateTime(_, zone, _) = slots {
         if let Some(minutes) = zone.minutes() {
-            out.u8(1)?;
-            out.u16(minutes.cast_unsigned())?;
+            out.named_u8("zone_kind", 1)?;
+            out.named_u16("offset_minutes", minutes.cast_unsigned())?;
         } else if zone == Zone::UTC {
-            out.u8(0)?;
+            out.named_u8("zone_kind", 0)?;
         } else {
-            out.u8(2)?;
-            out.u32(Zone::VERSION)?;
-            out.u16(zone.token().ok_or(SnapshotError::Invalid)?)?;
+            out.named_u8("zone_kind", 2)?;
+            out.named_u32("zone_version", Zone::VERSION)?;
+            out.named_u16("zone_token", zone.token().ok_or(SnapshotError::Invalid)?)?;
         }
     }
     Ok(())
@@ -63,7 +63,7 @@ where
     H: Host,
     R: Reader,
 {
-    let tag = input.u8()?;
+    let tag = input.named_u8("temporal_kind")?;
     let slots = match tag {
         0 | 4 => {
             let utc = date_time(input)?;
@@ -76,7 +76,7 @@ where
             }
         }
         1 | 5 | 6 => {
-            let date = Date::from_epoch_days(input.u32()?.cast_signed());
+            let date = Date::from_epoch_days(input.named_u32("epoch_days")?.cast_signed());
             let calendar = calendar(input)?;
             if tag == 1 {
                 Slots::PlainDate(date, calendar)
@@ -99,7 +99,7 @@ where
     R: Reader,
 {
     Ok(DateTime {
-        date: Date::from_epoch_days(input.u32()?.cast_signed()),
+        date: Date::from_epoch_days(input.named_u32("epoch_days")?.cast_signed()),
         time: time(input)?,
     })
 }
@@ -109,7 +109,8 @@ where
     H: Host,
     R: Reader,
 {
-    Time::from_nanoseconds(input.u64()?.cast_signed()).ok_or(SnapshotError::Invalid)
+    Time::from_nanoseconds(input.named_u64("nanoseconds")?.cast_signed())
+        .ok_or(SnapshotError::Invalid)
 }
 
 fn calendar<H, R>(input: &mut Fields<'_, H, R>) -> Result<Calendar, FieldError>
@@ -117,7 +118,7 @@ where
     H: Host,
     R: Reader,
 {
-    let token = input.u8()?;
+    let token = input.named_u8("calendar_token")?;
     Calendar::from_token(token).ok_or(SnapshotError::Invalid)
 }
 
@@ -126,15 +127,16 @@ where
     H: Host,
     R: Reader,
 {
-    match input.u8()? {
+    match input.named_u8("zone_kind")? {
         0 => Ok(Zone::UTC),
-        1 => Zone::offset(input.u16()?.cast_signed()).ok_or(SnapshotError::Invalid),
+        1 => Zone::offset(input.named_u16("offset_minutes")?.cast_signed())
+            .ok_or(SnapshotError::Invalid),
         2 => {
-            let version = input.u32()?;
+            let version = input.named_u32("zone_version")?;
             if version != Zone::VERSION {
                 return Err(SnapshotError::Version);
             }
-            Zone::from_token(version, input.u16()?)
+            Zone::from_token(version, input.named_u16("zone_token")?)
                 .filter(|&z| z != Zone::UTC)
                 .ok_or(SnapshotError::Invalid)
         }

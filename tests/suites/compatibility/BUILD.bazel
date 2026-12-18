@@ -1,0 +1,58 @@
+load("//build:rust.bzl", "host_binary", "host_library", "host_test")
+
+_DEPS = [
+    "//jillclimb",
+    "//jillclimb/runtime/snapshot",
+    "//tests/conformance/host",
+    "//tests/suites/compatibility/fixture_text",
+]
+
+host_binary(
+    name = "record",
+    testonly = True,
+    src = "record.rs",
+    deps = [":compatibility"],
+)
+
+host_library(
+    name = "compatibility",
+    testonly = True,
+    src = "lib.rs",
+    compile_data = [
+        "cases/check_jobs.js",
+        "cases/check_trace.js",
+        "fixtures/protected/realm-29-24.textproto",
+        "resume.js",
+        "setup.raw.js",
+    ] + glob([
+        "corpus/*.js",
+        "corpus/*.mjs",
+    ]),
+    visibility = ["//tests/suites/module_jobs:__pkg__"],
+    deps = _DEPS + [
+        "//tests/suites/compatibility/imports",
+        "//tests/suites/compatibility/shared",
+    ],
+)
+
+host_test(
+    name = "compatibility_test",
+    src = "test.rs",
+    compile_data = ["cases/empty_realm.js"],
+    data = glob(
+        ["fixtures/**/*.textproto"],
+        allow_empty = True,
+    ),
+    visibility = ["//build/coverage:__pkg__"],
+    deps = [
+        ":compatibility",
+        "//jillclimb/runtime/bytecode/records",
+        "//tests/suites/compatibility/shared",
+        "//tests/suites/snapshot_examples",
+    ] + _DEPS,
+)
+
+exports_files(
+    ["restore.txt"],
+    visibility = ["//build/coverage:__pkg__"],
+)

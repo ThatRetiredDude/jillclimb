@@ -31,16 +31,15 @@ where
     H: Host,
     R: Reader,
 {
-    let roots = Intrinsic::ALL
-        .len()
-        .checked_add(WellKnownSymbol::ALL.len())
-        .ok_or(Fault::Overflow)?;
+    let mut start = 0usize;
     let mut roots_end = 0;
     let mut duration_tail = false;
     let mut capture = None;
     let mut end = 0;
     for index in 0..slots {
-        let record = Record::read(input)?;
+        input.begin("slot")?;
+        let mut record = Record::read(input)?;
+        input.end()?;
         if matches!(record, Record::DurationTail(_)) != duration_tail {
             return Err(SnapshotError::Invalid);
         }
@@ -51,13 +50,33 @@ where
                 ..
             }
         );
-        if index == 0 && matches!(record, Record::Root(_)) {
-            if slots < roots {
+        if index == start && matches!(record, Record::Root(_)) {
+            let symbols = if index == 0 {
+                WellKnownSymbol::ALL.len()
+            } else {
+                0
+            };
+            roots_end = start
+                .checked_add(Intrinsic::ALL.len())
+                .and_then(|end| end.checked_add(symbols))
+                .ok_or(Fault::Overflow)?;
+        }
+        // v30 added three roots. The last old intrinsic slot now holds
+        // all four identities; growing the table would renumber live handles.
+        let compact = index.checked_sub(start) == Some(Intrinsic::LegacyArguments.index());
+        if compact
+            && input.legacy_realms()
+            && let Record::Root(id) = record
+        {
+            record = Record::CompactRoot(id);
+        }
+        if matches!(record, Record::CompactRoot(_)) {
+            if !compact {
                 return Err(SnapshotError::Invalid);
             }
-            roots_end = roots;
+            roots_end = roots_end.checked_sub(3).ok_or(SnapshotError::Invalid)?;
         }
-        if matches!(record, Record::Root(_)) != (index < roots_end) {
+        if matches!(record, Record::Root(_) | Record::CompactRoot(_)) != (index < roots_end) {
             return Err(SnapshotError::Invalid);
         }
         if index >= end {
@@ -99,15 +118,12 @@ where
             if roots_end == 0 {
                 return Err(SnapshotError::Invalid);
             }
-            roots_end = index
-                .checked_add(1)
-                .and_then(|start| start.checked_add(Intrinsic::ALL.len()))
-                .filter(|&end| end <= slots)
-                .ok_or(SnapshotError::Invalid)?;
+            start = index.checked_add(1).ok_or(Fault::Overflow)?;
+            roots_end = start.checked_add(1).ok_or(Fault::Overflow)?;
         }
         stage(input, record, slot, owner)?;
     }
-    if duration_tail {
+    if duration_tail || roots_end > slots {
         return Err(SnapshotError::Invalid);
     }
     Ok(())

@@ -66,8 +66,9 @@ pub use jillclimb_realm_permission::{
 };
 pub use jillclimb_shared_wait::{WaitQueue, WaitSignal, WaitSlot};
 pub use jillclimb_snapshot::{
-    Atom, Checkpoint, Reader as SnapshotReader, SNAPSHOT_VERSION, SnapshotError,
-    SnapshotRecordError, Writer as SnapshotWriter,
+    Atom, Checkpoint, FieldKind as SnapshotFieldKind, OLDEST_SNAPSHOT_VERSION,
+    Reader as SnapshotReader, SNAPSHOT_VERSION, SnapshotError, SnapshotRecordError,
+    Structure as SnapshotStructure, Writer as SnapshotWriter,
 };
 pub use jillclimb_suspension::{Slot as SuspensionSlot, SuspensionAccess, SuspensionHost};
 pub use jillclimb_text_module::TextModule;

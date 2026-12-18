@@ -492,58 +492,67 @@ impl<H: ProgramHost> Programs<H> {
     where
         W: Writer,
     {
-        encoder.u32(self.count)?;
-        encoder.u32(u32::try_from(self.slots.capacity()).map_err(|_| Fault::Overflow)?)?;
+        encoder.begin("programs")?;
+        encoder.named_u32("count", self.count)?;
+        encoder.named_u32(
+            "capacity",
+            u32::try_from(self.slots.capacity()).map_err(|_| Fault::Overflow)?,
+        )?;
         for slot in self.occupied()? {
             let program = slot.code.as_ref().ok_or(Fault::InvalidState)?;
+            encoder.begin("saved_program")?;
             match slot.record.origin() {
-                Origin::Source => encoder.u8(Origin::SOURCE)?,
-                Origin::Detached => encoder.u8(Origin::DETACHED)?,
-                Origin::Adapter => encoder.u8(Origin::ADAPTER)?,
+                Origin::Source => encoder.named_u8("origin", Origin::SOURCE)?,
+                Origin::Detached => encoder.named_u8("origin", Origin::DETACHED)?,
+                Origin::Adapter => encoder.named_u8("origin", Origin::ADAPTER)?,
                 Origin::Inherited(source) => {
-                    encoder.u8(Origin::INHERITED)?;
-                    encoder.u32(source.0)?;
+                    encoder.named_u8("origin", Origin::INHERITED)?;
+                    encoder.named_u32("inherited_from", source.0)?;
                 }
             }
             program.write_snapshot(encoder)?;
             if program.options().goal == Goal::Module {
-                encoder.flag(slot.meta.is_some())?;
+                encoder.named_flag("has_import_meta", slot.meta.is_some())?;
                 if let Some(meta) = slot.meta {
-                    encoder.u32(meta.index())?;
+                    encoder.named_u32("import_meta_id", meta.index())?;
                 }
-                encoder.u8(match slot.record {
-                    Recorded::Bare(_) => 0,
-                    Recorded::Local(history) if history.name.module_type.is_some() => 2,
-                    Recorded::Local(_) => 1,
-                    Recorded::Shared(_) => 3,
-                })?;
+                encoder.named_u8(
+                    "load_kind",
+                    match slot.record {
+                        Recorded::Bare(_) => 0,
+                        Recorded::Local(history) if history.name.module_type.is_some() => 2,
+                        Recorded::Local(_) => 1,
+                        Recorded::Shared(_) => 3,
+                    },
+                )?;
                 if let Recorded::Shared(shared) = slot.record {
-                    encoder.u64(shared.identity.0)?;
-                    encoder.u32(shared.namespace.index())?;
+                    encoder.named_u64("shared_identity", shared.identity.0)?;
+                    encoder.named_u32("namespace_id", shared.namespace.index())?;
                     match shared.completion {
-                        None => encoder.u8(0)?,
-                        Some(Ok(())) => encoder.u8(1)?,
+                        None => encoder.named_u8("completion", 0)?,
+                        Some(Ok(())) => encoder.named_u8("completion", 1)?,
                         Some(Err(reason)) => {
-                            encoder.u8(2)?;
-                            encoder.value(reason)?;
+                            encoder.named_u8("completion", 2)?;
+                            encoder.named_value("rejection", reason)?;
                         }
                     }
                 }
                 if let Recorded::Local(history) = slot.record {
-                    encoder.u32(history.referrer.0)?;
-                    encoder.u32(history.name.specifier.index())?;
+                    encoder.named_u32("referrer", history.referrer.0)?;
+                    encoder.named_u32("specifier", history.name.specifier.index())?;
                     if let Some(t) = history.name.module_type {
-                        encoder.u32(t.index())?;
+                        encoder.named_u32("module_type", t.index())?;
                     }
-                    encoder.flag(history.result.is_ok())?;
+                    encoder.named_flag("resolved", history.result.is_ok())?;
                     match history.result {
-                        Ok(namespace) => encoder.u32(namespace.index())?,
-                        Err(reason) => encoder.value(reason)?,
+                        Ok(namespace) => encoder.named_u32("namespace_id", namespace.index())?,
+                        Err(reason) => encoder.named_value("rejection", reason)?,
                     }
                 }
             }
+            encoder.end()?;
         }
-        Ok(())
+        encoder.end()
     }
 
     /// Restore into private storage. The enclosing guard also owns every
@@ -557,20 +566,22 @@ impl<H: ProgramHost> Programs<H> {
         R: Reader,
     {
         let mut expected = decoder.expected(Resource::Modules);
-        let count = decoder.u32()?;
+        decoder.begin("programs")?;
+        let count = decoder.named_u32("count")?;
         let size = usize::try_from(count).map_err(|_| SnapshotError::Invalid)?;
-        let capacity = usize::try_from(decoder.u32()?).map_err(|_| SnapshotError::Invalid)?;
+        let capacity =
+            usize::try_from(decoder.named_u32("capacity")?).map_err(|_| SnapshotError::Invalid)?;
         if expected > size {
             return Err(SnapshotRecordError::Usage(Resource::Modules).into());
         }
-        // Growth either fits exactly or doubles an earlier full table.
-        if capacity < size
-            || (capacity > size && (!capacity.is_multiple_of(2) || capacity >> 1 >= size))
-        {
+        // Budget::growth can halve the spare slots (e.g. 3 → 5 instead of 6).
+        // A table with spare slots is at most twice an earlier full table.
+        if capacity < size || (capacity > size && capacity.div_ceil(2) >= size) {
             return Err(SnapshotError::Invalid);
         }
         if capacity == 0 {
             budget.check(host)?;
+            decoder.end()?;
             return Ok(Self::new());
         }
         decoder.require_store::<ProgramSlot<H::BytecodeBuffer>>(budget, capacity)?;
@@ -594,11 +605,14 @@ impl<H: ProgramHost> Programs<H> {
                 .split_at_mut_checked(index)
                 .ok_or(Fault::Capacity)?;
             let slot = rest.first_mut().ok_or(Fault::Capacity)?;
-            let origin = match decoder.u8()? {
+            decoder.begin("saved_program")?;
+            let origin = match decoder.named_u8("origin")? {
                 Origin::SOURCE => Origin::Source,
                 Origin::DETACHED => Origin::Detached,
-                Origin::INHERITED => Origin::Inherited(CodeId(decoder.u32()?)),
-                Origin::ADAPTER => Origin::Adapter,
+                Origin::INHERITED => {
+                    Origin::Inherited(CodeId(decoder.named_u32("inherited_from")?))
+                }
+                Origin::ADAPTER if !decoder.legacy_jobs() => Origin::Adapter,
                 _ => return Err(SnapshotRecordError::Reference.into()),
             };
             let (code, guard) = pin!(Program::read_snapshot(host, &mut memory, decoder)).await?;
@@ -608,8 +622,8 @@ impl<H: ProgramHost> Programs<H> {
                 .resolve(id, goal, prior)
                 .map_err(SnapshotError::link)?;
             let module = goal == Goal::Module;
-            let meta = if module && decoder.flag()? {
-                Some(ObjectId::new(decoder.u32()?))
+            let meta = if module && decoder.named_flag("has_import_meta")? {
+                Some(ObjectId::new(decoder.named_u32("import_meta_id")?))
             } else {
                 None
             };
@@ -617,21 +631,21 @@ impl<H: ProgramHost> Programs<H> {
                 expected = expected
                     .checked_sub(1)
                     .ok_or(SnapshotRecordError::Usage(Resource::Modules))?;
-                match decoder.u8()? {
+                match decoder.named_u8("load_kind")? {
                     0 => Recorded::Bare(origin),
                     tag @ (1 | 2) => {
                         Recorded::Local(History::read(decoder, id, origin, prior, tag == 2)?)
                     }
                     3 => {
-                        let identity = ModuleIdentity(decoder.u64()?);
+                        let identity = ModuleIdentity(decoder.named_u64("shared_identity")?);
                         if !matches!(origin, Origin::Source) {
                             return Err(SnapshotError::Invalid);
                         }
-                        let namespace = ObjectId::new(decoder.u32()?);
-                        let completion = match decoder.u8()? {
+                        let namespace = ObjectId::new(decoder.named_u32("namespace_id")?);
+                        let completion = match decoder.named_u8("completion")? {
                             0 => None,
                             1 => Some(Ok(())),
-                            2 => Some(Err(decoder.value()?)),
+                            2 => Some(Err(decoder.named_value("rejection")?)),
                             _ => return Err(SnapshotError::Invalid),
                         };
                         Recorded::Shared(Shared {
@@ -645,6 +659,7 @@ impl<H: ProgramHost> Programs<H> {
             } else {
                 Recorded::Bare(origin)
             };
+            decoder.end()?;
             guard.keep();
             memory.reclaim_storage(code.byte_len())?;
             *slot = ProgramSlot {
@@ -654,6 +669,7 @@ impl<H: ProgramHost> Programs<H> {
                 children: [None; 2],
             };
         }
+        decoder.end()?;
         if expected != 0 {
             return Err(SnapshotRecordError::Usage(Resource::Modules).into());
         }
@@ -1059,15 +1075,15 @@ impl History {
         H: ProgramHost,
         R: Reader,
     {
-        let referrer = CodeId(input.u32()?);
-        let mut name = ModuleName::source(StringId::new(input.u32()?));
+        let referrer = CodeId(input.named_u32("referrer")?);
+        let mut name = ModuleName::source(StringId::new(input.named_u32("specifier")?));
         if typed {
-            name.module_type = Some(StringId::new(input.u32()?));
+            name.module_type = Some(StringId::new(input.named_u32("module_type")?));
         }
-        let result = if input.flag()? {
-            Ok(ObjectId::new(input.u32()?))
+        let result = if input.named_flag("resolved")? {
+            Ok(ObjectId::new(input.named_u32("namespace_id")?))
         } else {
-            Err(input.value()?)
+            Err(input.named_value("rejection")?)
         };
         let history = Self {
             referrer,

@@ -6,18 +6,161 @@ use core::convert::Infallible;
 use core::error::Error;
 use core::fmt;
 
-use jillclimb_policy::{Budget, Cancellation, Fault, Host, Limit, Policy, Resource, Stop};
+use jillclimb_migration::Chain;
+use jillclimb_policy::{Budget, Cancellation, Fault, Limit, Policy, Resource, Stop};
 use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};
 
-/// The sole supported realm stream version.
-/// Version 33 adds job sources, trusted adapters and suspended adapter
-/// tail callers. Mirror owners and pending writes from v32 are preserved.
-pub const SNAPSHOT_VERSION: u32 = 33;
+pub use jillclimb_policy::Host;
+
+macro_rules! named_fields {
+    ($method:ident, $error:ty) => {
+        $method!(named_u8, u8, u8, U8, $error);
+        $method!(named_u16, u16, u16, U16, $error);
+        $method!(named_u32, u32, u32, U32, $error);
+        $method!(named_u64, u64, u64, U64, $error);
+        $method!(named_flag, flag, bool, Flag, $error);
+        $method!(named_size, size, usize, U64, $error);
+    };
+}
+
+macro_rules! write_field {
+    ($named:ident, $method:ident, $ty:ty, $kind:ident, $error:ty) => {
+        pub fn $named(&mut self, name: &'static str, value: $ty) -> Result<(), $error> {
+            self.structure(Structure::Field(name, FieldKind::$kind))?;
+            self.$method(value)
+        }
+    };
+}
+
+macro_rules! read_field {
+    ($named:ident, $method:ident, $ty:ty, $kind:ident, $error:ty) => {
+        pub fn $named(&mut self, name: &'static str) -> Result<$ty, $error> {
+            self.structure(Structure::Field(name, FieldKind::$kind))?;
+            self.$method()
+        }
+    };
+}
+
+macro_rules! snapshot_field {
+    ($named:ident, $method:ident, $ty:ty, $kind:ident, $error:ty) => {
+        impl Snapshot for $ty {
+            const SCHEMA: Schema = Schema::Scalar(FieldKind::$kind);
+
+            fn write_snapshot<H, W>(
+                &self,
+                out: &mut Encoder<'_, H, W>,
+                name: &'static str,
+            ) -> Result<(), SnapshotError<H::Error, W::Error>>
+            where
+                H: Host,
+                W: Writer,
+            {
+                out.$named(name, *self)
+            }
+
+            fn read_snapshot<H, R>(
+                input: &mut Decoder<'_, H, R>,
+                name: &'static str,
+            ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+            where
+                H: Host,
+                R: Reader,
+            {
+                input.$named(name)
+            }
+        }
+    };
+}
+
+/// New snapshots always use the current realm format.
+pub const SNAPSHOT_VERSION: u32 = 34;
+/// First realm format with a migration path to the current writer.
+pub const OLDEST_SNAPSHOT_VERSION: u32 = 26;
+
+const UPGRADES: Chain<Step> = jillclimb_migration::chain!(
+    OLDEST_SNAPSHOT_VERSION,
+    SNAPSHOT_VERSION,
+    [
+        Step::RetainImportGraph,
+        Step::IndexParkedFrames,
+        Step::SingleLocaleMode,
+        Step::RegistrationRealm,
+        Step::Reserved,
+        Step::MirrorOwners,
+        Step::JobSources,
+        Step::ProtectedLocal,
+    ]
+);
+
+/// A named part of the snapshot stream. The enclosing record chooses the
+/// name, so one type can appear in several roles without changing the wire.
+pub trait Snapshot: Sized {
+    const SCHEMA: Schema;
+
+    fn write_snapshot<H, W>(
+        &self,
+        out: &mut Encoder<'_, H, W>,
+        name: &'static str,
+    ) -> Result<(), SnapshotError<H::Error, W::Error>>
+    where
+        H: Host,
+        W: Writer;
+
+    fn read_snapshot<H, R>(
+        input: &mut Decoder<'_, H, R>,
+        name: &'static str,
+    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        H: Host,
+        R: Reader;
+}
+
+/// Opt in with `#[snapshot(validate)]`. Only check local invariants here:
+/// references into other stores may still be unresolved during decoding.
+pub trait ValidateSnapshot {
+    fn validate_snapshot(&self) -> bool;
+}
+
+/// Ordered fields and explicit one-byte tags, independent of Rust layout.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Schema {
+    Scalar(FieldKind),
+    Record(&'static [(&'static str, Self)]),
+    Enum(&'static [(&'static str, u8)]),
+}
+
+named_fields!(snapshot_field, ());
+
+/// Structural events describe the same stream on save and restore. A field
+/// precedes its atom; repeated fields and records retain their original order.
+/// Only successful operations guarantee balanced records. These events consume
+/// no logical bytes and do not grant authority to the codec.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Structure {
+    Begin(&'static str),
+    Field(&'static str, FieldKind),
+    End,
+}
+
+/// The storage type of a named atom. Flags use a single zero or one byte.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FieldKind {
+    U8,
+    U16,
+    U32,
+    U64,
+    Flag,
+}
 
 /// A codec must bound its own encoded size and work. Discard partial output
 /// unless export returns a checkpoint.
 pub trait Writer {
     type Error: Error + 'static;
+
+    /// Positional codecs can ignore field names and record boundaries.
+    fn structure(&mut self, _event: Structure) -> Result<(), Self::Error> {
+        Ok(())
+    }
 
     fn write(&mut self, atom: Atom) -> Result<(), Self::Error>;
 }
@@ -27,6 +170,11 @@ pub trait Writer {
 /// encoded size and decoding work, including decompression.
 pub trait Reader: Send {
     type Error: Error + 'static;
+
+    /// Positional codecs can ignore field names and record boundaries.
+    fn structure(&mut self, _event: Structure) -> Result<(), Self::Error> {
+        Ok(())
+    }
 
     fn read(&mut self) -> Result<Option<Atom>, Self::Error>;
 }
@@ -126,6 +274,17 @@ impl<'a, H: Host, W: Writer> Encoder<'a, H, W> {
         version: u32,
         parked: usize,
     ) -> Result<Self, SnapshotError<H::Error, W::Error>> {
+        Self::start(host, writer, live, version, parked, "standalone")
+    }
+
+    fn start(
+        host: &'a H,
+        writer: &'a mut W,
+        live: &'a Budget,
+        version: u32,
+        parked: usize,
+        name: &'static str,
+    ) -> Result<Self, SnapshotError<H::Error, W::Error>> {
         live.status()?;
         if live.used(Resource::Frames) != parked {
             return Err(SnapshotError::Busy);
@@ -137,7 +296,8 @@ impl<'a, H: Host, W: Writer> Encoder<'a, H, W> {
             bytes: 0,
             live,
         };
-        stream.u32(version)?;
+        stream.begin(name)?;
+        stream.named_u32("version", version)?;
         Ok(stream)
     }
 
@@ -148,11 +308,12 @@ impl<'a, H: Host, W: Writer> Encoder<'a, H, W> {
         live: &'a Budget,
         parked: usize,
     ) -> Result<Self, SnapshotError<H::Error, W::Error>> {
-        Self::with_suspensions(host, writer, live, SNAPSHOT_VERSION, parked)
+        Self::start(host, writer, live, SNAPSHOT_VERSION, parked, "realm")
     }
 
     pub fn finish(mut self) -> Result<Checkpoint, SnapshotError<H::Error, W::Error>> {
         self.check()?;
+        self.end()?;
         Ok(
             Checkpoint::from_trusted_parts(self.host, self.live, self.bytes)
                 .map_err(Fault::widen)?,
@@ -172,6 +333,30 @@ impl<'a, H: Host, W: Writer> Encoder<'a, H, W> {
         };
         self.bytes = bytes;
         self.writer.write(atom).map_err(SnapshotError::Codec)
+    }
+
+    fn structure(&mut self, event: Structure) -> Result<(), SnapshotError<H::Error, W::Error>> {
+        self.writer.structure(event).map_err(SnapshotError::Codec)
+    }
+
+    pub fn begin(&mut self, name: &'static str) -> Result<(), SnapshotError<H::Error, W::Error>> {
+        self.structure(Structure::Begin(name))
+    }
+
+    pub fn end(&mut self) -> Result<(), SnapshotError<H::Error, W::Error>> {
+        self.structure(Structure::End)
+    }
+
+    named_fields!(write_field, SnapshotError<H::Error, W::Error>);
+
+    pub fn named_value(
+        &mut self,
+        name: &'static str,
+        value: Value,
+    ) -> Result<(), SnapshotError<H::Error, W::Error>> {
+        self.begin(name)?;
+        self.value(value)?;
+        self.end()
     }
 
     pub fn u8(&mut self, n: u8) -> Result<(), SnapshotError<H::Error, W::Error>> {
@@ -199,22 +384,22 @@ impl<'a, H: Host, W: Writer> Encoder<'a, H, W> {
     }
 
     pub fn value(&mut self, value: Value) -> Result<(), SnapshotError<H::Error, W::Error>> {
-        let (tag, index) = match value {
-            Value::Undefined => return self.u8(0),
-            Value::Null => return self.u8(1),
-            Value::Boolean(false) => return self.u8(2),
-            Value::Boolean(true) => return self.u8(3),
+        let (tag, name, index) = match value {
+            Value::Undefined => return self.named_u8("tag", 0),
+            Value::Null => return self.named_u8("tag", 1),
+            Value::Boolean(false) => return self.named_u8("tag", 2),
+            Value::Boolean(true) => return self.named_u8("tag", 3),
             Value::Number(number) => {
-                self.u8(4)?;
-                return self.u64(number.to_bits());
+                self.named_u8("tag", 4)?;
+                return self.named_u64("number_bits", number.to_bits());
             }
-            Value::String(id) => (5, id.index()),
-            Value::Object(id) => (6, id.index()),
-            Value::Symbol(id) => (7, id.index()),
-            Value::BigInt(id) => (8, id.index()),
+            Value::String(id) => (5, "string_id", id.index()),
+            Value::Object(id) => (6, "object_id", id.index()),
+            Value::Symbol(id) => (7, "symbol_id", id.index()),
+            Value::BigInt(id) => (8, "bigint_id", id.index()),
         };
-        self.u8(tag)?;
-        self.u32(index)
+        self.named_u8("tag", tag)?;
+        self.named_u32(name, index)
     }
 }
 
@@ -224,11 +409,12 @@ pub struct Decoder<'a, H, R> {
     status: Result<(), Stop>,
     remaining: usize,
     checkpoint: &'a Checkpoint,
+    expected_memory: usize,
+    upgrades: &'static [Step],
 }
 
 impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
-    /// The returned budget belongs to the new, still isolated instance.
-    /// The trusted checkpoint defines the logical extent of the stream.
+    /// Standalone records have their own versions, not realm migrations.
     pub fn new(
         host: &'a H,
         reader: &'a mut R,
@@ -236,31 +422,96 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
         ceiling: &Policy,
         version: u32,
     ) -> Result<(Self, Budget), SnapshotError<H::Error, R::Error>> {
-        let budget = inherit(host, &checkpoint.budget, ceiling)?;
-        let mut stream = Self {
-            host,
-            reader,
-            status: Ok(()),
-            remaining: checkpoint.bytes,
-            checkpoint,
-        };
-        match stream.fields(|fields| fields.check_header(version)) {
-            Ok(()) => Ok((stream, budget)),
-            Err(error) => Err(error),
+        let (mut stream, budget) = Self::open(host, reader, checkpoint, ceiling)?;
+        stream.begin("standalone")?;
+        if stream.named_u32("version")? != version {
+            return Err(SnapshotError::Version);
         }
+        Ok((stream, budget))
     }
 
-    /// Require the current realm version before restoring any sections.
+    /// Select the complete migration path before consuming any sections.
+    /// Record readers apply it while staging the new, still isolated realm.
     pub fn realm(
         host: &'a H,
         reader: &'a mut R,
         checkpoint: &'a Checkpoint,
         ceiling: &Policy,
     ) -> Result<(Self, Budget), SnapshotError<H::Error, R::Error>> {
-        Self::new(host, reader, checkpoint, ceiling, SNAPSHOT_VERSION)
+        let (mut stream, budget) = Self::open(host, reader, checkpoint, ceiling)?;
+        stream.begin("realm")?;
+        let version = stream.named_u32("version")?;
+        // Mirror ownership landed as v32. There was no v31 writer on main.
+        if version == 31 {
+            return Err(SnapshotError::Version);
+        }
+        stream.upgrades = UPGRADES.from(version).ok_or(SnapshotError::Version)?;
+        Ok((stream, budget))
+    }
+
+    /// The trusted checkpoint defines the logical extent and resource limits
+    /// even when the host chooses a different encoding for the next snapshot.
+    fn open(
+        host: &'a H,
+        reader: &'a mut R,
+        checkpoint: &'a Checkpoint,
+        ceiling: &Policy,
+    ) -> Result<(Self, Budget), SnapshotError<H::Error, R::Error>> {
+        let budget = inherit(host, &checkpoint.budget, ceiling)?;
+        let stream = Self {
+            host,
+            reader,
+            status: Ok(()),
+            remaining: checkpoint.bytes,
+            checkpoint,
+            expected_memory: checkpoint.budget.used(Resource::MemoryBytes),
+            upgrades: &[],
+        };
+        Ok((stream, budget))
+    }
+
+    pub fn legacy_realms(&self) -> bool {
+        self.upgrades.contains(&Step::RegistrationRealm)
+    }
+
+    pub fn legacy_mirrors(&self) -> bool {
+        self.upgrades.contains(&Step::MirrorOwners)
+    }
+
+    pub fn legacy_jobs(&self) -> bool {
+        self.upgrades.contains(&Step::JobSources)
+    }
+
+    pub fn requires_mirror_owner(&self) -> bool {
+        self.upgrades.contains(&Step::ProtectedLocal)
+    }
+
+    pub fn supports_compact_roots(&self) -> bool {
+        !self.upgrades.contains(&Step::ProtectedLocal)
+    }
+
+    /// Every heap through v28 included its locale mode, independent of
+    /// mutations to globalThis.Intl. Never silently change locale methods.
+    pub fn migrate_locale_mode(&mut self) -> Result<(), SnapshotError<H::Error, R::Error>> {
+        if self.upgrades.contains(&Step::SingleLocaleMode) && !self.named_flag("intl")? {
+            return Err(SnapshotRecordError::UnsupportedLocaleMode.into());
+        }
+        Ok(())
+    }
+
+    /// A private synchronous import in v26 could omit the original resolver's
+    /// edges. Even a side-effect-only import needs a grant; its target cannot
+    /// be recovered from the bindings. Later writers must include every edge.
+    pub fn missing_import_graph(&self) -> SnapshotError<H::Error, R::Error> {
+        if self.upgrades.contains(&Step::RetainImportGraph) {
+            SnapshotError::Record(SnapshotRecordError::MissingImportGraph)
+        } else {
+            SnapshotError::Invalid
+        }
     }
 
     pub fn finish(mut self) -> Result<(), SnapshotError<H::Error, R::Error>> {
+        self.end()?;
         self.fields(Fields::check_end)
     }
 
@@ -275,10 +526,51 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
         Ok(())
     }
 
-    /// Usage recorded by the trusted checkpoint. A restored section must
+    /// Usage from the trusted checkpoint after migration. A restored section must
     /// charge the destination budget for its actual live records.
     pub const fn expected(&self, resource: Resource) -> usize {
-        self.checkpoint.budget.used(resource)
+        if matches!(resource, Resource::MemoryBytes) {
+            self.expected_memory
+        } else {
+            self.checkpoint.budget.used(resource)
+        }
+    }
+
+    /// v28 adds an owner index to every retained slot, including spare capacity.
+    /// Replace only the table's contribution to the checkpoint. The allocation
+    /// still has to fit both the saved policy and the receiver's ceiling.
+    pub fn require_frame_table<Previous, Current>(
+        &mut self,
+        budget: &Budget,
+        capacity: usize,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>> {
+        if self.upgrades.contains(&Step::IndexParkedFrames) {
+            self.reprice_store::<Previous, Current>(budget, capacity)
+        } else {
+            self.require_store::<Current>(budget, capacity)
+        }
+    }
+
+    /// A table may grow only after its original extent fits the unspent
+    /// checkpoint. Other tables may already have been repriced.
+    pub fn reprice_store<Previous, Current>(
+        &mut self,
+        budget: &Budget,
+        capacity: usize,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>> {
+        let previous = capacity
+            .checked_mul(size_of::<Previous>())
+            .ok_or(SnapshotRecordError::Size)?;
+        self.require_memory(budget, previous)?;
+        let current = capacity
+            .checked_mul(size_of::<Current>())
+            .ok_or(SnapshotRecordError::Size)?;
+        self.expected_memory = self
+            .expected_memory
+            .checked_sub(previous)
+            .and_then(|rest| rest.checked_add(current))
+            .ok_or(SnapshotRecordError::Size)?;
+        Ok(())
     }
 
     /// Bound untrusted retained capacities by the original allocation, even
@@ -365,6 +657,30 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
         result.map_err(FieldError::widen)
     }
 
+    fn structure(&mut self, event: Structure) -> Result<(), SnapshotError<H::Error, R::Error>> {
+        self.fields(|fields| fields.structure(event))
+    }
+
+    pub fn begin(&mut self, name: &'static str) -> Result<(), SnapshotError<H::Error, R::Error>> {
+        self.structure(Structure::Begin(name))
+    }
+
+    pub fn end(&mut self) -> Result<(), SnapshotError<H::Error, R::Error>> {
+        self.structure(Structure::End)
+    }
+
+    named_fields!(read_field, SnapshotError<H::Error, R::Error>);
+
+    pub fn named_value(
+        &mut self,
+        name: &'static str,
+    ) -> Result<Value, SnapshotError<H::Error, R::Error>> {
+        self.begin(name)?;
+        let value = self.value()?;
+        self.end()?;
+        Ok(value)
+    }
+
     pub fn u8(&mut self) -> Result<u8, SnapshotError<H::Error, R::Error>> {
         self.fields(Fields::u8)
     }
@@ -396,6 +712,25 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
     }
 }
 
+#[derive(PartialEq)]
+enum Step {
+    // v26 and v27 share the wire layout. A cached import must pass the
+    // current graph checks before its namespace can be reused.
+    RetainImportGraph,
+    // v28 stores two links per slot in memory, not in the stream.
+    IndexParkedFrames,
+    // v29 drops the trailing Intl flag from each heap.
+    SingleLocaleMode,
+    RegistrationRealm,
+    // main never emitted v31.
+    Reserved,
+    MirrorOwners,
+    JobSources,
+    // v34 preserves detach protection even when the original writer
+    // predates memory ownership. A restore must never manufacture an owner.
+    ProtectedLocal,
+}
+
 /// A single synchronous read borrows the framed stream and its cancellation state.
 /// Nested parsers borrow this view even when the codec error is large.
 pub struct Fields<'a, H, R: Reader> {
@@ -406,31 +741,27 @@ pub struct Fields<'a, H, R: Reader> {
 }
 
 impl<H: Host, R: Reader> Fields<'_, H, R> {
-    fn check_header(&mut self, version: u32) -> Result<(), FieldError> {
-        if self.u32()? != version {
-            return Err(SnapshotError::Version);
-        }
-        Ok(())
-    }
-
     fn check_end(&mut self) -> Result<(), FieldError> {
         self.traversal.check()?;
         if *self.remaining != 0 {
             return Err(SnapshotError::Incomplete);
         }
-        if self.next_atom()?.is_some() {
+        if self.codec(Reader::read)?.is_some() {
             return Err(SnapshotError::Trailing);
         }
         self.traversal.check()?;
         Ok(())
     }
 
-    fn next_atom(&mut self) -> Result<Option<Atom>, FieldError> {
+    fn codec<T>(
+        &mut self,
+        call: impl FnOnce(&mut R) -> Result<T, R::Error>,
+    ) -> Result<T, FieldError> {
         if self.codec.is_some() {
             return Err(SnapshotError::Codec(()));
         }
-        match self.reader.read() {
-            Ok(atom) => Ok(atom),
+        match call(self.reader) {
+            Ok(value) => Ok(value),
             Err(error) => {
                 self.codec = Some(error);
                 Err(SnapshotError::Codec(()))
@@ -443,13 +774,19 @@ impl<H: Host, R: Reader> Fields<'_, H, R> {
         if *self.remaining == 0 {
             return Err(SnapshotError::Incomplete);
         }
-        let atom = self.next_atom()?.ok_or(SnapshotError::Incomplete)?;
+        let atom = self.codec(Reader::read)?.ok_or(SnapshotError::Incomplete)?;
         *self.remaining = self
             .remaining
             .checked_sub(atom.width())
             .ok_or(SnapshotError::Incomplete)?;
         Ok(atom)
     }
+
+    fn structure(&mut self, event: Structure) -> Result<(), FieldError> {
+        self.codec(|reader| reader.structure(event))
+    }
+
+    named_fields!(read_field, FieldError);
 
     pub fn u8(&mut self) -> Result<u8, FieldError> {
         let Atom::U8(n) = self.read()? else {
@@ -492,16 +829,18 @@ impl<H: Host, R: Reader> Fields<'_, H, R> {
     }
 
     fn value(&mut self) -> Result<Value, FieldError> {
-        match self.u8()? {
+        match self.named_u8("tag")? {
             0 => Ok(Value::Undefined),
             1 => Ok(Value::Null),
             2 => Ok(Value::Boolean(false)),
             3 => Ok(Value::Boolean(true)),
-            4 => Ok(Value::Number(f64::from_bits(self.u64()?))),
-            5 => Ok(Value::String(StringId::new(self.u32()?))),
-            6 => Ok(Value::Object(ObjectId::new(self.u32()?))),
-            7 => Ok(Value::Symbol(SymbolId::new(self.u32()?))),
-            8 => Ok(Value::BigInt(BigIntId::new(self.u32()?))),
+            4 => Ok(Value::Number(f64::from_bits(
+                self.named_u64("number_bits")?,
+            ))),
+            5 => Ok(Value::String(StringId::new(self.named_u32("string_id")?))),
+            6 => Ok(Value::Object(ObjectId::new(self.named_u32("object_id")?))),
+            7 => Ok(Value::Symbol(SymbolId::new(self.named_u32("symbol_id")?))),
+            8 => Ok(Value::BigInt(BigIntId::new(self.named_u32("bigint_id")?))),
             _ => Err(SnapshotRecordError::ValueTag.into()),
         }
     }
@@ -641,6 +980,9 @@ pub enum SnapshotRecordError {
     Size,
     Usage(Resource),
     RealmFlag,
+    MissingImportGraph,
+    MissingRegistrationRealm,
+    UnsupportedLocaleMode,
     Reference,
 }
 
@@ -656,6 +998,11 @@ impl fmt::Display for SnapshotRecordError {
                 "snapshot usage disagrees with checkpoint for {resource:?}"
             ),
             Self::RealmFlag => f.write_str("snapshot realm flag disagrees with global tables"),
+            Self::MissingImportGraph => f.write_str("legacy snapshot lacks import dependencies"),
+            Self::MissingRegistrationRealm => {
+                f.write_str("legacy snapshot lacks the registration realm")
+            }
+            Self::UnsupportedLocaleMode => f.write_str("legacy realm disabled Intl"),
             Self::Reference => f.write_str("invalid snapshot reference"),
         }
     }

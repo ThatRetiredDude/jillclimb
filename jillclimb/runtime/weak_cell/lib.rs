@@ -29,12 +29,13 @@ impl Target {
 
     pub fn read<H, R>(
         input: &mut Decoder<'_, H, R>,
+        name: &'static str,
     ) -> Result<Self, SnapshotError<H::Error, R::Error>>
     where
         H: Host,
         R: Reader,
     {
-        match input.value()? {
+        match input.named_value(name)? {
             Value::Object(id) => Ok(Self::Object(id)),
             Value::Symbol(id) => Ok(Self::Symbol(id)),
             Value::Undefined
@@ -81,18 +82,18 @@ impl Cell {
                 held,
                 token,
             } => {
-                out.flag(true)?;
-                out.value(target.value())?;
-                out.value(held)?;
-                out.flag(token.is_some())?;
+                out.named_flag("registered", true)?;
+                out.named_value("target", target.value())?;
+                out.named_value("held", held)?;
+                out.named_flag("has_token", token.is_some())?;
                 if let Some(token) = token {
-                    out.value(token.value())?;
+                    out.named_value("token", token.value())?;
                 }
                 Ok(())
             }
             Self::Removed(token) => {
-                out.flag(false)?;
-                out.value(token.value())
+                out.named_flag("registered", false)?;
+                out.named_value("token", token.value())
             }
         }
     }
@@ -104,16 +105,16 @@ impl Cell {
         H: Host,
         R: Reader,
     {
-        if !input.flag()? {
-            return Ok(Self::Removed(Target::read(input)?));
+        if !input.named_flag("registered")? {
+            return Ok(Self::Removed(Target::read(input, "token")?));
         }
-        let target = Target::read(input)?;
-        let held = input.value()?;
+        let target = Target::read(input, "target")?;
+        let held = input.named_value("held")?;
         if target.value().same_value(held) {
             return Err(SnapshotError::Invalid);
         }
-        let token = if input.flag()? {
-            Some(Target::read(input)?)
+        let token = if input.named_flag("has_token")? {
+            Some(Target::read(input, "token")?)
         } else {
             None
         };

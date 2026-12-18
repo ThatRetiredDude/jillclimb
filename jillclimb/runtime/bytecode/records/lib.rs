@@ -11,6 +11,8 @@ macro_rules! operators {
         }
 
         impl Selector for $name {
+            const NAMES: &'static [(&'static str, u8)] = &[$((stringify!($variant), $tag)),*];
+
             fn encode(self) -> u8 {
                 match self {
                     $(Self::$variant => $tag),*
@@ -37,6 +39,14 @@ macro_rules! records {
     // Patterns and values use the same padding, including the absent selector.
     (@selector) => { 0 };
     (@selector $extra:ident) => { $extra };
+    (@layout) => { None };
+    (@layout $extra:ident: $selector:ident) => {
+        Some(SelectorLayout {
+            name: stringify!($extra),
+            is_flag: <$selector as Selector>::IS_FLAG,
+            variants: <$selector as Selector>::NAMES,
+        })
+    };
     (@words 2) => { [0, 0] };
     (@words 2 $a:ident) => { [$a, 0] };
     (@words 2 $a:ident $b:ident) => { [$a, $b] };
@@ -55,6 +65,17 @@ macro_rules! records {
         }
 
         impl $kind {
+            /// Size of the tag inventory, independent of gaps in its numbering.
+            pub const VARIANT_COUNT: usize = [$($tag),+].len();
+            /// Field names for hosts that unpack persisted records for display.
+            pub const LAYOUTS: &'static [RecordLayout] = &[
+                $(RecordLayout {
+                    name: stringify!($name),
+                    tag: $tag,
+                    words: &[$($(stringify!($field)),*)?],
+                    selector: records!(@layout $( $($extra: $selector)? )?),
+                },)+
+            ];
             const BYTES: usize = 2 + 4 * $count;
 
             fn parts(self) -> (u8, u8, [u32; $count]) {
@@ -148,6 +169,21 @@ pub const CONSTANT_BYTES: usize = 9;
 pub trait Encoding: Sized {
     fn encode(self, slot: &mut [u8]) -> Option<()>;
     fn decode(slot: &[u8]) -> Option<Self>;
+}
+
+/// A packed instruction or module entry. The selector byte follows the tag,
+/// then the little-endian words in declaration order. Unused storage is zero.
+pub struct RecordLayout {
+    pub name: &'static str,
+    pub tag: u8,
+    pub words: &'static [&'static str],
+    pub selector: Option<SelectorLayout>,
+}
+
+pub struct SelectorLayout {
+    pub name: &'static str,
+    pub is_flag: bool,
+    pub variants: &'static [(&'static str, u8)],
 }
 
 records! {
@@ -283,12 +319,36 @@ records! {
     90 => PatternNext { src: Register, start: u32, end: u32 },
 }
 
+impl Instruction {
+    /// The old `RequireObject` zero padding becomes the generic object
+    /// check. No other selector or new diagnostic opcode existed in v21.
+    pub const fn upgrade_from_v21(self) -> Option<Self> {
+        if let Self::RequireObject { kind, .. } = self
+            && !matches!(kind, ObjectCheck::Object)
+        {
+            return None;
+        }
+        if matches!(
+            self,
+            Self::RequireCoercible { .. } | Self::PatternNext { .. }
+        ) {
+            return None;
+        }
+        Some(self)
+    }
+}
+
 trait Selector: Sized {
+    const IS_FLAG: bool = false;
+    const NAMES: &'static [(&'static str, u8)];
     fn encode(self) -> u8;
     fn decode(tag: u8) -> Option<Self>;
 }
 
 impl Selector for bool {
+    const IS_FLAG: Self = true;
+    const NAMES: &'static [(&'static str, u8)] = &[("false", 0), ("true", 1)];
+
     fn encode(self) -> u8 {
         u8::from(self)
     }
@@ -439,6 +499,9 @@ pub enum FunctionShape {
 }
 
 impl FunctionKind {
+    /// Name and tag pairs for the first byte of a packed function.
+    pub const TAGS: &'static [(&'static str, u8)] = <Self as Selector>::NAMES;
+
     pub const fn shape(self) -> FunctionShape {
         match self {
             Self::Normal | Self::Class | Self::DefaultBase | Self::DerivedClass => {

@@ -126,27 +126,27 @@ impl Ready {
         H: HeapHost,
         R: Reader,
     {
-        let mut tag = input.u8()?;
+        let mut tag = input.named_u8("kind")?;
         let realm = if tag == REALM_PREFIX {
-            let realm = RealmId::new(input.u32()?);
+            let realm = RealmId::new(input.named_u32("realm_id")?);
             if realm == RealmId::PRIMARY {
                 return Err(SnapshotError::Invalid);
             }
             heap.global_scope(realm).map_err(SnapshotError::link)?;
-            tag = input.u8()?;
+            tag = input.named_u8("prefixed_kind")?;
             realm
         } else {
             RealmId::PRIMARY
         };
-        let source = if tag == SOURCE_PREFIX {
-            let code = CodeId(input.u32()?);
+        let source = if tag == SOURCE_PREFIX && !input.legacy_jobs() {
+            let code = CodeId(input.named_u32("source_id")?);
             let source = resolve(code)
                 .map_err(SnapshotError::link)?
                 .ok_or(SnapshotError::Invalid)?;
             if source.code() != code {
                 return Err(SnapshotError::Invalid);
             }
-            tag = input.u8()?;
+            tag = input.named_u8("sourced_kind")?;
             Some(source)
         } else {
             None
@@ -170,6 +170,7 @@ impl Ready {
     /// wide codec or host errors from accumulating native stack slots.
     fn write<H, W>(
         out: &mut Encoder<'_, H, W>,
+        kind: &'static str,
         job: Job,
     ) -> Result<(), SnapshotError<H::Error, W::Error>>
     where
@@ -178,9 +179,9 @@ impl Ready {
     {
         let (tag, fields) = match job {
             Job::Reaction { promise, reactions } => {
-                out.u8(0)?;
-                out.u32(promise.index())?;
-                return write_reactions(out, reactions);
+                out.named_u8(kind, 0)?;
+                out.named_u32("promise_id", promise.index())?;
+                return write_reactions(out, reactions, false);
             }
             Job::Thenable {
                 resolver,
@@ -188,7 +189,11 @@ impl Ready {
                 then,
             } => (
                 1,
-                [resolver.promise().index(), thenable.index(), then.index()],
+                [
+                    ("promise_id", resolver.promise().index()),
+                    ("thenable_id", thenable.index()),
+                    ("then_id", then.index()),
+                ],
             ),
             Job::Import(request) => (
                 if request.name.module_type.is_some() {
@@ -197,37 +202,37 @@ impl Ready {
                     2
                 },
                 [
-                    request.promise.index(),
-                    request.referrer,
-                    request.name.specifier.index(),
+                    ("promise_id", request.promise.index()),
+                    ("referrer", request.referrer),
+                    ("specifier", request.name.specifier.index()),
                 ],
             ),
             Job::Imported { promise, result } => {
-                out.u8(3)?;
-                out.u32(promise.index())?;
-                out.flag(result.is_ok())?;
+                out.named_u8(kind, 3)?;
+                out.named_u32("promise_id", promise.index())?;
+                out.named_flag("resolved", result.is_ok())?;
                 return match result {
-                    Ok(namespace) => out.u32(namespace.index()),
-                    Err(reason) => out.value(reason),
+                    Ok(namespace) => out.named_u32("namespace_id", namespace.index()),
+                    Err(reason) => out.named_value("rejection", reason),
                 };
             }
             Job::ImportReaction(reaction) => (
                 4,
                 [
-                    reaction.evaluation.index(),
-                    reaction.promise.index(),
-                    reaction.namespace.index(),
+                    ("promise_id", reaction.evaluation.index()),
+                    ("result_promise_id", reaction.promise.index()),
+                    ("namespace_id", reaction.namespace.index()),
                 ],
             ),
         };
-        out.u8(tag)?;
-        for field in fields {
-            out.u32(field)?;
+        out.named_u8(kind, tag)?;
+        for (name, field) in fields {
+            out.named_u32(name, field)?;
         }
         if let Job::Import(request) = job
             && let Some(t) = request.name.module_type
         {
-            out.u32(t.index())?;
+            out.named_u32("module_type", t.index())?;
         }
         Ok(())
     }
@@ -244,19 +249,25 @@ where
     H: HeapHost + JobHost,
     W: Writer,
 {
-    out.size(jobs.capacity())?;
+    out.begin("jobs")?;
+    out.named_size("capacity", jobs.capacity())?;
     let mut ready = jobs.ready_jobs();
-    out.u32(ready.count())?;
+    out.named_u32("ready_count", ready.count())?;
     while let Some(queued) = ready.next(jobs)? {
+        out.begin("job")?;
+        let mut kind = "kind";
         if queued.context.realm != RealmId::PRIMARY {
-            out.u8(REALM_PREFIX)?;
-            out.u32(queued.context.realm.index())?;
+            out.named_u8(kind, REALM_PREFIX)?;
+            out.named_u32("realm_id", queued.context.realm.index())?;
+            kind = "prefixed_kind";
         }
         if let Some(source) = queued.context.source {
-            out.u8(SOURCE_PREFIX)?;
-            out.u32(source.code().0)?;
+            out.named_u8(kind, SOURCE_PREFIX)?;
+            out.named_u32("source_id", source.code().0)?;
+            kind = "sourced_kind";
         }
-        Ready::write(out, queued.job)?;
+        Ready::write(out, kind, queued.job)?;
+        out.end()?;
     }
     let slot_count = heap.slot_count()?;
     for slot in 0..slot_count {
@@ -278,31 +289,35 @@ where
         if dormant.count() == 0 {
             continue;
         }
-        out.u32(dormant.count())?;
+        out.begin("queue")?;
+        out.named_u32("reaction_count", dormant.count())?;
         while let Some(job) = dormant.next(jobs)? {
+            out.begin("reaction")?;
             match job {
                 Job::Reaction { promise, reactions } => {
                     if promise.index() != slot {
                         return Err(SnapshotError::Invalid);
                     }
-                    write_reactions(out, reactions)?;
+                    write_reactions(out, reactions, true)?;
                 }
                 Job::ImportReaction(reaction) => {
                     if reaction.evaluation.index() != slot {
                         return Err(SnapshotError::Invalid);
                     }
                     // Ordinary dormant records begin with a 0/1 handler flag.
-                    out.u8(4)?;
-                    out.u32(reaction.promise.index())?;
-                    out.u32(reaction.namespace.index())?;
+                    out.named_u8("kind", 4)?;
+                    out.named_u32("result_promise_id", reaction.promise.index())?;
+                    out.named_u32("namespace_id", reaction.namespace.index())?;
                 }
                 Job::Thenable { .. } | Job::Import(_) | Job::Imported { .. } => {
                     return Err(SnapshotError::Invalid);
                 }
             }
+            out.end()?;
         }
+        out.end()?;
     }
-    Ok(())
+    out.end()
 }
 
 /// Link the freshly decoded, unpublished heap. If any section fails the
@@ -337,7 +352,9 @@ where
             heap.index_job_realms(input)?;
         }
         for _ in 0..ready {
+            input.begin("job")?;
             read_ready(input, heap, jobs, &valid_bigint, &resolve)?;
+            input.end()?;
         }
         let slot_count = heap.slot_count()?;
         let mut chains = Chains::default();
@@ -441,14 +458,16 @@ where
 {
     let reserved = jobs.open_result(promise);
     if promise.result().is_none() && promise.handled() {
-        let count = input.u32()?;
+        input.begin("queue")?;
+        let count = input.named_u32("reaction_count")?;
         let min_bytes = usize::try_from(count)
             .ok()
             .and_then(|n| n.checked_mul(3))
             .ok_or(SnapshotError::Invalid)?;
         input.require_remaining(min_bytes)?;
         for _ in 0..count {
-            match input.u8()? {
+            input.begin("reaction")?;
+            match input.named_u8("kind")? {
                 tag @ (0 | 1) => {
                     let reactions = read_reactions(input, heap, id, tag == 1)?;
                     jobs.reaction(promise, reactions, None)?;
@@ -458,7 +477,9 @@ where
                 }
                 _ => return Err(SnapshotError::Invalid),
             }
+            input.end()?;
         }
+        input.end()?;
         heap.set_kind(id, ObjectKind::Promise(*promise))?;
     } else if reserved {
         heap.set_kind(id, ObjectKind::Promise(*promise))?;
@@ -503,6 +524,7 @@ where
 fn write_reactions<H, W>(
     out: &mut Encoder<'_, H, W>,
     reactions: Reactions,
+    dormant: bool,
 ) -> Result<(), SnapshotError<H::Error, W::Error>>
 where
     H: Host,
@@ -519,16 +541,23 @@ where
             rejected,
         } => (Some(fulfilled), Some(rejected), None),
     };
-    for handler in [fulfilled, rejected] {
-        out.flag(handler.is_some())?;
-        if let Some(id) = handler {
-            out.u32(id.index())?
-        }
+    // In dormant queues the first flag doubles as the reaction tag.
+    if dormant {
+        out.named_u8("kind", u8::from(fulfilled.is_some()))?;
+    } else {
+        out.named_flag("has_fulfilled", fulfilled.is_some())?;
     }
-    out.flag(capability.is_some())?;
+    if let Some(id) = fulfilled {
+        out.named_u32("fulfilled_id", id.index())?;
+    }
+    out.named_flag("has_rejected", rejected.is_some())?;
+    if let Some(id) = rejected {
+        out.named_u32("rejected_id", id.index())?;
+    }
+    out.named_flag("has_capability", capability.is_some())?;
     if let Some(callbacks) = capability {
-        out.u32(callbacks.resolve.index())?;
-        out.u32(callbacks.reject.index())?;
+        out.named_u32("resolve_id", callbacks.resolve.index())?;
+        out.named_u32("reject_id", callbacks.reject.index())?;
     }
     Ok(())
 }
@@ -546,7 +575,7 @@ where
 {
     let (tag, context) = Ready::read(input, heap, resolve)?;
     let realm = context.realm;
-    let id = ObjectId::new(input.u32()?);
+    let id = ObjectId::new(input.named_u32("promise_id")?);
     let mut promise = source(heap, id)?;
     if matches!(
         tag,
@@ -558,17 +587,26 @@ where
     match tag {
         Ready::Reaction => {
             let result = promise.result().ok_or(SnapshotError::Invalid)?;
-            let fulfilled = input.flag()?;
+            let fulfilled = input.named_flag("has_fulfilled")?;
             let reactions = read_reactions(input, heap, id, fulfilled)?;
             let target = reactions.selected(result).realm_target(id);
-            check_capture(input, heap, realm, target)?;
+            let mut context = context;
+            if let RealmTarget::Direct(callback) = target
+                && input.legacy_realms()
+            {
+                // Before v30, forwarding captured the source promise's realm.
+                // Check the old link before switching to the selected callback.
+                check_capture(input, heap, realm, RealmTarget::Direct(id))?;
+                context.realm = heap.realm_of(callback)?;
+            }
+            check_capture(input, heap, context.realm, target)?;
             return jobs.reaction(&mut promise, reactions, Some(context));
         }
         Ready::Thenable => {
-            let thenable = ObjectId::new(input.u32()?);
+            let thenable = ObjectId::new(input.named_u32("thenable_id")?);
             heap.check_value(Value::Object(thenable))
                 .map_err(SnapshotError::link)?;
-            let function = read_callable(input, heap)?;
+            let function = read_callable(input, heap, "then_id")?;
             let target = RealmTarget::Handler {
                 source: id,
                 function,
@@ -579,22 +617,22 @@ where
         }
         Ready::Import { typed } => {
             // The VM verifies the referrer against its retained programs.
-            let referrer = input.u32()?;
-            let specifier = StringId::new(input.u32()?);
+            let referrer = input.named_u32("referrer")?;
+            let specifier = StringId::new(input.named_u32("specifier")?);
             heap.string(specifier).map_err(SnapshotError::link)?;
             let mut name = jillclimb_value::ModuleName::source(specifier);
             if typed {
-                let value = StringId::new(input.u32()?);
+                let value = StringId::new(input.named_u32("module_type")?);
                 heap.string(value).map_err(SnapshotError::link)?;
                 name.module_type = Some(value);
             }
             jobs.import(&mut promise, referrer, name)?;
         }
         Ready::Imported => {
-            let result = if input.flag()? {
+            let result = if input.named_flag("resolved")? {
                 Ok(read_namespace(input, heap)?)
             } else {
-                let reason = input.value()?;
+                let reason = input.named_value("rejection")?;
                 check_value(heap, reason, valid_bigint).map_err(SnapshotError::link)?;
                 Err(reason)
             };
@@ -619,7 +657,7 @@ where
     H: HeapHost + JobHost,
     R: Reader,
 {
-    let id = ObjectId::new(input.u32()?);
+    let id = ObjectId::new(input.named_u32("result_promise_id")?);
     let namespace = read_namespace(input, heap)?;
     let mut promise = source(heap, id)?;
     if heap.realm_of(id)? != RealmId::PRIMARY {
@@ -640,7 +678,7 @@ where
     H: HeapHost,
     R: Reader,
 {
-    let id = ObjectId::new(input.u32()?);
+    let id = ObjectId::new(input.named_u32("namespace_id")?);
     if !matches!(
         heap.kind(id).map_err(SnapshotError::link)?,
         ObjectKind::ModuleNamespace { .. }
@@ -690,21 +728,21 @@ where
     R: Reader,
 {
     let fulfilled = if fulfilled {
-        Some(ObjectId::new(input.u32()?))
+        Some(ObjectId::new(input.named_u32("fulfilled_id")?))
     } else {
         None
     };
-    let rejected = if input.flag()? {
-        Some(ObjectId::new(input.u32()?))
+    let rejected = if input.named_flag("has_rejected")? {
+        Some(ObjectId::new(input.named_u32("rejected_id")?))
     } else {
         None
     };
-    if !input.flag()? {
+    if !input.named_flag("has_capability")? {
         return Handlers::link(heap, source, fulfilled, rejected).map_err(SnapshotError::link);
     }
     let capability = Callbacks {
-        resolve: read_callable(input, heap)?,
-        reject: read_callable(input, heap)?,
+        resolve: read_callable(input, heap, "resolve_id")?,
+        reject: read_callable(input, heap, "reject_id")?,
     };
     for id in [fulfilled, rejected].into_iter().flatten() {
         require_callable(heap, id)?;
@@ -719,12 +757,13 @@ where
 fn read_callable<H, R>(
     input: &mut Decoder<'_, H, R>,
     heap: &Heap<H>,
+    name: &'static str,
 ) -> Result<ObjectId, SnapshotError<H::Error, R::Error>>
 where
     H: HeapHost,
     R: Reader,
 {
-    let id = ObjectId::new(input.u32()?);
+    let id = ObjectId::new(input.named_u32(name)?);
     require_callable(heap, id)?;
     Ok(id)
 }

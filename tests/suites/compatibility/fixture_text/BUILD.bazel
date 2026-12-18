@@ -1,0 +1,21 @@
+load("//build:rust.bzl", "host_library")
+
+host_library(
+    name = "fixture_text",
+    testonly = True,
+    src = "lib.rs",
+    compile_data = [
+        "packed.proto",
+        "snapshot.proto",
+    ],
+    visibility = [
+        "//bin/web:__pkg__",
+        "//tests/suites/compatibility:__subpackages__",
+        "//tests/suites/module_jobs:__pkg__",
+    ],
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/additional/sha256",
+        "//tests/suites/compatibility/fixture_packed",
+    ],
+)

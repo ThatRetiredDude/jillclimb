@@ -1,0 +1,1 @@
+'use strict'; function tail() { return request(gate.promise); }

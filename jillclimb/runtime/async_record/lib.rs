@@ -19,14 +19,17 @@ where
     if let ObjectKind::AsyncGenerator(state) = kind {
         // Only the jobs section contains requests. The queue links
         // never cross the codec boundary.
-        out.u8(41)?;
-        return out.u8(match state {
-            AsyncGenerator::SuspendedStart => 0,
-            AsyncGenerator::SuspendedYield => 1,
-            AsyncGenerator::Completed => 2,
-            AsyncGenerator::Executing(_) => 3,
-            AsyncGenerator::Draining(_) => 4,
-        });
+        out.named_u8("kind", 41)?;
+        return out.named_u8(
+            "async_generator_state",
+            match state {
+                AsyncGenerator::SuspendedStart => 0,
+                AsyncGenerator::SuspendedYield => 1,
+                AsyncGenerator::Completed => 2,
+                AsyncGenerator::Executing(_) => 3,
+                AsyncGenerator::Draining(_) => 4,
+            },
+        );
     }
     let ObjectKind::Await {
         source,
@@ -41,15 +44,15 @@ where
     if !linked || (rejected && output.is_some()) {
         return Err(Fault::InvalidState.into());
     }
-    out.u8(42)?;
-    out.flag(rejected)?;
-    out.u32(source.index())?;
-    out.u32(peer.index())?;
+    out.named_u8("kind", 42)?;
+    out.named_flag("rejected", rejected)?;
+    out.named_u32("source_id", source.index())?;
+    out.named_u32("peer_id", peer.index())?;
     if !rejected {
-        out.flag(output.is_some())?;
+        out.named_flag("has_output", output.is_some())?;
         if let Some(pair) = output {
-            out.u32(pair.resolve.index())?;
-            out.u32(pair.reject.index())?;
+            out.named_u32("resolve_id", pair.resolve.index())?;
+            out.named_u32("reject_id", pair.reject.index())?;
         }
     }
     Ok(())
@@ -64,7 +67,7 @@ where
     R: Reader,
 {
     let kind = match tag {
-        41 => ObjectKind::AsyncGenerator(match input.u8()? {
+        41 => ObjectKind::AsyncGenerator(match input.named_u8("async_generator_state")? {
             0 => AsyncGenerator::SuspendedStart,
             1 => AsyncGenerator::SuspendedYield,
             2 => AsyncGenerator::Completed,
@@ -73,13 +76,13 @@ where
             _ => return Err(SnapshotError::Invalid),
         }),
         42 => {
-            let rejected = input.flag()?;
-            let source = ObjectId::new(input.u32()?);
-            let peer = ObjectId::new(input.u32()?);
-            let output = if !rejected && input.flag()? {
+            let rejected = input.named_flag("rejected")?;
+            let source = ObjectId::new(input.named_u32("source_id")?);
+            let peer = ObjectId::new(input.named_u32("peer_id")?);
+            let output = if !rejected && input.named_flag("has_output")? {
                 Some(Callbacks {
-                    resolve: ObjectId::new(input.u32()?),
-                    reject: ObjectId::new(input.u32()?),
+                    resolve: ObjectId::new(input.named_u32("resolve_id")?),
+                    reject: ObjectId::new(input.named_u32("reject_id")?),
                 })
             } else {
                 None

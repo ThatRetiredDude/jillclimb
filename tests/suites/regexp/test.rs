@@ -3,7 +3,10 @@
 
 use std::convert::Infallible;
 
-use jillclimb_regexp::{Error, Flags, Node, Set, Slot, Syntax, capacity, parse, parse_literal};
+use jillclimb_regexp::{
+    Error, Flags, LegacyWork, Node, Set, Slot, Syntax, capacity, parse, parse_literal,
+    verify_encoded,
+};
 
 const STEP: fn() -> Result<(), Infallible> = || Ok(());
 
@@ -114,6 +117,128 @@ fn nested_duplicate_names() {
             "{invalid}"
         );
     }
+}
+
+/// Old writers checked every pair of duplicate names. Recover the
+/// skipped checks across nested and interleaved groups in linear work.
+#[test]
+fn historical_capture_cost() {
+    let n = 4096;
+    let alternatives = vec!["(?<x>)"; n].join("|");
+    for (pattern, expected) in [
+        ("(?<x>a)|(?:(?<x>b)|(?<x>c))", 3),
+        ("(?:(?<x>a)|(?<x>b))|(?<x>c)", 2),
+        ("(?<x>a)|(((?<x>b)|(?<x>c))|(?<x>d))", 4 + 3 + 2),
+        ("(?<x>)(?<y>)|(?<x>)(?<y>)|(?<x>)(?<y>)", 4),
+        (&alternatives, (n - 1) * (n - 2)),
+    ] {
+        let bytes = pattern
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        let mut slots = vec![Slot::default(); capacity(pattern.len()).unwrap()];
+        let mut work = 0;
+        jillclimb_regexp::parse_encoded(&bytes, &[], &mut slots, || {
+            work += 1;
+            STEP()
+        })
+        .unwrap();
+        let mut legacy = Some(LegacyWork::new(usize::MAX));
+        let mut polls = 0;
+        let mut charged = 0;
+        verify_encoded(&bytes, &[], &mut slots, &mut legacy, |amount| {
+            polls += usize::from(amount == 0);
+            charged += amount;
+            STEP()
+        })
+        .unwrap();
+        let costs = legacy.unwrap();
+        assert_eq!(costs.current, work);
+        assert_eq!(costs.early, Some(costs.late.unwrap() + expected));
+        assert_eq!(work, charged);
+        assert!(polls <= 4 * pattern.len());
+        let early = costs.early.unwrap();
+        for saved in [0, costs.late.unwrap(), early - 1, early] {
+            let mut bounded = Some(LegacyWork::new(saved));
+            verify_encoded(&bytes, &[], &mut slots, &mut bounded, |_| STEP()).unwrap();
+            let bounded = bounded.unwrap();
+            assert_eq!(bounded.early, (saved >= early).then_some(early));
+            assert_eq!(bounded.late, costs.late);
+            assert_eq!(bounded.current, work);
+        }
+        let cancel = verify_encoded(&bytes, &[], &mut slots, &mut legacy, |amount| {
+            if amount == 0 { Err(5) } else { Ok(()) }
+        });
+        assert!(matches!(cancel, Err(Error::Work(5))));
+    }
+}
+
+/// Reproduce the old newest-first name scan, including forward references,
+/// unequal lengths, shared prefixes and repeated lookups after new names.
+#[test]
+fn historical_lookup_cost() {
+    let mut legacy = Some(LegacyWork::new(usize::MAX));
+    let mut charged = 0;
+    let mut expected = 0;
+    let mut slots = vec![Slot::default(); 1024];
+    for (pattern, late) in [
+        ("(?<x>)", 11),
+        (r"\k<x>(?<y>)(?<x>)\k<y>", 41),
+        (r"(?<aa>)(?<ab>)(?<a>)(?<b>)\k<aa>\k<a>\k<ab>", 93),
+        (r"(?<\u{00078}>)\k<x>", 11 + 8 + 5 + 1 + 2 + 5),
+    ] {
+        let bytes = pattern
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        verify_encoded(&bytes, &[], &mut slots, &mut legacy, |amount| {
+            charged += amount;
+            STEP()
+        })
+        .unwrap();
+        expected += late;
+        let costs = legacy.unwrap();
+        assert_eq!(costs.late, Some(expected), "{pattern}");
+        assert_eq!(costs.early, Some(expected));
+        assert_eq!(costs.current, charged);
+    }
+}
+
+/// A thousand distinct names used to incur three comparisons per pair
+/// plus one for each shared digit. Only charge the current linear parse.
+#[test]
+fn historical_lookup_bounds() {
+    let pattern = (0..1000)
+        .map(|i| format!("(?<x{i:03}>)"))
+        .collect::<Vec<_>>()
+        .join("");
+    let bytes = pattern
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>();
+    let mut slots = vec![Slot::default(); capacity(pattern.len()).unwrap()];
+    let mut legacy = Some(LegacyWork::new(usize::MAX));
+    let mut polls = 0;
+    verify_encoded(&bytes, &[], &mut slots, &mut legacy, |_| {
+        polls += 1;
+        STEP()
+    })
+    .unwrap();
+    let pairs = |n: usize| n * (n - 1) / 2;
+    let search = 3 * pairs(1000) + 10 * pairs(100) + 100 * pairs(10);
+    assert_eq!(legacy.unwrap().late, Some(search + 16_001));
+    assert!(polls < 10 * pattern.len());
+
+    // Overflow rules out old costs only, not a valid current image.
+    let mut prior = LegacyWork::new(usize::MAX);
+    prior.late = Some(usize::MAX);
+    prior.early = Some(usize::MAX);
+    let mut legacy = Some(prior);
+    verify_encoded(&bytes, &[], &mut slots, &mut legacy, |_| STEP()).unwrap();
+    let costs = legacy.unwrap();
+    assert_eq!(costs.early, None);
+    assert_eq!(costs.late, None);
+    assert!(costs.current > 0);
 }
 
 /// Class operators follow the v grammar and propagate `MayContainStrings`,

@@ -1,0 +1,1 @@
+import {value} from 'leaf'; globalThis.answer = value + 1; trace += 'R';

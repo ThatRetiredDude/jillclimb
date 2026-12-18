@@ -1,0 +1,1 @@
+import 'fail'; import 'child'; import 'idle'; trace += 'root';

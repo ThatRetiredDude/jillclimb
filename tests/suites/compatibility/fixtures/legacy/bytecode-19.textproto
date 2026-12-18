@@ -1,0 +1,107 @@
+# proto-file: snapshot.proto
+# proto-message: jillclimb.fixture.Fixture
+checkpoint {
+  logical_bytes: 1567
+  memory_bytes: 1517
+}
+stream_sha256: "96c90fd85affbacc2cc1fe64f66f0abcc23e5785c7c2e2100bef214f36ae00a5"
+
+standalone {
+  version: 1
+  program {
+    bytecode_version: 19
+    source_format: SCRIPT
+    strict: false
+    source_bytes: 353
+    registers: 6
+    constant_count: 24
+    instruction_count: 48
+    text_units: 125
+    function_count: 1
+    module_entry_count: 0
+    verification_work: 295
+    payload {
+      source_line: "// Numeric input is stored inline. Replacing RegExp.input must keep the\n"
+      source_line: "// captures and offsets into the original subject, not the override.\n"
+      source_line: "function captures() {\n"
+      source_line: "    return RegExp.leftContext + \":\" + RegExp.$1 + RegExp.$2 + \":\" + RegExp.rightContext;\n"
+      source_line: "}\n"
+      source_line: "const matched = /(4)(2)/.test(1423);\n"
+      source_line: "RegExp.input = \"override\";\n"
+      source_line: "matched && captures() === \"1:42:3\"\n"
+      constant { id: 0 text: "captures" }
+      constant { id: 1 text: "matched" }
+      constant { id: 2 text: "matched" }
+      constant { id: 3 text: "(4)(2)" }
+      constant { id: 4 text: "" }
+      constant { id: 5 text: "test" }
+      constant { id: 6 number_bits: 4653973235631652864 }
+      constant { id: 7 text: "RegExp" }
+      constant { id: 8 text: "input" }
+      constant { id: 9 text: "override" }
+      constant { id: 10 text: "matched" }
+      constant { id: 11 text: "captures" }
+      constant { id: 12 text: "1:42:3" }
+      constant { id: 13 text: "RegExp" }
+      constant { id: 14 text: "leftContext" }
+      constant { id: 15 text: ":" }
+      constant { id: 16 text: "RegExp" }
+      constant { id: 17 text: "$1" }
+      constant { id: 18 text: "RegExp" }
+      constant { id: 19 text: "$2" }
+      constant { id: 20 text: ":" }
+      constant { id: 21 text: "RegExp" }
+      constant { id: 22 text: "rightContext" }
+      constant { id: 23 special: UNDEFINED }
+      function { id: 0 kind: "Normal" strict: false entry_pc: 25 registers: 3 length: 0 name_constant: 0 source_start: 141 source_end: 253 }
+      instruction { pc: 0 opcode: "Declare" name: 0 kind: "GlobalFunction" }
+      instruction { pc: 1 opcode: "Declare" name: 1 kind: "Const" }
+      instruction { pc: 2 opcode: "Closure" dst: 1 function: 0 }
+      instruction { pc: 3 opcode: "StoreScriptFunction" name: 0 src: 1 }
+      instruction { pc: 4 opcode: "RegExp" dst: 1 pattern: 3 flags: 4 }
+      instruction { pc: 5 opcode: "Move" dst: 2 src: 1 }
+      instruction { pc: 6 opcode: "LoadConstant" dst: 3 constant: 5 }
+      instruction { pc: 7 opcode: "GetProperty" dst: 1 object: 1 key: 3 }
+      instruction { pc: 8 opcode: "LoadConstant" dst: 3 constant: 6 }
+      instruction { pc: 9 opcode: "Call" dst: 1 callee: 1 count: 1 }
+      instruction { pc: 10 opcode: "Initialize" name: 2 src: 1 }
+      instruction { pc: 11 opcode: "LoadName" dst: 0 name: 7 strict: false }
+      instruction { pc: 12 opcode: "LoadConstant" dst: 1 constant: 8 }
+      instruction { pc: 13 opcode: "LoadConstant" dst: 2 constant: 9 }
+      instruction { pc: 14 opcode: "SetProperty" object: 0 key: 1 value: 2 strict: false }
+      instruction { pc: 15 opcode: "Move" dst: 0 src: 2 }
+      instruction { pc: 16 opcode: "LoadName" dst: 0 name: 10 strict: false }
+      instruction { pc: 17 opcode: "Branch" test: 0 target: 24 when: "Falsy" }
+      instruction { pc: 18 opcode: "ResolveName" dst: 0 name: 11 }
+      instruction { pc: 19 opcode: "GetResolved" dst: 0 reference: 0 strict: false }
+      instruction { pc: 20 opcode: "WithBase" dst: 1 reference: 0 }
+      instruction { pc: 21 opcode: "Call" dst: 0 callee: 0 count: 0 }
+      instruction { pc: 22 opcode: "LoadConstant" dst: 1 constant: 12 }
+      instruction { pc: 23 opcode: "Binary" dst: 0 left: 0 right: 1 op: "StrictEqual" }
+      instruction { pc: 24 opcode: "Return" src: 0 }
+      instruction { pc: 25 opcode: "EnterBody" parameter_expressions: false }
+      instruction { pc: 26 opcode: "LoadName" dst: 0 name: 13 strict: false }
+      instruction { pc: 27 opcode: "LoadConstant" dst: 1 constant: 14 }
+      instruction { pc: 28 opcode: "GetProperty" dst: 0 object: 0 key: 1 }
+      instruction { pc: 29 opcode: "LoadConstant" dst: 1 constant: 15 }
+      instruction { pc: 30 opcode: "Binary" dst: 0 left: 0 right: 1 op: "Add" }
+      instruction { pc: 31 opcode: "LoadName" dst: 1 name: 16 strict: false }
+      instruction { pc: 32 opcode: "LoadConstant" dst: 2 constant: 17 }
+      instruction { pc: 33 opcode: "GetProperty" dst: 1 object: 1 key: 2 }
+      instruction { pc: 34 opcode: "Binary" dst: 0 left: 0 right: 1 op: "Add" }
+      instruction { pc: 35 opcode: "LoadName" dst: 1 name: 18 strict: false }
+      instruction { pc: 36 opcode: "LoadConstant" dst: 2 constant: 19 }
+      instruction { pc: 37 opcode: "GetProperty" dst: 1 object: 1 key: 2 }
+      instruction { pc: 38 opcode: "Binary" dst: 0 left: 0 right: 1 op: "Add" }
+      instruction { pc: 39 opcode: "LoadConstant" dst: 1 constant: 20 }
+      instruction { pc: 40 opcode: "Binary" dst: 0 left: 0 right: 1 op: "Add" }
+      instruction { pc: 41 opcode: "LoadName" dst: 1 name: 21 strict: false }
+      instruction { pc: 42 opcode: "LoadConstant" dst: 2 constant: 22 }
+      instruction { pc: 43 opcode: "GetProperty" dst: 1 object: 1 key: 2 }
+      instruction { pc: 44 opcode: "Binary" dst: 0 left: 0 right: 1 op: "Add" }
+      instruction { pc: 45 opcode: "Return" src: 0 }
+      instruction { pc: 46 opcode: "LoadConstant" dst: 0 constant: 23 }
+      instruction { pc: 47 opcode: "Return" src: 0 }
+    }
+  }
+}

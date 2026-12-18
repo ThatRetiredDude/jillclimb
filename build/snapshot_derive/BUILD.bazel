@@ -1,0 +1,10 @@
+load("//build:rust.bzl", "host_proc_macro")
+
+host_proc_macro(
+    name = "snapshot_derive",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites:__subpackages__",
+    ],
+)

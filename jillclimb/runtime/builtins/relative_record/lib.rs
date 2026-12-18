@@ -18,13 +18,13 @@ where
 {
     let style = options.style.tag();
     if options.locale == Locale::English {
-        out.u8(style)?;
+        out.named_u8("relative_style", style)?;
     } else {
-        out.u8(style | NAMED)?;
+        out.named_u8("relative_style", style | NAMED)?;
         jillclimb_number_record::write_number_locale(out, options.locale)?;
     }
-    out.flag(options.numeric == Numeric::Auto)?;
-    out.flag(options.extension)?;
+    out.named_flag("numeric_auto", options.numeric == Numeric::Auto)?;
+    out.named_flag("relative_extension", options.extension)?;
     jillclimb_number_record::write_system(out, options.system)
 }
 
@@ -35,7 +35,7 @@ where
     H: Host,
     R: Reader,
 {
-    let token = input.u8()?;
+    let token = input.named_u8("relative_style")?;
     let style = Style::from_tag(token & !NAMED).ok_or(SnapshotError::Invalid)?;
     let locale = if token & NAMED == 0 {
         Locale::English
@@ -46,7 +46,7 @@ where
         }
         locale
     };
-    let numeric = if input.flag()? {
+    let numeric = if input.named_flag("numeric_auto")? {
         Numeric::Auto
     } else {
         Numeric::Always
@@ -55,7 +55,7 @@ where
         style,
         locale,
         numeric,
-        extension: input.flag()?,
+        extension: input.named_flag("relative_extension")?,
         system: jillclimb_number_record::read_system(input)?,
     })
 }

@@ -13,7 +13,9 @@ use std::thread;
 
 use jillclimb_frames::{Arguments, Frame, FrameHost, RegisterAccess, RegisterHost, StackHost};
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
-use jillclimb_snapshot::{Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
+use jillclimb_snapshot::{
+    Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, SnapshotRecordError, Writer,
+};
 use jillclimb_suspension::{
     ContextReader, Saved, Slot, SuspensionAccess, SuspensionHost, Suspensions,
 };
@@ -587,6 +589,62 @@ fn snapshot_table() {
     }
 }
 
+/// v28 adds two links per retained slot. Reprice spare slots too, without
+/// raising the writer's policy or the restoring host's memory ceiling.
+#[test]
+fn migrate_frame_table() {
+    let host = Storage::default();
+    let mut live = Budget::new(&Policy::permissive());
+    let mut source = Parked::new();
+    for id in [FIRST, SECOND] {
+        run(source.restore(&host, &mut live, image(id))).unwrap();
+    }
+    source.discard(&host, &mut live, FIRST).unwrap();
+    assert!(source.capacity() > source.len());
+    let current = live.used(Resource::MemoryBytes);
+    let old = current - source.capacity() * size_of::<[u32; 2]>();
+    for version in [26, 27] {
+        for (saved_limit, ceiling) in [(old, current), (current, current - 1), (current, current)] {
+            let mut policy = Policy::permissive();
+            policy.set(Resource::MemoryBytes, Limit::Finite(saved_limit));
+            let mut saved = Budget::new(&policy);
+            saved.charge(&host, Resource::MemoryBytes, old).unwrap();
+            saved.charge(&host, Resource::Frames, source.len()).unwrap();
+            saved.charge(&host, Resource::Fuel, 42).unwrap();
+            // The wire representation did not change, only the live charge.
+            let mut tape = Tape::default();
+            let mut out =
+                Encoder::with_suspensions(&host, &mut tape, &saved, version, source.len()).unwrap();
+            source
+                .write_snapshot(&mut out, |out, frame| out.u32(frame.context))
+                .unwrap();
+            let checkpoint = out.finish().unwrap();
+            policy.set(Resource::MemoryBytes, Limit::Finite(ceiling));
+            let (mut input, mut budget) =
+                Decoder::realm(&host, &mut tape, &checkpoint, &policy).unwrap();
+            let result = run(decode(&host, &mut budget, &mut input));
+            if saved_limit.min(ceiling) < current {
+                assert!(matches!(
+                    result,
+                    Err(SnapshotError::Fault(Fault::Exhausted(
+                        Resource::MemoryBytes
+                    )))
+                ));
+            } else {
+                let mut restored = result.unwrap();
+                input.reconcile(&budget).unwrap();
+                input.finish().unwrap();
+                assert_eq!(budget.used(Resource::MemoryBytes), current);
+                assert_eq!(budget.used(Resource::Fuel), 42);
+                restored.discard(&host, &mut budget, SECOND).unwrap();
+            }
+            assert_eq!(checkpoint.budget().used(Resource::MemoryBytes), old);
+            assert_eq!(budget.used(Resource::MemoryBytes), 0);
+            assert_eq!(budget.used(Resource::Frames), 0);
+        }
+    }
+}
+
 fn two_frames(policy: &Policy) -> (Tape, Checkpoint) {
     let host = Storage::default();
     let mut budget = Budget::new(policy);
@@ -620,10 +678,17 @@ fn invalid_parked_records() {
         bad.0[index] = atom;
         let (mut input, mut budget) =
             Decoder::new(&host, &mut bad, &checkpoint, &policy, 1).unwrap();
-        assert!(matches!(
-            run(decode(&host, &mut budget, &mut input)),
-            Err(SnapshotError::Invalid)
-        ));
+        let result = run(decode(&host, &mut budget, &mut input));
+        if (index, atom) == (1, Atom::U64(u64::MAX)) {
+            // The table size must fit before the host allocates any slots.
+            assert!(matches!(
+                result,
+                Err(SnapshotError::Record(SnapshotRecordError::Size))
+            ));
+            assert_eq!(host.requests.load(SeqCst), 0);
+        } else {
+            assert!(matches!(result, Err(SnapshotError::Invalid)));
+        }
         assert_eq!(host.state.live.load(SeqCst), 0);
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
         assert_eq!(budget.used(Resource::Frames), 0);

@@ -8,6 +8,12 @@ use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::thread;
 
+#[derive(Debug)]
+enum Diagnostic<'a> {
+    Code(&'a str),
+    Message(&'a str),
+}
+
 /// Require a valid client, then one specific compiler error within a single-line edit.
 ///
 /// # Panics
@@ -15,7 +21,16 @@ use std::thread;
 /// or the diagnostic is missing, different or misplaced.
 #[track_caller]
 pub fn check(accepted: &str, from: &str, to: &str, code: &str) {
-    check_edit(accepted, from, to, code, 1);
+    check_edit(accepted, from, to, Diagnostic::Code(code), 1);
+}
+
+/// Procedural macros report an exact message instead of a rustc error code.
+///
+/// # Panics
+/// Fails under the same conditions as [`check`].
+#[track_caller]
+pub fn check_message(accepted: &str, from: &str, to: &str, message: &str) {
+    check_edit(accepted, from, to, Diagnostic::Message(message), 1);
 }
 
 /// Require two diagnostics of the same kind at distinct sites in a single
@@ -25,11 +40,11 @@ pub fn check(accepted: &str, from: &str, to: &str, code: &str) {
 /// Fails under the same conditions as [`check`], or if either site is missing.
 #[track_caller]
 pub fn check_pair(accepted: &str, from: &str, to: &str, code: &str) {
-    check_edit(accepted, from, to, code, 2);
+    check_edit(accepted, from, to, Diagnostic::Code(code), 2);
 }
 
 #[track_caller]
-fn check_edit(accepted: &str, from: &str, to: &str, code: &str, count: usize) {
+fn check_edit(accepted: &str, from: &str, to: &str, error: Diagnostic<'_>, count: usize) {
     let (prefix, suffix) = accepted.split_once(from).expect("missing edit");
     assert!(!from.is_empty() && accepted.rfind(from) == Some(prefix.len()));
     assert!(!from.contains('\n') && !to.contains('\n'));
@@ -61,11 +76,15 @@ fn check_edit(accepted: &str, from: &str, to: &str, code: &str, count: usize) {
     assert_eq!(invalid.status.code(), Some(1), "{invalid:?}");
     let diagnostics = String::from_utf8(invalid.stderr).unwrap();
     let location = format!("<anon>:{line}:");
-    let expected = format!(": error[{code}]:");
+    let expected = match error {
+        Diagnostic::Code(code) => format!(": error[{code}]:"),
+        Diagnostic::Message(text) => format!(": error: {text}"),
+    };
     let mut sites = Vec::new();
     for msg in diagnostics.lines() {
         if let Some(msg) = msg.strip_prefix(&location)
-            && let Some((column, _)) = msg.split_once(&expected)
+            && let Some((column, rest)) = msg.split_once(&expected)
+            && (matches!(error, Diagnostic::Code(_)) || rest.is_empty())
         {
             let column = column.parse().unwrap();
             assert!(
@@ -79,7 +98,7 @@ fn check_edit(accepted: &str, from: &str, to: &str, code: &str, count: usize) {
     let exact = diagnostics.lines().any(|msg| msg.starts_with(&summary));
     assert!(
         sites.len() == count && exact,
-        "expected {count} {code} on line {line} in {span:?}\n{rejected}\n{diagnostics}"
+        "expected {count} {error:?} on line {line} in {span:?}\n{rejected}\n{diagnostics}"
     );
 }
 

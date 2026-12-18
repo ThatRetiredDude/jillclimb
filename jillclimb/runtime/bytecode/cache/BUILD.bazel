@@ -9,6 +9,7 @@ interpreter_library(
     ],
     deps = [
         "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/bytecode/sections",
         "//jillclimb/runtime/policy",
     ],
 )

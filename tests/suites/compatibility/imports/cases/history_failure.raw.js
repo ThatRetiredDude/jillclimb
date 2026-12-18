@@ -1,0 +1,1 @@
+hits++; globalThis.failed = import.meta; throw marker;

@@ -5,6 +5,8 @@ load("@rules_cc//cc:find_cc_toolchain.bzl", "find_cc_toolchain", "use_cc_toolcha
 load("@rules_cc//cc/common:cc_common.bzl", "cc_common")
 load("@rules_rust//rust:defs.bzl", "rust_common")
 
+CoverageTools = provider("LLVM executables and their checked runtime inputs.", fields = ["cov", "profdata", "support"])
+
 def coverage_flags(bin_dir, interpreter, branch = False):
     """Keep compiler, Clippy and core-only checks on the same search paths."""
     flags = ["-Cinstrument-coverage", "--remap-path-prefix=" + bin_dir + "=."]
@@ -118,7 +120,15 @@ for tool in "$@"; do
 done
 """,
     )
-    return [DefaultInfo(files = depset(tools.values() + [versions]))]
+    by_name = {f.basename: f for f in tools.values()}
+    return [
+        DefaultInfo(files = depset(tools.values() + [versions])),
+        CoverageTools(
+            cov = by_name["llvm-cov"],
+            profdata = by_name["llvm-profdata"],
+            support = depset([versions] + ctx.files.branch_llvm),
+        ),
+    ]
 
 coverage_tools = rule(
     implementation = _tools_impl,

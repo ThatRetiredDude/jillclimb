@@ -5,7 +5,10 @@
 
 use jillclimb_errors::BytecodeError;
 use jillclimb_policy::{Budget, Fault, Host, Limit, Resource};
-use jillclimb_sections::{BYTECODE_VERSION, CompileOptions, Goal, Image, Layout, Sections};
+use jillclimb_records::{Encoding, FUNCTION_BYTES, Function, INSTRUCTION_BYTES, Instruction};
+use jillclimb_sections::{
+    BYTECODE_VERSION, CompileOptions, Goal, Image, Layout, Sections, Upgrade,
+};
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use jillclimb_utf16::SourceEncoding;
 
@@ -14,6 +17,7 @@ pub struct Header {
     pub image: Image,
     pub options: CompileOptions,
     pub work: usize,
+    pub upgrade: Upgrade,
 }
 
 impl Header {
@@ -24,10 +28,13 @@ impl Header {
         H: Host,
         R: Reader,
     {
-        if decoder.u32()? != BYTECODE_VERSION {
-            return Err(SnapshotError::Version);
-        }
-        let format = decoder.u8()?;
+        decoder.begin("program")?;
+        let upgrade = Upgrade::from_version(decoder.named_u32("bytecode_version")?)
+            .ok_or(SnapshotError::Version)?;
+        let format = decoder.named_u8("source_format")?;
+        let encoding = upgrade
+            .source_encoding(format & 0x80 != 0)
+            .ok_or(Fault::Bytecode(BytecodeError::Encoding))?;
         let options = CompileOptions {
             goal: match format & 0x7f {
                 0 => Goal::Script,
@@ -35,25 +42,23 @@ impl Header {
                 2 => Goal::Eval,
                 _ => return Err(Fault::Bytecode(BytecodeError::Encoding).into()),
             },
-            strict: decoder.flag()?,
+            strict: decoder.named_flag("strict")?,
         };
-        let source = decoder.size()?;
+        let source = decoder.named_size("source_bytes")?;
         let layout = Layout {
-            registers: decoder.u32()?,
-            constants: decoder.u32()?,
-            instructions: decoder.u32()?,
+            registers: decoder.named_u32("registers")?,
+            constants: decoder.named_u32("constant_count")?,
+            instructions: decoder.named_u32("instruction_count")?,
         };
         let sections = Sections {
-            text_units: decoder.u32()?,
-            functions: decoder.u32()?,
-            module_entries: decoder.u32()?,
+            text_units: decoder.named_u32("text_units")?,
+            functions: decoder.named_u32("function_count")?,
+            module_entries: decoder.named_u32("module_entry_count")?,
         };
-        let work = decoder.size()?;
+        let work = decoder.named_size("verification_work")?;
         let mut image =
             Image::new(source, layout, sections).ok_or(Fault::Bytecode(BytecodeError::Encoding))?;
-        if format & 0x80 != 0 {
-            image.encoding = SourceEncoding::Surrogates;
-        }
+        image.encoding = encoding;
         if !image.valid_for(options.goal) {
             return Err(Fault::Bytecode(BytecodeError::Encoding).into());
         }
@@ -65,6 +70,7 @@ impl Header {
             image,
             options,
             work,
+            upgrade,
         })
     }
 
@@ -80,13 +86,44 @@ impl Header {
         R: Reader,
     {
         let bytes = self.image.view_mut(bytes).ok_or(Fault::Capacity)?;
+        decoder.begin("payload")?;
         for byte in &mut *bytes {
-            *byte = decoder.u8()?;
+            *byte = decoder.named_u8("byte")?;
         }
+        decoder.end()?;
+        decoder.end()?;
         let source = bytes
             .get(..self.image.source)
             .ok_or(Fault::Bytecode(BytecodeError::Encoding))?;
-        check_source(host, budget, source)
+        check_source(host, budget, source)?;
+        if self.upgrade.steps() != 0 {
+            let functions = bytes.get(self.image.functions()).ok_or(Fault::Capacity)?;
+            let (headers, []) = functions.as_chunks::<FUNCTION_BYTES>() else {
+                return Err(Fault::Bytecode(BytecodeError::Encoding).into());
+            };
+            for slot in headers {
+                budget.check(host)?;
+                Function::decode(slot)
+                    .and_then(|function| self.upgrade.function(function))
+                    .ok_or(Fault::Bytecode(BytecodeError::Encoding))?;
+            }
+            // All admitted writers use the same slot widths. Upgrade even
+            // dead instructions in place, before the regular verifier runs.
+            let code = bytes
+                .get_mut(self.image.instructions())
+                .ok_or(Fault::Capacity)?;
+            let (instructions, []) = code.as_chunks_mut::<INSTRUCTION_BYTES>() else {
+                return Err(Fault::Bytecode(BytecodeError::Encoding).into());
+            };
+            for slot in instructions {
+                budget.check(host)?;
+                Instruction::decode(slot)
+                    .and_then(|op| self.upgrade.instruction(op))
+                    .and_then(|op| op.encode(slot))
+                    .ok_or(Fault::Bytecode(BytecodeError::Encoding))?;
+            }
+        }
+        Ok(())
     }
 
     /// Recompute the exact saved cost without spending the guest's verification
@@ -96,7 +133,15 @@ impl Header {
         H: Host,
     {
         let mut policy = budget.policy().clone();
-        policy.set(Resource::VerifyWork, Limit::Finite(self.work));
+        // Indexed verification can cost more than the historical scan.
+        // Only the current writer's claim bounds the new verifier. Check
+        // historical costs exactly after verifying the entire image.
+        let limit = if self.upgrade.steps() == 0 {
+            Limit::Finite(self.work)
+        } else {
+            Limit::Unlimited
+        };
+        policy.set(Resource::VerifyWork, limit);
         let mut verification = Budget::new(&policy);
         verification.charge(host, Resource::VerifyWork, self.image.work)?;
         verification.charge(
@@ -119,30 +164,36 @@ where
     W: Writer,
 {
     let bytes = image.view(bytes).ok_or(Fault::Capacity)?;
-    encoder.u32(BYTECODE_VERSION)?;
+    encoder.begin("program")?;
+    encoder.named_u32("bytecode_version", BYTECODE_VERSION)?;
     let format = match image.encoding {
         SourceEncoding::Utf8 => 0,
         SourceEncoding::Surrogates => 0x80,
     };
-    encoder.u8(format
-        | match options.goal {
-            Goal::Script => 0,
-            Goal::Module => 1,
-            Goal::Eval => 2,
-        })?;
-    encoder.flag(options.strict)?;
-    encoder.size(image.source)?;
-    encoder.u32(image.layout.registers)?;
-    encoder.u32(image.layout.constants)?;
-    encoder.u32(image.layout.instructions)?;
-    encoder.u32(image.sections.text_units)?;
-    encoder.u32(image.sections.functions)?;
-    encoder.u32(image.sections.module_entries)?;
-    encoder.size(image.work)?;
+    encoder.named_u8(
+        "source_format",
+        format
+            | match options.goal {
+                Goal::Script => 0,
+                Goal::Module => 1,
+                Goal::Eval => 2,
+            },
+    )?;
+    encoder.named_flag("strict", options.strict)?;
+    encoder.named_size("source_bytes", image.source)?;
+    encoder.named_u32("registers", image.layout.registers)?;
+    encoder.named_u32("constant_count", image.layout.constants)?;
+    encoder.named_u32("instruction_count", image.layout.instructions)?;
+    encoder.named_u32("text_units", image.sections.text_units)?;
+    encoder.named_u32("function_count", image.sections.functions)?;
+    encoder.named_u32("module_entry_count", image.sections.module_entries)?;
+    encoder.named_size("verification_work", image.work)?;
+    encoder.begin("payload")?;
     for &byte in bytes {
-        encoder.u8(byte)?;
+        encoder.named_u8("byte", byte)?;
     }
-    Ok(())
+    encoder.end()?;
+    encoder.end()
 }
 
 /// Preserve UTF-8 boundaries while polling cancellation on long source text.

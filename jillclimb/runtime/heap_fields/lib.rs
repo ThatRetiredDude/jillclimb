@@ -23,8 +23,8 @@ impl Accessors {
         R: Reader,
     {
         Ok(Self {
-            get: read_index(input)?.map(ObjectId::new),
-            set: read_index(input)?.map(ObjectId::new),
+            get: read_index(input, "getter")?.map(ObjectId::new),
+            set: read_index(input, "setter")?.map(ObjectId::new),
         })
     }
 
@@ -36,8 +36,8 @@ impl Accessors {
         H: Host,
         W: Writer,
     {
-        write_index(out, self.get.map(ObjectId::index))?;
-        write_index(out, self.set.map(ObjectId::index))
+        write_index(out, "getter", self.get.map(ObjectId::index))?;
+        write_index(out, "setter", self.set.map(ObjectId::index))
     }
 }
 
@@ -52,22 +52,22 @@ where
     let definition = matches!(member, Member::Definition(_));
     match member {
         Member::Own(PrivateElement::Field(value)) => {
-            out.u8(0)?;
-            out.value(value)
+            out.named_u8("member_kind", 0)?;
+            out.named_value("value", value)
         }
         Member::Own(PrivateElement::Method(function))
         | Member::Definition(PrivateElement::Method(function)) => {
-            out.u8(if definition { 3 } else { 1 })?;
-            out.u32(function.index())
+            out.named_u8("member_kind", if definition { 3 } else { 1 })?;
+            out.named_u32("method_id", function.index())
         }
         Member::Own(PrivateElement::Accessor { get, set })
         | Member::Definition(PrivateElement::Accessor { get, set }) => {
-            out.u8(if definition { 4 } else { 2 })?;
+            out.named_u8("member_kind", if definition { 4 } else { 2 })?;
             Accessors { get, set }.write(out)
         }
         Member::Instance(origin) => {
-            out.u8(5)?;
-            out.u32(origin.get())
+            out.named_u8("member_kind", 5)?;
+            out.named_u32("origin", origin.get())
         }
         Member::Definition(PrivateElement::Field(_)) => Err(SnapshotError::Invalid),
     }
@@ -80,11 +80,11 @@ where
     H: Host,
     R: Reader,
 {
-    let member = match input.u8()? {
-        0 => Member::Own(PrivateElement::Field(input.value()?)),
+    let member = match input.named_u8("member_kind")? {
+        0 => Member::Own(PrivateElement::Field(input.named_value("value")?)),
         tag @ 1..=4 => {
             let element = if matches!(tag, 1 | 3) {
-                PrivateElement::Method(ObjectId::new(input.u32()?))
+                PrivateElement::Method(ObjectId::new(input.named_u32("method_id")?))
             } else {
                 let Accessors { get, set } = Accessors::read(input)?;
                 PrivateElement::Accessor { get, set }
@@ -95,7 +95,9 @@ where
                 Member::Own(element)
             }
         }
-        5 => Member::Instance(NonZeroU32::new(input.u32()?).ok_or(SnapshotError::Invalid)?),
+        5 => Member::Instance(
+            NonZeroU32::new(input.named_u32("origin")?).ok_or(SnapshotError::Invalid)?,
+        ),
         _ => return Err(SnapshotError::Invalid),
     };
     Ok(member)
@@ -109,20 +111,20 @@ where
     H: Host,
     W: Writer,
 {
-    out.flag(descriptor.is_some())?;
+    out.named_flag("has_descriptor", descriptor.is_some())?;
     let Some(descriptor) = descriptor else {
         return Ok(());
     };
-    out.flag(descriptor.configurable)?;
-    out.flag(descriptor.enumerable)?;
+    out.named_flag("configurable", descriptor.configurable)?;
+    out.named_flag("enumerable", descriptor.enumerable)?;
     match descriptor.kind {
         Kind::Data { value, writable } => {
-            out.u8(0)?;
-            out.flag(writable)?;
-            out.value(value)
+            out.named_u8("descriptor_kind", 0)?;
+            out.named_flag("writable", writable)?;
+            out.named_value("value", value)
         }
         Kind::Accessor { get, set } => {
-            out.u8(1)?;
+            out.named_u8("descriptor_kind", 1)?;
             Accessors { get, set }.write(out)
         }
     }
@@ -135,15 +137,15 @@ where
     H: Host,
     R: Reader,
 {
-    if !input.flag()? {
+    if !input.named_flag("has_descriptor")? {
         return Ok(None);
     }
-    let configurable = input.flag()?;
-    let enumerable = input.flag()?;
-    let kind = match input.u8()? {
+    let configurable = input.named_flag("configurable")?;
+    let enumerable = input.named_flag("enumerable")?;
+    let kind = match input.named_u8("descriptor_kind")? {
         0 => Kind::Data {
-            writable: input.flag()?,
-            value: input.value()?,
+            writable: input.named_flag("writable")?,
+            value: input.named_value("value")?,
         },
         1 => {
             let Accessors { get, set } = Accessors::read(input)?;
@@ -160,29 +162,35 @@ where
 
 pub fn write_index<H, W>(
     out: &mut Encoder<'_, H, W>,
+    name: &'static str,
     index: Option<u32>,
 ) -> Result<(), SnapshotError<H::Error, W::Error>>
 where
     H: Host,
     W: Writer,
 {
-    out.flag(index.is_some())?;
+    out.begin(name)?;
+    out.named_flag("present", index.is_some())?;
     if let Some(index) = index {
-        out.u32(index)?;
+        out.named_u32("id", index)?;
     }
-    Ok(())
+    out.end()
 }
 
 pub fn read_index<H, R>(
     input: &mut Decoder<'_, H, R>,
+    name: &'static str,
 ) -> Result<Option<u32>, SnapshotError<H::Error, R::Error>>
 where
     H: Host,
     R: Reader,
 {
-    if input.flag()? {
-        Ok(Some(input.u32()?))
+    input.begin(name)?;
+    let index = if input.named_flag("present")? {
+        Some(input.named_u32("id")?)
     } else {
-        Ok(None)
-    }
+        None
+    };
+    input.end()?;
+    Ok(index)
 }

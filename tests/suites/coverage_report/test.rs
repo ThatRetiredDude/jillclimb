@@ -13,6 +13,15 @@ const HEADER: &str = "Filename Regions Missed Regions Cover Functions Missed Fun
     Instantiations Missed Insts. Executed Lines Missed Lines Cover Branches Missed Branches Cover";
 const LIB: &str = "jillclimb/runtime/bytecode/lib.rs";
 const HOST: &str = "tests/suites/bytecode/lib.rs";
+const REVIEW: &str = "tests/suites/compatibility/restore.txt";
+const READER: &str = "fn read_snapshot(valid: bool) -> bool {
+    if !valid {
+        return false;
+    }
+    true
+}";
+const EXCLUSION: &str = "bytecode::read_snapshot 7aa95a5e52e046b6
+  1:0 2 | The writer never emits an invalid record.";
 
 struct Fixture(PathBuf);
 
@@ -106,6 +115,126 @@ impl Fixture {
         let summary = format!(" {total} {} {percent:.2}%", total - hits);
         self.save("llvm-report.txt", &report.replace(" 0 0 -", &summary));
     }
+
+    fn restore(name: &str) -> Self {
+        let input = Self::new(name, 6);
+        fs::create_dir_all(input.0.join("tests/suites/compatibility")).unwrap();
+        input.save(LIB, &format!("#![no_std]\n{READER}\n"));
+        input.save(REVIEW, EXCLUSION);
+        for (path, hit, yes, no) in [
+            ("restore.lcov", 1, "0", "1"),
+            ("restore-empty.lcov", 0, "-", "-"),
+        ] {
+            input.save(
+                path,
+                &format!(
+                    "SF:{LIB}\nFN:2,reader\nFNDA:{hit},reader\nFNF:1\nFNH:{hit}\n\
+                 DA:2,{hit}\nDA:3,{hit}\nDA:4,0\nDA:6,{hit}\n\
+                 BRDA:3,0,0,{yes}\nBRDA:3,0,1,{no}\nBRF:2\nBRH:{hit}\nLF:4\nLH:{}\nend_of_record\n",
+                    hit * 3
+                ),
+            );
+        }
+        input
+    }
+}
+
+/// The exact missed outcome matters, even when the total coverage is unchanged.
+#[test]
+fn restore_exclusions() {
+    let input = Fixture::restore("restore");
+    input.run_with(&["--restore"], 0);
+    let profile = fs::read_to_string(input.0.join("restore.lcov")).unwrap();
+    let swapped = profile.replace("0,0,0\nBRDA:3,0,1,1", "0,0,1\nBRDA:3,0,1,0");
+    input.save("restore.lcov", &swapped);
+    input.run_with(&["--restore"], 1);
+    input.save("restore.lcov", &profile.replace("DA:6,1", "DA:6,0"));
+    input.run_with(&["--restore"], 1);
+    input.save("restore.lcov", &profile.replace("DA:4,0", "DA:4,1"));
+    input.run_with(&["--restore"], 1);
+    input.save("restore.lcov", &profile.replace("BRDA:3,0,1,1\n", ""));
+    input.run_with(&["--restore"], 3);
+}
+
+/// A changed predicate or a missing reason invalidates a previous review.
+#[test]
+fn restore_review() {
+    let input = Fixture::restore("review");
+    let source = fs::read_to_string(input.0.join(LIB)).unwrap();
+    input.save(LIB, &source.replace("!valid", "valid"));
+    input.run_with(&["--restore"], 1);
+    input.save(LIB, &source);
+    input.save(
+        REVIEW,
+        "bytecode::read_snapshot 7aa95a5e52e046b6\n  1:0 2 | ",
+    );
+    input.run_with(&["--restore"], 3);
+    input.save(REVIEW, &format!("{EXCLUSION}\n  2 | Duplicate reason"));
+    input.run_with(&["--restore"], 3);
+    input.save(REVIEW, "shared bytecode read_snapshot | Not a reader");
+    input.run_with(&["--restore"], 3);
+}
+
+/// A new partially exercised helper or an entirely uncalled decoder cannot
+/// disappear just because nobody added it to the inventory.
+#[test]
+fn restore_inventory() {
+    let input = Fixture::restore("inventory");
+    let source = fs::read_to_string(input.0.join(LIB)).unwrap();
+    input.save(LIB, &source.replace("read_snapshot", "helper"));
+    input.save(REVIEW, "");
+    input.run_with(&["--restore"], 1);
+    input.save(REVIEW, EXCLUSION);
+    input.save(
+        LIB,
+        &format!("{source}fn read_more(input: &mut Decoder<H>) {{}}\n"),
+    );
+    input.run_with(&["--restore"], 3);
+    input.save(LIB, &source);
+    input.save("jillclimb/runtime/bytecode/new.rs", READER);
+    input.run_with(&["--restore"], 3);
+}
+
+/// Derived readers require a review even when a variant or an entire type
+/// never occurs in the corpus. A local validator is a reader too.
+#[test]
+fn derived_readers() {
+    let input = Fixture::restore("derive");
+    let source = fs::read_to_string(input.0.join(LIB)).unwrap();
+    let item = "#[derive(Clone,\n    jillclimb_snapshot_derive::Snapshot)]\n\
+                #[snapshot(validate)]\npub enum Mode {\n    A,\n    B,\n}\n";
+    input.save(LIB, &format!("{source}{item}"));
+    input.run_with(&["--restore"], 3);
+    for (file, hits) in [("restore.lcov", 1), ("restore-empty.lcov", 0)] {
+        let trace = fs::read_to_string(input.0.join(file))
+            .unwrap()
+            .replace("FNDA:", "FN:11,derived\nFNDA:")
+            .replace("FNF:1", &format!("FNDA:{hits},derived\nFNF:2"))
+            .replace("FNH:1", "FNH:2")
+            .replace("LF:4", "LF:7")
+            .replace("LH:3", "LH:6")
+            .replace(
+                "BRDA:3,0,0,",
+                &format!("DA:11,{hits}\nDA:12,{hits}\nDA:13,{hits}\nBRDA:3,0,0,"),
+            );
+        input.save(file, &trace);
+    }
+    input.run_with(&["--restore"], 1);
+    input.save(REVIEW, &format!("{EXCLUSION}\nbytecode::Mode"));
+    input.run_with(&["--restore"], 0);
+    let trace = fs::read_to_string(input.0.join("restore.lcov")).unwrap();
+    input.save(
+        "restore.lcov",
+        &trace.replace("DA:13,1", "DA:13,0").replace("LH:6", "LH:5"),
+    );
+    input.run_with(&["--restore"], 1);
+    input.save("jillclimb/runtime/bytecode/new.rs", item);
+    input.run_with(&["--restore"], 3);
+    input.save(
+        "jillclimb/runtime/bytecode/new.rs",
+        "fn validate_snapshot(&self) -> bool { true }",
+    );
+    input.run_with(&["--restore"], 3);
 }
 
 /// The two panic link inputs require `no_std` but have no interpreter

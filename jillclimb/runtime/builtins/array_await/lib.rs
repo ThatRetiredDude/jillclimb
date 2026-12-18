@@ -39,22 +39,24 @@ where
     let (callee, receiver, next) = native.parked_array().ok_or(Fault::InvalidState)?;
     let cap = next.capability();
     let parked = next.parked().ok_or(Fault::InvalidState)?;
-    out.u32(callee.index())?;
-    out.value(receiver)?;
-    out.u32(cap.promise.index())?;
-    out.u32(cap.callbacks.resolve.index())?;
-    out.u32(cap.callbacks.reject.index())?;
-    out.u32(parked.target.index())?;
-    out.size(parked.index.get())?;
+    out.begin("array_await")?;
+    out.named_u32("callee_id", callee.index())?;
+    out.named_value("receiver", receiver)?;
+    out.named_u32("promise_id", cap.promise.index())?;
+    out.named_u32("resolve_id", cap.callbacks.resolve.index())?;
+    out.named_u32("reject_id", cap.callbacks.reject.index())?;
+    out.named_u32("target_id", parked.target.index())?;
+    out.named_size("index", parked.index.get())?;
     let (tag, record) = match parked.point {
         AwaitPoint::Indexed {
             source,
             length,
             mapped,
         } => {
-            out.u8(if mapped { MAPPED_ITEM } else { ITEM })?;
-            out.value(source.value())?;
-            return out.size(length.get());
+            out.named_u8("point", if mapped { MAPPED_ITEM } else { ITEM })?;
+            out.named_value("source", source.value())?;
+            out.named_size("length", length.get())?;
+            return out.end();
         }
         AwaitPoint::Mapped(record) => (MAPPED_NEXT, record),
         AwaitPoint::Iterator(record, Await::Next) => (NEXT, record),
@@ -70,13 +72,16 @@ where
             (tag, record)
         }
     };
-    out.u8(tag)?;
-    out.u32(record.iterator().index())?;
-    out.u32(record.next_method().ok_or(Fault::InvalidState)?.index())?;
+    out.named_u8("point", tag)?;
+    out.named_u32("iterator_id", record.iterator().index())?;
+    out.named_u32(
+        "next_id",
+        record.next_method().ok_or(Fault::InvalidState)?.index(),
+    )?;
     if let AwaitPoint::Iterator(_, Await::Close(BuiltinStep::Throw(reason))) = parked.point {
-        out.value(reason)?;
+        out.named_value("reason", reason)?;
     }
-    Ok(())
+    out.end()
 }
 
 /// Decode a candidate in the isolated restore heap. The owner must call
@@ -90,18 +95,20 @@ where
     H: HeapHost + ProgramHost,
     R: Reader,
 {
-    let callee = ObjectId::new(input.u32()?);
-    let receiver = input.value()?;
+    input.begin("array_await")?;
+    let callee = ObjectId::new(input.named_u32("callee_id")?);
+    let receiver = input.named_value("receiver")?;
     let cap = Capability {
-        promise: ObjectId::new(input.u32()?),
+        promise: ObjectId::new(input.named_u32("promise_id")?),
         callbacks: Callbacks {
-            resolve: ObjectId::new(input.u32()?),
-            reject: ObjectId::new(input.u32()?),
+            resolve: ObjectId::new(input.named_u32("resolve_id")?),
+            reject: ObjectId::new(input.named_u32("reject_id")?),
         },
     };
-    let target = ObjectId::new(input.u32()?);
-    let index = Length::new(input.size()?).ok_or(SnapshotError::Invalid)?;
+    let target = ObjectId::new(input.named_u32("target_id")?);
+    let index = Length::new(input.named_size("index")?).ok_or(SnapshotError::Invalid)?;
     let point = read_point(input)?;
+    input.end()?;
     let next = Resume::restore(
         cap,
         Parked {
@@ -157,23 +164,23 @@ where
     H: Host,
     R: Reader,
 {
-    let tag = input.u8()?;
+    let tag = input.named_u8("point")?;
     if matches!(tag, ITEM | MAPPED_ITEM) {
         return Ok(AwaitPoint::Indexed {
-            source: Receiver::new(input.value()?).ok_or(SnapshotError::Invalid)?,
-            length: Length::new(input.size()?).ok_or(SnapshotError::Invalid)?,
+            source: Receiver::new(input.named_value("source")?).ok_or(SnapshotError::Invalid)?,
+            length: Length::new(input.named_size("length")?).ok_or(SnapshotError::Invalid)?,
             mapped: tag == MAPPED_ITEM,
         });
     }
     let record = Record::captured(
-        ObjectId::new(input.u32()?),
-        Some(ObjectId::new(input.u32()?)),
+        ObjectId::new(input.named_u32("iterator_id")?),
+        Some(ObjectId::new(input.named_u32("next_id")?)),
     );
     let after = match tag {
         NEXT => Await::Next,
         MAPPED_NEXT => return Ok(AwaitPoint::Mapped(record)),
         CLOSE_TYPE => Await::Close(BuiltinStep::Error(ErrorKind::Type)),
-        CLOSE_THROW => Await::Close(BuiltinStep::Throw(input.value()?)),
+        CLOSE_THROW => Await::Close(BuiltinStep::Throw(input.named_value("reason")?)),
         CLOSE_REFERENCE => Await::Close(BuiltinStep::Error(ErrorKind::Reference)),
         _ => return Err(SnapshotError::Invalid),
     };

@@ -18,7 +18,9 @@ use jillclimb_private_element::{Link, Member};
 use jillclimb_property::{Change, Descriptor, Kind, Partial, array_index};
 use jillclimb_property_index::{InvalidLink, Links};
 use jillclimb_segment::Segments;
-use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Traversal, Writer};
+use jillclimb_snapshot::{
+    Decoder, Encoder, Reader, SnapshotError, SnapshotRecordError, Traversal, Writer,
+};
 use jillclimb_string_index::{Digest, Index, Placement, Probe};
 use jillclimb_utf16::EncodedUnits;
 use jillclimb_value::{
@@ -508,6 +510,17 @@ impl<H: HeapHost> Heap<H> {
         name: Intrinsic,
     ) -> Result<ObjectId, Fault<H::Error>> {
         self.global_scope(realm)?;
+        if let Some(offset) = name.index().checked_sub(Intrinsic::LegacyArguments.index())
+            && let Entry::CompactRoots(ids) =
+                self.slot(encode(root_index(realm, Intrinsic::LegacyArguments)?)?)?
+        {
+            let id = ids
+                .get(offset)
+                .copied()
+                .flatten()
+                .ok_or(Fault::InvalidState)?;
+            return Ok(ObjectId::new(id));
+        }
         let Entry::Root(Some(id)) = self.slot(encode(root_index(realm, name)?)?)? else {
             return Err(Fault::InvalidState);
         };
@@ -554,10 +567,26 @@ impl<H: HeapHost> Heap<H> {
     }
 
     pub fn well_known(&self, name: WellKnownSymbol) -> Result<SymbolId, Fault<H::Error>> {
-        let Entry::Root(Some(id)) = self.slot(encode(symbol_index(name)?)?)? else {
+        let index = self
+            .intrinsic_count(RealmId::PRIMARY)?
+            .checked_add(name.index())
+            .ok_or(Fault::Overflow)?;
+        let Entry::Root(Some(id)) = self.slot(encode(index)?)? else {
             return Err(Fault::InvalidState);
         };
         Ok(SymbolId::new(id))
+    }
+
+    fn intrinsic_count(&self, realm: RealmId) -> Result<usize, Fault<H::Error>> {
+        let tail = root_index(realm, Intrinsic::LegacyArguments)?;
+        if matches!(
+            self.slots()?.get(tail),
+            Some(HeapSlot(Entry::CompactRoots(_)))
+        ) {
+            Ok(Intrinsic::ReflectApply.index())
+        } else {
+            Ok(Intrinsic::ALL.len())
+        }
     }
 
     pub fn create_symbol(
@@ -3555,12 +3584,13 @@ impl<H: HeapHost> Heap<H> {
         if self.cursor.primary_shadow.is_some() {
             return Err(Fault::Unsupported.into());
         }
-        out.u32(encode(self.slots.capacity())?)?;
-        out.u32(encode(self.units.capacity())?)?;
-        out.u32(encode(self.cursor.slots)?)?;
-        out.u32(encode(self.cursor.units)?)?;
+        out.begin("heap")?;
+        out.named_u32("slot_capacity", encode(self.slots.capacity())?)?;
+        out.named_u32("utf16_capacity", encode(self.units.capacity())?)?;
+        out.named_u32("slot_count", encode(self.cursor.slots)?)?;
+        out.named_u32("utf16_count", encode(self.cursor.units)?)?;
         for &unit in self.units()? {
-            out.u16(unit)?;
+            out.named_u16("utf16_unit", unit)?;
         }
         let mut last_end = 0;
         let slots = self.slots()?;
@@ -3618,6 +3648,7 @@ impl<H: HeapHost> Heap<H> {
                     cooked: value,
                 },
                 Entry::Root(root) => Record::Root(root),
+                Entry::CompactRoots([root, ..]) => Record::CompactRoot(root),
                 Entry::Realm(scope) => Record::Realm(scope),
                 Entry::BoundReceiver {
                     receiver: value, ..
@@ -3657,9 +3688,11 @@ impl<H: HeapHost> Heap<H> {
                     }
                 }
             };
+            out.begin("slot")?;
             record.write(out)?;
+            out.end()?;
         }
-        Ok(())
+        out.end()
     }
 
     /// A standalone heap cannot contain references to other stores.
@@ -3703,6 +3736,7 @@ impl<H: HeapHost> Heap<H> {
     where
         R: Reader,
     {
+        input.begin("heap")?;
         let HeapHeader {
             slots,
             units,
@@ -3741,6 +3775,8 @@ impl<H: HeapHost> Heap<H> {
         if let Some(strings) = collisions {
             pin!(heap.check_spellings(host, &mut memory, input, strings)).await?;
         }
+        input.migrate_locale_mode()?;
+        input.end()?;
         memory.check(host)?;
         memory.keep();
         Ok(heap)
@@ -3760,7 +3796,7 @@ impl<H: HeapHost> Heap<H> {
             .get_mut(..count)
             .ok_or(Fault::Capacity)?;
         for unit in units {
-            *unit = input.u16()?;
+            *unit = input.named_u16("utf16_unit")?;
         }
         Ok(())
     }
@@ -3869,6 +3905,7 @@ impl<H: HeapHost> Heap<H> {
                     self.read_parameter(cell, attached, &mut parameter_group)?
                 }
                 Record::Root(id) => Entry::Root(id),
+                Record::CompactRoot(id) => Entry::CompactRoots([id, None, None, None]),
                 Record::Realm(scope) => {
                     if !linked || self.cursor.last_global.is_some_and(|prior| prior >= scope) {
                         return Err(SnapshotError::Invalid);
@@ -3932,6 +3969,12 @@ impl<H: HeapHost> Heap<H> {
                 }
                 Record::Resource { root, action } => {
                     if let Action::Adopt { value, .. } = action {
+                        // The append-only prefix contains every realm that
+                        // could register the closure. Neither the stack nor
+                        // the callback identifies the borrowed adopt method.
+                        if input.legacy_realms() && self.has_secondary() {
+                            return Err(SnapshotRecordError::MissingRegistrationRealm.into());
+                        }
                         check_bigint(value, &external)?;
                     }
                     let (entry, list) = self.resource_entry(root, action)?;
@@ -3946,6 +3989,9 @@ impl<H: HeapHost> Heap<H> {
                 } => {
                     // An owner must already exist. Guest values may refer forward.
                     self.global_scope(realm).map_err(SnapshotError::link)?;
+                    if let ObjectKind::Builtin(builtin) = kind {
+                        self.restore_intrinsic(realm, builtin, slot)?;
+                    }
                     let object = Object {
                         realm,
                         kind,
@@ -3989,6 +4035,32 @@ impl<H: HeapHost> Heap<H> {
         self.check_slots(input, &external)?;
         self.check_prototypes(input)?;
         Ok(collisions)
+    }
+
+    /// The original methods are immutable, unlike the guest's properties.
+    /// Recover exactly one of each in the owning realm, before checking roots.
+    fn restore_intrinsic(
+        &mut self,
+        realm: RealmId,
+        builtin: Builtin,
+        slot: u32,
+    ) -> Result<(), Fault<H::Error>> {
+        let Some(name) = builtin.original() else {
+            return Ok(());
+        };
+        let Some(index) = name.index().checked_sub(Intrinsic::ReflectApply.index()) else {
+            return Ok(());
+        };
+        let tail = root_index(realm, Intrinsic::LegacyArguments)?;
+        if tail < self.cursor.slots
+            && let Entry::CompactRoots([_, extra @ ..]) = self.slot_mut(tail)?
+        {
+            let root = extra.get_mut(index).ok_or(Fault::InvalidState)?;
+            if root.replace(slot).is_some() {
+                return Err(Fault::InvalidState);
+            }
+        }
+        Ok(())
     }
 
     /// Before relinking ready jobs, compute the callback realm of each
@@ -4371,7 +4443,9 @@ impl<H: HeapHost> Heap<H> {
                     realm = RealmId::new(encode(index.checked_add(1).ok_or(Fault::Overflow)?)?);
                     self.check_intrinsics(&mut input.traversal(), realm)?;
                 }
-                Entry::Root(Some(id)) => self.check_root(input, realm, index, id)?,
+                Entry::Root(Some(id)) | Entry::CompactRoots([Some(id), ..]) => {
+                    self.check_root(input, realm, index, id)?
+                }
                 Entry::Export {
                     value: Some(value), ..
                 } => {
@@ -4458,6 +4532,7 @@ impl<H: HeapHost> Heap<H> {
                     return Err(SnapshotError::Invalid);
                 }
                 Entry::Root(None)
+                | Entry::CompactRoots([None, ..])
                 | Entry::Export { value: None, .. }
                 | Entry::Namespace(_)
                 | Entry::ClassField(_)
@@ -5076,7 +5151,8 @@ impl<H: HeapHost> Heap<H> {
             .ok_or(SnapshotError::Invalid)?
         {
             input.check()?;
-            if matches!(slot.0,Entry::Root(Some(prior)) if prior==id) {
+            if matches!(slot.0,Entry::Root(Some(prior)) | Entry::CompactRoots([Some(prior), ..]) if prior==id)
+            {
                 return Err(SnapshotError::Invalid);
             }
         }
@@ -5090,7 +5166,8 @@ impl<H: HeapHost> Heap<H> {
         index: usize,
         id: u32,
     ) -> Result<(), SnapshotError<H::Error, C>> {
-        if let Some(name) = Intrinsic::ALL.get(index) {
+        let count = self.intrinsic_count(realm)?;
+        if let Some(name) = Intrinsic::ALL.get(index).filter(|_| index < count) {
             let object = self.object(ObjectId::new(id))?;
             if object.realm != realm {
                 return Err(SnapshotError::Invalid);
@@ -5109,9 +5186,7 @@ impl<H: HeapHost> Heap<H> {
                 return Err(SnapshotError::Invalid);
             }
         } else {
-            let i = index
-                .checked_sub(Intrinsic::ALL.len())
-                .ok_or(SnapshotError::Invalid)?;
+            let i = index.checked_sub(count).ok_or(SnapshotError::Invalid)?;
             let symbol = WellKnownSymbol::ALL.get(i).ok_or(SnapshotError::Invalid)?;
             let Entry::Symbol(Some(description)) = self.slot(id)? else {
                 return Err(SnapshotError::Invalid);
@@ -8148,6 +8223,8 @@ enum Entry {
         matched: bool,
     },
     Root(Option<u32>),
+    // LegacyArguments, Reflect.apply, BigInt.asIntN and Math.max.
+    CompactRoots([Option<u32>; 4]),
     Realm(NonZeroU32),
     BoundReceiver {
         receiver: Value,
@@ -8378,11 +8455,10 @@ impl HeapHeader {
         H: Host,
         R: Reader,
     {
-        let mut counts = [0; 4];
-        for count in &mut counts {
-            *count = offset(input.u32()?)?;
-        }
-        let [slots, units, slot_count, unit_count] = counts;
+        let slots = offset(input.named_u32("slot_capacity")?)?;
+        let units = offset(input.named_u32("utf16_capacity")?)?;
+        let slot_count = offset(input.named_u32("slot_count")?)?;
+        let unit_count = offset(input.named_u32("utf16_count")?)?;
         if slots > offset(jillclimb_string_unit::BASE)? || slot_count > slots || unit_count > units
         {
             return Err(SnapshotError::Invalid);

@@ -25,13 +25,13 @@ impl Stack {
     {
         match self {
             Self::Original(list) => {
-                out.u8(0)?;
-                out.flag(list.mode == Mode::Async)?;
-                out.flag(list.disposed)
+                out.named_u8("stack_kind", 0)?;
+                out.named_flag("async_disposal", list.mode == Mode::Async)?;
+                out.named_flag("disposed", list.disposed)
             }
             Self::Moved(root) => {
-                out.u8(1)?;
-                out.u32(root.index())
+                out.named_u8("stack_kind", 1)?;
+                out.named_u32("root_id", root.index())
             }
         }
     }
@@ -43,18 +43,18 @@ impl Stack {
         H: Host,
         R: Reader,
     {
-        match input.u8()? {
+        match input.named_u8("stack_kind")? {
             0 => {
-                let mode = if input.flag()? {
+                let mode = if input.named_flag("async_disposal")? {
                     Mode::Async
                 } else {
                     Mode::Sync
                 };
                 let mut list = List::new(mode);
-                list.disposed = input.flag()?;
+                list.disposed = input.named_flag("disposed")?;
                 Ok(Self::Original(list))
             }
-            1 => Ok(Self::Moved(ObjectId::new(input.u32()?))),
+            1 => Ok(Self::Moved(ObjectId::new(input.named_u32("root_id")?))),
             _ => Err(SnapshotError::Invalid),
         }
     }
@@ -160,26 +160,26 @@ impl Action {
                 receiver,
                 fallback,
             } => {
-                out.u8(0)?;
-                out.u32(method.index())?;
-                out.u32(receiver.index())?;
-                out.flag(fallback)
+                out.named_u8("action", 0)?;
+                out.named_u32("method_id", method.index())?;
+                out.named_u32("receiver_id", receiver.index())?;
+                out.named_flag("fallback", fallback)
             }
             Self::Adopt {
                 realm,
                 method,
                 value,
             } => {
-                out.u8(1)?;
-                out.u32(realm.index())?;
-                out.u32(method.index())?;
-                out.value(value)
+                out.named_u8("action", 1)?;
+                out.named_u32("registration_realm", realm.index())?;
+                out.named_u32("method_id", method.index())?;
+                out.named_value("value", value)
             }
             Self::Defer(method) => {
-                out.u8(2)?;
-                out.u32(method.index())
+                out.named_u8("action", 2)?;
+                out.named_u32("method_id", method.index())
             }
-            Self::Empty => out.u8(3),
+            Self::Empty => out.named_u8("action", 3),
         }
     }
 
@@ -190,18 +190,23 @@ impl Action {
         H: Host,
         R: Reader,
     {
-        match input.u8()? {
+        match input.named_u8("action")? {
             0 => Ok(Self::Use {
-                method: ObjectId::new(input.u32()?),
-                receiver: ObjectId::new(input.u32()?),
-                fallback: input.flag()?,
+                method: ObjectId::new(input.named_u32("method_id")?),
+                receiver: ObjectId::new(input.named_u32("receiver_id")?),
+                fallback: input.named_flag("fallback")?,
             }),
             1 => Ok(Self::Adopt {
-                realm: RealmId::new(input.u32()?),
-                method: ObjectId::new(input.u32()?),
-                value: input.value()?,
+                // The heap must prove no other realm existed at registration.
+                realm: if input.legacy_realms() {
+                    RealmId::PRIMARY
+                } else {
+                    RealmId::new(input.named_u32("registration_realm")?)
+                },
+                method: ObjectId::new(input.named_u32("method_id")?),
+                value: input.named_value("value")?,
             }),
-            2 => Ok(Self::Defer(ObjectId::new(input.u32()?))),
+            2 => Ok(Self::Defer(ObjectId::new(input.named_u32("method_id")?))),
             3 => Ok(Self::Empty),
             _ => Err(SnapshotError::Invalid),
         }

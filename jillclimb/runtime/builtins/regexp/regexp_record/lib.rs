@@ -6,7 +6,10 @@
 use core::ops::Range;
 
 use jillclimb_policy::{Fault, Host};
-use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
+use jillclimb_snapshot::{
+    Decoder, Encoder, Reader, Snapshot, SnapshotError, ValidateSnapshot, Writer,
+};
+use jillclimb_snapshot_derive::Snapshot;
 use jillclimb_value::StringId;
 
 /// A Number's decimal spelling is the longest inline primitive subject.
@@ -195,29 +198,29 @@ impl Head {
         W: Writer,
     {
         match &self.subject {
-            None => out.u8(0)?,
+            None => out.named_u8("subject_kind", 0)?,
             Some(Subject::String(id)) => {
-                out.u8(1)?;
-                out.u32(id.index())?;
+                out.named_u8("subject_kind", 1)?;
+                out.named_u32("subject_id", id.index())?;
             }
             Some(Subject::Inline { bytes, len }) => {
-                out.u8(2)?;
-                out.u8(*len)?;
+                out.named_u8("subject_kind", 2)?;
+                out.named_u8("subject_length", *len)?;
                 for &byte in bytes
                     .get(..usize::from(*len))
                     .ok_or(SnapshotError::Invalid)?
                 {
-                    out.u8(byte)?;
+                    out.named_u8("subject_byte", byte)?;
                 }
             }
         }
-        out.flag(self.input.is_some())?;
+        out.named_flag("has_input", self.input.is_some())?;
         if let Some(id) = self.input {
-            out.u32(id.index())?;
+            out.named_u32("input_id", id.index())?;
         }
-        self.whole.write(out)?;
-        self.last.write(out)?;
-        self.first.write(out)
+        self.whole.write_snapshot(out, "whole")?;
+        self.last.write_snapshot(out, "last")?;
+        self.first.write_snapshot(out, "first")
     }
 
     pub fn read<H, R>(
@@ -227,17 +230,19 @@ impl Head {
         H: Host,
         R: Reader,
     {
-        let subject = match input.u8()? {
+        let subject = match input.named_u8("subject_kind")? {
             0 => None,
-            1 => Some(Subject::String(StringId::new(input.u32()?))),
+            1 => Some(Subject::String(StringId::new(
+                input.named_u32("subject_id")?,
+            ))),
             2 => {
-                let len = input.u8()?;
+                let len = input.named_u8("subject_length")?;
                 let mut bytes = [0; INLINE];
                 for dest in bytes
                     .get_mut(..usize::from(len))
                     .ok_or(SnapshotError::Invalid)?
                 {
-                    *dest = input.u8()?;
+                    *dest = input.named_u8("subject_byte")?;
                     if !dest.is_ascii() {
                         return Err(SnapshotError::Invalid);
                     }
@@ -246,17 +251,17 @@ impl Head {
             }
             _ => return Err(SnapshotError::Invalid),
         };
-        let replacement = if input.flag()? {
-            Some(StringId::new(input.u32()?))
+        let replacement = if input.named_flag("has_input")? {
+            Some(StringId::new(input.named_u32("input_id")?))
         } else {
             None
         };
         Ok(Self {
             subject,
             input: replacement,
-            whole: Span::read(input)?,
-            last: Span::read(input)?,
-            first: Span::read(input)?,
+            whole: Span::read_snapshot(input, "whole")?,
+            last: Span::read_snapshot(input, "last")?,
+            first: Span::read_snapshot(input, "first")?,
         })
     }
 }
@@ -275,7 +280,7 @@ impl Tail {
         W: Writer,
     {
         for span in &self.0 {
-            span.write(out)?;
+            span.write_snapshot(out, "capture")?;
         }
         Ok(())
     }
@@ -289,13 +294,14 @@ impl Tail {
     {
         let mut captures = Self::default();
         for span in &mut captures.0 {
-            *span = Span::read(input)?;
+            *span = Span::read_snapshot(input, "capture")?;
         }
         Ok(captures)
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Snapshot)]
+#[snapshot(validate)]
 struct Span {
     start: u32,
     end: u32,
@@ -317,29 +323,10 @@ impl Span {
         let end = usize::try_from(self.end).map_err(|_| Fault::Overflow)?;
         Ok(start..end)
     }
+}
 
-    fn write<H, W>(
-        self,
-        out: &mut Encoder<'_, H, W>,
-    ) -> Result<(), SnapshotError<H::Error, W::Error>>
-    where
-        H: Host,
-        W: Writer,
-    {
-        out.u32(self.start)?;
-        out.u32(self.end)
-    }
-
-    fn read<H, R>(input: &mut Decoder<'_, H, R>) -> Result<Self, SnapshotError<H::Error, R::Error>>
-    where
-        H: Host,
-        R: Reader,
-    {
-        let start = input.u32()?;
-        let end = input.u32()?;
-        if start > end {
-            return Err(SnapshotError::Invalid);
-        }
-        Ok(Self { start, end })
+impl ValidateSnapshot for Span {
+    fn validate_snapshot(&self) -> bool {
+        self.start <= self.end
     }
 }

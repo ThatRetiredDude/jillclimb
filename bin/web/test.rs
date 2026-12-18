@@ -2,7 +2,72 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use jillclimb::{SnapshotReader, SnapshotWriter};
+use jillclimb_fixture_text::Input;
+use jillclimb_snapshot_codec::{Encoding, Output};
 use jillclimb_web::{MAX_SOURCE, Repl};
+
+/// Rebuild the original browser envelope without assuming today's resource list.
+fn starter_checkpoint() -> Vec<u8> {
+    let file = include_bytes!("starter-26.textproto");
+    jillclimb_fixture_text::verify(file);
+    let (header, body) = jillclimb_fixture_text::split(file);
+    let mut magic = None;
+    let mut log = None;
+    let mut extent = None;
+    let mut usage = [0u64; 8];
+    // Preserve the v1 browser's resource order, not the current API's.
+    let resources = [
+        "parse_work",
+        "compile_work",
+        "verify_work",
+        "fuel",
+        "memory_bytes",
+        "frames",
+        "modules",
+        "jobs",
+    ];
+    for line in header.lines() {
+        let (field, value) = line.trim().split_once(": ").unwrap();
+        match field {
+            "web_magic" => magic = Some(value.trim_matches('"')),
+            "web_log" => log = Some(value.parse::<u32>().unwrap()),
+            "logical_bytes" => extent = Some(value.parse::<u64>().unwrap()),
+            _ => {
+                usage[resources.iter().position(|&k| k == field).unwrap()] = value.parse().unwrap()
+            }
+        }
+    }
+    let mut bytes = magic.unwrap().as_bytes().to_vec();
+    bytes.extend(log.unwrap().to_le_bytes());
+    bytes.extend(extent.unwrap().to_le_bytes());
+    for value in usage {
+        bytes.extend(value.to_le_bytes());
+    }
+
+    let mut input = Input::new(body);
+    let mut stream = Output::new(Encoding::Varint);
+    while let Some(atom) = input.read().unwrap() {
+        stream.write(atom).unwrap();
+    }
+    bytes.extend_from_slice(stream.bytes());
+    bytes
+}
+
+/// The original demo (87f6685b) saved the third starter cell on first load.
+/// Opening it and saving again must not run setup or settle the promise.
+#[test]
+fn upgrade_starter_checkpoint() {
+    let original = Repl::restore(&starter_checkpoint()).unwrap();
+    let upgraded = Repl::restore(&original.save().unwrap()).unwrap();
+    assert_eq!(original.stats().unwrap().0, 2109);
+    assert_eq!(upgraded.stats().unwrap(), original.stats().unwrap());
+    let release_two = include_str!("cases/release_two.js");
+    let release_sixty = include_str!("cases/release_sixty.js");
+    assert_eq!(original.run(release_two).unwrap()["log"], "42\n");
+    assert_eq!(upgraded.run(release_sixty).unwrap()["log"], "100\n");
+    assert_eq!(upgraded.run(release_two).unwrap()["log"], "");
+}
 
 /// Rewind restores the suspended function, its original console callback and
 /// its charges, without repeating setup or sharing state with the first branch.

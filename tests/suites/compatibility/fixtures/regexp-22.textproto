@@ -1,0 +1,59 @@
+# proto-file: snapshot.proto
+# proto-message: jillclimb.fixture.Fixture
+checkpoint {
+  logical_bytes: 644
+  memory_bytes: 594
+}
+stream_sha256: "96ee91189a4d78613dde4ca7531e1bac0b4c4f2c80865cbd799da239bea6d2ba"
+
+standalone {
+  version: 1
+  program {
+    bytecode_version: 22
+    source_format: SCRIPT
+    strict: false
+    source_bytes: 82
+    registers: 4
+    constant_count: 10
+    instruction_count: 21
+    text_units: 51
+    function_count: 1
+    module_entry_count: 0
+    verification_work: 253
+    payload {
+      source_line: "const match = () => /(?<n>a)|(?<n>b)|(?<n>c)/.exec('c').groups.n; match() === 'c'\n"
+      constant { id: 0 text: "match" }
+      constant { id: 1 text: "match" }
+      constant { id: 2 text: "match" }
+      constant { id: 3 text: "c" }
+      constant { id: 4 text: "(?<n>a)|(?<n>b)|(?<n>c)" }
+      constant { id: 5 text: "" }
+      constant { id: 6 text: "exec" }
+      constant { id: 7 text: "c" }
+      constant { id: 8 text: "groups" }
+      constant { id: 9 text: "n" }
+      function { id: 0 kind: "Arrow" strict: false entry_pc: 10 registers: 3 length: 0 name_constant: 1 source_start: 14 source_end: 64 }
+      instruction { pc: 0 opcode: "Declare" name: 0 kind: "Const" }
+      instruction { pc: 1 opcode: "Closure" dst: 1 function: 0 }
+      instruction { pc: 2 opcode: "Initialize" name: 1 src: 1 }
+      instruction { pc: 3 opcode: "ResolveName" dst: 0 name: 2 }
+      instruction { pc: 4 opcode: "GetResolved" dst: 0 reference: 0 strict: false }
+      instruction { pc: 5 opcode: "WithBase" dst: 1 reference: 0 }
+      instruction { pc: 6 opcode: "Call" dst: 0 callee: 0 count: 0 }
+      instruction { pc: 7 opcode: "LoadConstant" dst: 1 constant: 3 }
+      instruction { pc: 8 opcode: "Binary" dst: 0 left: 0 right: 1 op: "StrictEqual" }
+      instruction { pc: 9 opcode: "Return" src: 0 }
+      instruction { pc: 10 opcode: "RegExp" dst: 0 pattern: 4 flags: 5 }
+      instruction { pc: 11 opcode: "Move" dst: 1 src: 0 }
+      instruction { pc: 12 opcode: "LoadConstant" dst: 2 constant: 6 }
+      instruction { pc: 13 opcode: "GetProperty" dst: 0 object: 0 key: 2 }
+      instruction { pc: 14 opcode: "LoadConstant" dst: 2 constant: 7 }
+      instruction { pc: 15 opcode: "Call" dst: 0 callee: 0 count: 1 }
+      instruction { pc: 16 opcode: "LoadConstant" dst: 1 constant: 8 }
+      instruction { pc: 17 opcode: "GetProperty" dst: 0 object: 0 key: 1 }
+      instruction { pc: 18 opcode: "LoadConstant" dst: 1 constant: 9 }
+      instruction { pc: 19 opcode: "GetProperty" dst: 0 object: 0 key: 1 }
+      instruction { pc: 20 opcode: "Return" src: 0 }
+    }
+  }
+}

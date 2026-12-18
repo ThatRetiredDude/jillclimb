@@ -1,0 +1,1 @@
+globalThis.other = import.meta; await 0; other.ready = import.meta === other;

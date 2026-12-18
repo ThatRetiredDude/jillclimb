@@ -17,8 +17,14 @@ host_library(
 host_test(
     name = "web_test",
     src = "test.rs",
-    compile_data = glob(["cases/*.js"]),
-    deps = [":web"],
+    compile_data = glob(["cases/*.js"]) + ["starter-26.textproto"],
+    visibility = ["//build/coverage:__pkg__"],
+    deps = [
+        ":web",
+        "//bin/snapshot_codec",
+        "//jillclimb",
+        "//tests/suites/compatibility/fixture_text",
+    ],
 )
 
 host_shared_library(

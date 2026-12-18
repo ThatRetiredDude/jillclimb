@@ -6,6 +6,7 @@ use core::fmt;
 
 use jillclimb_number_unit::{Currency, Unit};
 use jillclimb_numbering_system::System;
+use jillclimb_snapshot_derive::Snapshot;
 
 pub use jillclimb_number_locale::Locale;
 pub use jillclimb_plural_rules::{
@@ -169,7 +170,7 @@ impl Precision {
     };
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Snapshot)]
 pub struct Range {
     pub min: u8,
     pub max: u8,

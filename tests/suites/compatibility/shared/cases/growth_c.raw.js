@@ -1,0 +1,1 @@
+globalThis.c = () => b() + 1

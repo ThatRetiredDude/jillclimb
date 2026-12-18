@@ -1,0 +1,1 @@
+globalThis.trace = 'L'; export let value = 40; await 0; value++; trace += 'l';

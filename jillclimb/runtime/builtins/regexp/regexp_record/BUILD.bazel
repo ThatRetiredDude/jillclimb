@@ -3,6 +3,7 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "regexp_record",
     src = "lib.rs",
+    proc_macro_deps = ["//build/snapshot_derive"],
     visibility = [
         "//jillclimb/runtime/builtins/regexp/regexp_history:__pkg__",
         "//jillclimb/runtime/heap:__pkg__",

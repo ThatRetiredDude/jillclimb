@@ -3,16 +3,117 @@
 
 use core::ops::Range;
 
+use jillclimb_migration::Chain;
 use jillclimb_records::{
-    CONSTANT_BYTES, ConstantId, FUNCTION_BYTES, FunctionId, INSTRUCTION_BYTES, Limbs,
-    MODULE_ENTRY_BYTES, ModuleEntryId, Target, Text,
+    CONSTANT_BYTES, ConstantId, FUNCTION_BYTES, Function, FunctionId, FunctionKind,
+    INSTRUCTION_BYTES, Instruction, Limbs, MODULE_ENTRY_BYTES, ModuleEntryId, Target, Text,
 };
 use jillclimb_utf16::SourceEncoding;
 
-/// Format of packed program images and typed bytecode cache records.
-/// Version 24 distinguishes implicit base constructors and corrects the
-/// scope exits emitted for suspended class definitions.
+/// Both v24 writers use indexed verification. Main also distinguishes
+/// implicit base constructors and fixes class scope exits in compiler output.
 pub const BYTECODE_VERSION: u32 = 24;
+pub const OLDEST_BYTECODE_VERSION: u32 = 18;
+
+const UPGRADES: Chain<Step> = jillclimb_migration::chain!(
+    OLDEST_BYTECODE_VERSION,
+    BYTECODE_VERSION,
+    [
+        Step::SourceEncoding,
+        Step::Unicode17,
+        Step::FoldLiteralAddition,
+        Step::ObjectChecks,
+        Step::RegExpWork,
+        Step::IndexedVerification,
+    ]
+);
+
+/// Typed cache records and packed images use the same instruction migrations.
+/// These steps preserve table indices and every suspended instruction site.
+#[derive(Clone, Copy)]
+pub struct Upgrade(&'static [Step]);
+
+impl Upgrade {
+    pub fn from_version(version: u32) -> Option<Self> {
+        Some(Self(UPGRADES.from(version)?))
+    }
+
+    pub const fn steps(self) -> usize {
+        self.0.len()
+    }
+
+    /// v22 changed duplicate capture costs mid-version. The migration
+    /// preview wrote v23 before main indexed pattern and module names.
+    /// Match one whole writer, never a mix of charges from both.
+    pub fn accepts_work(
+        self,
+        saved: usize,
+        current: usize,
+        early: Option<usize>,
+        late: Option<usize>,
+    ) -> bool {
+        match self.0.first() {
+            Some(
+                Step::SourceEncoding
+                | Step::Unicode17
+                | Step::FoldLiteralAddition
+                | Step::ObjectChecks,
+            ) => early == Some(saved),
+            Some(Step::RegExpWork) => early == Some(saved) || late == Some(saved),
+            Some(Step::IndexedVerification) => late == Some(saved) || saved == current,
+            None => saved == current,
+        }
+    }
+
+    pub fn source_encoding(self, marked: bool) -> Option<SourceEncoding> {
+        // The high bit was padding in v18, not permission to reinterpret UTF-8.
+        if !marked {
+            return Some(SourceEncoding::Utf8);
+        }
+        for step in self.0 {
+            if matches!(step, Step::SourceEncoding) {
+                return None;
+            }
+        }
+        Some(SourceEncoding::Surrogates)
+    }
+
+    /// An old Class record can describe either constructor. Preserve its
+    /// behavior instead of guessing from the stored source.
+    pub fn function(self, function: Function) -> Option<Function> {
+        if self.0.contains(&Step::IndexedVerification) && function.kind == FunctionKind::DefaultBase
+        {
+            return None;
+        }
+        Some(function)
+    }
+
+    pub fn instruction(self, mut instruction: Instruction) -> Option<Instruction> {
+        for step in self.0 {
+            instruction = match step {
+                // Changes to headers, compilation and verifier costs don't
+                // move instruction sites in an already compiled program.
+                Step::SourceEncoding
+                | Step::Unicode17
+                | Step::FoldLiteralAddition
+                | Step::RegExpWork
+                | Step::IndexedVerification => instruction,
+                Step::ObjectChecks => instruction.upgrade_from_v21()?,
+            };
+        }
+        Some(instruction)
+    }
+}
+
+#[derive(PartialEq)]
+enum Step {
+    SourceEncoding,
+    Unicode17,
+    FoldLiteralAddition,
+    ObjectChecks,
+    RegExpWork,
+    IndexedVerification,
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CompileOptions {

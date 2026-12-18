@@ -1,0 +1,1 @@
+const gate = Promise.withResolvers(); globalThis.caught = 0; request(gate.promise);

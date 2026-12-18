@@ -1294,10 +1294,10 @@ fn pending_growth_faults() {
     }
 }
 
-/// Reject a mismatched version in a later image before requesting its buffer.
-/// The failure releases all earlier reservations and allows a clean retry.
+/// Reject an unknown version before requesting its buffer. A retry with
+/// mixed supported versions upgrades each image and saves only current code.
 #[test]
-fn retained_program_versions_must_match() {
+fn retained_program_versions() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Storage::default();
         let mut budget = Budget::new(&policy);
@@ -1308,7 +1308,7 @@ fn retained_program_versions_must_match() {
         let (mut atoms, saved) = save(&programs, &budget);
         // Skip the origin byte to change only the second nested version.
         let second = 4 + (atoms.len() - 3) / 2;
-        atoms[second] = Atom::U32(jillclimb_bytecode::BYTECODE_VERSION - 1);
+        atoms[second] = Atom::U32(jillclimb_bytecode::OLDEST_BYTECODE_VERSION - 1);
         host.skip_code.store(1, Relaxed);
         *host.code.lock().unwrap() = Mode::Refuse;
         assert!(matches!(
@@ -1316,9 +1316,11 @@ fn retained_program_versions_must_match() {
             Err(SnapshotError::Version)
         ));
         assert_eq!(host.skip_code.load(Relaxed), 0);
-        atoms[second] = Atom::U32(jillclimb_bytecode::BYTECODE_VERSION);
+        atoms[second] = Atom::U32(jillclimb_bytecode::OLDEST_BYTECODE_VERSION);
         *host.code.lock().unwrap() = Mode::default();
-        let (_, restored) = restore(&host, &atoms, &saved, &policy).unwrap();
+        let (migrated, restored) = restore(&host, &atoms, &saved, &policy).unwrap();
+        atoms[second] = Atom::U32(jillclimb_bytecode::BYTECODE_VERSION);
+        assert_eq!(save(&migrated, &restored).0, atoms);
         assert_eq!(
             restored.used(Resource::MemoryBytes),
             budget.used(Resource::MemoryBytes)
@@ -1400,6 +1402,17 @@ fn adapter_identity() {
         assert!(!table.is_adapter(source).unwrap());
         assert_eq!(table.source_of(inherited).unwrap(), Some(source));
     }
+    // An older realm cannot assert adapter authority, even on a valid script.
+    let mut forged = atoms.clone();
+    forged[0] = Atom::U32(32);
+    let mut stream = Input(forged.iter());
+    let (mut input, mut balance) =
+        Decoder::realm(&host, &mut stream, &checkpoint, &policy).unwrap();
+    assert!(matches!(
+        ready(Programs::read_snapshot(&host, &mut balance, &mut input)),
+        Err(SnapshotError::Record(SnapshotRecordError::Reference))
+    ));
+    assert_eq!(stream.0.as_slice(), &atoms[adapter_tag + 1..]);
     for (index, atom) in [
         (module_tag, atoms[adapter_tag]),
         (eval_tag + 1, Atom::U32(adapter.0)),

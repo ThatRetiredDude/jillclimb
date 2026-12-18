@@ -13,6 +13,18 @@ description = "Build the demo with strict results in bazel-bin/bin/web/site_with
 dir = "{{config_root}}"
 run = "bazel build //bin/web:site_with_conformance"
 
+[tasks.snapshot-coverage]
+description = "Report JavaScript snapshot coverage or check valid restores with --branches"
+usage = 'flag "--branches" help="Check restore line and branch exclusions (x86-64 Linux)"'
+dir = "{{config_root}}"
+shell = "bash -euo pipefail -c"
+run = '''
+if [[ ${usage_branches:-false} == true ]]; then
+  exec bazel test --config=branch_coverage --nobuild_tests_only //build/coverage:snapshots //build/coverage_report:all //tests/suites/coverage_report:all
+fi
+exec bazel build --config=source_coverage //build/coverage:snapshots
+'''
+
 [tasks.format]
 description = "Format Rust, Bazel, Markdown, JavaScript and WebAssembly text"
 dir = "{{config_root}}"

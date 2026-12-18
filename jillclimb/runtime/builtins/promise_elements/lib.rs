@@ -97,7 +97,8 @@ impl Element {
         H: Host,
         W: Writer,
     {
-        out.u32(self.id.index())?;
+        out.begin("element")?;
+        out.named_u32("id", self.id.index())?;
         match self.link {
             Link::Head(group) => {
                 let tag = match group.kind {
@@ -105,28 +106,29 @@ impl Element {
                     Kind::AllSettled => 1,
                     Kind::Any => 2,
                 };
-                out.u8(tag)?;
-                out.u32(group.callback.index())?;
-                out.u32(group.last.index())?;
-                out.flag(group.closed)?;
+                out.named_u8("link", tag)?;
+                out.named_u32("callback_id", group.callback.index())?;
+                out.named_u32("last_id", group.last.index())?;
+                out.named_flag("closed", group.closed)?;
             }
             Link::Following { first, previous } => {
-                out.u8(3)?;
-                out.u32(first.index())?;
-                out.u32(previous.index())?;
+                out.named_u8("link", 3)?;
+                out.named_u32("first_id", first.index())?;
+                out.named_u32("previous_id", previous.index())?;
             }
         }
         match self.result {
-            None => out.u8(0),
+            None => out.named_u8("result", 0),
             Some(Ok(value)) => {
-                out.u8(1)?;
-                out.value(value)
+                out.named_u8("result", 1)?;
+                out.named_value("value", value)
             }
             Some(Err(reason)) => {
-                out.u8(2)?;
-                out.value(reason)
+                out.named_u8("result", 2)?;
+                out.named_value("reason", reason)
             }
-        }
+        }?;
+        out.end()
     }
 
     pub fn read_snapshot<H, R>(
@@ -136,11 +138,12 @@ impl Element {
         H: Host,
         R: Reader,
     {
-        let id = ObjectId::new(input.u32()?);
-        let tag = input.u8()?;
+        input.begin("element")?;
+        let id = ObjectId::new(input.named_u32("id")?);
+        let tag = input.named_u8("link")?;
         let link = if tag == 3 {
-            let first = ObjectId::new(input.u32()?);
-            let previous = ObjectId::new(input.u32()?);
+            let first = ObjectId::new(input.named_u32("first_id")?);
+            let previous = ObjectId::new(input.named_u32("previous_id")?);
             if previous.index() >= id.index() || previous.index() < first.index() {
                 return Err(SnapshotError::Invalid);
             }
@@ -152,8 +155,8 @@ impl Element {
                 2 => Kind::Any,
                 _ => return Err(SnapshotRecordError::ValueTag.into()),
             };
-            let callback = ObjectId::new(input.u32()?);
-            let last = ObjectId::new(input.u32()?);
+            let callback = ObjectId::new(input.named_u32("callback_id")?);
+            let last = ObjectId::new(input.named_u32("last_id")?);
             if last.index() < id.index() {
                 return Err(SnapshotError::Invalid);
             }
@@ -161,15 +164,16 @@ impl Element {
                 kind,
                 callback,
                 last,
-                closed: input.flag()?,
+                closed: input.named_flag("closed")?,
             })
         };
-        let result = match input.u8()? {
+        let result = match input.named_u8("result")? {
             0 => None,
-            1 => Some(Ok(input.value()?)),
-            2 => Some(Err(input.value()?)),
+            1 => Some(Ok(input.named_value("value")?)),
+            2 => Some(Err(input.named_value("reason")?)),
             _ => return Err(SnapshotError::Invalid),
         };
+        input.end()?;
         Ok(Self { id, link, result })
     }
 }

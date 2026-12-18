@@ -1,8 +1,19 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
+
+compile_fail_test(
+    name = "derive_test",
+    src = "derive.rs",
+    deps = [
+        "//build/snapshot_derive",
+        "//jillclimb/runtime/snapshot",
+    ],
+)
 
 host_test(
     name = "snapshot_test",
     src = "test.rs",
+    proc_macro_deps = ["//build/snapshot_derive"],
     deps = [
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/snapshot",

@@ -12,8 +12,9 @@ use std::task::{Context, Poll, Waker};
 
 use jillclimb_bytecode::{
     BYTECODE_VERSION, BinaryOp, Builder, BytecodeError, CompileOptions, Condition, Constant,
-    Function, FunctionKind, ImageHost, Instruction, Layout, PatternHost, PatternSlot, Program,
-    Register, Sections, Target, Text, VerificationHost, VerificationSlot,
+    Function, FunctionKind, ImageHost, Instruction, Layout, OLDEST_BYTECODE_VERSION, ObjectCheck,
+    PatternHost, PatternSlot, Program, Register, Sections, SourceEncoding, Target, Text,
+    VerificationHost, VerificationSlot,
 };
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_snapshot::{Atom, Decoder, Encoder, Reader, SnapshotError, Writer};
@@ -82,7 +83,7 @@ impl Storage {
     async fn literals(
         &self,
         budget: &mut Budget,
-        unit: u16,
+        units: &[u16],
         copies: u32,
     ) -> Result<Program<Vec<u8>>, Fault<io::Error>> {
         let layout = Layout {
@@ -90,15 +91,19 @@ impl Storage {
             constants: 2,
             instructions: copies + 2,
         };
+        let len = u32::try_from(units.len()).unwrap();
         let (mut code, mut memory) =
-            Builder::with_text(self, budget, "", CompileOptions::default(), layout, 2).await?;
-        code.unit(unit).unwrap();
+            Builder::with_text(self, budget, "", CompileOptions::default(), layout, len + 1)
+                .await?;
+        for &unit in units {
+            code.unit(unit).unwrap();
+        }
         code.unit(u16::from(b'u')).unwrap();
         let pattern = code
-            .constant(Constant::String(Text { start: 0, len: 1 }))
+            .constant(Constant::String(Text { start: 0, len }))
             .unwrap();
         let flags = code
-            .constant(Constant::String(Text { start: 1, len: 1 }))
+            .constant(Constant::String(Text { start: len, len: 1 }))
             .unwrap();
         code.emit(RET).unwrap();
         for _ in 0..copies {
@@ -593,7 +598,7 @@ fn shared_patterns() {
         let mut costs = Vec::new();
         for copies in 0..=3 {
             let mut budget = Budget::new(&policy);
-            let code = ready(host.literals(&mut budget, 0xd800, copies)).unwrap();
+            let code = ready(host.literals(&mut budget, &[0xd800], copies)).unwrap();
             let cost = code.verify_work();
             costs.push(cost);
             assert_eq!(host.requests.load(Relaxed), copies as usize);
@@ -621,19 +626,19 @@ fn pattern_storage() {
         for mode in [Mode::Offset, Mode::Shrink, Mode::Grow] {
             *host.mode.lock().unwrap() = mode;
             assert!(matches!(
-                ready(host.literals(&mut budget, 0xd800, 1)),
+                ready(host.literals(&mut budget, &[0xd800], 1)),
                 Err(Fault::Capacity)
             ));
             host.released(&budget);
         }
         *host.mode.lock().unwrap() = Mode::Normal;
-        let program = ready(host.literals(&mut budget, 0xd800, 1)).unwrap();
+        let program = ready(host.literals(&mut budget, &[0xd800], 1)).unwrap();
         assert_eq!(program.layout().instructions, 3);
         drop(program);
         let mut budget = Budget::new(&policy);
         *host.mode.lock().unwrap() = Mode::CancelOnDrop;
         assert!(matches!(
-            ready(host.literals(&mut budget, u16::from(b'['), 1)),
+            ready(host.literals(&mut budget, &[u16::from(b'[')], 1)),
             Err(Fault::Cancelled)
         ));
         host.released(&budget);
@@ -649,7 +654,7 @@ fn restored_literals() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Storage::default();
         let mut original = Budget::new(&policy);
-        let code = ready(host.literals(&mut original, u16::from(b'z'), 2)).unwrap();
+        let code = ready(host.literals(&mut original, &[u16::from(b'z')], 2)).unwrap();
         let mut stream = Stream(vec![]);
         let mut out = Encoder::new(&host, &mut stream, &original, 1).unwrap();
         code.write_snapshot(&mut out).unwrap();
@@ -679,6 +684,97 @@ fn restored_literals() {
                             BytecodeError::Pattern
                         )))
                     ));
+                }
+            }
+            host.released(&budget);
+        }
+    }
+}
+
+/// A v22 image can have either exact duplicate-name charge, but not a
+/// mixture. Upgrades must retain only the cost of current verification.
+#[test]
+fn historical_regexp_claims() {
+    // Each of the two literals used to check c against a: one check
+    // plus the walk through both enclosing groups.
+    check_regexp_claims("(?<x>a)|(?:(?<x>b)|(?<x>c))", 285, 3, |late, old| {
+        (late - 1..=old + 1).collect()
+    });
+}
+
+/// Even when one literal's historical surcharge exceeds the entire late
+/// cost, verify both literals and accept only a writer's exact total.
+#[test]
+fn historical_regexp_cutoff() {
+    let n = 512;
+    let alternatives = vec!["(?<x>)"; n].join("|");
+    let extra = u64::try_from((n - 1) * (n - 2)).unwrap();
+    check_regexp_claims(&alternatives, 36_865, extra, |late, old| {
+        assert!(late < extra);
+        vec![
+            late - 1,
+            late,
+            late + 1,
+            late + extra,
+            old - 1,
+            old,
+            old + 1,
+        ]
+    });
+}
+
+// The late v22 totals are pinned from the pre-index writer, not inferred
+// from the current verifier.
+fn check_regexp_claims(
+    pattern: &str,
+    late: u64,
+    extra: u64,
+    claims: impl FnOnce(u64, u64) -> Vec<u64>,
+) {
+    let host = Storage::default();
+    let policy = Policy::permissive();
+    let mut original = Budget::new(&policy);
+    let pattern: Vec<_> = pattern.encode_utf16().collect();
+    let code = ready(host.literals(&mut original, &pattern, 2)).unwrap();
+    let mut stream = Stream(vec![]);
+    let mut out = Encoder::new(&host, &mut stream, &original, 1).unwrap();
+    code.write_snapshot(&mut out).unwrap();
+    let checkpoint = out.finish().unwrap();
+    let at = stream.0.len() - code.byte_len() - 1;
+    let current = u64::try_from(code.verify_work()).unwrap();
+    let old = late + 2 * extra;
+    let mut claims = claims(late, old);
+    claims.extend([current - 1, current, current + 1]);
+    for version in OLDEST_BYTECODE_VERSION..=BYTECODE_VERSION {
+        stream.0[1] = Atom::U32(version);
+        for &claim in &claims {
+            stream.0[at] = Atom::U64(claim);
+            let mut reader = Input(stream.0.iter());
+            let (mut input, mut budget) =
+                Decoder::new(&host, &mut reader, &checkpoint, &policy, 1).unwrap();
+            {
+                let result = ready(Program::read_snapshot(&host, &mut budget, &mut input));
+                if (version <= 22 && claim == old)
+                    || ((22..=23).contains(&version) && claim == late)
+                    || (version >= 23 && claim == current)
+                {
+                    let (restored, memory) = result.unwrap();
+                    assert_eq!(restored.verify_work(), code.verify_work());
+                    assert_eq!(
+                        memory.used(Resource::VerifyWork),
+                        original.used(Resource::VerifyWork)
+                    );
+                    input.finish().unwrap();
+                } else {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(SnapshotError::Fault(Fault::Bytecode(
+                                BytecodeError::WorkMismatch
+                            )))
+                        ),
+                        "v{version}, claimed {claim}"
+                    );
                 }
             }
             host.released(&budget);
@@ -910,9 +1006,9 @@ fn recorded_verification_work_is_not_authority() {
     }
 }
 
-/// Reject a mismatched bytecode version without reading the image body.
+/// Reject an unknown bytecode version without reading the image body.
 #[test]
-fn packed_version_is_exact() {
+fn unsupported_packed_version() {
     let host = Storage::default();
     let policy = Policy::permissive();
     let mut original = Budget::new(&policy);
@@ -922,7 +1018,12 @@ fn packed_version_is_exact() {
     code.write_snapshot(&mut out).unwrap();
     let checkpoint = out.finish().unwrap();
     assert_eq!(stream.0[1], Atom::U32(BYTECODE_VERSION));
-    for version in [0, BYTECODE_VERSION - 1, BYTECODE_VERSION + 1, u32::MAX] {
+    for version in [
+        0,
+        OLDEST_BYTECODE_VERSION - 1,
+        BYTECODE_VERSION + 1,
+        u32::MAX,
+    ] {
         stream.0[1] = Atom::U32(version);
         let mut reader = Input(stream.0[..2].iter());
         let (mut input, mut budget) =
@@ -932,5 +1033,58 @@ fn packed_version_is_exact() {
             Err(SnapshotError::Version)
         ));
         host.released(&budget);
+    }
+}
+
+/// Before v19 the high bit of the goal was reserved. Before v22 the
+/// object-check selector was padding. Validate both in the original layout.
+#[test]
+fn packed_migration_boundaries() {
+    let host = Storage::default();
+    let policy = Policy::permissive();
+    for kind in [ObjectCheck::Object, ObjectCheck::Pattern] {
+        let ops = [Instruction::RequireObject { src: R, kind }, RET];
+        let mut original = Budget::new(&policy);
+        let code = ready(host.assemble(&mut original, &ops, None)).unwrap();
+        let mut stream = Stream(vec![]);
+        let mut out = Encoder::new(&host, &mut stream, &original, 1).unwrap();
+        code.write_snapshot(&mut out).unwrap();
+        let checkpoint = out.finish().unwrap();
+        for version in 18..=22 {
+            stream.0[1] = Atom::U32(version);
+            for (format, encoding) in [
+                (0, SourceEncoding::Utf8),
+                (0x80, SourceEncoding::Surrogates),
+            ] {
+                stream.0[2] = Atom::U8(format);
+                let mut reader = Input(stream.0.iter());
+                let (mut input, mut budget) =
+                    Decoder::new(&host, &mut reader, &checkpoint, &policy, 1).unwrap();
+                {
+                    let result = ready(Program::read_snapshot(&host, &mut budget, &mut input));
+                    if (version < 19 && format != 0)
+                        || (version < 22 && kind != ObjectCheck::Object)
+                    {
+                        assert!(matches!(
+                            result,
+                            Err(SnapshotError::Fault(Fault::Bytecode(
+                                BytecodeError::Encoding
+                            )))
+                        ));
+                    } else {
+                        let (restored, memory) = result.unwrap();
+                        assert_eq!(restored.instruction(Target(0)), Some(ops[0]));
+                        assert_eq!(restored.source_encoding(), encoding);
+                        assert_eq!(restored.verify_work(), code.verify_work());
+                        assert_eq!(
+                            memory.used(Resource::VerifyWork),
+                            original.used(Resource::VerifyWork)
+                        );
+                        input.finish().unwrap();
+                    }
+                }
+                host.released(&budget);
+            }
+        }
     }
 }

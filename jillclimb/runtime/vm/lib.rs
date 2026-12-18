@@ -220,11 +220,14 @@ impl<'h, H: Runtime> Realm<'h, H> {
             collections,
         } = state;
         let mut out = Encoder::realm(self.host, writer, budget, suspensions.len())?;
-        out.flag(heap.as_ref().is_some_and(Heap::has_secondary))?;
+        out.named_flag(
+            "secondary_realms",
+            heap.as_ref().is_some_and(Heap::has_secondary),
+        )?;
         programs.write_snapshot(&mut out)?;
         integers.write_snapshot(&mut out)?;
         buffers.write_snapshot(self.host, &mut out)?;
-        out.flag(heap.is_some())?;
+        out.named_flag("has_heap", heap.is_some())?;
         if let Some(heap) = heap {
             collections.write_snapshot(&mut out)?;
             heap.write_snapshot(&mut out)?;
@@ -2078,7 +2081,7 @@ impl<H: Runtime> State<H> {
     {
         let (mut input, budget) = Decoder::realm(host, reader, checkpoint, policy)?;
         self.budget = budget;
-        let secondary = input.flag()?;
+        let secondary = input.named_flag("secondary_realms")?;
         if secondary {
             jillclimb_realm_permission::authorize(host, &mut self.budget).map_err(Fault::widen)?;
         }
@@ -2125,7 +2128,7 @@ impl<H: Runtime> State<H> {
         self.integers = pin!(BigInts::read_snapshot(host, &mut self.budget, input)).await?;
         self.buffers = pin!(Buffers::read_snapshot(host, &mut self.budget, input)).await?;
         let valid_bigint = |id| self.integers.contains(id);
-        if input.flag()? {
+        if input.named_flag("has_heap")? {
             self.collections = pin!(Collections::<H>::read_snapshot(
                 host,
                 &mut self.budget,

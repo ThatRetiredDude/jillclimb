@@ -3,7 +3,7 @@
 load("@rules_rust//rust:defs.bzl", "rust_clippy_aspect", "rust_common")
 load("//build:cargo.bzl", "CargoPackages")
 
-_Inventory = provider(fields = ["entries"])
+_Inventory = provider(fields = ["entries", "sources"])
 
 # Rust accepts both lint spellings and separate, short or long options.
 _UNSAFE_LEVELS = {
@@ -103,11 +103,22 @@ def interpreter_tree(deps = [], namespace = "", subdirs = [], export_namespace =
         visibility = ["//visibility:public"],
     )
 
-def _check_core_paths(label, args, root, sysroot, tree):
+def _check_core_paths(label, args, root, sysroot, tree, macros, plugin_dirs):
     libraries = {root + "/" + path + "/": names for path, names in tree.libraries.items()}
     profiler = root + "/build/toolchains/coverage"
     coverage = "-Cinstrument-coverage" in args
+
+    # Accept only the exact declared compiler plugins, never arbitrary
+    # libraries from the execution platform or a plugin's dependencies.
+    plugin_flags = ["-Ldependency=" + path for path in plugin_dirs.to_list()]
+    for dep in macros.to_list():
+        tool = dep.crate_info
+        if tool.type != "proc-macro" or tool.owner.repo_name or tool.deps or tool.proc_macro_deps:
+            fail("%s requires a dependency-free first-party proc macro: %s" % (label, tool.owner))
+        plugin_flags.append("--extern=%s=%s" % (tool.name, tool.output.path))
     for i, arg in enumerate(args):
+        if arg in plugin_flags:
+            continue
         if arg.startswith("--extern"):
             if not any([arg.startswith(names) and arg.split("=")[-1].startswith(path) for path, names in libraries.items()]):
                 fail("%s has an external interpreter dependency: %s" % (label, arg))
@@ -154,7 +165,7 @@ def _check_coverage(ctx, label, args, driver):
     if coverage != expected:
         fail("%s has unexpected Rust coverage options %s, expected %s" % (label, coverage, expected))
 
-def check_invocations(ctx, target, prefix, core_root = None, tree = None):
+def check_invocations(ctx, target, prefix, core_root = None, tree = None, plugin_dirs = None):
     """Check the actions in the actual configuration, including Clippy and metadata builds."""
     crate = _crate(target)
     label = target.label
@@ -192,7 +203,7 @@ def check_invocations(ctx, target, prefix, core_root = None, tree = None):
         if sorted(policy) != sorted(expected) or source != crate.root.path:
             fail("%s %s has unexpected compiler inputs: %s" % (label, kind, policy))
         if core_root:
-            _check_core_paths(label, args, root, sysroot, tree)
+            _check_core_paths(label, args, root, sysroot, tree, crate.proc_macro_deps, plugin_dirs)
     if not ("Rustc" in found and "Clippy" in found):
         fail("%s must compile and run Clippy" % label)
 
@@ -214,14 +225,13 @@ def _inventory_impl(ctx):
     if files != roots:
         fail("%s declares Rust roots %s, but has sources %s" % (ctx.label.package, roots.keys(), files.keys()))
     return [
-        _Inventory(entries = depset(entries, transitive = [t[_Inventory].entries for t in ctx.attr.children])),
+        _Inventory(
+            entries = depset(entries, transitive = [t[_Inventory].entries for t in ctx.attr.children]),
+            sources = depset(ctx.files.sources, transitive = [t[_Inventory].sources for t in ctx.attr.children]),
+        ),
         CargoPackages(packages = depset(transitive = [t[CargoPackages].packages for t in ctx.attr.core + ctx.attr.children])),
         OutputGroupInfo(interpreter_rlibs = depset(
-            [_crate(t).output for t in ctx.attr.core],
-            transitive = [t[OutputGroupInfo].interpreter_rlibs for t in ctx.attr.children] + [
-                t[rust_common.dep_info].transitive_crate_outputs
-                for t in ctx.attr.core
-            ],
+            transitive = [t[OutputGroupInfo].interpreter_rlibs for t in ctx.attr.core + ctx.attr.children],
         )),
     ]
 
@@ -313,6 +323,10 @@ def rust_inventory(testonly = True):
         children = native.subpackages(include = children, exclude = exclude, allow_empty = True),
         visibility = ["//visibility:public"],
     )
+
+def rust_sources(inventory):
+    """Original sources, not the toolchain's symlinks beside generated data."""
+    return inventory[_Inventory].sources
 
 def _test_impl(ctx):
     crates = {}

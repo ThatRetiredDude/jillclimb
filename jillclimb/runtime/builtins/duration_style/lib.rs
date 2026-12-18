@@ -5,6 +5,7 @@
 
 use jillclimb_duration::Unit;
 use jillclimb_numbering_system::System;
+use jillclimb_snapshot_derive::Snapshot;
 
 pub use jillclimb_number_locale::Locale;
 
@@ -118,12 +119,16 @@ impl Builder {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Snapshot)]
 pub enum Style {
     #[default]
+    #[snapshot(tag = 0)]
     Short,
+    #[snapshot(tag = 1)]
     Long,
+    #[snapshot(tag = 2)]
     Narrow,
+    #[snapshot(tag = 3)]
     Digital,
 }
 
@@ -148,19 +153,24 @@ impl Style {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Snapshot)]
 pub struct UnitOptions {
     pub style: UnitStyle,
     pub always: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Snapshot)]
 pub enum UnitStyle {
     #[default]
+    #[snapshot(tag = 0)]
     Short,
+    #[snapshot(tag = 1)]
     Long,
+    #[snapshot(tag = 2)]
     Narrow,
+    #[snapshot(tag = 3)]
     Numeric,
+    #[snapshot(tag = 4)]
     TwoDigit,
 }
 

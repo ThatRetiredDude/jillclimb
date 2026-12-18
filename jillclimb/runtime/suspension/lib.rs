@@ -543,19 +543,25 @@ where
         H: Host,
         W: Writer,
     {
-        out.size(self.capacity())?;
-        out.size(self.len)?;
+        out.begin("suspensions")?;
+        out.named_size("capacity", self.capacity())?;
+        out.named_size("count", self.len)?;
         for index in 0..self.len {
             let saved = self.entry(index).map_err(Fault::widen)?;
-            out.u32(saved.owner.index())?;
-            out.size(saved.arguments.len())?;
-            out.size(saved.registers.len())?;
+            out.begin("frame")?;
+            out.named_u32("owner_id", saved.owner.index())?;
+            out.named_size("argument_count", saved.arguments.len())?;
+            out.named_size("register_count", saved.registers.len())?;
             context(out, &saved)?;
-            for &value in saved.arguments.iter().chain(saved.registers) {
-                out.value(value)?;
+            for &value in saved.arguments {
+                out.named_value("argument", value)?;
             }
+            for &value in saved.registers {
+                out.named_value("register", value)?;
+            }
+            out.end()?;
         }
-        Ok(())
+        out.end()
     }
 }
 
@@ -695,6 +701,7 @@ where
         };
         let mut owners = Index::default();
         for next_len in 1..=len {
+            input.begin("frame")?;
             let header = staged.read_header(input, &mut owners)?;
             // Forward the cursor or error directly. Both can be large in a
             // concrete host, so avoid extra copies in the polling frame.
@@ -728,8 +735,10 @@ where
                 values,
             };
             staged.read_entry(input, entry, &validate, || memory.poll(host))?;
+            input.end()?;
             staged.len = next_len;
         }
+        input.end()?;
         if let Err(stop) = memory.poll(host) {
             return Err(stop.fault().into());
         }
@@ -759,8 +768,11 @@ where
             .window
             .split_mut(entry.values.as_mut())
             .ok_or(Fault::Capacity)?;
-        for value in arguments.iter_mut().chain(registers.iter_mut()) {
-            *value = input.value()?;
+        for value in arguments.iter_mut() {
+            *value = input.named_value("argument")?;
+        }
+        for value in registers.iter_mut() {
+            *value = input.named_value("register")?;
         }
         validate(
             input,
@@ -786,7 +798,7 @@ where
         H: Host,
         R: Reader,
     {
-        let owner = ObjectId::new(input.u32()?);
+        let owner = ObjectId::new(input.named_u32("owner_id")?);
         owners.insert(
             input,
             self.slots.write()?,
@@ -794,8 +806,8 @@ where
             owner.index(),
             |entry| Some(entry.owner.index()),
         )?;
-        let arguments = input.size()?;
-        let registers = input.size()?;
+        let arguments = input.named_size("argument_count")?;
+        let registers = input.named_size("register_count")?;
         Ok(Header {
             owner,
             arguments,
@@ -813,8 +825,9 @@ where
         H: Host,
         R: Reader,
     {
-        let capacity = input.size()?;
-        let len = input.size()?;
+        input.begin("suspensions")?;
+        let capacity = input.named_size("capacity")?;
+        let len = input.named_size("count")?;
         if capacity < len
             || (len == 0 && capacity != 0)
             || budget.used(Resource::Frames) != 0
@@ -823,16 +836,14 @@ where
             return Err(SnapshotError::Invalid);
         }
         if len == 0 {
+            input.end()?;
             return Ok(None);
         }
         // Each frame needs an owner and two lengths before its cursor and values.
         input.require_remaining(len.checked_mul(20).ok_or(SnapshotError::Invalid)?)?;
-        input.require_memory(
-            budget,
-            capacity
-                .checked_mul(size_of::<Slot<C, V>>())
-                .ok_or(SnapshotError::Invalid)?,
-        )?;
+        // The host's register buffer can affect alignment. Measure both slot
+        // layouts rather than assuming the index always costs eight bytes.
+        input.require_frame_table::<Option<Entry<C, V, ()>>, Slot<C, V>>(budget, capacity)?;
         let frames = budget.reserve(host, Resource::Frames, len)?;
         input.check()?;
         Ok(Some(Table {
@@ -948,10 +959,10 @@ struct Insertion {
     window: WindowLayout,
 }
 
-struct Entry<C, R> {
+struct Entry<C, R, Links = [Option<NonZeroU32>; 2]> {
     owner: ObjectId,
     // Restore-only scratch: links (children are later rows), then a permutation.
-    children: [Option<NonZeroU32>; 2],
+    children: Links,
     context: C,
     window: WindowLayout,
     values: R,

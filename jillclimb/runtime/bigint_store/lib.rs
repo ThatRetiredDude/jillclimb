@@ -314,21 +314,27 @@ impl<H: BigIntHost> BigInts<H> {
     where
         W: Writer,
     {
-        out.u32(if self.indexed {
-            self.last | INDEXED
-        } else {
-            self.last
-        })?;
-        out.size(self.used)?;
+        out.begin("bigints")?;
+        out.named_u32(
+            "last_and_index_flag",
+            if self.indexed {
+                self.last | INDEXED
+            } else {
+                self.last
+            },
+        )?;
+        out.named_size("used", self.used)?;
         for index in 1..=self.last {
             let value = self.get(BigIntId::new(index))?;
-            out.flag(value.negative())?;
-            out.size(value.limbs().len())?;
+            out.begin("bigint")?;
+            out.named_flag("negative", value.negative())?;
+            out.named_size("limb_count", value.limbs().len())?;
             for &word in value.limbs() {
-                out.u32(word)?;
+                out.named_u32("limb", word)?;
             }
+            out.end()?;
         }
-        Ok(())
+        out.end()
     }
 
     /// Validate lengths, canonical magnitudes and uniqueness before publishing
@@ -342,11 +348,12 @@ impl<H: BigIntHost> BigInts<H> {
     where
         R: Reader,
     {
-        let packed = input.u32()?;
+        input.begin("bigints")?;
+        let packed = input.named_u32("last_and_index_flag")?;
         let last = packed & !INDEXED;
         let indexed = packed & INDEXED != 0;
         let count = usize::try_from(last).map_err(|_| SnapshotError::Invalid)?;
-        let used = input.size()?;
+        let used = input.named_size("used")?;
         if used < count
             || used > MAX_LIMBS
             || (count == 0 && used != 0)
@@ -355,6 +362,7 @@ impl<H: BigIntHost> BigInts<H> {
             return Err(SnapshotError::Invalid);
         }
         if count == 0 {
+            input.end()?;
             return Ok(Self::new());
         }
         let descriptors = count.checked_mul(9).ok_or(Fault::Overflow)?;
@@ -370,8 +378,9 @@ impl<H: BigIntHost> BigInts<H> {
         let mut parts = layout.split(payload)?;
         let mut remaining = &mut *parts.limbs;
         for end in &mut *parts.ends {
-            let negative = input.flag()?;
-            let len = input.size()?;
+            input.begin("bigint")?;
+            let negative = input.named_flag("negative")?;
+            let len = input.named_size("limb_count")?;
             if len == 0 {
                 return Err(SnapshotError::Invalid);
             }
@@ -379,8 +388,9 @@ impl<H: BigIntHost> BigInts<H> {
                 .split_at_mut_checked(len)
                 .ok_or(SnapshotError::Invalid)?;
             for word in &mut *words {
-                *word = input.u32()?;
+                *word = input.named_u32("limb")?;
             }
+            input.end()?;
             BigInt::new(negative, words).ok_or(SnapshotError::Invalid)?;
             *end = encode(
                 used.checked_sub(tail.len()).ok_or(Fault::Capacity)?,
@@ -388,6 +398,7 @@ impl<H: BigIntHost> BigInts<H> {
             )?;
             remaining = tail;
         }
+        input.end()?;
         if !remaining.is_empty() {
             return Err(SnapshotError::Invalid);
         }

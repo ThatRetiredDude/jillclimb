@@ -341,7 +341,7 @@ impl<'a> Trace<'a> {
         Ok(branches)
     }
 
-    fn measure(&mut self, physical: usize) -> Result<Measurement> {
+    fn details(&mut self, physical: usize) -> Result<Measurement> {
         let mut names = Vec::new();
         let mut starts = BTreeSet::new();
         while self.profile.starts_with("FN:") {
@@ -382,18 +382,7 @@ impl<'a> Trace<'a> {
         if self.profile != "end_of_record\n" || self.control != "end_of_record\n" {
             return Err("expected LCOV end_of_record".into());
         }
-        // With unified LCOV, two instantiations can cover opposite outcomes
-        // of one decision. BRH reports the group maximum, even if BRF equals
-        // the number of detail rows. Preserve that ambiguity for reporting.
-        let complementary = instances.covered > functions.covered && branches.covered != 0;
-        if (grouped.total != 0 && previous == 0)
-            || functions.total > instances.total
-            || branches.total > details.counts.total
-            || branches.covered > details.counts.covered
-            || (branches.total == details.counts.total
-                && branches != details.counts
-                && !complementary)
-        {
+        if (grouped.total != 0 && previous == 0) || functions.total > instances.total {
             return Err("missing LCOV details".into());
         }
         let summary = Summary {
@@ -411,6 +400,359 @@ impl<'a> Trace<'a> {
             summary,
         })
     }
+
+    fn measure(&mut self, physical: usize) -> Result<Measurement> {
+        let map = self.details(physical)?;
+        // With unified LCOV, two instantiations can cover opposite outcomes
+        // of one decision. BRH reports the group maximum, even if BRF equals
+        // the number of detail rows. Preserve that ambiguity for reporting.
+        let Summary {
+            instances,
+            functions,
+            branches,
+            ..
+        } = map.summary;
+        let counts = map.branches.counts;
+        let complementary = instances.covered > functions.covered && branches.covered != 0;
+        if branches.total > counts.total
+            || branches.covered > counts.covered
+            || (branches.total == counts.total && branches != counts && !complementary)
+        {
+            return Err("missing LCOV details".into());
+        }
+        Ok(map)
+    }
+}
+
+/// Check successful restores separately from guest execution and error tests.
+/// Never let a newly hit outcome pay for a newly missed one.
+#[derive(Default)]
+struct Review {
+    readers: BTreeMap<String, Reader>,
+    shared: BTreeSet<String>,
+    lines: Counts,
+    branches: Counts,
+    failed: bool,
+}
+
+impl Review {
+    fn parse(text: &str) -> Result<Self> {
+        let mut review = Self::default();
+        let mut reader = None;
+        for line in text
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        {
+            if let Some(shared) = line.strip_prefix("shared ") {
+                let mut words = justified(shared)?;
+                let module = words.next().ok_or("missing shared module")?;
+                if words.clone().next().is_none() {
+                    return Err(format!("missing shared function: {line}").into());
+                }
+                for name in words {
+                    if !review.shared.insert(format!("{module}::{name}")) {
+                        return Err(format!("duplicate shared helper {module}::{name}").into());
+                    }
+                }
+                reader = None;
+            } else if line.starts_with(' ') {
+                let name = reader.ok_or("exclusion outside a reader")?;
+                let entry = review.readers.get_mut(name).ok_or("unknown reader")?;
+                for key in justified(line)? {
+                    if !entry.allowed.insert(key.to_owned()) {
+                        return Err(format!("duplicate exclusion {name} {key}").into());
+                    }
+                }
+            } else {
+                let (name, stamp) = line.split_once(' ').unwrap_or((line, ""));
+                let entry = Reader {
+                    stamp: stamp.to_owned(),
+                    ..Reader::default()
+                };
+                if review.readers.insert(name.to_owned(), entry).is_some() {
+                    return Err(format!("duplicate reader {line}").into());
+                }
+                reader = Some(name);
+            }
+        }
+        Ok(review)
+    }
+
+    fn file(&mut self, module: &str, source: &[&str], map: &Measurement) -> Result<()> {
+        // Use rustfmt's item indentation rather than counting braces in strings,
+        // macros or comments. Check the resulting starts against the compiler.
+        let mut functions = Vec::new();
+        let mut totals = BTreeMap::new();
+        let mut derives = snapshot_derives(source.iter().copied()).peekable();
+        for (start, line) in source.iter().enumerate() {
+            // Snapshot's generated reader is mapped to the type and its
+            // members. The writer stays on the derive attribute.
+            let derived = derives.next_if_eq(&start).is_some();
+            let (prefix, tail) = if derived {
+                line.split_once("struct ")
+                    .or_else(|| line.split_once("enum "))
+                    .ok_or_else(|| format!("{module}: cannot locate Snapshot type: {line}"))?
+            } else if let Some(item) = line.split_once("fn ") {
+                item
+            } else {
+                continue;
+            };
+            if !prefix
+                .split_whitespace()
+                .all(|s| matches!(s, "pub" | "async" | "const") || s.starts_with("pub("))
+            {
+                continue;
+            }
+            let Some(name) = tail
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .next()
+            else {
+                continue;
+            };
+            let indent = line.len() - line.trim_start().len();
+            let mut body = false;
+            for (index, row) in source.iter().enumerate().skip(start) {
+                body |= row.contains('{');
+                if !body && row.ends_with(';') {
+                    break; // Trait declaration without a body.
+                }
+                if row.get(indent..) == Some("}") || (index == start && row.ends_with('}')) {
+                    let count = totals.entry(name).or_insert(0);
+                    *count += 1;
+                    functions.push((start, index, name, *count, derived));
+                    break;
+                }
+            }
+        }
+        let mut classified = vec![false; source.len()];
+        for (start, end, name, ordinal, derived) in functions {
+            classified[start..=end].fill(true);
+            let mut id = format!("{module}::{name}");
+            if totals[name] > 1 {
+                id.push_str(&format!("@{ordinal}"));
+            }
+            self.function(&id, start, &source[start..=end], map, derived)?;
+        }
+        for (index, hit) in map.lines.iter().enumerate() {
+            if *hit == Some(true) && !classified[index] {
+                return Err(format!("{module}:{}: unrecognized executed code", index + 1).into());
+            }
+        }
+        Ok(())
+    }
+
+    fn function(
+        &mut self,
+        id: &str,
+        start: usize,
+        body: &[&str],
+        map: &Measurement,
+        derived: bool,
+    ) -> Result<()> {
+        let mut lines = Counts::default();
+        let mut branches = Counts::default();
+        let mut missed = BTreeMap::new();
+        for (offset, text) in body.iter().enumerate() {
+            let number = start + offset + 1;
+            if let Some(hit) = map.lines[number - 1] {
+                lines.total += 1;
+                lines.covered += u64::from(hit);
+                if !hit {
+                    missed.insert(offset.to_string(), (number, text.trim()));
+                }
+            }
+            if let Some(outcomes) = map.branches.by_line.get(&number) {
+                for (index, hit) in outcomes.iter().enumerate() {
+                    branches.total += 1;
+                    branches.covered += u64::from(*hit);
+                    if !hit {
+                        missed.insert(format!("{offset}:{index}"), (number, text.trim()));
+                    }
+                }
+            }
+        }
+
+        // New decoders must be visible even when no fixture calls them.
+        // Other new helpers enter review when a restore reaches only part of them.
+        let dedicated = derived || body.iter().copied().any(reader_marker);
+        if self.shared.remove(id) {
+            if dedicated || self.readers.contains_key(id) {
+                return Err(format!("{id}: a reader cannot be excluded as a shared helper").into());
+            }
+            if lines.covered == 0 || missed.is_empty() {
+                return Err(format!("{id}: stale shared helper review").into());
+            }
+            return Ok(());
+        }
+        let known = self.readers.contains_key(id);
+        if !known && !dedicated && (missed.is_empty() || lines.covered == 0) {
+            return Ok(());
+        }
+        if !map.starts.contains(&(start + 1)) || lines.total == 0 {
+            return Err(format!("{id}: no function or line map").into());
+        }
+        self.lines.add(lines)?;
+        self.branches.add(branches)?;
+        let Reader { stamp, mut allowed } = self.readers.remove(id).unwrap_or_default();
+        if !known {
+            eprintln!("{id}: unreviewed restore function; add it to restore.txt");
+            self.failed = true;
+        }
+        let expected = if missed.is_empty() {
+            String::new()
+        } else {
+            fingerprint(body)
+        };
+        if stamp != expected {
+            eprintln!("{id}: recheck exclusions against the current function: {id} {expected}");
+            self.failed = true;
+        }
+        for (key, (number, text)) in missed {
+            if !allowed.remove(&key) {
+                eprintln!("{id} line {number} ({key}): uncovered: {text}");
+                self.failed = true;
+            }
+        }
+        if !allowed.is_empty() {
+            eprintln!("{id}: stale exclusions: {allowed:?}");
+            self.failed = true;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Reader {
+    stamp: String,
+    allowed: BTreeSet<String>,
+}
+
+// Also scan unlinked sources: an unused derive may have no LLVM map.
+fn snapshot_derives<'a>(lines: impl Iterator<Item = &'a str>) -> impl Iterator<Item = usize> {
+    let mut in_derive = false;
+    let mut snapshot = false;
+    lines.enumerate().filter_map(move |(index, line)| {
+        let code = line.split("//").next()?.trim();
+        if in_derive || code.starts_with("#[derive(") {
+            snapshot |= code
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|word| word == "Snapshot");
+            in_derive = !code.ends_with(")]");
+        } else if !code.is_empty() && !code.starts_with("#[") && std::mem::take(&mut snapshot) {
+            return Some(index);
+        }
+        None
+    })
+}
+
+fn reader_marker(line: &str) -> bool {
+    let code = line.split("//").next().unwrap_or_default();
+    [
+        "Decoder<",
+        "Traversal<",
+        ": Reader",
+        ": CacheReader",
+        "Upgrade",
+        "fn read_snapshot",
+        "fn validate_snapshot",
+        "fn restore_",
+        "fn upgrade_",
+        "fn migrate",
+    ]
+    .iter()
+    .any(|s| code.contains(s))
+}
+
+// FNV-1a guards against accidentally reusing an offset after editing its
+// function. Moving the whole function leaves the review intact.
+fn fingerprint(body: &[&str]) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in body.join("\n").bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn justified(line: &str) -> Result<SplitWhitespace<'_>> {
+    let (keys, reason) = line
+        .split_once('|')
+        .ok_or_else(|| format!("missing justification: {line}"))?;
+    if keys.trim().is_empty() || reason.trim().is_empty() {
+        return Err(format!("empty exclusion or justification: {line}").into());
+    }
+    Ok(keys.split_whitespace())
+}
+
+fn check_restore(root: &Path, evidence: &Path) -> Result<ExitCode> {
+    let mut review = Review::parse(&fs::read_to_string(
+        root.join("tests/suites/compatibility/restore.txt"),
+    )?)?;
+    let mut seen = BTreeSet::new();
+    read_maps(
+        File::open(evidence.join("restore.lcov"))?,
+        File::open(evidence.join("restore-empty.lcov"))?,
+        |path, mut trace| {
+            let path = Path::new(path);
+            let relative = path
+                .strip_prefix(root)
+                .unwrap_or(path)
+                .strip_prefix("jillclimb/runtime")?;
+            if !seen.insert(root.join(path)) {
+                return Err(format!("duplicate LLVM source {}", path.display()).into());
+            }
+            let file = relative.to_str().ok_or("non-UTF8 source path")?;
+            let module = file.strip_suffix("/lib.rs").unwrap_or(file);
+            let text = fs::read_to_string(root.join(path))?;
+            let source: Vec<_> = text.lines().collect();
+            // Grouped file summaries include other generic instantiations and
+            // unrelated routines. Compare individual outcomes with the empty map.
+            let map = trace
+                .details(source.len())
+                .map_err(|e| format!("{file}: {e}"))?;
+            review.file(module, &source, &map)
+        },
+    )?;
+    // A decoder in a new crate might not even be linked into the test.
+    // Neither export would then contain its file.
+    let mut pending = vec![root.join("jillclimb/runtime")];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") && !seen.contains(&path) {
+                let source = fs::read_to_string(&path)?;
+                if source.lines().any(reader_marker)
+                    || snapshot_derives(source.lines()).next().is_some()
+                {
+                    return Err(format!("unmapped reader source: {}", path.display()).into());
+                }
+            }
+        }
+    }
+    for id in review.readers.keys().chain(&review.shared) {
+        eprintln!("{id}: stale review or missing source map");
+        review.failed = true;
+    }
+    let Review {
+        lines,
+        branches,
+        failed,
+        ..
+    } = review;
+    if lines.covered == 0 || branches.covered == 0 {
+        return Err("missing restore execution or branch instrumentation".into());
+    }
+    println!(
+        "restore_only (raw): {}/{} lines, {}/{} branch outcomes",
+        lines.covered, lines.total, branches.covered, branches.total
+    );
+    Ok(if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
 }
 
 fn pair(value: &str) -> Result<(&str, &str)> {
@@ -423,20 +765,32 @@ fn record(reader: &mut impl BufRead) -> io::Result<String> {
     Ok(text)
 }
 
-fn measure(sources: &mut BTreeMap<String, Source>, evidence: &Path) -> Result<()> {
-    let mut profile = BufReader::new(File::open(evidence.join("coverage.lcov"))?);
-    let mut control = BufReader::new(File::open(evidence.join("empty.lcov"))?);
+fn read_maps(
+    profile: File,
+    control: File,
+    mut visit: impl FnMut(&str, Trace<'_>) -> Result<()>,
+) -> Result<()> {
+    let mut profile = BufReader::new(profile);
+    let mut control = BufReader::new(control);
     loop {
         let profile = record(&mut profile)?;
         let control = record(&mut control)?;
         if profile.is_empty() && control.is_empty() {
-            break;
+            return Ok(());
         }
         let mut trace = Trace {
             profile: &profile,
             control: &control,
         };
         let file = trace.same("SF:")?;
+        visit(file, trace)?;
+    }
+}
+
+fn measure(sources: &mut BTreeMap<String, Source>, evidence: &Path) -> Result<()> {
+    let profile = File::open(evidence.join("coverage.lcov"))?;
+    let control = File::open(evidence.join("empty.lcov"))?;
+    read_maps(profile, control, |file, mut trace| {
         let source = sources
             .get_mut(file)
             .ok_or_else(|| format!("unrecognized LLVM source {file:?}"))?;
@@ -447,7 +801,8 @@ fn measure(sources: &mut BTreeMap<String, Source>, evidence: &Path) -> Result<()
             .measure(source.physical)
             .map_err(|e| format!("{file}: {e}"))?;
         source.measured = Some(measurement);
-    }
+        Ok(())
+    })?;
     let report = fs::read_to_string(evidence.join("llvm-report.txt"))?;
     reconcile(sources, &report)?;
     check_archives(
@@ -780,7 +1135,14 @@ fn run() -> Result<ExitCode> {
     let (root, evidence, metric) = match args.as_slice() {
         [root, evidence] => (root, evidence, Metric::Lines),
         [root, evidence, mode] if mode == "--branches" => (root, evidence, Metric::Branches),
-        _ => return Err("usage: coverage_report WORKSPACE_DIR EVIDENCE_DIR [--branches]".into()),
+        [root, evidence, mode] if mode == "--restore" => {
+            return check_restore(Path::new(root), Path::new(evidence));
+        }
+        _ => {
+            return Err(
+                "usage: coverage_report WORKSPACE_DIR EVIDENCE_DIR [--branches|--restore]".into(),
+            );
+        }
     };
     let evidence = Path::new(evidence);
     let root = Path::new(root);

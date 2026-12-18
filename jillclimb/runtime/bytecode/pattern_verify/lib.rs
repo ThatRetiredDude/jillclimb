@@ -7,9 +7,11 @@ use core::pin::pin;
 use jillclimb_errors::BytecodeError;
 use jillclimb_policy::{Budget, Cancellation, Fault, Resource, Stop};
 use jillclimb_records::{Constant, ConstantId, Encoding, INSTRUCTION_BYTES, Instruction};
-use jillclimb_regexp::{Error, parse_encoded};
+use jillclimb_regexp::{Error, verify_encoded};
 use jillclimb_regexp_host::{PatternAccess, PatternExtent, PatternSlot};
 use jillclimb_sections::Image;
+
+pub use jillclimb_regexp::LegacyWork;
 
 /// Both passes use the exact same immutable image view across reservation.
 struct Literals<'a> {
@@ -54,10 +56,11 @@ impl Literals<'_> {
         host: &impl Cancellation,
         budget: &mut Budget,
         slots: &mut [PatternSlot],
+        legacy_work: &mut Option<LegacyWork>,
     ) -> Result<(), Fault<Infallible>> {
         self.visit(host, budget, |budget, pattern, flags| {
-            let result = parse_encoded(pattern, flags, slots, || {
-                budget.spend(host, Resource::VerifyWork, 1)
+            let result = verify_encoded(pattern, flags, slots, legacy_work, |charge| {
+                budget.spend(host, Resource::VerifyWork, charge)
             });
             if let Err(error) = result {
                 return Err(match error {
@@ -117,6 +120,7 @@ pub async fn check<H>(
     image: &Image,
     bytes: &[u8],
     maximum: u32,
+    legacy_work: &mut Option<LegacyWork>,
 ) -> Result<(), Fault<H::PatternError>>
 where
     H: PatternAccess,
@@ -138,7 +142,7 @@ where
         return Err(stop.fault());
     }
     let result = match extent.view(view) {
-        Ok(slots) => literals.parse(host, &mut scratch, slots),
+        Ok(slots) => literals.parse(host, &mut scratch, slots, legacy_work),
         Err(error) => Err(error),
     };
     drop(storage);

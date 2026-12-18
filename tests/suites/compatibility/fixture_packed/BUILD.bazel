@@ -1,0 +1,9 @@
+load("//build:rust.bzl", "host_library")
+
+host_library(
+    name = "fixture_packed",
+    testonly = True,
+    src = "lib.rs",
+    visibility = ["//tests/suites/compatibility/fixture_text:__pkg__"],
+    deps = ["//jillclimb/runtime/bytecode/records"],
+)

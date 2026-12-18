@@ -7,12 +7,18 @@ host_test(
     compile_data = glob([
         "cases/*.js",
         "cases/*.js.in",
-    ]),
+    ]) + [
+        "private-26.textproto",
+        "shared-26.textproto",
+    ],
     # Include the embedding futures and the complete poll and drop chains.
     env = {"RUST_MIN_STACK": "131072"},
+    visibility = ["//build/coverage:__pkg__"],
     deps = [
         "//jillclimb",
         "//tests/conformance/host",
+        "//tests/suites/compatibility",
+        "//tests/suites/compatibility/fixture_text",
         "//tests/suites/snapshot_examples",
     ],
 )

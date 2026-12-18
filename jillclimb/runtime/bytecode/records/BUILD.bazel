@@ -9,5 +9,7 @@ interpreter_library(
         "//jillclimb/runtime/bytecode:__subpackages__",
         "//tests/suites/bytecode:__pkg__",
         "//tests/suites/bytecode/records:__pkg__",
+        "//tests/suites/compatibility:__pkg__",
+        "//tests/suites/compatibility/fixture_packed:__pkg__",
     ],
 )

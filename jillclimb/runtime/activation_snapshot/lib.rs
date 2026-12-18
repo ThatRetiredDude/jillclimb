@@ -59,53 +59,53 @@ where
                 saved.registers.len(),
             )?;
             match role {
-                Role::Generator => out.u8(0)?,
-                Role::AsyncGenerator => out.u8(1)?,
-                Role::Function => out.u8(2)?,
+                Role::Generator => out.named_u8("role", 0)?,
+                Role::AsyncGenerator => out.named_u8("role", 1)?,
+                Role::Function => out.named_u8("role", 2)?,
                 Role::Module => {
                     if !saved.arguments.is_empty() {
                         return Err(Fault::InvalidState.into());
                     }
-                    out.u8(6)?;
+                    out.named_u8("role", 6)?;
                 }
                 Role::Executing(owner) => {
-                    out.u8(3)?;
-                    out.u32(owner.index())?;
+                    out.named_u8("role", 3)?;
+                    out.named_u32("generator_id", owner.index())?;
                 }
                 Role::Draining(owner) => {
                     if !saved.arguments.is_empty() {
                         return Err(Fault::InvalidState.into());
                     }
-                    out.u8(4)?;
-                    return out.u32(owner.index());
+                    out.named_u8("role", 4)?;
+                    return out.named_u32("generator_id", owner.index());
                 }
                 Role::Array => {
                     let Activation::Native(native) = &saved.context else {
                         return Err(Fault::InvalidState.into());
                     };
-                    out.u8(5)?;
+                    out.named_u8("role", 5)?;
                     return jillclimb_array_await::write(out, native);
                 }
             }
             let Activation::Guest(cursor) = saved.context else {
                 return Err(Fault::InvalidState.into());
             };
-            out.u32(cursor.pc.0)?;
+            out.named_u32("pc", cursor.pc.0)?;
             if let Some(id) = cursor.callee {
-                out.u32(id.index())?;
+                out.named_u32("callee_id", id.index())?;
             }
-            out.u32(cursor.base.index())?;
+            out.named_u32("base_scope", cursor.base.index())?;
             if let Origin::Adapter { replaced } = cursor.origin {
-                out.u8(u8::from(replaced.is_some()))?;
+                out.named_flag("has_replaced_caller", replaced.is_some())?;
                 if let Some(id) = replaced {
-                    out.u32(id.0)?;
+                    out.named_u32("replaced_caller_program_id", id.0)?;
                 }
             }
-            out.u32(cursor.current.index())?;
+            out.named_u32("current_scope", cursor.current.index())?;
             if role != Role::Module {
-                out.u32(cursor.variable_scope.index())?;
+                out.named_u32("variable_scope", cursor.variable_scope.index())?;
             }
-            out.u32(cursor.depth)
+            out.named_u32("depth", cursor.depth)
         })
     }
 
@@ -225,7 +225,7 @@ where
     where
         R: Reader,
     {
-        let (role, generator, async_body) = match input.u8()? {
+        let (role, generator, async_body) = match input.named_u8("role")? {
             0 => (Role::Generator, Some(owner), None),
             1 => (Role::AsyncGenerator, Some(owner), None),
             tag @ (2 | 6) => {
@@ -253,11 +253,11 @@ where
                 )
             }
             3 => {
-                let id = ObjectId::new(input.u32()?);
+                let id = ObjectId::new(input.named_u32("generator_id")?);
                 (Role::Executing(id), Some(id), None)
             }
             4 => {
-                let id = ObjectId::new(input.u32()?);
+                let id = ObjectId::new(input.named_u32("generator_id")?);
                 return Ok((
                     Role::Draining(id),
                     Activation::Native(Native::awaiting_return(
@@ -272,11 +272,13 @@ where
             }
             _ => return Err(SnapshotError::Invalid),
         };
-        let pc = Target(input.u32()?);
+        let pc = Target(input.named_u32("pc")?);
         // The module base or function object supplies the code identity.
         // Neither case admits a caller destination or constructor receiver.
         let (callee, function, program, base) = if role == Role::Module {
-            let base = self.environments.environment(input.u32()?)?;
+            let base = self
+                .environments
+                .environment(input.named_u32("base_scope")?)?;
             let ScopeKind::Module(module) = self.environments.kind(base)? else {
                 return Err(SnapshotError::Invalid);
             };
@@ -287,14 +289,16 @@ where
             )?;
             (None, None, module.program(), base)
         } else {
-            let callee = ObjectId::new(input.u32()?);
+            let callee = ObjectId::new(input.named_u32("callee_id")?);
             let ObjectKind::Function {
                 program, function, ..
             } = self.heap.kind(callee)?
             else {
                 return Err(SnapshotError::Invalid);
             };
-            let base = self.environments.environment(input.u32()?)?;
+            let base = self
+                .environments
+                .environment(input.named_u32("base_scope")?)?;
             (Some(callee), Some(FunctionId(function)), program, base)
         };
         let origin = if self
@@ -302,8 +306,8 @@ where
             .is_adapter(CodeId(program))
             .map_err(SnapshotError::link)?
         {
-            let replaced = if input.flag()? {
-                let id = CodeId(input.u32()?);
+            let replaced = if input.named_flag("has_replaced_caller")? {
+                let id = CodeId(input.named_u32("replaced_caller_program_id")?);
                 if self.programs.is_adapter(id).map_err(SnapshotError::link)? {
                     return Err(SnapshotError::Invalid);
                 }
@@ -324,13 +328,16 @@ where
             generator,
             async_body,
             base,
-            current: self.environments.environment(input.u32()?)?,
+            current: self
+                .environments
+                .environment(input.named_u32("current_scope")?)?,
             variable_scope: if role == Role::Module {
                 base
             } else {
-                self.environments.environment(input.u32()?)?
+                self.environments
+                    .environment(input.named_u32("variable_scope")?)?
             },
-            depth: input.u32()?,
+            depth: input.named_u32("depth")?,
             ..Cursor::script()
         };
         Ok((role, Activation::Guest(cursor)))

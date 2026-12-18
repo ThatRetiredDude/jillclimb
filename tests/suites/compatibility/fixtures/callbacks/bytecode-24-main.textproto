@@ -1,0 +1,401 @@
+# proto-file: snapshot.proto
+# proto-message: jillclimb.fixture.Fixture
+checkpoint {
+  logical_bytes: 6362
+  memory_bytes: 6312
+}
+stream_sha256: "bf7c2bf42b8a3d7d13c831b144bac8174f0b9b69cabee8fe209f2286ecc030da"
+
+standalone {
+  version: 1
+  program {
+    bytecode_version: 24
+    source_format: SCRIPT
+    strict: false
+    source_bytes: 952
+    registers: 9
+    constant_count: 102
+    instruction_count: 240
+    text_units: 437
+    function_count: 8
+    module_entry_count: 0
+    verification_work: 1307
+    payload {
+      source_line: "// A queued reaction has no handler. Another reaches a private setter\n"
+      source_line: "// through a proxy and a bound method. Neither has run yet.\n"
+      source_line: "class Counter {\n"
+      source_line: "    total = 0;\n"
+      source_line: "    set #delta(n) { this.total += n; }\n"
+      source_line: "    add(n) { this.#delta = n; }\n"
+      source_line: "}\n"
+      source_line: "function schedule(x, longer) {\n"
+      source_line: "    const target = new Counter();\n"
+      source_line: "    const add = new Proxy(target.add.bind(target), {});\n"
+      source_line: "    Promise.resolve(x).then().then(add);\n"
+      source_line: "    Promise.resolve(longer).then(add);\n"
+      source_line: "    return {target, args: arguments, sum: () => x + longer};\n"
+      source_line: "}\n"
+      source_line: "const saved = schedule(40, 2);\n"
+      source_line: "\n"
+      source_line: "// Array.fromAsync must recognize the wrapped constructor without\n"
+      source_line: "// invoking it again during restore.\n"
+      source_line: "const gate = Promise.withResolvers();\n"
+      source_line: "let result, calls = 0;\n"
+      source_line: "const Wrapped = new Proxy(Array, {\n"
+      source_line: "    construct(target, args) { calls++; return new target(...args); }\n"
+      source_line: "}).bind(null);\n"
+      source_line: "Array.fromAsync.call(Wrapped, {0: gate.promise, length: 1}).then(a => { result = a; });\n"
+      source_line: "saved.target.total === 0 && calls === 1 && !result\n"
+      constant { id: 0 text: "Counter" }
+      constant { id: 1 text: "schedule" }
+      constant { id: 2 text: "saved" }
+      constant { id: 3 text: "gate" }
+      constant { id: 4 text: "result" }
+      constant { id: 5 text: "calls" }
+      constant { id: 6 text: "Wrapped" }
+      constant { id: 7 text: "Counter" }
+      constant { id: 8 text: "#delta" }
+      constant { id: 9 text: "prototype" }
+      constant { id: 10 text: "total" }
+      constant { id: 11 text: "add" }
+      constant { id: 12 text: "#delta" }
+      constant { id: 13 text: "saved" }
+      constant { id: 14 text: "schedule" }
+      constant { id: 15 number_bits: 4630826316843712512 }
+      constant { id: 16 number_bits: 4611686018427387904 }
+      constant { id: 17 text: "gate" }
+      constant { id: 18 text: "Promise" }
+      constant { id: 19 text: "withResolvers" }
+      constant { id: 20 text: "result" }
+      constant { id: 21 special: UNDEFINED }
+      constant { id: 22 text: "calls" }
+      constant { id: 23 number_bits: 0 }
+      constant { id: 24 text: "Wrapped" }
+      constant { id: 25 text: "Proxy" }
+      constant { id: 26 text: "Array" }
+      constant { id: 27 text: "construct" }
+      constant { id: 28 text: "bind" }
+      constant { id: 29 special: NULL_VALUE }
+      constant { id: 30 text: "Array" }
+      constant { id: 31 text: "fromAsync" }
+      constant { id: 32 text: "call" }
+      constant { id: 33 text: "Wrapped" }
+      constant { id: 34 number_bits: 0 }
+      constant { id: 35 text: "gate" }
+      constant { id: 36 text: "promise" }
+      constant { id: 37 text: "length" }
+      constant { id: 38 number_bits: 4607182418800017408 }
+      constant { id: 39 text: "then" }
+      constant { id: 40 text: "saved" }
+      constant { id: 41 text: "target" }
+      constant { id: 42 text: "total" }
+      constant { id: 43 number_bits: 0 }
+      constant { id: 44 text: "calls" }
+      constant { id: 45 number_bits: 4607182418800017408 }
+      constant { id: 46 text: "result" }
+      constant { id: 47 text: "arguments" }
+      constant { id: 48 text: "longer" }
+      constant { id: 49 text: "x" }
+      constant { id: 50 text: "target" }
+      constant { id: 51 text: "add" }
+      constant { id: 52 text: "target" }
+      constant { id: 53 text: "Counter" }
+      constant { id: 54 text: "add" }
+      constant { id: 55 text: "Proxy" }
+      constant { id: 56 text: "target" }
+      constant { id: 57 text: "add" }
+      constant { id: 58 text: "bind" }
+      constant { id: 59 text: "target" }
+      constant { id: 60 text: "Promise" }
+      constant { id: 61 text: "resolve" }
+      constant { id: 62 text: "x" }
+      constant { id: 63 text: "then" }
+      constant { id: 64 text: "then" }
+      constant { id: 65 text: "add" }
+      constant { id: 66 text: "Promise" }
+      constant { id: 67 text: "resolve" }
+      constant { id: 68 text: "longer" }
+      constant { id: 69 text: "then" }
+      constant { id: 70 text: "add" }
+      constant { id: 71 text: "target" }
+      constant { id: 72 text: "args" }
+      constant { id: 73 text: "arguments" }
+      constant { id: 74 text: "sum" }
+      constant { id: 75 special: UNDEFINED }
+      constant { id: 76 special: UNDEFINED }
+      constant { id: 77 number_bits: 0 }
+      constant { id: 78 special: UNDEFINED }
+      constant { id: 79 text: "n" }
+      constant { id: 80 text: "#delta" }
+      constant { id: 81 text: "n" }
+      constant { id: 82 special: UNDEFINED }
+      constant { id: 83 text: "n" }
+      constant { id: 84 text: "total" }
+      constant { id: 85 text: "n" }
+      constant { id: 86 special: UNDEFINED }
+      constant { id: 87 text: "args" }
+      constant { id: 88 text: "target" }
+      constant { id: 89 text: "calls" }
+      constant { id: 90 text: "target" }
+      constant { id: 91 text: "args" }
+      constant { id: 92 text: "next" }
+      constant { id: 93 text: "done" }
+      constant { id: 94 text: "value" }
+      constant { id: 95 special: UNDEFINED }
+      constant { id: 96 text: "a" }
+      constant { id: 97 text: "result" }
+      constant { id: 98 text: "a" }
+      constant { id: 99 special: UNDEFINED }
+      constant { id: 100 text: "x" }
+      constant { id: 101 text: "longer" }
+      function { id: 0 kind: "Normal" strict: false entry_pc: 90 registers: 5 length: 2 name_constant: 1 source_start: 234 source_end: 497 }
+      function { id: 1 kind: "DefaultBase" strict: true entry_pc: 159 registers: 1 length: 0 name_constant: 7 source_start: 130 source_end: 233 }
+      function { id: 2 kind: "Initializer" strict: true entry_pc: 162 registers: 3 length: 0 source_start: 0 source_end: 0 }
+      function { id: 3 kind: "Method" strict: true entry_pc: 168 registers: 2 length: 1 source_start: 204 source_end: 231 }
+      function { id: 4 kind: "Method" strict: true entry_pc: 177 registers: 4 length: 1 source_start: 165 source_end: 199 }
+      function { id: 5 kind: "Method" strict: false entry_pc: 191 registers: 8 length: 2 source_start: 733 source_end: 797 }
+      function { id: 6 kind: "Arrow" strict: false entry_pc: 227 registers: 3 length: 1 source_start: 878 source_end: 898 }
+      function { id: 7 kind: "Arrow" strict: false entry_pc: 236 registers: 2 length: 0 name_constant: 74 source_start: 477 source_end: 493 }
+      instruction { pc: 0 opcode: "Declare" name: 0 kind: "Let" }
+      instruction { pc: 1 opcode: "Declare" name: 1 kind: "GlobalFunction" }
+      instruction { pc: 2 opcode: "Declare" name: 2 kind: "Const" }
+      instruction { pc: 3 opcode: "Declare" name: 3 kind: "Const" }
+      instruction { pc: 4 opcode: "Declare" name: 4 kind: "Let" }
+      instruction { pc: 5 opcode: "Declare" name: 5 kind: "Let" }
+      instruction { pc: 6 opcode: "Declare" name: 6 kind: "Const" }
+      instruction { pc: 7 opcode: "Closure" dst: 1 function: 0 }
+      instruction { pc: 8 opcode: "StoreScriptFunction" name: 1 src: 1 }
+      instruction { pc: 9 opcode: "EnterScope" }
+      instruction { pc: 10 opcode: "Declare" name: 7 kind: "Const" }
+      instruction { pc: 11 opcode: "Declare" name: 8 kind: "PrivateName" }
+      instruction { pc: 12 opcode: "Closure" dst: 1 function: 1 }
+      instruction { pc: 13 opcode: "LoadConstant" dst: 3 constant: 9 }
+      instruction { pc: 14 opcode: "GetProperty" dst: 2 object: 1 key: 3 }
+      instruction { pc: 15 opcode: "LoadConstant" dst: 3 constant: 10 }
+      instruction { pc: 16 opcode: "AddField" class: 1 key: 3 function: 2 }
+      instruction { pc: 17 opcode: "LoadConstant" dst: 3 constant: 11 }
+      instruction { pc: 18 opcode: "DefineMethod" object: 2 key: 3 function: 3 kind: "ClassMethod" }
+      instruction { pc: 19 opcode: "DefinePrivateMethod" class: 1 name: 12 function: 4 kind: "InstanceSetter" }
+      instruction { pc: 20 opcode: "Initialize" name: 7 src: 1 }
+      instruction { pc: 21 opcode: "LeaveScope" }
+      instruction { pc: 22 opcode: "Initialize" name: 7 src: 1 }
+      instruction { pc: 23 opcode: "ResolveName" dst: 0 name: 14 }
+      instruction { pc: 24 opcode: "GetResolved" dst: 1 reference: 0 strict: false }
+      instruction { pc: 25 opcode: "WithBase" dst: 2 reference: 0 }
+      instruction { pc: 26 opcode: "LoadConstant" dst: 3 constant: 15 }
+      instruction { pc: 27 opcode: "LoadConstant" dst: 4 constant: 16 }
+      instruction { pc: 28 opcode: "Call" dst: 1 callee: 1 count: 2 }
+      instruction { pc: 29 opcode: "Initialize" name: 13 src: 1 }
+      instruction { pc: 30 opcode: "LoadName" dst: 1 name: 18 strict: false }
+      instruction { pc: 31 opcode: "Move" dst: 2 src: 1 }
+      instruction { pc: 32 opcode: "LoadConstant" dst: 3 constant: 19 }
+      instruction { pc: 33 opcode: "GetProperty" dst: 1 object: 1 key: 3 }
+      instruction { pc: 34 opcode: "Call" dst: 1 callee: 1 count: 0 }
+      instruction { pc: 35 opcode: "Initialize" name: 17 src: 1 }
+      instruction { pc: 36 opcode: "LoadConstant" dst: 1 constant: 21 }
+      instruction { pc: 37 opcode: "Initialize" name: 20 src: 1 }
+      instruction { pc: 38 opcode: "LoadConstant" dst: 1 constant: 23 }
+      instruction { pc: 39 opcode: "Initialize" name: 22 src: 1 }
+      instruction { pc: 40 opcode: "LoadName" dst: 1 name: 25 strict: false }
+      instruction { pc: 41 opcode: "LoadName" dst: 2 name: 26 strict: false }
+      instruction { pc: 42 opcode: "NewObject" dst: 3 }
+      instruction { pc: 43 opcode: "LoadConstant" dst: 4 constant: 27 }
+      instruction { pc: 44 opcode: "DefineMethod" object: 3 key: 4 function: 5 kind: "ObjectMethod" }
+      instruction { pc: 45 opcode: "Construct" dst: 1 callee: 1 count: 2 }
+      instruction { pc: 46 opcode: "Move" dst: 2 src: 1 }
+      instruction { pc: 47 opcode: "LoadConstant" dst: 3 constant: 28 }
+      instruction { pc: 48 opcode: "GetProperty" dst: 1 object: 1 key: 3 }
+      instruction { pc: 49 opcode: "LoadConstant" dst: 3 constant: 29 }
+      instruction { pc: 50 opcode: "Call" dst: 1 callee: 1 count: 1 }
+      instruction { pc: 51 opcode: "Initialize" name: 24 src: 1 }
+      instruction { pc: 52 opcode: "LoadName" dst: 0 name: 30 strict: false }
+      instruction { pc: 53 opcode: "LoadConstant" dst: 1 constant: 31 }
+      instruction { pc: 54 opcode: "GetProperty" dst: 0 object: 0 key: 1 }
+      instruction { pc: 55 opcode: "Move" dst: 1 src: 0 }
+      instruction { pc: 56 opcode: "LoadConstant" dst: 2 constant: 32 }
+      instruction { pc: 57 opcode: "GetProperty" dst: 0 object: 0 key: 2 }
+      instruction { pc: 58 opcode: "LoadName" dst: 2 name: 33 strict: false }
+      instruction { pc: 59 opcode: "NewObject" dst: 3 }
+      instruction { pc: 60 opcode: "LoadConstant" dst: 4 constant: 34 }
+      instruction { pc: 61 opcode: "ToPropertyKey" dst: 4 src: 4 }
+      instruction { pc: 62 opcode: "LoadName" dst: 5 name: 35 strict: false }
+      instruction { pc: 63 opcode: "LoadConstant" dst: 6 constant: 36 }
+      instruction { pc: 64 opcode: "GetProperty" dst: 5 object: 5 key: 6 }
+      instruction { pc: 65 opcode: "DefineProperty" object: 3 key: 4 value: 5 }
+      instruction { pc: 66 opcode: "LoadConstant" dst: 4 constant: 37 }
+      instruction { pc: 67 opcode: "LoadConstant" dst: 5 constant: 38 }
+      instruction { pc: 68 opcode: "DefineProperty" object: 3 key: 4 value: 5 }
+      instruction { pc: 69 opcode: "Call" dst: 0 callee: 0 count: 2 }
+      instruction { pc: 70 opcode: "Move" dst: 1 src: 0 }
+      instruction { pc: 71 opcode: "LoadConstant" dst: 2 constant: 39 }
+      instruction { pc: 72 opcode: "GetProperty" dst: 0 object: 0 key: 2 }
+      instruction { pc: 73 opcode: "Closure" dst: 2 function: 6 }
+      instruction { pc: 74 opcode: "Call" dst: 0 callee: 0 count: 1 }
+      instruction { pc: 75 opcode: "LoadName" dst: 0 name: 40 strict: false }
+      instruction { pc: 76 opcode: "LoadConstant" dst: 1 constant: 41 }
+      instruction { pc: 77 opcode: "GetProperty" dst: 0 object: 0 key: 1 }
+      instruction { pc: 78 opcode: "LoadConstant" dst: 1 constant: 42 }
+      instruction { pc: 79 opcode: "GetProperty" dst: 0 object: 0 key: 1 }
+      instruction { pc: 80 opcode: "LoadConstant" dst: 1 constant: 43 }
+      instruction { pc: 81 opcode: "Binary" dst: 0 left: 0 right: 1 op: "StrictEqual" }
+      instruction { pc: 82 opcode: "Branch" test: 0 target: 86 when: "Falsy" }
+      instruction { pc: 83 opcode: "LoadName" dst: 0 name: 44 strict: false }
+      instruction { pc: 84 opcode: "LoadConstant" dst: 1 constant: 45 }
+      instruction { pc: 85 opcode: "Binary" dst: 0 left: 0 right: 1 op: "StrictEqual" }
+      instruction { pc: 86 opcode: "Branch" test: 0 target: 89 when: "Falsy" }
+      instruction { pc: 87 opcode: "LoadName" dst: 0 name: 46 strict: false }
+      instruction { pc: 88 opcode: "Unary" dst: 0 src: 0 op: "Not" }
+      instruction { pc: 89 opcode: "Return" src: 0 }
+      instruction { pc: 90 opcode: "Declare" name: 48 kind: "Var" }
+      instruction { pc: 91 opcode: "Declare" name: 49 kind: "Var" }
+      instruction { pc: 92 opcode: "Declare" name: 47 kind: "Let" }
+      instruction { pc: 93 opcode: "Argument" dst: 0 index: 0 }
+      instruction { pc: 94 opcode: "StoreName" name: 49 src: 0 strict: false }
+      instruction { pc: 95 opcode: "Argument" dst: 0 index: 1 }
+      instruction { pc: 96 opcode: "StoreName" name: 48 src: 0 strict: false }
+      instruction { pc: 97 opcode: "Arguments" dst: 0 mapped: true }
+      instruction { pc: 98 opcode: "Initialize" name: 47 src: 0 }
+      instruction { pc: 99 opcode: "EnterBody" parameter_expressions: false }
+      instruction { pc: 100 opcode: "EnterScope" }
+      instruction { pc: 101 opcode: "Declare" name: 50 kind: "Const" }
+      instruction { pc: 102 opcode: "Declare" name: 51 kind: "Const" }
+      instruction { pc: 103 opcode: "LoadName" dst: 1 name: 53 strict: false }
+      instruction { pc: 104 opcode: "Construct" dst: 1 callee: 1 count: 0 }
+      instruction { pc: 105 opcode: "Initialize" name: 52 src: 1 }
+      instruction { pc: 106 opcode: "LoadName" dst: 1 name: 55 strict: false }
+      instruction { pc: 107 opcode: "LoadName" dst: 2 name: 56 strict: false }
+      instruction { pc: 108 opcode: "LoadConstant" dst: 3 constant: 57 }
+      instruction { pc: 109 opcode: "GetProperty" dst: 2 object: 2 key: 3 }
+      instruction { pc: 110 opcode: "Move" dst: 3 src: 2 }
+      instruction { pc: 111 opcode: "LoadConstant" dst: 4 constant: 58 }
+      instruction { pc: 112 opcode: "GetProperty" dst: 2 object: 2 key: 4 }
+      instruction { pc: 113 opcode: "LoadName" dst: 4 name: 59 strict: false }
+      instruction { pc: 114 opcode: "Call" dst: 2 callee: 2 count: 1 }
+      instruction { pc: 115 opcode: "NewObject" dst: 3 }
+      instruction { pc: 116 opcode: "Construct" dst: 1 callee: 1 count: 2 }
+      instruction { pc: 117 opcode: "Initialize" name: 54 src: 1 }
+      instruction { pc: 118 opcode: "LoadName" dst: 0 name: 60 strict: false }
+      instruction { pc: 119 opcode: "Move" dst: 1 src: 0 }
+      instruction { pc: 120 opcode: "LoadConstant" dst: 2 constant: 61 }
+      instruction { pc: 121 opcode: "GetProperty" dst: 0 object: 0 key: 2 }
+      instruction { pc: 122 opcode: "LoadName" dst: 2 name: 62 strict: false }
+      instruction { pc: 123 opcode: "Call" dst: 0 callee: 0 count: 1 }
+      instruction { pc: 124 opcode: "Move" dst: 1 src: 0 }
+      instruction { pc: 125 opcode: "LoadConstant" dst: 2 constant: 63 }
+      instruction { pc: 126 opcode: "GetProperty" dst: 0 object: 0 key: 2 }
+      instruction { pc: 127 opcode: "Call" dst: 0 callee: 0 count: 0 }
+      instruction { pc: 128 opcode: "Move" dst: 1 src: 0 }
+      instruction { pc: 129 opcode: "LoadConstant" dst: 2 constant: 64 }
+      instruction { pc: 130 opcode: "GetProperty" dst: 0 object: 0 key: 2 }
+      instruction { pc: 131 opcode: "LoadName" dst: 2 name: 65 strict: false }
+      instruction { pc: 132 opcode: "Call" dst: 0 callee: 0 count: 1 }
+      instruction { pc: 133 opcode: "LoadName" dst: 0 name: 66 strict: false }
+      instruction { pc: 134 opcode: "Move" dst: 1 src: 0 }
+      instruction { pc: 135 opcode: "LoadConstant" dst: 2 constant: 67 }
+      instruction { pc: 136 opcode: "GetProperty" dst: 0 object: 0 key: 2 }
+      instruction { pc: 137 opcode: "LoadName" dst: 2 name: 68 strict: false }
+      instruction { pc: 138 opcode: "Call" dst: 0 callee: 0 count: 1 }
+      instruction { pc: 139 opcode: "Move" dst: 1 src: 0 }
+      instruction { pc: 140 opcode: "LoadConstant" dst: 2 constant: 69 }
+      instruction { pc: 141 opcode: "GetProperty" dst: 0 object: 0 key: 2 }
+      instruction { pc: 142 opcode: "LoadName" dst: 2 name: 70 strict: false }
+      instruction { pc: 143 opcode: "Call" dst: 0 callee: 0 count: 1 }
+      instruction { pc: 144 opcode: "NewObject" dst: 0 }
+      instruction { pc: 145 opcode: "LoadConstant" dst: 1 constant: 71 }
+      instruction { pc: 146 opcode: "LoadName" dst: 2 name: 71 strict: false }
+      instruction { pc: 147 opcode: "DefineProperty" object: 0 key: 1 value: 2 }
+      instruction { pc: 148 opcode: "LoadConstant" dst: 1 constant: 72 }
+      instruction { pc: 149 opcode: "LoadName" dst: 2 name: 73 strict: false }
+      instruction { pc: 150 opcode: "DefineProperty" object: 0 key: 1 value: 2 }
+      instruction { pc: 151 opcode: "LoadConstant" dst: 1 constant: 74 }
+      instruction { pc: 152 opcode: "Closure" dst: 2 function: 7 }
+      instruction { pc: 153 opcode: "DefineProperty" object: 0 key: 1 value: 2 }
+      instruction { pc: 154 opcode: "LeaveScope" }
+      instruction { pc: 155 opcode: "Return" src: 0 }
+      instruction { pc: 156 opcode: "LeaveScope" }
+      instruction { pc: 157 opcode: "LoadConstant" dst: 0 constant: 75 }
+      instruction { pc: 158 opcode: "Return" src: 0 }
+      instruction { pc: 159 opcode: "RunField" index: 0 }
+      instruction { pc: 160 opcode: "LoadConstant" dst: 0 constant: 76 }
+      instruction { pc: 161 opcode: "Return" src: 0 }
+      instruction { pc: 162 opcode: "This" dst: 0 }
+      instruction { pc: 163 opcode: "Argument" dst: 1 index: 0 }
+      instruction { pc: 164 opcode: "LoadConstant" dst: 2 constant: 77 }
+      instruction { pc: 165 opcode: "DefineProperty" object: 0 key: 1 value: 2 }
+      instruction { pc: 166 opcode: "LoadConstant" dst: 0 constant: 78 }
+      instruction { pc: 167 opcode: "Return" src: 0 }
+      instruction { pc: 168 opcode: "Declare" name: 79 kind: "Var" }
+      instruction { pc: 169 opcode: "Argument" dst: 0 index: 0 }
+      instruction { pc: 170 opcode: "StoreName" name: 79 src: 0 strict: true }
+      instruction { pc: 171 opcode: "EnterBody" parameter_expressions: false }
+      instruction { pc: 172 opcode: "This" dst: 0 }
+      instruction { pc: 173 opcode: "LoadName" dst: 1 name: 81 strict: true }
+      instruction { pc: 174 opcode: "SetPrivate" object: 0 name: 80 value: 1 }
+      instruction { pc: 175 opcode: "LoadConstant" dst: 0 constant: 82 }
+      instruction { pc: 176 opcode: "Return" src: 0 }
+      instruction { pc: 177 opcode: "Declare" name: 83 kind: "Var" }
+      instruction { pc: 178 opcode: "Argument" dst: 0 index: 0 }
+      instruction { pc: 179 opcode: "StoreName" name: 83 src: 0 strict: true }
+      instruction { pc: 180 opcode: "EnterBody" parameter_expressions: false }
+      instruction { pc: 181 opcode: "This" dst: 0 }
+      instruction { pc: 182 opcode: "LoadConstant" dst: 1 constant: 84 }
+      instruction { pc: 183 opcode: "Branch" test: 0 target: 185 when: "Nullish" }
+      instruction { pc: 184 opcode: "ToPropertyKey" dst: 1 src: 1 }
+      instruction { pc: 185 opcode: "GetProperty" dst: 2 object: 0 key: 1 }
+      instruction { pc: 186 opcode: "LoadName" dst: 3 name: 85 strict: true }
+      instruction { pc: 187 opcode: "Binary" dst: 2 left: 2 right: 3 op: "Add" }
+      instruction { pc: 188 opcode: "SetProperty" object: 0 key: 1 value: 2 strict: true }
+      instruction { pc: 189 opcode: "LoadConstant" dst: 0 constant: 86 }
+      instruction { pc: 190 opcode: "Return" src: 0 }
+      instruction { pc: 191 opcode: "Declare" name: 87 kind: "Var" }
+      instruction { pc: 192 opcode: "Declare" name: 88 kind: "Var" }
+      instruction { pc: 193 opcode: "Argument" dst: 0 index: 0 }
+      instruction { pc: 194 opcode: "StoreName" name: 88 src: 0 strict: false }
+      instruction { pc: 195 opcode: "Argument" dst: 0 index: 1 }
+      instruction { pc: 196 opcode: "StoreName" name: 87 src: 0 strict: false }
+      instruction { pc: 197 opcode: "EnterBody" parameter_expressions: false }
+      instruction { pc: 198 opcode: "ResolveName" dst: 0 name: 89 }
+      instruction { pc: 199 opcode: "GetResolved" dst: 0 reference: 0 strict: false }
+      instruction { pc: 200 opcode: "Unary" dst: 0 src: 0 op: "Increment" }
+      instruction { pc: 201 opcode: "PutResolved" reference: 0 value: 0 strict: false }
+      instruction { pc: 202 opcode: "LoadName" dst: 0 name: 90 strict: false }
+      instruction { pc: 203 opcode: "StartList" list: 0 }
+      instruction { pc: 204 opcode: "LoadName" dst: 1 name: 91 strict: false }
+      instruction { pc: 205 opcode: "IteratorKey" dst: 4 }
+      instruction { pc: 206 opcode: "GetProperty" dst: 4 object: 1 key: 4 }
+      instruction { pc: 207 opcode: "Move" dst: 5 src: 1 }
+      instruction { pc: 208 opcode: "Call" dst: 1 callee: 4 count: 0 }
+      instruction { pc: 209 opcode: "RequireObject" src: 1 kind: "Iterator" }
+      instruction { pc: 210 opcode: "LoadConstant" dst: 4 constant: 92 }
+      instruction { pc: 211 opcode: "GetProperty" dst: 2 object: 1 key: 4 }
+      instruction { pc: 212 opcode: "Move" dst: 4 src: 2 }
+      instruction { pc: 213 opcode: "Move" dst: 5 src: 1 }
+      instruction { pc: 214 opcode: "Call" dst: 3 callee: 4 count: 0 }
+      instruction { pc: 215 opcode: "RequireObject" src: 3 kind: "Iterator" }
+      instruction { pc: 216 opcode: "LoadConstant" dst: 4 constant: 93 }
+      instruction { pc: 217 opcode: "GetProperty" dst: 4 object: 3 key: 4 }
+      instruction { pc: 218 opcode: "Branch" test: 4 target: 223 when: "Truthy" }
+      instruction { pc: 219 opcode: "LoadConstant" dst: 4 constant: 94 }
+      instruction { pc: 220 opcode: "GetProperty" dst: 3 object: 3 key: 4 }
+      instruction { pc: 221 opcode: "AppendList" list: 0 value: 3 }
+      instruction { pc: 222 opcode: "Jump" target: 212 }
+      instruction { pc: 223 opcode: "CallList" dst: 0 callee: 0 list: 0 kind: "Construct" }
+      instruction { pc: 224 opcode: "Return" src: 0 }
+      instruction { pc: 225 opcode: "LoadConstant" dst: 0 constant: 95 }
+      instruction { pc: 226 opcode: "Return" src: 0 }
+      instruction { pc: 227 opcode: "Declare" name: 96 kind: "Var" }
+      instruction { pc: 228 opcode: "Argument" dst: 0 index: 0 }
+      instruction { pc: 229 opcode: "StoreName" name: 96 src: 0 strict: false }
+      instruction { pc: 230 opcode: "EnterBody" parameter_expressions: false }
+      instruction { pc: 231 opcode: "ResolveName" dst: 0 name: 97 }
+      instruction { pc: 232 opcode: "LoadName" dst: 0 name: 98 strict: false }
+      instruction { pc: 233 opcode: "PutResolved" reference: 0 value: 0 strict: false }
+      instruction { pc: 234 opcode: "LoadConstant" dst: 0 constant: 99 }
+      instruction { pc: 235 opcode: "Return" src: 0 }
+      instruction { pc: 236 opcode: "LoadName" dst: 0 name: 100 strict: false }
+      instruction { pc: 237 opcode: "LoadName" dst: 1 name: 101 strict: false }
+      instruction { pc: 238 opcode: "Binary" dst: 0 left: 0 right: 1 op: "Add" }
+      instruction { pc: 239 opcode: "Return" src: 0 }
+    }
+  }
+}

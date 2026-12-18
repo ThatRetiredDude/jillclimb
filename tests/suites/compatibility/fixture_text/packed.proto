@@ -1,0 +1,119 @@
+syntax = "proto2";
+
+package jillclimb.fixture;
+
+// A packed program, before migration. Source lines retain their terminators
+// and may contain the interpreter's surrogate encoding instead of UTF-8.
+message Payload {
+  repeated bytes source_line = 1;
+  repeated Constant constant = 2;
+  repeated Function function = 3;
+  repeated ModuleEntry module_entry = 4;
+  repeated Instruction instruction = 5;
+  optional bytes pool_tail_le = 6;
+}
+
+// Compiler output normally owns successive ranges. A verified cache can
+// also point back into the same pool, even across literal kinds.
+message LiteralRange {
+  required uint32 start_units = 1;
+  required uint32 length = 2; // UTF-16 units for strings, 32-bit limbs for BigInt.
+}
+
+message Constant {
+  enum Special { UNDEFINED = 0; NULL_VALUE = 1; }
+  required uint32 id = 1;
+  optional bytes padding_le = 2;
+  oneof value {
+    Special special = 3;
+    bool boolean = 4;
+    fixed64 number_bits = 5;
+    string text = 6;
+    bytes utf16_le = 7;
+    bytes bigint_limbs_le = 8;
+    LiteralRange string_range = 9;
+    LiteralRange bigint_range = 10;
+  }
+}
+
+message Function {
+  required uint32 id = 1;
+  required string kind = 2;
+  required bool strict = 3;
+  required uint32 entry_pc = 4;
+  required uint32 registers = 5;
+  required uint32 length = 6;
+  optional uint32 name_constant = 7;
+  required uint32 source_start = 8;
+  required uint32 source_end = 9;
+}
+
+// The interpreter's packed record declarations supply the opcode names,
+// operand order and selector dictionaries. The host checks that each
+// record contains exactly the fields required by its opcode.
+message ModuleEntry {
+  required uint32 id = 1;
+  required string opcode = 2;
+  optional uint32 specifier = 3;
+  optional uint32 key = 4;
+  optional uint32 value = 5;
+  optional uint32 local = 6;
+  optional uint32 imported = 7;
+  optional uint32 exported = 8;
+  optional uint32 name = 9;
+  optional uint32 function = 10;
+  optional string kind = 11;
+}
+
+message Instruction {
+  required uint32 pc = 1;
+  required string opcode = 2;
+  optional uint32 dst = 3;
+  optional uint32 src = 4;
+  optional uint32 constant = 5;
+  optional uint32 left = 6;
+  optional uint32 right = 7;
+  optional uint32 target = 8;
+  optional uint32 test = 9;
+  optional uint32 name = 10;
+  optional uint32 object = 11;
+  optional uint32 key = 12;
+  optional uint32 value = 13;
+  optional uint32 callee = 14;
+  optional uint32 count = 15;
+  optional uint32 scopes = 16;
+  optional uint32 function = 17;
+  optional uint32 index = 18;
+  optional uint32 start = 19;
+  optional uint32 pattern = 20;
+  optional uint32 flags = 21;
+  optional uint32 enumerator = 22;
+  optional uint32 first = 23;
+  optional uint32 returned = 24;
+  optional uint32 iterator = 25;
+  optional uint32 next = 26;
+  optional uint32 error = 27;
+  optional uint32 suppressed = 28;
+  optional uint32 reference = 29;
+  optional uint32 class = 30;
+  optional uint32 list = 31;
+  optional uint32 specifier = 32;
+  optional uint32 options = 33;
+  optional uint32 fields = 34;
+  optional uint32 parent = 35;
+  optional uint32 heritage = 36;
+  optional uint32 property = 37;
+  optional uint32 end = 38;
+  oneof selector {
+    string op = 39;
+    string when = 40;
+    string kind = 41;
+    string phase = 42;
+    bool strict = 43;
+    bool mapped = 44;
+    bool parameter_expressions = 45;
+    bool asynchronous = 46;
+    bool rejected = 47;
+    bool named = 48;
+  }
+}

@@ -1,0 +1,19 @@
+load("//build:rust.bzl", "host_library")
+
+host_library(
+    name = "imports",
+    testonly = True,
+    src = "lib.rs",
+    compile_data = glob([
+        "*.js",
+        "*.mjs",
+        "cases/*.js",
+    ]),
+    visibility = ["//tests/suites/compatibility:__pkg__"],
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/compatibility/fixture_text",
+        "//tests/suites/snapshot_examples",
+    ],
+)

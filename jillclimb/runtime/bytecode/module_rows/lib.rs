@@ -163,7 +163,11 @@ impl<'a, H: Cancellation> ModuleVerifier<'a, H> {
 
     // Keep one ordinal per keyed row, with a request scope only for
     // attributes. Local and export names each span the whole module.
-    fn link(&mut self, slots: &mut [VerificationSlot]) -> Result<(), Fault<Infallible>> {
+    fn link(
+        &mut self,
+        slots: &mut [VerificationSlot],
+        legacy: &mut Option<usize>,
+    ) -> Result<(), Fault<Infallible>> {
         let mut count = 0usize;
         let mut request = 0;
         for index in 0..self.image.sections.module_entries {
@@ -185,23 +189,235 @@ impl<'a, H: Cancellation> ModuleVerifier<'a, H> {
         }
         let rows = slots.get_mut(..count).ok_or(Fault::Capacity)?;
         jillclimb_index_sort::sort(rows, |row| Some(row), |a, b| self.compare(a, b))?;
-        for pair in rows.array_windows::<2>() {
-            let &[a, b] = pair;
-            if self.compare(a, b)? == Ordering::Equal
-                && !(is_var(self.entry(a.row().0)?) && is_var(self.entry(b.row().0)?))
-            {
-                return Err(Fault::Bytecode(BytecodeError::Module));
+        let mut start = 0;
+        let mut first = 0;
+        for index in 1..count {
+            let a = *rows
+                .get(index.checked_sub(1).ok_or(Fault::Overflow)?)
+                .ok_or(Fault::Capacity)?;
+            let b = *rows.get(index).ok_or(Fault::Capacity)?;
+            if self.compare(a, b)? == Ordering::Equal {
+                if !(is_var(self.entry(a.row().0)?) && is_var(self.entry(b.row().0)?)) {
+                    return Err(Fault::Bytecode(BytecodeError::Module));
+                }
+                if b.row().0 < rows.get(first).ok_or(Fault::Capacity)?.row().0 {
+                    first = index;
+                }
+            } else {
+                if legacy.is_some() {
+                    self.record_first(rows.get_mut(start..index).ok_or(Fault::Capacity)?, first)?;
+                }
+                start = index;
+                first = index;
             }
+        }
+        if legacy.is_some() {
+            self.record_first(rows.get_mut(start..).ok_or(Fault::Capacity)?, first)?;
         }
         // A local export can precede its declaration. Its target must
         // equal a well-formed local, even if its constant ID differs.
         for index in 0..self.image.sections.module_entries {
             self.work(1)?;
             if let ModuleEntry::Export { local, .. } = self.entry(index)? {
-                self.require_local(rows, local)?;
+                let matched = self.require_local(rows, local)?;
+                if let Some(work) = *legacy {
+                    *legacy = self.legacy_export(rows, matched, local, work)?;
+                }
             }
         }
+        if legacy.is_some() {
+            self.legacy_rows(rows, legacy)?;
+        }
         Ok(())
+    }
+
+    // The old forward scan stopped at the first declaration in source order.
+    // Equal var bindings need not be in source order after the current sort.
+    fn record_first(
+        &mut self,
+        rows: &mut [VerificationSlot],
+        first: usize,
+    ) -> Result<(), Fault<Infallible>> {
+        let first = u32::try_from(first).map_err(|_| Fault::Overflow)?;
+        for row in rows {
+            self.budget.poll(self.host).map_err(Stop::fault)?;
+            *row.access_mut() = first;
+        }
+        Ok(())
+    }
+
+    fn legacy_export(
+        &self,
+        rows: &mut [VerificationSlot],
+        matched: VerificationSlot,
+        local: ConstantId,
+        work: usize,
+    ) -> Result<Option<usize>, Fault<Infallible>> {
+        let first = matched.access().ok_or(Fault::InvalidState)?;
+        let row = rows
+            .get_mut(usize::try_from(first).map_err(|_| Fault::Overflow)?)
+            .ok_or(Fault::Capacity)?;
+        let (index, aliases) = row.row();
+        let size = self.text(local)?.len();
+        let ordinal = usize::try_from(index).map_err(|_| Fault::Overflow)?;
+        // The old verifier validated the local operand as UTF-16, visited
+        // every row up to the match, and compared distinct IDs by spelling.
+        let equal = if local == self.key(*row)?.2 { 0 } else { size };
+        let work = work
+            .checked_add(size >> 1)
+            .and_then(|n| n.checked_add(ordinal))
+            .and_then(|n| n.checked_add(1))
+            .and_then(|n| n.checked_add(equal));
+        // Locals have no attribute scope. Reuse that word to count scans
+        // that also compared this local against all preceding locals.
+        *row = VerificationSlot::module(index, aliases.checked_add(1).ok_or(Fault::Overflow)?);
+        *row.access_mut() = first;
+        Ok(work)
+    }
+
+    // Only the old writer becomes impossible if a quadratic charge
+    // overflows. A v23 image from the indexed writer can still fit.
+    fn legacy_rows(
+        &mut self,
+        mut rows: &mut [VerificationSlot],
+        work: &mut Option<usize>,
+    ) -> Result<(), Fault<Infallible>> {
+        while let Some(&first) = rows.first() {
+            let (domain, scope, name) = self.key(first)?;
+            let size = self.text(name)?.len();
+            let mut count = 0usize;
+            for row in &mut *rows {
+                self.budget.poll(self.host).map_err(Stop::fault)?;
+                let (kind, group, id) = self.key(*row)?;
+                if domain != kind
+                    || (domain == Domain::Attribute && scope != group)
+                    || self.text(id)?.len() != size
+                {
+                    break;
+                }
+                // Duplicate checks walked every earlier row, stopping at
+                // the request itself for an attribute.
+                let (index, _) = row.row();
+                let start = if domain == Domain::Attribute {
+                    scope
+                } else {
+                    0
+                };
+                let scanned = index.checked_sub(start).ok_or(Fault::Overflow)?;
+                let scanned = usize::try_from(scanned).map_err(|_| Fault::Overflow)?;
+                *work = work.and_then(|n| n.checked_add(scanned));
+                let aliases = if domain == Domain::Local { group } else { 0 };
+                *row = VerificationSlot::module(index, aliases);
+                count = count.checked_add(1).ok_or(Fault::Overflow)?;
+            }
+            let (group, tail) = rows.split_at_mut_checked(count).ok_or(Fault::Capacity)?;
+            self.legacy_comparisons(group, size, work)?;
+            rows = tail;
+        }
+        Ok(())
+    }
+
+    // Each old comparison charged a 1024-byte block iff every preceding
+    // block matched. Count earlier rows with the same prefix instead of
+    // re-running a quadratic number of string comparisons.
+    fn legacy_comparisons(
+        &mut self,
+        mut rows: &mut [VerificationSlot],
+        size: usize,
+        work: &mut Option<usize>,
+    ) -> Result<(), Fault<Infallible>> {
+        jillclimb_index_sort::sort(
+            rows,
+            |row| Some(row),
+            |a, b| {
+                self.budget.poll(self.host).map_err(Stop::fault)?;
+                Ok::<_, Fault<Infallible>>(self.key(a)?.2.0.cmp(&self.key(b)?.2.0))
+            },
+        )?;
+        // A repeated ID never inspected the text. Only var declarations
+        // can repeat, and none after the first can be an export target.
+        let mut repeated = Some(0usize);
+        let mut last = None;
+        let mut start = 0;
+        for (index, row) in rows.iter().enumerate() {
+            self.budget.poll(self.host).map_err(Stop::fault)?;
+            let id = self.key(*row)?.2;
+            if last != Some(id) {
+                start = index;
+                last = Some(id);
+            }
+            let earlier = index.checked_sub(start).ok_or(Fault::Overflow)?;
+            repeated = repeated.and_then(|n| n.checked_add(earlier));
+        }
+        for offset in (0..size).step_by(1024) {
+            jillclimb_index_sort::sort(
+                rows,
+                |row| Some(row),
+                |a, b| {
+                    self.budget.poll(self.host).map_err(Stop::fault)?;
+                    Ok::<_, Fault<Infallible>>(
+                        self.prefix(a, offset)?
+                            .cmp(&self.prefix(b, offset)?)
+                            .then(a.row().0.cmp(&b.row().0)),
+                    )
+                },
+            )?;
+            let mut pairs = Some(0usize);
+            let mut previous = None;
+            let mut begin = 0;
+            let mut pending = None;
+            let mut retained = 0usize;
+            for index in 0..rows.len() {
+                self.budget.poll(self.host).map_err(Stop::fault)?;
+                let mut row = *rows.get(index).ok_or(Fault::Capacity)?;
+                let current = self.prefix(row, offset)?;
+                if previous != Some(current) {
+                    begin = index;
+                    previous = Some(current);
+                }
+                *row.access_mut() = u32::try_from(begin).map_err(|_| Fault::Overflow)?;
+                // Drop singleton prefixes. A single long matching pair
+                // must not keep unrelated overlapping text ranges active.
+                if index == begin {
+                    pending = Some(row);
+                    continue;
+                }
+                for active in pending.take().into_iter().chain([row]) {
+                    *rows.get_mut(retained).ok_or(Fault::Capacity)? = active;
+                    retained = retained.checked_add(1).ok_or(Fault::Overflow)?;
+                }
+                let aliases = usize::try_from(row.row().1).map_err(|_| Fault::Overflow)?;
+                let weight = aliases.checked_add(1).ok_or(Fault::Overflow)?;
+                let earlier = index.checked_sub(begin).ok_or(Fault::Overflow)?;
+                // Even before subtracting repeated IDs this count is
+                // bounded by the old writer's per-row scan charges.
+                pairs = pairs.and_then(|n| n.checked_add(earlier.checked_mul(weight)?));
+            }
+            // A long attribute key may be shared by many requests. Do
+            // not visit its suffix when no pair still needs comparison.
+            let distinct = pairs.and_then(|n| n.checked_sub(repeated?));
+            if distinct == Some(0) {
+                break;
+            }
+            rows = rows.get_mut(..retained).ok_or(Fault::Capacity)?;
+            let bytes = size.checked_sub(offset).ok_or(Fault::Overflow)?.min(1024);
+            *work = distinct
+                .and_then(|n| n.checked_mul(bytes))
+                .and_then(|n| n.checked_add((*work)?));
+        }
+        Ok(())
+    }
+
+    fn prefix(
+        &self,
+        row: VerificationSlot,
+        offset: usize,
+    ) -> Result<(Option<u32>, &'a [u8]), Fault<Infallible>> {
+        let text = self.text(self.key(row)?.2)?;
+        let block = text
+            .get(offset.saturating_sub(1024)..offset)
+            .ok_or(Fault::Capacity)?;
+        Ok((row.access(), block))
     }
 
     fn key(&self, row: VerificationSlot) -> Result<(Domain, u32, ConstantId), Fault<Infallible>> {
@@ -228,7 +444,7 @@ impl<'a, H: Cancellation> ModuleVerifier<'a, H> {
         &mut self,
         mut rows: &[VerificationSlot],
         local: ConstantId,
-    ) -> Result<(), Fault<Infallible>> {
+    ) -> Result<VerificationSlot, Fault<Infallible>> {
         while !rows.is_empty() {
             self.work(1)?;
             let (before, rest) = rows
@@ -242,7 +458,7 @@ impl<'a, H: Cancellation> ModuleVerifier<'a, H> {
                 Domain::Local.cmp(&domain)
             };
             match order {
-                Ordering::Equal => return Ok(()),
+                Ordering::Equal => return Ok(mid),
                 Ordering::Less => rows = before,
                 Ordering::Greater => rows = after,
             }
@@ -299,6 +515,7 @@ pub fn link<H>(
     image: &Image,
     bytes: &[u8],
     slots: &mut [VerificationSlot],
+    legacy: &mut Option<usize>,
 ) -> Result<(), Fault<Infallible>>
 where
     H: Cancellation,
@@ -309,7 +526,7 @@ where
         image,
         bytes,
     }
-    .link(slots)
+    .link(slots, legacy)
 }
 
 pub fn verify<H>(

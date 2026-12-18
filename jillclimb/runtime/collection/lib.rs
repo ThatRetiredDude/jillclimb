@@ -504,19 +504,25 @@ where
         W: Writer,
     {
         let capacity = self.buffer.read()?.len();
-        out.size(self.used)?;
-        out.size(capacity)?;
+        out.begin("collections")?;
+        out.named_size("used", self.used)?;
+        out.named_size("capacity", capacity)?;
         for position in 0..self.used {
             let index = u32::try_from(position).map_err(|_| Fault::Overflow)?;
+            out.begin("collection_slot")?;
             let cleared = match self.slot(index)? {
                 Slot::Table(table) => {
-                    out.u8(match table.kind {
-                        Kind::Map => 0,
-                        Kind::Set => 1,
-                        Kind::WeakMap => 2,
-                        Kind::WeakSet => 3,
-                    })?;
-                    out.u32(table.owner.index())?;
+                    out.named_u8(
+                        "kind",
+                        match table.kind {
+                            Kind::Map => 0,
+                            Kind::Set => 1,
+                            Kind::WeakMap => 2,
+                            Kind::WeakSet => 3,
+                        },
+                    )?;
+                    out.named_u32("owner_id", table.owner.index())?;
+                    out.end()?;
                     continue;
                 }
                 Slot::Cleared(owner) => owner,
@@ -524,16 +530,18 @@ where
                     let table = self.table(item.owner)?;
                     if table.first.is_some_and(|first| index >= first.get()) {
                         item.write_snapshot(out, table.kind)?;
+                        out.end()?;
                         continue;
                     }
                     item.owner
                 }
                 Slot::Empty => return Err(SnapshotError::Invalid),
             };
-            out.u8(4)?;
-            cleared.write_snapshot(out)?;
+            out.named_u8("kind", 4)?;
+            out.named_u32("owner_id", cleared.0)?;
+            out.end()?;
         }
-        Ok(())
+        out.end()
     }
 
     /// The isolated realm must validate both directions of heap references
@@ -548,8 +556,9 @@ where
             + Host<Error = E>,
         R: Reader,
     {
-        let used = input.size()?;
-        let capacity = input.size()?;
+        input.begin("collections")?;
+        let used = input.named_size("used")?;
+        let capacity = input.named_size("capacity")?;
         if used > capacity || u32::try_from(capacity).is_err() {
             return Err(SnapshotError::Invalid);
         }
@@ -561,6 +570,7 @@ where
                 .ok_or(Fault::Overflow)?,
         )?;
         if capacity == 0 {
+            input.end()?;
             return Ok(Self::new());
         }
         let (slots, mut guard) = pin!(Self::request(host, budget, capacity)).await?;
@@ -570,8 +580,11 @@ where
             error: PhantomData,
         };
         for _ in 0..used {
+            input.begin("collection_slot")?;
             result.read_record(host, &mut guard, input)?;
+            input.end()?;
         }
+        input.end()?;
         guard.poll(host).map_err(Stop::fault)?;
         guard.keep();
         Ok(result)
@@ -587,8 +600,8 @@ where
         H: Host<Error = E>,
         R: Reader,
     {
-        let tag = input.u8()?;
-        let owner = input.u32()?;
+        let tag = input.named_u8("kind")?;
+        let owner = input.named_u32("owner_id")?;
         let record = match tag {
             0..=3 => {
                 let kind = match tag {
@@ -608,19 +621,19 @@ where
                     }
                     Slot::Cleared(id)
                 } else {
-                    let key = input.value()?;
+                    let key = input.named_value("key")?;
                     if key.same_value(Value::Number(-0.0))
                         || table.kind.is_weak()
                             && !matches!(key, Value::Object(_) | Value::Symbol(_))
                     {
                         return Err(SnapshotError::Invalid);
                     }
-                    let value = if !input.flag()? {
+                    let value = if !input.named_flag("has_value")? {
                         None
                     } else if table.kind.is_set() {
                         Some(key)
                     } else {
-                        Some(input.value()?)
+                        Some(input.named_value("value")?)
                     };
                     let found = self.search(id, key, || input.check())?;
                     if found.value().is_some() {
@@ -912,7 +925,7 @@ impl CollectionId {
         H: Host,
         W: Writer,
     {
-        out.u32(self.0)
+        out.named_u32("collection_id", self.0)
     }
 
     pub fn read_snapshot<H, R>(
@@ -922,7 +935,7 @@ impl CollectionId {
         H: Host,
         R: Reader,
     {
-        Ok(Self(input.u32()?))
+        Ok(Self(input.named_u32("collection_id")?))
     }
 }
 
@@ -966,20 +979,25 @@ impl CollectionIterator {
         H: Host,
         W: Writer,
     {
+        out.begin("collection_iterator")?;
         self.collection.write_snapshot(out)?;
-        out.u8(match self.mode {
-            Mode::Keys => 0,
-            Mode::Values => 1,
-            Mode::Entries => 2,
-        })?;
+        out.named_u8(
+            "iteration_mode",
+            match self.mode {
+                Mode::Keys => 0,
+                Mode::Values => 1,
+                Mode::Entries => 2,
+            },
+        )?;
         match self.cursor {
-            Cursor::Start => out.u8(0),
-            Cursor::Done => out.u8(1),
+            Cursor::Start => out.named_u8("collection_cursor", 0),
+            Cursor::Done => out.named_u8("collection_cursor", 1),
             Cursor::After(index) => {
-                out.u8(2)?;
-                out.u32(index.get())
+                out.named_u8("collection_cursor", 2)?;
+                out.named_u32("after_index", index.get())
             }
-        }
+        }?;
+        out.end()
     }
 
     pub fn read_snapshot<H, R>(
@@ -989,19 +1007,23 @@ impl CollectionIterator {
         H: Host,
         R: Reader,
     {
+        input.begin("collection_iterator")?;
         let collection = CollectionId::read_snapshot(input)?;
-        let mode = match input.u8()? {
+        let mode = match input.named_u8("iteration_mode")? {
             0 => Mode::Keys,
             1 => Mode::Values,
             2 => Mode::Entries,
             _ => return Err(SnapshotError::Invalid),
         };
-        let cursor = match input.u8()? {
+        let cursor = match input.named_u8("collection_cursor")? {
             0 => Cursor::Start,
             1 => Cursor::Done,
-            2 => Cursor::After(NonZeroU32::new(input.u32()?).ok_or(SnapshotError::Invalid)?),
+            2 => Cursor::After(
+                NonZeroU32::new(input.named_u32("after_index")?).ok_or(SnapshotError::Invalid)?,
+            ),
             _ => return Err(SnapshotError::Invalid),
         };
+        input.end()?;
         Ok(Self {
             collection,
             mode,
@@ -1108,14 +1130,14 @@ impl Item {
         H: Host,
         W: Writer,
     {
-        out.u8(5)?;
-        self.owner.write_snapshot(out)?;
-        out.value(self.key)?;
-        out.flag(self.value.is_some())?;
+        out.named_u8("kind", 5)?;
+        out.named_u32("owner_id", self.owner.0)?;
+        out.named_value("key", self.key)?;
+        out.named_flag("has_value", self.value.is_some())?;
         if let Some(value) = self.value
             && !kind.is_set()
         {
-            out.value(value)?;
+            out.named_value("value", value)?;
         }
         Ok(())
     }

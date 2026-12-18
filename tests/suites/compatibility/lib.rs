@@ -1,0 +1,368 @@
+//! Source corpus and trusted host metadata for frozen interpreter streams.
+#![forbid(unsafe_code)]
+
+use jillclimb::bytecode::BYTECODE_VERSION;
+use jillclimb::{
+    Budget, Checkpoint, CompileOptions, Goal, Policy, Program, Realm, Resource, SNAPSHOT_VERSION,
+    Value, compile,
+};
+use jillclimb_fixture_text::Text;
+use jillclimb_host::{Local, run};
+use jillclimb_snapshot::Encoder;
+
+macro_rules! script {
+    ($name:literal, $first:expr $(, $after:expr)?) => {
+        Case {
+            prefix: concat!($name, "/"),
+            first: $first,
+            source: include_str!(concat!("corpus/", $name, ".raw.js")),
+            probes: &[include_str!(concat!("corpus/", $name, ".resume.js")) $(, $after)?],
+            options: SCRIPT,
+            drain_before_save: false,
+        }
+    };
+}
+
+const CHECK_JOBS: &str = include_str!("cases/check_jobs.js");
+
+const SCRIPT: CompileOptions = CompileOptions {
+    goal: Goal::Script,
+    strict: false,
+};
+
+/// Each case starts with its real first writers, never the current version constants.
+pub const CASES: &[Case] = &[
+    Case {
+        prefix: "",
+        first: (26, 18),
+        source: include_str!("setup.raw.js"),
+        probes: &[
+            include_str!("resume.js"),
+            include_str!("cases/check_trace.js"),
+        ],
+        options: SCRIPT,
+        drain_before_save: false,
+    },
+    Case {
+        drain_before_save: true,
+        ..script!("bindings", (26, 22))
+    },
+    script!("buffers", (26, 18), CHECK_JOBS),
+    script!("builtins", (26, 18)),
+    script!("callbacks", (26, 22), CHECK_JOBS),
+    script!("capture_cost", (26, 22)),
+    script!("collisions", (34, 24)),
+    script!("continuations", (26, 18), CHECK_JOBS),
+    Case {
+        drain_before_save: true,
+        ..script!("cursors", (26, 22), CHECK_JOBS)
+    },
+    script!("deferred", (34, 24)),
+    script!("duration_styles", (29, 24)),
+    script!("dynamic", (26, 18)),
+    script!("formats", (26, 18)),
+    script!("frame_groups", (29, 24)),
+    script!("heap", (26, 18)),
+    script!("indexed_names", (27, 23)),
+    script!("indices", (34, 24)),
+    script!("intl", (26, 18)),
+    script!("iterators", (26, 18), CHECK_JOBS),
+    script!("jobs", (26, 18), CHECK_JOBS),
+    script!("language", (26, 18)),
+    script!("legacy", (26, 18)),
+    script!("links", (26, 18)),
+    script!("mapped", (34, 24)),
+    script!("numbers", (26, 18)),
+    script!("patterns", (26, 18)),
+    script!("precision", (26, 22)),
+    script!("properties", (26, 18)),
+    script!("ranked", (34, 24)),
+    script!("retained", (26, 18)),
+    script!("registers", (26, 18)),
+    Case {
+        drain_before_save: true,
+        ..script!("staged", (26, 18), CHECK_JOBS)
+    },
+    Case {
+        options: CompileOptions {
+            strict: true,
+            ..SCRIPT
+        },
+        ..script!("strict", (26, 18))
+    },
+    script!("styles", (26, 22)),
+    script!("unit_argument", (27, 23)),
+    script!("validation", (29, 24)),
+    Case {
+        prefix: "module/",
+        first: (26, 18),
+        source: include_str!("corpus/module.mjs"),
+        probes: &[include_str!("corpus/module.resume.js")],
+        options: CompileOptions {
+            goal: Goal::Module,
+            ..SCRIPT
+        },
+        drain_before_save: false,
+    },
+    Case {
+        prefix: "module_rows/",
+        first: (27, 23),
+        source: include_str!("corpus/module_rows.mjs"),
+        probes: &[include_str!("corpus/module_rows.resume.js")],
+        options: CompileOptions {
+            goal: Goal::Module,
+            ..SCRIPT
+        },
+        drain_before_save: false,
+    },
+];
+
+/// These realms need a host to recreate grants and stage the queue before saving.
+pub const HOST_CASES: &[HostCase] = &[
+    HostCase {
+        name: "parameters",
+        first: (26, 22),
+        record: jillclimb_shared::record_parameters,
+        restore: jillclimb_shared::restore_parameters,
+    },
+    HostCase {
+        name: "reused_name",
+        first: (29, 24),
+        record: jillclimb_shared::record_reused_name,
+        restore: jillclimb_shared::restore_reused_name,
+    },
+    HostCase {
+        name: "protected",
+        first: (26, 22),
+        record: jillclimb_shared::record_protected,
+        restore: jillclimb_shared::restore_protected,
+    },
+    HostCase {
+        name: "settled",
+        first: (26, 22),
+        record: jillclimb_imports::settled_record,
+        restore: jillclimb_imports::settled_restore,
+    },
+    HostCase {
+        name: "waiting",
+        first: (26, 22),
+        record: jillclimb_imports::waiting_record,
+        restore: jillclimb_imports::waiting_restore,
+    },
+    HostCase {
+        name: "history",
+        first: (26, 22),
+        record: jillclimb_imports::history_record,
+        restore: jillclimb_imports::history_restore,
+    },
+    HostCase {
+        name: "growth",
+        first: (26, 22),
+        record: jillclimb_shared::record_growth,
+        restore: jillclimb_shared::restore_growth,
+    },
+    HostCase {
+        name: "children",
+        first: (26, 22),
+        record: jillclimb_shared::record_children,
+        restore: jillclimb_shared::restore_children,
+    },
+    HostCase {
+        name: "private",
+        first: (26, 22),
+        record: jillclimb_imports::private_record,
+        restore: jillclimb_imports::private_restore,
+    },
+    HostCase {
+        name: "aliases",
+        first: (26, 22),
+        record: jillclimb_shared::record_aliases,
+        restore: jillclimb_shared::restore_aliases,
+    },
+    HostCase {
+        name: "shared",
+        first: (26, 22),
+        record: jillclimb_shared::record,
+        restore: jillclimb_shared::restore,
+    },
+    HostCase {
+        name: "imports",
+        first: (26, 22),
+        record: jillclimb_imports::record,
+        restore: jillclimb_imports::restore,
+    },
+    HostCase {
+        name: "graph",
+        first: (26, 22),
+        record: jillclimb_imports::graph_record,
+        restore: jillclimb_imports::graph_restore,
+    },
+    HostCase {
+        name: "mirrors",
+        first: (34, 24),
+        record: jillclimb_shared::record_mirrors,
+        restore: jillclimb_shared::restore_mirrors,
+    },
+    HostCase {
+        name: "magnitudes",
+        first: (34, 24),
+        record: jillclimb_shared::record_magnitudes,
+        restore: jillclimb_shared::restore_compact,
+    },
+    HostCase {
+        name: "compact",
+        first: (34, 24),
+        record: jillclimb_shared::record_compact,
+        restore: jillclimb_shared::restore_compact,
+    },
+    HostCase {
+        name: "protected_local",
+        first: (34, 24),
+        record: || {
+            let (checkpoint, data) =
+                fixture(include_bytes!("fixtures/protected/realm-29-24.textproto"));
+            jillclimb_shared::resave_protected(&checkpoint, data)
+        },
+        restore: jillclimb_shared::restore_protected,
+    },
+    HostCase {
+        name: "adapter",
+        first: (34, 24),
+        record: jillclimb_imports::adapter_record,
+        restore: jillclimb_imports::adapter_restore,
+    },
+];
+
+pub struct HostCase {
+    pub name: &'static str,
+    pub first: (u32, u32),
+    record: fn() -> (Checkpoint, Text),
+    pub restore: fn(&Checkpoint, &[u8]),
+}
+
+pub struct Case {
+    pub prefix: &'static str,
+    pub first: (u32, u32),
+    pub source: &'static str,
+    pub probes: &'static [&'static str],
+    pub options: CompileOptions,
+    drain_before_save: bool,
+}
+
+impl Case {
+    /// The preview and main both used v24. Only these programs changed
+    /// when main distinguished implicit constructors and fixed class scopes.
+    pub fn has_main_v24(&self) -> bool {
+        matches!(
+            self.prefix,
+            "bindings/" | "callbacks/" | "dynamic/" | "links/" | "retained/"
+        )
+    }
+
+    /// Run the very same setup when recording and when executing imported code.
+    ///
+    /// # Panics
+    ///
+    /// A setup exception or failed precondition invalidates the fixture.
+    pub fn execute(&self, program: &Program<Vec<u8>>) -> Realm<'static, Local> {
+        let realm = Realm::new(&Local, &Policy::permissive());
+        let expected = if self.options.goal == Goal::Module {
+            Value::Undefined
+        } else {
+            Value::Boolean(true)
+        };
+        assert_eq!(
+            run(realm.execute(program)).unwrap(),
+            expected,
+            "{}",
+            self.prefix
+        );
+        if self.drain_before_save {
+            while run(realm.run_next_job()).unwrap() {}
+        }
+        realm
+    }
+}
+
+/// Use the identical writer for the append-only recorder and the same-version check.
+///
+/// # Panics
+///
+/// Every corpus entry must compile, execute and save successfully.
+pub fn record(mut emit: impl FnMut(&str, &[u8])) {
+    let policy = Policy::permissive();
+    // Before the first execution there is no heap or embedded bytecode.
+    let mut stream = Text::default();
+    let empty = Realm::new(&Local, &policy).snapshot(&mut stream).unwrap();
+    emit(
+        &format!("empty-{SNAPSHOT_VERSION}.textproto"),
+        &stream.encode(&empty),
+    );
+
+    for case in CASES {
+        let program = run(compile(&Local, case.source, case.options, &policy)).unwrap();
+        let mut budget = Budget::new(&policy);
+        budget
+            .spend(&Local, Resource::MemoryBytes, program.byte_len())
+            .unwrap();
+        let mut stream = Text::default();
+        let mut encoder = Encoder::new(&Local, &mut stream, &budget, 1).unwrap();
+        program.write_snapshot(&mut encoder).unwrap();
+        let checkpoint = encoder.finish().unwrap();
+        let suffix = if BYTECODE_VERSION == 24 && case.has_main_v24() {
+            "-main"
+        } else {
+            ""
+        };
+        let name = format!(
+            "{}bytecode-{BYTECODE_VERSION}{suffix}.textproto",
+            case.prefix
+        );
+        emit(&name, &stream.encode(&checkpoint));
+
+        let realm = case.execute(&program);
+        let mut stream = Text::default();
+        let checkpoint = realm.snapshot(&mut stream).unwrap();
+        let name = format!(
+            "{}realm-{SNAPSHOT_VERSION}-{BYTECODE_VERSION}.textproto",
+            case.prefix
+        );
+        emit(&name, &stream.encode(&checkpoint));
+    }
+    for case in HOST_CASES {
+        let (checkpoint, stream) = (case.record)();
+        let name = format!(
+            "{}/realm-{SNAPSHOT_VERSION}-{BYTECODE_VERSION}.textproto",
+            case.name
+        );
+        emit(&name, &stream.encode(&checkpoint));
+    }
+}
+
+/// Return the trusted extent and resource ledger separately from the encoded atoms.
+///
+/// # Panics
+///
+/// Panics on missing or unknown metadata. Only use with checked-in test fixtures.
+pub fn fixture(bytes: &[u8]) -> (Checkpoint, &[u8]) {
+    let (fields, body) = jillclimb_fixture_text::split(bytes);
+    let mut header = fields
+        .lines()
+        .map(|line| line.trim().split_once(": ").unwrap());
+    let ("logical_bytes", extent) = header.next().unwrap() else {
+        panic!("missing extent")
+    };
+    let mut budget = Budget::new(&Policy::permissive());
+    for (name, count) in header {
+        let resource = Resource::ALL
+            .iter()
+            .find(|r| r.name() == name)
+            .unwrap_or_else(|| panic!("unknown resource: {name}"));
+        budget
+            .spend(&Local, *resource, count.parse().unwrap())
+            .unwrap();
+    }
+    let checkpoint =
+        Checkpoint::from_trusted_parts(&Local, &budget, extent.parse().unwrap()).unwrap();
+    (checkpoint, body)
+}

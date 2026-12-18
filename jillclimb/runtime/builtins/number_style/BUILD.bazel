@@ -3,6 +3,7 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "number_style",
     src = "lib.rs",
+    proc_macro_deps = ["//build/snapshot_derive"],
     visibility = [
         "//jillclimb:__subpackages__",
         "//tests/suites:__subpackages__",
@@ -13,5 +14,6 @@ interpreter_library(
         "//jillclimb/runtime/builtins/numbering_system",
         "//jillclimb/runtime/builtins/plural_rules",
         "//jillclimb/runtime/builtins/rounding",
+        "//jillclimb/runtime/snapshot",
     ],
 )

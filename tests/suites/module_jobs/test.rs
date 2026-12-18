@@ -979,6 +979,83 @@ fn cached_import_requires_the_original_dependencies() {
     }
 }
 
+// The v26 writer (87f6685b) ran these two modules, drained the first import and
+// saved a second call to the same load function before dispatch:
+//   let effects=0,a,b; const load=()=>import('dep'); load().then(m=>a=m)
+//   effects===1 && a.x===41
+//   load().then(m=>b=m)
+// Only Loader::shared differed. A bare import leaves no binding to infer its target.
+
+/// A private v26 import with no saved edges cannot safely reuse its namespace.
+#[test]
+fn missing_import_graph() {
+    use jillclimb::SnapshotRecordError;
+    use jillclimb_fixture_text::Input;
+
+    let file = include_bytes!("private-26.textproto");
+    jillclimb_fixture_text::verify(file);
+    let (checkpoint, data) = jillclimb_compatibility::fixture(file);
+    let host = Services::new();
+    let mut input = Input::new(data);
+    assert!(matches!(
+        run(pin!(Realm::restore(
+            &host,
+            &Policy::permissive(),
+            &checkpoint,
+            &mut input
+        ))),
+        Err(SnapshotError::Record(
+            SnapshotRecordError::MissingImportGraph
+        ))
+    ));
+}
+
+/// Shared v26 imports retain their edges. A changed leaf blocks the job;
+/// restoring the grant reuses the original namespace without replaying effects.
+#[test]
+fn migrate_shared_import_graph() {
+    use jillclimb_fixture_text::Input;
+
+    let file = include_bytes!("shared-26.textproto");
+    jillclimb_fixture_text::verify(file);
+    let (checkpoint, data) = jillclimb_compatibility::fixture(file);
+    let host = Services::new();
+    let mut input = Input::new(data);
+    let realm = run(pin!(Realm::restore(
+        &host,
+        &Policy::permissive(),
+        &checkpoint,
+        &mut input
+    )))
+    .unwrap();
+    let loader = Loader {
+        shared: true,
+        ..Loader::default()
+    };
+    // The original grant must match the v26 source byte for byte.
+    let mut registry = [
+        program(Goal::Module, include_str!("cases/shared_26_root.raw.js")),
+        program(
+            Goal::Module,
+            include_str!("cases/rejected_async_dependency_precedes_later_siblings_2.js"),
+        ),
+    ];
+    assert!(matches!(
+        run_load(&realm, &registry, &loader),
+        Err(ExecutionError::Fault(Fault::InvalidState))
+    ));
+    assert_eq!(realm.pending_module(|_| ()).unwrap(), Some(()));
+    registry[1] = program(Goal::Module, include_str!("cases/shared_26_leaf.raw.js"));
+    drain(&realm, &registry, &loader);
+    assert_eq!(
+        script(
+            &realm,
+            include_str!("cases/cached_import_requires_the_original_dependencies_6.js")
+        ),
+        Value::Boolean(true)
+    );
+}
+
 /// A transitive dependency must grant the same image. A guest error
 /// from its resolver rejects only the new request, not the prior namespace.
 #[test]

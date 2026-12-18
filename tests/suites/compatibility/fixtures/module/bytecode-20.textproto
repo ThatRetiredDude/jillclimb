@@ -1,0 +1,106 @@
+# proto-file: snapshot.proto
+# proto-message: jillclimb.fixture.Fixture
+checkpoint {
+  logical_bytes: 1459
+  memory_bytes: 1409
+}
+stream_sha256: "ccdc31c441afcff8b680706d1d418144898b437e6b74d23da7fd20cfd9064fa4"
+
+standalone {
+  version: 1
+  program {
+    bytecode_version: 20
+    source_format: MODULE
+    strict: false
+    source_bytes: 313
+    registers: 5
+    constant_count: 20
+    instruction_count: 45
+    text_units: 74
+    function_count: 3
+    module_entry_count: 6
+    verification_work: 232
+    payload {
+      source_line: "// A module leaves its own environment and import.meta object reachable from a script.\n"
+      source_line: "export let value = 40;\n"
+      source_line: "export function step(n) { value += n; return import.meta; }\n"
+      source_line: "export function request() { return import(\"missing\"); }\n"
+      source_line: "import.meta.read = () => value;\n"
+      source_line: "globalThis.saved = {meta: import.meta, step, request};\n"
+      constant { id: 0 text: "value" }
+      constant { id: 1 text: "value" }
+      constant { id: 2 number_bits: 4630826316843712512 }
+      constant { id: 3 text: "step" }
+      constant { id: 4 text: "request" }
+      constant { id: 5 text: "read" }
+      constant { id: 6 text: "globalThis" }
+      constant { id: 7 text: "saved" }
+      constant { id: 8 text: "meta" }
+      constant { id: 9 text: "step" }
+      constant { id: 10 text: "request" }
+      constant { id: 11 special: UNDEFINED }
+      constant { id: 12 text: "n" }
+      constant { id: 13 text: "value" }
+      constant { id: 14 text: "n" }
+      constant { id: 15 special: UNDEFINED }
+      constant { id: 16 special: UNDEFINED }
+      constant { id: 17 text: "missing" }
+      constant { id: 18 special: UNDEFINED }
+      constant { id: 19 text: "value" }
+      function { id: 0 kind: "Normal" strict: true entry_pc: 23 registers: 4 length: 1 name_constant: 3 source_start: 117 source_end: 169 }
+      function { id: 1 kind: "Normal" strict: true entry_pc: 36 registers: 2 length: 0 name_constant: 4 source_start: 177 source_end: 225 }
+      function { id: 2 kind: "Arrow" strict: true entry_pc: 43 registers: 1 length: 0 source_start: 245 source_end: 256 }
+      module_entry { id: 0 opcode: "Binding" name: 0 kind: "Let" }
+      module_entry { id: 1 opcode: "Export" local: 0 exported: 0 }
+      module_entry { id: 2 opcode: "Function" name: 3 function: 0 }
+      module_entry { id: 3 opcode: "Export" local: 3 exported: 3 }
+      module_entry { id: 4 opcode: "Function" name: 4 function: 1 }
+      module_entry { id: 5 opcode: "Export" local: 4 exported: 4 }
+      instruction { pc: 0 opcode: "LoadConstant" dst: 1 constant: 2 }
+      instruction { pc: 1 opcode: "Initialize" name: 1 src: 1 }
+      instruction { pc: 2 opcode: "ImportMeta" dst: 0 }
+      instruction { pc: 3 opcode: "LoadConstant" dst: 1 constant: 5 }
+      instruction { pc: 4 opcode: "Closure" dst: 2 function: 2 }
+      instruction { pc: 5 opcode: "SetProperty" object: 0 key: 1 value: 2 strict: true }
+      instruction { pc: 6 opcode: "Move" dst: 0 src: 2 }
+      instruction { pc: 7 opcode: "LoadName" dst: 0 name: 6 strict: false }
+      instruction { pc: 8 opcode: "LoadConstant" dst: 1 constant: 7 }
+      instruction { pc: 9 opcode: "NewObject" dst: 2 }
+      instruction { pc: 10 opcode: "LoadConstant" dst: 3 constant: 8 }
+      instruction { pc: 11 opcode: "ImportMeta" dst: 4 }
+      instruction { pc: 12 opcode: "DefineProperty" object: 2 key: 3 value: 4 }
+      instruction { pc: 13 opcode: "LoadConstant" dst: 3 constant: 9 }
+      instruction { pc: 14 opcode: "LoadName" dst: 4 name: 9 strict: false }
+      instruction { pc: 15 opcode: "DefineProperty" object: 2 key: 3 value: 4 }
+      instruction { pc: 16 opcode: "LoadConstant" dst: 3 constant: 10 }
+      instruction { pc: 17 opcode: "LoadName" dst: 4 name: 10 strict: false }
+      instruction { pc: 18 opcode: "DefineProperty" object: 2 key: 3 value: 4 }
+      instruction { pc: 19 opcode: "SetProperty" object: 0 key: 1 value: 2 strict: true }
+      instruction { pc: 20 opcode: "Move" dst: 0 src: 2 }
+      instruction { pc: 21 opcode: "LoadConstant" dst: 0 constant: 11 }
+      instruction { pc: 22 opcode: "Return" src: 0 }
+      instruction { pc: 23 opcode: "Declare" name: 12 kind: "Var" }
+      instruction { pc: 24 opcode: "Argument" dst: 0 index: 0 }
+      instruction { pc: 25 opcode: "StoreName" name: 12 src: 0 strict: true }
+      instruction { pc: 26 opcode: "EnterBody" parameter_expressions: false }
+      instruction { pc: 27 opcode: "ResolveName" dst: 0 name: 13 }
+      instruction { pc: 28 opcode: "GetResolved" dst: 0 reference: 0 strict: false }
+      instruction { pc: 29 opcode: "LoadName" dst: 1 name: 14 strict: false }
+      instruction { pc: 30 opcode: "Binary" dst: 0 left: 0 right: 1 op: "Add" }
+      instruction { pc: 31 opcode: "PutResolved" reference: 0 value: 0 strict: true }
+      instruction { pc: 32 opcode: "ImportMeta" dst: 0 }
+      instruction { pc: 33 opcode: "Return" src: 0 }
+      instruction { pc: 34 opcode: "LoadConstant" dst: 0 constant: 15 }
+      instruction { pc: 35 opcode: "Return" src: 0 }
+      instruction { pc: 36 opcode: "EnterBody" parameter_expressions: false }
+      instruction { pc: 37 opcode: "LoadConstant" dst: 0 constant: 16 }
+      instruction { pc: 38 opcode: "LoadConstant" dst: 1 constant: 17 }
+      instruction { pc: 39 opcode: "ImportCall" dst: 0 specifier: 1 options: 0 phase: "Evaluation" }
+      instruction { pc: 40 opcode: "Return" src: 0 }
+      instruction { pc: 41 opcode: "LoadConstant" dst: 0 constant: 18 }
+      instruction { pc: 42 opcode: "Return" src: 0 }
+      instruction { pc: 43 opcode: "LoadName" dst: 0 name: 19 strict: false }
+      instruction { pc: 44 opcode: "Return" src: 0 }
+    }
+  }
+}

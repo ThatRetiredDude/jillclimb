@@ -1,0 +1,1 @@
+globalThis.b = () => a() * 2

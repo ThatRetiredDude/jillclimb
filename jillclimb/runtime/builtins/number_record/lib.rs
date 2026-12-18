@@ -10,7 +10,7 @@ use jillclimb_number_style::{
 use jillclimb_number_unit::{Currency, UNIT_WIDTH, Unit};
 use jillclimb_numbering_system::System;
 use jillclimb_policy::Host;
-use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
+use jillclimb_snapshot::{Decoder, Encoder, Reader, Snapshot, SnapshotError, Writer};
 
 // Stable tags have no dependency on Rust enum layouts. Identifiers are
 // encoded by name so adding a currency, unit or digit block cannot change
@@ -108,7 +108,7 @@ where
     H: Host,
     W: Writer,
 {
-    write_name(out, system.name())
+    write_name(out, "numbering_system", system.name())
 }
 
 pub fn read_system<H, R>(
@@ -119,7 +119,7 @@ where
     R: Reader,
 {
     let mut buffer = [0; 8];
-    let name = read_name(input, &mut buffer)?;
+    let name = read_name(input, "numbering_system", &mut buffer)?;
     let system = System::parse(name).ok_or(SnapshotError::Invalid)?;
     if !system.name().encode_utf16().eq(name.iter().copied()) {
         return Err(SnapshotError::Invalid);
@@ -139,33 +139,34 @@ where
     write_number_locale(out, options.locale)?;
     write_system(out, options.system)?;
     match options.style {
-        Style::Decimal => out.u8(0)?,
-        Style::Percent => out.u8(1)?,
+        Style::Decimal => out.named_u8("number_style", 0)?,
+        Style::Percent => out.named_u8("number_style", 1)?,
         Style::Currency {
             code,
             display,
             sign,
         } => {
-            out.u8(2)?;
-            write_name(out, code.code().ok_or(SnapshotError::Invalid)?)?;
-            out.u8(display.tag())?;
-            out.u8(sign.tag())?;
+            out.named_u8("number_style", 2)?;
+            write_name(out, "currency", code.code().ok_or(SnapshotError::Invalid)?)?;
+            out.named_u8("currency_display", display.tag())?;
+            out.named_u8("currency_sign", sign.tag())?;
         }
         Style::Unit { unit, display } => {
-            out.u8(3)?;
+            out.named_u8("number_style", 3)?;
             let mut name = [0; UNIT_WIDTH];
             write_name(
                 out,
+                "unit_name",
                 unit.identifier(&mut name).ok_or(SnapshotError::Invalid)?,
             )?;
-            out.u8(display.tag())?;
+            out.named_u8("unit_display", display.tag())?;
         }
     }
-    out.u8(options.notation.tag())?;
-    out.u8(options.grouping.tag())?;
-    out.u8(options.sign.tag())?;
-    out.u8(options.mode.tag())?;
-    out.u8(options.trailing.tag())?;
+    out.named_u8("notation", options.notation.tag())?;
+    out.named_u8("grouping", options.grouping.tag())?;
+    out.named_u8("sign", options.sign.tag())?;
+    out.named_u8("rounding_mode", options.mode.tag())?;
+    out.named_u8("trailing_zero", options.trailing.tag())?;
     write_digits(out, options.digits)
 }
 
@@ -180,10 +181,10 @@ where
     W: Writer,
 {
     write_locale(out, options.locale.name())?;
-    out.u8(options.kind.tag())?;
-    out.u8(options.notation.tag())?;
-    out.u8(options.mode.tag())?;
-    out.u8(options.trailing.tag())?;
+    out.named_u8("plural_kind", options.kind.tag())?;
+    out.named_u8("notation", options.notation.tag())?;
+    out.named_u8("rounding_mode", options.mode.tag())?;
+    out.named_u8("trailing_zero", options.trailing.tag())?;
     write_digits(out, options.digits)
 }
 
@@ -195,8 +196,8 @@ where
     H: Host,
     W: Writer,
 {
-    out.u8(digits.integer())?;
-    out.u16(digits.increment())?;
+    out.named_u8("integer_digits", digits.integer())?;
+    out.named_u16("rounding_increment", digits.increment())?;
     let (tag, first, second) = match digits.precision() {
         Precision::Fraction(r) => (0, r, None),
         Precision::Significant(r) => (1, r, None),
@@ -209,12 +210,10 @@ where
             significant,
         } => (3, fraction, Some(significant)),
     };
-    out.u8(tag)?;
-    out.u8(first.min)?;
-    out.u8(first.max)?;
+    out.named_u8("precision", tag)?;
+    first.write_snapshot(out, "digit_range")?;
     if let Some(range) = second {
-        out.u8(range.min)?;
-        out.u8(range.max)?;
+        range.write_snapshot(out, "digit_range")?;
     }
     Ok(())
 }
@@ -230,12 +229,12 @@ where
 {
     let locale = read_number_locale(input)?;
     let system = read_system(input)?;
-    let style = match input.u8()? {
+    let style = match input.named_u8("number_style")? {
         0 => Style::Decimal,
         1 => Style::Percent,
         2 => {
             let mut buffer = [0; 3];
-            let name = read_name(input, &mut buffer)?;
+            let name = read_name(input, "currency", &mut buffer)?;
             let code = Currency::parse(name).ok_or(SnapshotError::Invalid)?;
             if !code
                 .code()
@@ -247,17 +246,17 @@ where
             }
             Style::Currency {
                 code,
-                display: read_tag(input)?,
-                sign: read_tag(input)?,
+                display: read_tag(input, "currency_display")?,
+                sign: read_tag(input, "currency_sign")?,
             }
         }
         3 => {
             let mut buffer = [0; UNIT_WIDTH];
-            let name = read_name(input, &mut buffer)?;
+            let name = read_name(input, "unit_name", &mut buffer)?;
             let unit = Unit::parse(name).ok_or(SnapshotError::Invalid)?;
             Style::Unit {
                 unit,
-                display: read_tag(input)?,
+                display: read_tag(input, "unit_display")?,
             }
         }
         _ => return Err(SnapshotError::Invalid),
@@ -266,11 +265,11 @@ where
         locale,
         system,
         style,
-        notation: read_tag(input)?,
-        grouping: read_tag(input)?,
-        sign: read_tag(input)?,
-        mode: read_tag(input)?,
-        trailing: read_tag(input)?,
+        notation: read_tag(input, "notation")?,
+        grouping: read_tag(input, "grouping")?,
+        sign: read_tag(input, "sign")?,
+        mode: read_tag(input, "rounding_mode")?,
+        trailing: read_tag(input, "trailing_zero")?,
         digits: read_digits(input)?,
     })
 }
@@ -286,10 +285,10 @@ where
 {
     Ok(PluralOptions {
         locale: read_locale(input, PluralLocale::ENGLISH, PluralLocale::lookup)?,
-        kind: read_tag(input)?,
-        notation: read_tag(input)?,
-        mode: read_tag(input)?,
-        trailing: read_tag(input)?,
+        kind: read_tag(input, "plural_kind")?,
+        notation: read_tag(input, "notation")?,
+        mode: read_tag(input, "rounding_mode")?,
+        trailing: read_tag(input, "trailing_zero")?,
         digits: read_digits(input)?,
     })
 }
@@ -303,10 +302,10 @@ where
     W: Writer,
 {
     if name == "en" {
-        out.u8(VERSION)
+        out.named_u8("locale_version", VERSION)
     } else {
-        out.u8(NAMED_LOCALE)?;
-        write_name(out, name)
+        out.named_u8("locale_version", NAMED_LOCALE)?;
+        write_name(out, "locale_name", name)
     }
 }
 
@@ -320,11 +319,11 @@ where
     R: Reader,
     T: Eq,
 {
-    match input.u8()? {
+    match input.named_u8("locale_version")? {
         VERSION => Ok(english),
         NAMED_LOCALE => {
             let mut buffer = [0; NAME_WIDTH];
-            let name = read_name(input, &mut buffer)?;
+            let name = read_name(input, "locale_name", &mut buffer)?;
             let locale = exact(name).ok_or(SnapshotError::Invalid)?;
             if locale == english {
                 return Err(SnapshotError::Invalid);
@@ -342,18 +341,20 @@ where
     H: Host,
     R: Reader,
 {
-    let integer = input.u8()?;
-    let increment = input.u16()?;
-    let precision = match input.u8()? {
-        0 => Precision::Fraction(read_range(input)?),
-        1 => Precision::Significant(read_range(input)?),
+    let integer = input.named_u8("integer_digits")?;
+    let increment = input.named_u16("rounding_increment")?;
+    let tag = input.named_u8("precision")?;
+    let mut range = || Range::read_snapshot(input, "digit_range");
+    let precision = match tag {
+        0 => Precision::Fraction(range()?),
+        1 => Precision::Significant(range()?),
         2 => Precision::More {
-            fraction: read_range(input)?,
-            significant: read_range(input)?,
+            fraction: range()?,
+            significant: range()?,
         },
         3 => Precision::Less {
-            fraction: read_range(input)?,
-            significant: read_range(input)?,
+            fraction: range()?,
+            significant: range()?,
         },
         _ => return Err(SnapshotError::Invalid),
     };
@@ -362,57 +363,55 @@ where
 
 fn write_name<H, W>(
     out: &mut Encoder<'_, H, W>,
+    field: &'static str,
     name: &str,
 ) -> Result<(), SnapshotError<H::Error, W::Error>>
 where
     H: Host,
     W: Writer,
 {
-    out.u8(u8::try_from(name.len()).map_err(|_| SnapshotError::Invalid)?)?;
+    out.begin(field)?;
+    out.named_u8(
+        "length",
+        u8::try_from(name.len()).map_err(|_| SnapshotError::Invalid)?,
+    )?;
     for byte in name.bytes() {
-        out.u8(byte)?;
+        out.named_u8("byte", byte)?;
     }
-    Ok(())
+    out.end()
 }
 
 fn read_name<'a, H, R>(
     input: &mut Decoder<'_, H, R>,
+    field: &'static str,
     dest: &'a mut [u16],
 ) -> Result<&'a [u16], SnapshotError<H::Error, R::Error>>
 where
     H: Host,
     R: Reader,
 {
-    let len = usize::from(input.u8()?);
+    input.begin(field)?;
+    let len = usize::from(input.named_u8("length")?);
     let name = dest.get_mut(..len).ok_or(SnapshotError::Invalid)?;
     for unit in name.iter_mut() {
-        let byte = input.u8()?;
+        let byte = input.named_u8("byte")?;
         if !byte.is_ascii() {
             return Err(SnapshotError::Invalid);
         }
         *unit = u16::from(byte);
     }
+    input.end()?;
     Ok(name)
 }
 
-fn read_tag<T, H, R>(input: &mut Decoder<'_, H, R>) -> Result<T, SnapshotError<H::Error, R::Error>>
+fn read_tag<T, H, R>(
+    input: &mut Decoder<'_, H, R>,
+    name: &'static str,
+) -> Result<T, SnapshotError<H::Error, R::Error>>
 where
     T: Tagged,
     H: Host,
     R: Reader,
 {
-    T::decode(input.u8()?).ok_or(SnapshotError::Invalid)
-}
-
-fn read_range<H, R>(
-    input: &mut Decoder<'_, H, R>,
-) -> Result<Range, SnapshotError<H::Error, R::Error>>
-where
-    H: Host,
-    R: Reader,
-{
-    Ok(Range {
-        min: input.u8()?,
-        max: input.u8()?,
-    })
+    T::decode(input.named_u8(name)?).ok_or(SnapshotError::Invalid)
 }

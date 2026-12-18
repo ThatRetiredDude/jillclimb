@@ -1,0 +1,862 @@
+//! Load each writer's actual bytes through the public interpreter APIs.
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::collections::HashSet;
+use std::convert::Infallible;
+use std::fs;
+use std::mem::{Discriminant, discriminant};
+use std::path::Path;
+
+use jillclimb::bytecode::{
+    BYTECODE_VERSION, BytecodeError, Constant, ConstantId, Function, Instruction, Layout, Limbs,
+    ModuleEntry, Register, Sections, Text,
+};
+use jillclimb::{
+    Atom, Budget, CacheHeader, CacheReader, CacheRecord, Capability, Checkpoint, CompileOptions,
+    Fault, Goal, Limit, Policy, Program, Realm, Resource, SNAPSHOT_VERSION, SnapshotError,
+    SnapshotReader, SnapshotRecordError, Value, compile, export_cache, import_cache,
+};
+use jillclimb_compatibility::{CASES, Case, HOST_CASES, fixture, record};
+use jillclimb_fixture_text::Input;
+use jillclimb_host::{Local, poll, run};
+use jillclimb_records::{
+    CONSTANT_BYTES, Encoding as _, FUNCTION_BYTES, INSTRUCTION_BYTES, MODULE_ENTRY_BYTES,
+};
+use jillclimb_snapshot::{Decoder, Encoder};
+use jillclimb_snapshot_examples::{Encoding, Output};
+
+const FIXTURES: &str = "tests/suites/compatibility/fixtures";
+// Pin the original promises here, not to the reader's advertised minimum.
+// Each release may advance either format or both. Never drop an earlier pair.
+const REALMS: &[(u32, u32)] = &[
+    (26, 22),
+    (27, 22),
+    (27, 23),
+    (28, 23),
+    (29, 23),
+    (29, 24),
+    (30, 24),
+    (32, 24),
+    (33, 24),
+    (34, 24),
+];
+
+// Mutate logical fields, not byte offsets in a particular host encoding.
+struct Fields<'a>(std::slice::Iter<'a, Atom>);
+
+impl SnapshotReader for Fields<'_> {
+    type Error = Infallible;
+
+    fn read(&mut self) -> Result<Option<Atom>, Self::Error> {
+        Ok(self.0.next().copied())
+    }
+}
+
+// The cache API accepts typed records, not a versioned byte stream. Decode
+// the frozen writer's fields directly: export_cache on a restored Program
+// would only ever exercise the *current* version of the cache importer.
+struct FrozenCache<'a>(std::vec::IntoIter<CacheRecord<'a>>);
+
+impl CacheReader for FrozenCache<'_> {
+    type Error = Infallible;
+
+    fn next_record(&mut self) -> Result<Option<CacheRecord<'_>>, Self::Error> {
+        Ok(self.0.next())
+    }
+}
+
+fn load(name: &str) -> Vec<u8> {
+    eprintln!("Loading {name}");
+    fs::read(Path::new(FIXTURES).join(name)).unwrap_or_else(|error| panic!("{name}: {error}"))
+}
+
+fn fields(name: &str) -> (Checkpoint, Vec<Atom>) {
+    let bytes = load(name);
+    let (checkpoint, data) = fixture(&bytes);
+    let mut input = Input::new(data);
+    let mut atoms = Vec::new();
+    while let Some(atom) = input.read().unwrap() {
+        atoms.push(atom);
+    }
+    (checkpoint, atoms)
+}
+
+/// Reading old bytes alone cannot catch a writer silently changing the current
+/// format. Pin the actual output, including each program's verification charge.
+#[test]
+fn current_writer() {
+    record(|name, bytes| {
+        let saved = load(name);
+        if saved != bytes {
+            let expected = str::from_utf8(&saved).unwrap();
+            let actual = str::from_utf8(bytes).unwrap();
+            let line = expected
+                .lines()
+                .zip(actual.lines())
+                .position(|(a, b)| a != b)
+                .unwrap_or_else(|| expected.lines().count().min(actual.lines().count()));
+            panic!(
+                "{name} line {}: expected {:?}, got {:?}; bump the version and migrate for wire changes, don't replace fixtures",
+                line + 1,
+                expected.lines().nth(line),
+                actual.lines().nth(line)
+            );
+        }
+    });
+}
+
+/// Pin the pre-migration checkpoint, widths and values even if a later codec
+/// changes the meaning of an opcode, enum symbol or compressed string.
+#[test]
+fn frozen_fields() {
+    let mut dirs = vec![Path::new(FIXTURES).to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "textproto") {
+                eprintln!("Checking {}", path.display());
+                jillclimb_fixture_text::verify(&fs::read(path).unwrap());
+            }
+        }
+    }
+}
+
+/// Every current instruction must occur in a saved input, not just a probe.
+#[test]
+fn packed_programs() {
+    check_programs(BYTECODE_VERSION, Instruction::VARIANT_COUNT);
+}
+
+/// Exercise each older writer independently, without recompiling the source.
+#[test]
+fn migrate_programs() {
+    for version in 18..BYTECODE_VERSION {
+        // v22 introduced RequireCoercible and PatternNext. Don't pool
+        // versions or count instructions emitted by a migration or probe.
+        let expected = match version {
+            18..=21 => 89,
+            22..=23 => 91,
+            _ => panic!("pin the previous writer's instruction inventory"),
+        };
+        check_programs(version, expected);
+    }
+}
+
+fn program_files(case: &Case, version: u32) -> impl Iterator<Item = String> {
+    let prefix = case.prefix;
+    // The two v23 writers produced byte-identical files except for
+    // these verification charges. Exercise both where they differed.
+    let indexed = version == 23
+        && matches!(
+            prefix,
+            "" | "capture_cost/"
+                | "indexed_names/"
+                | "module/"
+                | "module_rows/"
+                | "patterns/"
+                | "strict/"
+        );
+    let alternate = indexed || (version == 24 && case.has_main_v24());
+    std::iter::once(format!("{prefix}bytecode-{version}.textproto"))
+        .chain(alternate.then(|| format!("{prefix}bytecode-{version}-main.textproto")))
+}
+
+fn check_programs(version: u32, expected: usize) {
+    let mut stored = HashSet::new();
+    for case in CASES {
+        if version >= case.first.1 {
+            for name in program_files(case, version) {
+                check_program(case, version, &name, &mut stored);
+            }
+        }
+    }
+    assert_eq!(stored.len(), expected, "missing instruction in v{version}");
+}
+
+fn check_program(
+    case: &Case,
+    version: u32,
+    name: &str,
+    stored: &mut HashSet<Discriminant<Instruction>>,
+) {
+    let policy = Policy::permissive();
+    let bytes = load(name);
+    let (checkpoint, data) = fixture(&bytes);
+    let imported = import_frozen_cache(case, version, &checkpoint, data, stored);
+
+    let mut input = Input::new(data);
+    let (mut decoder, mut budget) =
+        Decoder::new(&Local, &mut input, &checkpoint, &policy, 1).unwrap();
+    let (program, memory) = run(Program::read_snapshot(&Local, &mut budget, &mut decoder)).unwrap();
+    decoder.finish().unwrap();
+    assert_eq!(program.source(), Some(case.source));
+    assert_eq!(program.options(), case.options);
+
+    let mut out = Output::new(Encoding::Fixed);
+    let mut encoder = Encoder::new(&Local, &mut out, &memory, 1).unwrap();
+    program.write_snapshot(&mut encoder).unwrap();
+    let current = encoder.finish().unwrap();
+    let mut header = out.input();
+    assert_eq!(header.read().unwrap(), Some(Atom::U32(1)));
+    assert_eq!(header.read().unwrap(), Some(Atom::U32(BYTECODE_VERSION)));
+
+    let mut input = out.input();
+    let (mut decoder, mut budget) = Decoder::new(&Local, &mut input, &current, &policy, 1).unwrap();
+    let (again, _memory) = run(Program::read_snapshot(&Local, &mut budget, &mut decoder)).unwrap();
+    decoder.finish().unwrap();
+    // The typed cache exports current records from an upgraded image.
+    // Import them without compiling source or relying on the packed codec.
+    let cached = run(import_cache(
+        &Local,
+        case.source,
+        case.options,
+        &policy,
+        &mut export_cache(&program),
+    ))
+    .unwrap();
+    for other in [&imported, &again, &cached] {
+        assert_eq!(other.verify_work(), program.verify_work());
+        assert!(
+            program
+                .borrowed()
+                .unwrap()
+                .identical(
+                    &Local,
+                    &mut Budget::new(&policy),
+                    &other.borrowed().unwrap()
+                )
+                .unwrap()
+        );
+    }
+    for code in [&program, &imported, &again, &cached] {
+        let realm = case.execute(code);
+        resume(case, &realm);
+    }
+}
+
+// The v18–v24 standalone files store the same record sections as the typed
+// cache, preceded by a frame and a verification cost specific to snapshots.
+fn import_frozen_cache(
+    case: &Case,
+    version: u32,
+    checkpoint: &Checkpoint,
+    data: &[u8],
+    stored: &mut HashSet<Discriminant<Instruction>>,
+) -> Program<Vec<u8>> {
+    let policy = Policy::permissive();
+    let mut input = Input::new(data);
+    let (mut decoder, _) = Decoder::new(&Local, &mut input, checkpoint, &policy, 1).unwrap();
+    let header = CacheHeader {
+        version: decoder.u32().unwrap(),
+        options: CompileOptions {
+            goal: match decoder.u8().unwrap() {
+                0 => Goal::Script,
+                1 => Goal::Module,
+                other => panic!("unexpected standalone source format: {other}"),
+            },
+            strict: decoder.flag().unwrap(),
+        },
+        source_bytes: decoder.size().unwrap(),
+        layout: Layout {
+            registers: decoder.u32().unwrap(),
+            constants: decoder.u32().unwrap(),
+            instructions: decoder.u32().unwrap(),
+        },
+        sections: Sections {
+            text_units: decoder.u32().unwrap(),
+            functions: decoder.u32().unwrap(),
+            module_entries: decoder.u32().unwrap(),
+        },
+    };
+    assert_eq!(header.version, version);
+    let _work = decoder.size().unwrap();
+    let mut records = vec![CacheRecord::Header(header)];
+    let source: Vec<_> = (0..header.source_bytes)
+        .map(|_| decoder.u8().unwrap())
+        .collect();
+    if !source.is_empty() {
+        records.push(CacheRecord::Source(&source));
+    }
+    for _ in 0..header.sections.text_units {
+        records.push(CacheRecord::Unit(u16::from_le_bytes([
+            decoder.u8().unwrap(),
+            decoder.u8().unwrap(),
+        ])));
+    }
+    for _ in 0..header.layout.constants {
+        let slot: [u8; CONSTANT_BYTES] = std::array::from_fn(|_| decoder.u8().unwrap());
+        records.push(CacheRecord::Constant(Constant::decode(&slot).unwrap()));
+    }
+    for _ in 0..header.sections.functions {
+        let slot: [u8; FUNCTION_BYTES] = std::array::from_fn(|_| decoder.u8().unwrap());
+        records.push(CacheRecord::Function(Function::decode(&slot).unwrap()));
+    }
+    for _ in 0..header.sections.module_entries {
+        let slot: [u8; MODULE_ENTRY_BYTES] = std::array::from_fn(|_| decoder.u8().unwrap());
+        records.push(CacheRecord::ModuleEntry(
+            ModuleEntry::decode(&slot).unwrap(),
+        ));
+    }
+    for _ in 0..header.layout.instructions {
+        let slot: [u8; INSTRUCTION_BYTES] = std::array::from_fn(|_| decoder.u8().unwrap());
+        let instruction = Instruction::decode(&slot).unwrap();
+        stored.insert(discriminant(&instruction));
+        records.push(CacheRecord::Instruction(instruction));
+    }
+    decoder.finish().unwrap();
+    run(import_cache(
+        &Local,
+        case.source,
+        case.options,
+        &policy,
+        &mut FrozenCache(records.into_iter()),
+    ))
+    .unwrap()
+}
+
+/// Isolate successful reads: no compiler, guest execution, saving, rejected
+/// snapshots or re-import of already upgraded images can contribute coverage.
+#[test]
+fn restore_only() {
+    for version in 18..=BYTECODE_VERSION {
+        let mut stored = HashSet::new();
+        for case in CASES {
+            if version >= case.first.1 {
+                for name in program_files(case, version) {
+                    let bytes = load(&name);
+                    let (checkpoint, data) = fixture(&bytes);
+                    let imported =
+                        import_frozen_cache(case, version, &checkpoint, data, &mut stored);
+                    let packed = read_packed(&checkpoint, data);
+                    assert_eq!(imported.verify_work(), packed.verify_work());
+                    assert_eq!(packed.source(), Some(case.source));
+                }
+            }
+        }
+    }
+    for name in ["regexp-22.textproto", "module-23.textproto"] {
+        let bytes = load(name);
+        let (checkpoint, data) = fixture(&bytes);
+        read_packed(&checkpoint, data);
+    }
+
+    for version in (26..=SNAPSHOT_VERSION).filter(|&v| v != 31) {
+        let bytes = load(&format!("empty-{version}.textproto"));
+        let (checkpoint, data) = fixture(&bytes);
+        jillclimb_shared::restore_only("", &checkpoint, data);
+    }
+    for &(snapshot, bytecode) in REALMS {
+        for case in CASES {
+            if snapshot >= case.first.0 && bytecode >= case.first.1 {
+                let bytes = load(&format!(
+                    "{}realm-{snapshot}-{bytecode}.textproto",
+                    case.prefix
+                ));
+                let (checkpoint, data) = fixture(&bytes);
+                jillclimb_shared::restore_only("", &checkpoint, data);
+            }
+        }
+        for case in HOST_CASES {
+            if snapshot >= case.first.0 && bytecode >= case.first.1 {
+                let bytes = load(&format!(
+                    "{}/realm-{snapshot}-{bytecode}.textproto",
+                    case.name
+                ));
+                let (checkpoint, data) = fixture(&bytes);
+                jillclimb_shared::restore_only(case.name, &checkpoint, data);
+            }
+        }
+    }
+}
+
+fn read_packed(checkpoint: &Checkpoint, data: &[u8]) -> Program<Vec<u8>> {
+    let mut input = Input::new(data);
+    let (mut decoder, mut budget) =
+        Decoder::new(&Local, &mut input, checkpoint, &Policy::permissive(), 1).unwrap();
+    let (program, _memory) =
+        run(Program::read_snapshot(&Local, &mut budget, &mut decoder)).unwrap();
+    decoder.finish().unwrap();
+    program
+}
+
+/// The pre-index v23 writer scoped attributes to one request and skipped
+/// string comparisons for repeated IDs. The last two var x rows share an
+/// ID via the typed cache; the first has a separate, equal string.
+#[test]
+fn historical_module_work() {
+    let bytes = load("module-23.textproto");
+    let (checkpoint, data) = fixture(&bytes);
+    let program = read_packed(&checkpoint, data);
+    let row = |index| {
+        program
+            .module_entry(jillclimb::bytecode::ModuleEntryId(index))
+            .unwrap()
+    };
+    assert_ne!(row(1), row(2));
+    assert_eq!(row(2), row(3));
+    let cached = run(import_cache(
+        &Local,
+        program.source().unwrap(),
+        program.options(),
+        &Policy::permissive(),
+        &mut export_cache(&program),
+    ))
+    .unwrap();
+    assert_eq!(program.verify_work(), cached.verify_work());
+}
+
+/// Two v22 writers charged different work for three occurrences of one
+/// capture name. A real early image must pass verification and execute.
+#[test]
+fn historical_regexp_work() {
+    let bytes = load("regexp-22.textproto");
+    let (checkpoint, data) = fixture(&bytes);
+    let program = read_packed(&checkpoint, data);
+    let realm = Realm::new(&Local, &Policy::permissive());
+    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+}
+
+/// A realm saved before its first script must still bootstrap on demand.
+fn check_empty(version: u32) {
+    let policy = Policy::permissive();
+    let probe = run(compile(
+        &Local,
+        include_str!("cases/empty_realm.js"),
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    let bytes = load(&format!("empty-{version}.textproto"));
+    let (checkpoint, data) = fixture(&bytes);
+    let input = || Input::new(data);
+    assert_eq!(input().read().unwrap(), Some(Atom::U32(version)));
+    let realm = run(Realm::restore(&Local, &policy, &checkpoint, &mut input())).unwrap();
+    assert_eq!(realm.used(Resource::Fuel).unwrap(), 0);
+    let mut out = Output::new(Encoding::Fixed);
+    let current = realm.snapshot(&mut out).unwrap();
+    assert_eq!(
+        out.input().read().unwrap(),
+        Some(Atom::U32(SNAPSHOT_VERSION))
+    );
+    let copy = run(Realm::restore(&Local, &policy, &current, &mut out.input())).unwrap();
+    for target in [&realm, &copy] {
+        assert_eq!(run(target.execute(&probe)).unwrap(), Value::Number(42.0));
+    }
+}
+
+/// Separate current round trips from migrations so they cannot inflate
+/// coverage of the historical reader.
+#[test]
+fn saved_realms() {
+    check_empty(SNAPSHOT_VERSION);
+    check_realms(SNAPSHOT_VERSION, BYTECODE_VERSION);
+}
+
+/// Migrate every previous pair, even when only the embedded bytecode changed.
+#[test]
+fn migrate_realms() {
+    for version in (26..SNAPSHOT_VERSION).filter(|&v| v != 31) {
+        check_empty(version);
+    }
+    let mut previous = (26, 22);
+    assert_eq!(REALMS.first(), Some(&previous));
+    for &(snapshot, bytecode) in REALMS {
+        // The memory mirror change landed at v32; main never wrote v31.
+        assert!(
+            snapshot == previous.0
+                || snapshot == previous.0 + 1
+                || (previous.0, snapshot) == (30, 32)
+        );
+        assert!(bytecode == previous.1 || bytecode == previous.1 + 1);
+        previous = (snapshot, bytecode);
+        if previous != (SNAPSHOT_VERSION, BYTECODE_VERSION) {
+            check_realms(snapshot, bytecode);
+        }
+    }
+
+    assert_eq!(
+        previous,
+        (SNAPSHOT_VERSION, BYTECODE_VERSION),
+        "record the new writer and append it to REALMS"
+    );
+}
+
+fn check_realms(snapshot: u32, bytecode: u32) {
+    for case in CASES {
+        if snapshot >= case.first.0 && bytecode >= case.first.1 {
+            check_realm(case, snapshot, bytecode);
+        }
+    }
+    for case in HOST_CASES {
+        if snapshot < case.first.0 || bytecode < case.first.1 {
+            continue;
+        }
+        let bytes = load(&format!(
+            "{}/realm-{snapshot}-{bytecode}.textproto",
+            case.name
+        ));
+        let (checkpoint, data) = fixture(&bytes);
+        check_versions(Input::new(data), (snapshot, bytecode));
+        (case.restore)(&checkpoint, data);
+    }
+}
+
+fn check_realm(case: &Case, snapshot: u32, bytecode: u32) {
+    let policy = Policy::permissive();
+    let bytes = load(&format!(
+        "{}realm-{snapshot}-{bytecode}.textproto",
+        case.prefix
+    ));
+    let (checkpoint, data) = fixture(&bytes);
+    check_versions(Input::new(data), (snapshot, bytecode));
+    let mut input = Input::new(data);
+    let realm = run(Realm::restore(&Local, &policy, &checkpoint, &mut input)).unwrap();
+    let spent = checkpoint.budget().used(Resource::Fuel);
+    assert!(spent > 0);
+    let mut out = Output::new(Encoding::Fixed);
+    let current = realm.snapshot(&mut out).unwrap();
+    check_versions(out.input(), (SNAPSHOT_VERSION, BYTECODE_VERSION));
+    assert_eq!(current.budget().used(Resource::Fuel), spent);
+    let copy = run(Realm::restore(&Local, &policy, &current, &mut out.input())).unwrap();
+    for target in [&realm, &copy] {
+        assert_eq!(target.used(Resource::Fuel).unwrap(), spent);
+        resume(case, target);
+    }
+    assert_eq!(
+        realm.used(Resource::Fuel).unwrap(),
+        copy.used(Resource::Fuel).unwrap()
+    );
+}
+
+/// The retired no-Intl mode cannot be inferred from global properties
+/// or upgraded to different Number, `BigInt` and Array locale methods.
+#[test]
+fn unsupported_locale_mode() {
+    let bytes = load("no-intl-27.textproto");
+    let (checkpoint, data) = fixture(&bytes);
+    assert!(matches!(
+        run(Realm::restore(
+            &Local,
+            &Policy::permissive(),
+            &checkpoint,
+            &mut Input::new(data)
+        )),
+        Err(SnapshotError::Record(
+            SnapshotRecordError::UnsupportedLocaleMode
+        ))
+    ));
+}
+
+/// The v29 writer retained the callback and stack, both from the primary
+/// realm, but not the borrowed adopt method from the secondary realm.
+#[test]
+fn missing_registration_realm() {
+    let bytes = load("ambiguous-29.textproto");
+    let (checkpoint, data) = fixture(&bytes);
+    check_versions(Input::new(data), (29, 24));
+    assert!(matches!(
+        jillclimb_shared::restore_error(&checkpoint, data),
+        SnapshotError::Record(SnapshotRecordError::MissingRegistrationRealm)
+    ));
+}
+
+/// A saved shared block token alone cannot grant access to the block.
+#[test]
+fn shared_memory_requires_a_new_grant() {
+    for &(snapshot, bytecode) in REALMS {
+        let bytes = load(&format!("shared/realm-{snapshot}-{bytecode}.textproto"));
+        let (checkpoint, data) = fixture(&bytes);
+        assert!(matches!(
+            jillclimb_shared::restore_error(&checkpoint, data),
+            SnapshotError::Fault(Fault::MissingCapability(Capability::SharedMemory))
+        ));
+    }
+}
+
+/// An upgrade neither grants room for a pending job nor refunds spent fuel.
+/// The old stream remains usable after the first host refuses its queue.
+#[test]
+fn restore_under_tighter_limits() {
+    let bytes = load("realm-26-22.textproto");
+    let (checkpoint, data) = fixture(&bytes);
+    let mut policy = Policy::permissive();
+    policy.set(Resource::Jobs, Limit::Finite(0));
+    let mut input = Input::new(data);
+    assert!(matches!(
+        run(Realm::restore(&Local, &policy, &checkpoint, &mut input)),
+        Err(SnapshotError::Fault(Fault::Exhausted(Resource::Jobs)))
+    ));
+
+    let spent = checkpoint.budget().used(Resource::Fuel);
+    policy.set(Resource::Jobs, Limit::Finite(1));
+    for limit in [0, spent - 1, spent, usize::MAX] {
+        let mut input = Input::new(data);
+        policy.set(Resource::Fuel, Limit::Finite(limit));
+        let realm = run(Realm::restore(&Local, &policy, &checkpoint, &mut input)).unwrap();
+        assert_eq!(realm.used(Resource::Fuel).unwrap(), spent);
+        if limit > spent {
+            assert!(run(realm.run_next_job()).unwrap());
+        } else {
+            assert!(poll(realm.run_next_job()).is_pending());
+        }
+    }
+}
+
+// The first retained program follows the realm flag, program count, capacity and origin.
+fn check_versions(mut input: impl SnapshotReader, (snapshot, bytecode): (u32, u32)) {
+    assert_eq!(input.read().unwrap(), Some(Atom::U32(snapshot)));
+    for _ in 0..4 {
+        input.read().unwrap().unwrap();
+    }
+    assert_eq!(input.read().unwrap(), Some(Atom::U32(bytecode)));
+}
+
+fn resume(case: &Case, realm: &Realm<'_, Local>) {
+    while run(realm.run_next_job()).unwrap() {}
+    for &source in case.probes {
+        let check = run(compile(
+            &Local,
+            source,
+            CompileOptions::default(),
+            &Policy::permissive(),
+        ))
+        .unwrap();
+        let result = run(realm.execute(&check)).unwrap();
+        if let Value::String(id) = result {
+            let message = realm.with_string(id, String::from_utf16_lossy).unwrap();
+            panic!("failed compatibility probe: {message}");
+        }
+        assert_eq!(result, Value::Boolean(true), "{}: {source}", case.prefix);
+        while run(realm.run_next_job()).unwrap() {}
+    }
+}
+
+/// Neither same-version writer variants nor upgrades excuse an arbitrary cost.
+/// The high source bit had no meaning for the v18 writer.
+#[test]
+fn damaged_programs() {
+    for name in [
+        "bytecode-18.textproto",
+        "patterns/bytecode-23.textproto",
+        "patterns/bytecode-23-main.textproto",
+        "patterns/bytecode-24.textproto",
+        "bindings/bytecode-24-main.textproto",
+    ] {
+        let (checkpoint, mut atoms) = fields(name);
+        // The standalone frame and image header precede the packed payload.
+        let Atom::U64(work) = atoms[11] else {
+            panic!("missing work")
+        };
+        let mut changes = vec![
+            (11, Atom::U64(work - 1), BytecodeError::WorkMismatch),
+            (11, Atom::U64(work + 1), BytecodeError::WorkMismatch),
+            (2, Atom::U8(3), BytecodeError::Encoding),
+        ];
+        if name == "bytecode-18.textproto" {
+            changes.push((2, Atom::U8(0x80), BytecodeError::Encoding));
+        }
+        if name == "bindings/bytecode-24-main.textproto" {
+            // Earlier has an implicit base constructor. v23 had no such tag.
+            changes.push((1, Atom::U32(23), BytecodeError::Encoding));
+        }
+        for (index, value, expected) in changes {
+            let old = std::mem::replace(&mut atoms[index], value);
+            let mut input = Fields(atoms.iter());
+            let (mut decoder, mut budget) =
+                Decoder::new(&Local, &mut input, &checkpoint, &Policy::permissive(), 1).unwrap();
+            assert!(
+                matches!(
+                    run(Program::read_snapshot(&Local, &mut budget, &mut decoder)),
+                    Err(SnapshotError::Fault(Fault::Bytecode(error))) if error == expected
+                ),
+                "{name}: {value:?}"
+            );
+            atoms[index] = old;
+        }
+    }
+}
+
+/// Corruption cannot turn a shared buffer into an unknown backing store,
+/// forge a completed promise result or cross an element chain's bounds.
+#[test]
+fn damaged_realms() {
+    use Atom::{U8, U32, U64};
+
+    let policy = Policy::permissive();
+    let (checkpoint, mut atoms) = fields("buffers/realm-27-23.textproto");
+    // The only shared buffer has 16 bytes and a maximum of 32.
+    let buffer = atoms
+        .windows(5)
+        .position(|w| w == [U8(1), U64(16), U8(1), U64(32), U8(0)])
+        .unwrap();
+    atoms[buffer + 4] = U8(4);
+    assert!(matches!(
+        run(Realm::restore(
+            &Local,
+            &policy,
+            &checkpoint,
+            &mut Fields(atoms.iter())
+        )),
+        Err(SnapshotError::Record(SnapshotRecordError::Flag))
+    ));
+
+    let (checkpoint, mut atoms) = fields("jobs/realm-27-23.textproto");
+    // The closed Promise.allSettled group already has a fulfilled first
+    // element. Its links are object IDs, not positions in this stream.
+    let head = atoms
+        .windows(8)
+        .position(|w| {
+            matches!(
+                w,
+                [U8(15), U8(6), U32(_), U8(1), U32(_), U32(_), U8(1), U8(1)]
+            )
+        })
+        .unwrap();
+    // Unknown element tags and invalid flags are framing errors. Bad
+    // references and impossible settlements are errors in the decoded graph.
+    for (index, value, expected) in [
+        (head + 3, U8(4), Some(SnapshotRecordError::ValueTag)),
+        (head + 6, U8(2), Some(SnapshotRecordError::Flag)),
+        (head + 5, U32(0), None),
+        (head + 7, U8(3), None),
+    ] {
+        let old = std::mem::replace(&mut atoms[index], value);
+        let mut reader = Fields(atoms.iter());
+        let error = run(Realm::restore(&Local, &policy, &checkpoint, &mut reader))
+            .err()
+            .unwrap();
+        match expected {
+            Some(kind) => assert!(matches!(error, SnapshotError::Record(actual) if actual == kind)),
+            None => assert!(matches!(error, SnapshotError::Invalid)),
+        }
+        atoms[index] = old;
+    }
+}
+
+/// A verified cache may alias the same pool bytes as UTF-16 and bigint
+/// limbs. Even the unused tail must survive a trip through the test host.
+#[test]
+fn shared_literal_pool() {
+    let options = CompileOptions::default();
+    let policy = Policy::permissive();
+    let records = vec![
+        CacheRecord::Header(CacheHeader {
+            version: BYTECODE_VERSION,
+            options,
+            source_bytes: 0,
+            layout: Layout {
+                registers: 1,
+                constants: 3,
+                instructions: 2,
+            },
+            sections: Sections {
+                text_units: 3,
+                functions: 0,
+                module_entries: 0,
+            },
+        }),
+        CacheRecord::Unit(0xd800),
+        CacheRecord::Unit(1),
+        CacheRecord::Unit(42),
+        CacheRecord::Constant(Constant::String(Text { start: 0, len: 1 })),
+        CacheRecord::Constant(Constant::BigInt(Limbs { start: 0, len: 1 })),
+        CacheRecord::Constant(Constant::String(Text { start: 0, len: 1 })),
+        CacheRecord::Instruction(Instruction::LoadConstant {
+            dst: Register(0),
+            constant: ConstantId(2),
+        }),
+        CacheRecord::Instruction(Instruction::Return { src: Register(0) }),
+    ];
+    let program = run(import_cache(
+        &Local,
+        "",
+        options,
+        &policy,
+        &mut FrozenCache(records.into_iter()),
+    ))
+    .unwrap();
+    let mut budget = Budget::new(&policy);
+    budget
+        .spend(&Local, Resource::MemoryBytes, program.byte_len())
+        .unwrap();
+    let mut stream = jillclimb_fixture_text::Text::default();
+    let mut encoder = Encoder::new(&Local, &mut stream, &budget, 1).unwrap();
+    program.write_snapshot(&mut encoder).unwrap();
+    let saved = encoder.finish().unwrap();
+    let file = stream.encode(&saved);
+    jillclimb_fixture_text::verify(&file);
+    let (checkpoint, data) = fixture(&file);
+    let restored = read_packed(&checkpoint, data);
+    for id in [ConstantId(0), ConstantId(1), ConstantId(2)] {
+        assert_eq!(restored.constant(id), program.constant(id));
+    }
+}
+
+/// The test codec keeps raw non-scalar UTF-16 and every binary64 bit.
+/// A missing field or the wrong width is never silently defaulted.
+#[test]
+fn text_fields() {
+    let mut input=Input::new(br#"realm {
+  version: 4294967295
+  secondary_realms: true
+  heap {
+    utf16_count: 1
+    slot { id: 0 kind: SLOT_STRING string_end: 1 utf16_le: "\x00\xd8" }
+    slot { id: 1 kind: SLOT_BOUND_ARGUMENT bound_argument { tag: NUMBER number_bits: 18446744073709551615 } }
+  }
+}
+"#);
+    for expected in [
+        Atom::U32(u32::MAX),
+        Atom::U8(1),
+        Atom::U32(1),
+        Atom::U16(0xd800),
+        Atom::U8(1),
+        Atom::U32(1),
+        Atom::U8(7),
+        Atom::U8(4),
+        Atom::U64(u64::MAX),
+    ] {
+        assert_eq!(input.read().unwrap(), Some(expected));
+    }
+    assert_eq!(input.read().unwrap(), None);
+    for bad in [
+        "realm { version: 4294967296 }\n",
+        "realm { secondary_realms: 1 }\n",
+        "realm { unknown: 0 }\n",
+        "realm { version: 1 version: 2 }\n",
+        "realm { version: -1 }\n",
+        "realm { version: 1\n",
+        "realm { version: 1 }",
+        "realm { heap { slot { id: 0 kind: UNKNOWN } } }\n",
+    ] {
+        assert!(Input::new(bad.as_bytes()).read().is_err(), "{bad:?}");
+    }
+}
+
+/// A valid old prefix is not enough to publish a realm. Distinguish a
+/// truncated text row from a complete stream followed by another writer's data.
+#[test]
+fn damaged_framing() {
+    let policy = Policy::permissive();
+    for &(snapshot, bytecode) in REALMS {
+        let bytes = load(&format!("realm-{snapshot}-{bytecode}.textproto"));
+        let (checkpoint, data) = fixture(&bytes);
+        let restore = |stream: &[u8]| {
+            let mut input = Input::new(stream);
+            run(Realm::restore(&Local, &policy, &checkpoint, &mut input)).err()
+        };
+        assert!(matches!(
+            restore(&data[..data.len() - 1]),
+            Some(SnapshotError::Codec(_))
+        ));
+        assert!(matches!(
+            restore(&[data, data].concat()),
+            Some(SnapshotError::Trailing)
+        ));
+        assert!(restore(data).is_none());
+    }
+}

@@ -1,0 +1,1050 @@
+syntax = "proto2";
+
+package jillclimb.fixture;
+
+import "packed.proto";
+import "google/protobuf/descriptor.proto";
+
+// The interpreter has narrower fields than protobuf. Flags and enum tags
+// always occupy one logical byte. The other uint32 fields default to 32 bits.
+extend google.protobuf.FieldOptions {
+  optional uint32 atom_bits = 51000;
+}
+
+message Fixture {
+  required Checkpoint checkpoint = 1;
+  required string stream_sha256 = 2;
+  oneof snapshot {
+    Standalone standalone = 3;
+    Realm realm = 4;
+  }
+}
+
+message Checkpoint {
+  required uint64 logical_bytes = 1;
+  optional uint64 parse_work = 2;
+  optional uint64 compile_work = 3;
+  optional uint64 verify_work = 4;
+  optional uint64 fuel = 5;
+  optional uint64 memory_bytes = 6;
+  optional uint64 frames = 7;
+  optional uint64 modules = 8;
+  optional uint64 jobs = 9;
+  optional string web_magic = 10;
+  optional uint32 web_log = 11;
+}
+
+message Realm {
+  optional uint32 version = 1;
+  optional bool secondary_realms = 2;
+  optional Programs programs = 3;
+  optional Bigints bigints = 4;
+  optional Buffers buffers = 5;
+  optional bool has_heap = 6;
+  optional Collections collections = 7;
+  optional Heap heap = 8;
+  optional Jobs jobs = 9;
+  optional Environments environments = 10;
+  optional Modules modules = 11;
+  optional Suspensions suspensions = 12;
+}
+
+message Programs {
+  optional uint32 count = 1;
+  optional uint32 capacity = 2;
+  repeated SavedProgram saved_program = 3;
+}
+
+message SavedProgram {
+  required uint32 id = 1;
+  optional SavedProgram_Origin origin = 2;
+  optional uint32 inherited_from = 3;
+  optional Program program = 4;
+  optional bool has_import_meta = 5;
+  optional uint32 import_meta_id = 6;
+  optional SavedProgram_LoadKind load_kind = 7;
+  optional uint64 shared_identity = 8;
+  optional uint32 referrer = 9;
+  optional uint32 specifier = 10;
+  optional uint32 module_type = 11;
+  optional bool resolved = 12;
+  optional uint32 namespace_id = 13;
+  optional SavedProgram_Completion completion = 14;
+  optional Value rejection = 15;
+}
+
+message Program {
+  optional uint32 bytecode_version = 1;
+  optional Program_SourceFormat source_format = 2;
+  optional bool strict = 3;
+  optional uint64 source_bytes = 4;
+  optional uint32 registers = 5;
+  optional uint32 constant_count = 6;
+  optional uint32 instruction_count = 7;
+  optional uint32 text_units = 8;
+  optional uint32 function_count = 9;
+  optional uint32 module_entry_count = 10;
+  optional uint64 verification_work = 11;
+  optional Payload payload = 12;
+}
+
+message Bigints {
+  optional uint32 last_and_index_flag = 1;
+  optional uint64 used = 2;
+  repeated Bigint bigint = 3;
+}
+
+message Buffers {
+  optional uint64 count = 1;
+  repeated Buffer buffer = 2;
+}
+
+message Collections {
+  optional uint64 used = 1;
+  optional uint64 capacity = 2;
+  repeated CollectionSlot collection_slot = 3;
+}
+
+message Heap {
+  optional uint32 slot_capacity = 1;
+  optional uint32 utf16_capacity = 2;
+  optional uint32 slot_count = 3;
+  optional uint32 utf16_count = 4;
+  repeated Slot slot = 5;
+  optional bool intl = 6;
+}
+
+message Slot {
+  required uint32 id = 1;
+  optional Slot_Kind kind = 2;
+  optional Reference root = 3;
+  optional Slot_SubjectKind subject_kind = 4;
+  optional uint32 subject_length = 5 [(atom_bits) = 8];
+  repeated Span capture = 6;
+  optional Reference symbol_description = 7;
+  optional Property property = 8;
+  optional uint32 realm_id = 9;
+  optional Object object = 10;
+  optional uint32 class_id = 11;
+  optional uint32 registered_symbol_id = 12;
+  optional uint32 object_id = 13;
+  optional Reference method = 14;
+  optional bool done = 15;
+  optional bool has_key = 16;
+  optional Value key = 17;
+  optional uint32 initializer_id = 18;
+  optional Value padding = 19;
+  optional uint32 owner_id = 20;
+  optional uint32 private_id = 21;
+  optional Slot_MemberKind member_kind = 22;
+  optional Reference getter = 23;
+  optional Reference setter = 24;
+  optional uint32 property_index = 25;
+  optional uint32 scope = 26;
+  optional uint32 origin = 27;
+  optional Value bound_argument = 28;
+  optional bool has_item = 29;
+  optional uint32 previous = 30;
+  optional Reference for_in_object = 31;
+  optional uint32 name_id = 32;
+  optional Slot_KeyRole key_role = 33;
+  optional uint32 program_id = 34;
+  optional uint32 template_target = 35;
+  optional uint32 cooked_id = 36;
+  optional bool has_value = 37;
+  optional bool namespace_target = 38;
+  optional uint32 export_id = 39;
+  optional uint32 namespace_id = 40;
+  optional bool registered = 41;
+  optional Value target = 42;
+  optional Value held = 43;
+  optional bool has_token = 44;
+  optional Value token = 45;
+  optional uint32 string_start = 46;
+  optional uint32 string_end = 47;
+  // Only physical strings contribute to the UTF-16 pool. A view retains its range.
+  optional string text = 48;
+  optional bytes utf16_le = 49;
+  repeated uint64 duration_bits = 50;
+  optional uint32 root_id = 51;
+  optional Slot_Action action = 52;
+  optional uint32 registration_realm = 53;
+  optional uint32 method_id = 54;
+  optional Value value = 55;
+  optional uint32 receiver_id = 56;
+  optional bool fallback = 57;
+  optional uint32 subject_id = 58;
+  repeated uint32 subject_byte = 59 [(atom_bits) = 8];
+  optional bool has_input = 60;
+  optional uint32 input_id = 61;
+  optional Span whole = 62;
+  optional Span last = 63;
+  optional Span first = 64;
+}
+
+message Reference {
+  optional bool present = 1;
+  optional uint32 id = 2;
+}
+
+message Object {
+  optional bool extensible = 1;
+  optional Reference prototype = 2;
+  optional Object_Kind kind = 3;
+  optional uint32 builtin_id = 4;
+  optional uint32 length = 5;
+  optional bool writable = 6;
+  optional uint32 boxed_string_id = 7;
+  optional uint64 boxed_number_bits = 8;
+  optional bool boxed_boolean = 9;
+  optional uint32 intl_fallback_id = 10;
+  optional uint32 program_id = 11;
+  optional uint32 function_id = 12;
+  optional uint32 environment_id = 13;
+  optional Promise promise = 14;
+  optional PromiseFunction promise_function = 15;
+  optional bool rejected = 16;
+  optional uint32 source_id = 17;
+  optional uint32 peer_id = 18;
+  optional bool has_output = 19;
+  optional uint32 resolve_id = 20;
+  optional uint32 reject_id = 21;
+  optional uint32 array_buffer_id = 22;
+  optional uint32 buffer_id = 23;
+  optional Object_ElementType element_type = 24;
+  optional uint64 byte_offset = 25;
+  optional bool has_end = 26;
+  optional uint64 byte_end = 27;
+  optional Object_ProxyKind proxy_kind = 28;
+  optional bool has_slots = 29;
+  optional Reference proxy = 30;
+  optional bool mapped = 31;
+  optional uint32 home_id = 32;
+  optional uint32 collection_id = 33;
+  optional Reference array = 34;
+  optional Object_GeneratorState generator_state = 35;
+  optional uint32 target_id = 36;
+  optional uint32 handler_id = 37;
+  optional uint32 joint_count = 38;
+  optional Object_JointKind joint_kind = 39;
+  optional uint32 active_index = 40;
+  optional Object_IteratorState iterator_state = 41;
+  optional uint32 iterator_id = 42;
+  optional Reference next = 43;
+  optional bool has_next = 44;
+  optional uint32 next_id = 45;
+  optional uint64 count_bits = 46;
+  optional Object_Operation operation = 47;
+  optional uint32 predicate_id = 48;
+  optional uint32 mapper_id = 49;
+  optional uint32 inner_iterator_id = 50;
+  optional uint32 inner_next_id = 51;
+  optional uint32 width = 52;
+  optional Object_WindowKind window_kind = 53;
+  optional bool yielded = 54;
+  optional uint32 bound_count = 55;
+  optional uint32 flags_id = 56;
+  optional Object_AsyncGeneratorState async_generator_state = 57;
+  optional uint32 boxed_bigint_id = 58;
+  optional uint32 boxed_symbol_id = 59;
+  optional uint32 duration_version = 60 [(atom_bits) = 8];
+  optional uint32 relative_style = 61 [(atom_bits) = 8];
+  optional uint32 formatter_id = 62;
+  optional bool keyed = 63;
+  optional Object_ZipMode zip_mode = 64;
+  optional uint32 full = 65;
+  optional bool has_tail = 66;
+  optional Value target = 67;
+  optional uint32 cleanup_id = 68;
+  repeated uint64 duration_bits = 69;
+  optional Object_StackKind stack_kind = 70;
+  optional bool async_disposal = 71;
+  optional bool disposed = 72;
+  optional uint32 root_id = 73;
+  optional uint32 list_kind = 74 [(atom_bits) = 8];
+  optional uint32 display_names = 75 [(atom_bits) = 8];
+  optional uint32 granularity_id = 76;
+  optional uint32 locale_id = 77;
+  optional Reference bound = 78;
+  optional uint32 locale_version = 79 [(atom_bits) = 8];
+  optional LocaleWord locale_name = 80;
+  optional bool numeric_auto = 81;
+  optional bool relative_extension = 82;
+  optional uint32 date_version = 83 [(atom_bits) = 8];
+  optional uint32 usage = 84 [(atom_bits) = 8];
+  optional uint32 locale_tag = 85 [(atom_bits) = 8];
+  optional uint32 sensitivity = 86 [(atom_bits) = 8];
+  optional bool ignore_punctuation = 87;
+  optional bool numeric = 88;
+  optional uint32 case_first = 89 [(atom_bits) = 8];
+  optional bool retain_case_first = 90;
+  optional bool retain_numeric = 91;
+  optional uint32 list_style = 92 [(atom_bits) = 8];
+  optional uint32 plural_kind = 93 [(atom_bits) = 8];
+  optional uint32 segmenter_id = 94;
+  optional uint32 segments_id = 95;
+  optional Object_TemporalKind temporal_kind = 96;
+  optional uint32 epoch_days = 97;
+  optional uint64 nanoseconds = 98;
+  optional uint32 calendar_token = 99 [(atom_bits) = 8];
+  optional uint32 zone_kind = 100 [(atom_bits) = 8];
+  optional uint32 zone_version = 101;
+  optional uint32 zone_token = 102 [(atom_bits) = 16];
+  optional uint64 date_bits = 103;
+  optional uint32 regexp_id = 104;
+  optional uint32 input_id = 105;
+  optional bool global = 106;
+  optional bool unicode = 107;
+  optional bool done = 108;
+  optional uint32 offset_minutes = 109 [(atom_bits) = 16];
+  optional uint32 fractional_digits = 110 [(atom_bits) = 8];
+  optional LocaleWord calendar = 111;
+  optional LocaleWord hour_cycle = 112;
+  optional LocaleWord numbering_system = 113;
+  optional bool duration_extension = 114;
+  optional uint32 duration_style = 115 [(atom_bits) = 8];
+  repeated DurationUnit duration_unit = 116;
+  optional LocaleWord language = 117;
+  optional LocaleWord date_style = 118;
+  optional LocaleWord time_style = 119;
+  optional LocaleWord weekday = 120;
+  optional LocaleWord era = 121;
+  optional LocaleWord year = 122;
+  optional LocaleWord month = 123;
+  optional LocaleWord day = 124;
+  optional LocaleWord day_period = 125;
+  optional LocaleWord hour = 126;
+  optional LocaleWord minute = 127;
+  optional LocaleWord second = 128;
+  optional LocaleWord zone_name = 129;
+  optional Object_NumberStyle number_style = 130;
+  optional LocaleWord currency = 131;
+  optional uint32 currency_display = 132 [(atom_bits) = 8];
+  optional uint32 currency_sign = 133 [(atom_bits) = 8];
+  optional LocaleWord unit_name = 134;
+  optional uint32 unit_display = 135 [(atom_bits) = 8];
+  optional uint32 notation = 136 [(atom_bits) = 8];
+  optional uint32 grouping = 137 [(atom_bits) = 8];
+  optional uint32 sign = 138 [(atom_bits) = 8];
+  optional uint32 rounding_mode = 139 [(atom_bits) = 8];
+  optional uint32 trailing_zero = 140 [(atom_bits) = 8];
+  optional uint32 integer_digits = 141 [(atom_bits) = 8];
+  optional uint32 rounding_increment = 142 [(atom_bits) = 16];
+  optional Object_Precision precision = 143;
+  repeated DigitRange digit_range = 144;
+  optional uint32 tail = 145;
+  optional bool partial = 146;
+  optional CollectionIterator collection_iterator = 147;
+  optional uint32 string_id = 148;
+  optional uint64 index = 149;
+  optional Object_IterationKind iteration_kind = 150;
+  optional uint32 duration_fractional_digits = 151 [(atom_bits) = 8];
+}
+
+message Span {
+  optional uint32 start = 1;
+  optional uint32 end = 2;
+}
+
+message Property {
+  optional uint32 owner_id = 1;
+  optional Value key = 2;
+  optional bool has_descriptor = 3;
+  optional bool configurable = 4;
+  optional bool enumerable = 5;
+  optional Property_DescriptorKind descriptor_kind = 6;
+  optional bool writable = 7;
+  optional Value value = 8;
+  optional Reference getter = 9;
+  optional Reference setter = 10;
+}
+
+message Value {
+  optional Value_Tag tag = 1;
+  optional uint32 string_id = 2;
+  optional uint32 symbol_id = 3;
+  optional uint64 number_bits = 4;
+  optional uint32 object_id = 5;
+  optional uint32 bigint_id = 6;
+}
+
+message Promise {
+  optional uint32 promise_id = 1;
+  optional uint32 round = 2;
+  optional bool handled = 3;
+  optional Promise_State state = 4;
+  optional uint64 deadline_ms = 5;
+  optional uint32 buffer_id = 6;
+  optional uint64 byte_offset = 7;
+  optional uint32 resolve_id = 8;
+  optional Value result = 9;
+}
+
+message PromiseFunction {
+  optional PromiseFunction_Kind kind = 1;
+  optional uint32 promise_id = 2;
+  optional uint32 round = 3;
+  optional uint32 constructor_id = 4;
+  optional uint32 callback_id = 5;
+  optional bool rejected = 6;
+  optional Value result = 7;
+  optional uint32 executor_id = 8;
+  optional PromiseFunction_Capture capture = 9;
+  optional uint32 resolve_id = 10;
+  optional uint32 reject_id = 11;
+  optional Element element = 12;
+  optional uint32 primary_id = 13;
+}
+
+message Jobs {
+  optional uint64 capacity = 1;
+  optional uint32 ready_count = 2;
+  repeated Job job = 3;
+  repeated Queue queue = 4;
+}
+
+message Queue {
+  optional uint32 reaction_count = 1;
+  repeated Reaction reaction = 2;
+  optional uint32 request_count = 3;
+  repeated Request request = 4;
+}
+
+message Reaction {
+  optional Reaction_Kind kind = 1;
+  optional uint32 fulfilled_id = 2;
+  optional bool has_rejected = 3;
+  optional uint32 rejected_id = 4;
+  optional bool has_capability = 5;
+  optional uint32 resolve_id = 6;
+  optional uint32 reject_id = 7;
+  optional uint32 result_promise_id = 8;
+  optional uint32 namespace_id = 9;
+}
+
+message Environments {
+  optional uint32 capacity = 1;
+  optional uint32 count = 2;
+  repeated Environment environment = 3;
+}
+
+message Environment {
+  required uint32 id = 1;
+  optional Environment_Kind kind = 2;
+  optional uint32 owner = 3;
+  optional uint32 name_id = 4;
+  optional uint32 object_id = 5;
+  optional Value receiver = 6;
+  optional bool has_new_target = 7;
+  optional bool reserved = 8;
+  optional bool scope_flag = 9;
+  optional uint32 shared_id = 10;
+  optional uint32 new_target_id = 11;
+  optional uint32 program = 12;
+  optional bool has_evaluation = 13;
+  optional uint32 evaluation = 14;
+  optional uint32 import_id = 15;
+  optional bool initialized = 16;
+  optional Value value = 17;
+}
+
+message Suspensions {
+  optional uint64 capacity = 1;
+  optional uint64 count = 2;
+  repeated Frame frame = 3;
+}
+
+message Frame {
+  optional uint32 owner_id = 1;
+  optional uint64 argument_count = 2;
+  optional uint64 register_count = 3;
+  optional Frame_Role role = 4;
+  optional ArrayAwait array_await = 5;
+  optional uint32 generator_id = 6;
+  optional uint32 pc = 7;
+  optional uint32 callee_id = 8;
+  optional uint32 base_scope = 9;
+  optional bool has_replaced_caller = 10;
+  optional uint32 replaced_caller_program_id = 11;
+  optional uint32 current_scope = 12;
+  optional uint32 variable_scope = 13;
+  optional uint32 depth = 14;
+  repeated Value argument = 15;
+  repeated Value register = 16;
+}
+
+message Buffer {
+  optional Buffer_BufferKind buffer_kind = 1;
+  optional uint64 byte_length = 2;
+  optional bool has_maximum = 3;
+  optional uint64 maximum = 4;
+  optional Buffer_Sharing sharing = 5;
+  optional uint64 first = 6;
+  optional bool has_memory = 7;
+  optional uint64 memory_id = 8;
+  optional bool dirty = 9;
+  optional bytes byte = 10;
+  optional uint32 owner_id = 11;
+  optional uint64 token = 12;
+  optional bool has_waiters = 13;
+  optional uint64 waiter_capacity = 14;
+}
+
+message Job {
+  optional Job_Kind kind = 1;
+  optional uint32 realm_id = 2;
+  optional Job_PrefixedKind prefixed_kind = 3;
+  optional uint32 source_id = 4;
+  optional Job_SourcedKind sourced_kind = 5;
+  optional uint32 promise_id = 6;
+  optional bool has_fulfilled = 7;
+  optional uint32 fulfilled_id = 8;
+  optional bool has_rejected = 9;
+  optional uint32 rejected_id = 10;
+  optional bool has_capability = 11;
+  optional uint32 resolve_id = 12;
+  optional uint32 reject_id = 13;
+  optional bool resolved = 14;
+  optional Value rejection = 15;
+  optional uint32 referrer = 16;
+  optional uint32 specifier = 17;
+  optional uint32 module_type = 18;
+  optional uint32 result_promise_id = 19;
+  optional uint32 namespace_id = 20;
+  optional uint32 thenable_id = 21;
+  optional uint32 then_id = 22;
+}
+
+message Standalone {
+  optional uint32 version = 1;
+  optional Program program = 2;
+}
+
+message CollectionSlot {
+  optional CollectionSlot_Kind kind = 1;
+  optional uint32 owner_id = 2;
+  optional Value key = 3;
+  optional bool has_value = 4;
+  optional Value value = 5;
+}
+
+message Bigint {
+  optional bool negative = 1;
+  optional uint64 limb_count = 2;
+  repeated uint32 limb = 3;
+}
+
+message ArrayAwait {
+  optional uint32 callee_id = 1;
+  optional Value receiver = 2;
+  optional uint32 promise_id = 3;
+  optional uint32 resolve_id = 4;
+  optional uint32 reject_id = 5;
+  optional uint32 target_id = 6;
+  optional uint64 index = 7;
+  optional ArrayAwait_Point point = 8;
+  optional Value source = 9;
+  optional uint64 length = 10;
+  optional uint32 iterator_id = 11;
+  optional uint32 next_id = 12;
+  optional Value reason = 13;
+}
+
+message Request {
+  optional Request_Completion completion = 1;
+  optional Value value = 2;
+  optional uint32 resolve_id = 3;
+  optional uint32 reject_id = 4;
+}
+
+message LocaleWord {
+  optional uint32 length = 1 [(atom_bits) = 8];
+  optional bytes byte = 2;
+}
+
+message DurationUnit {
+  optional uint32 style = 1 [(atom_bits) = 8];
+  optional bool always = 2;
+}
+
+message Modules {
+  optional uint64 count = 1;
+  optional uint64 capacity = 2;
+  repeated ModuleRecord module_record = 3;
+  repeated uint32 visited_code = 4;
+}
+
+message ModuleRecord {
+  optional ModuleRecord_Kind kind = 1;
+  optional uint32 code = 2;
+  optional uint32 cycle = 3;
+  optional Value reason = 4;
+  optional uint32 row = 5;
+  optional uint32 target = 6;
+}
+
+message DigitRange {
+  optional uint32 min = 1 [(atom_bits) = 8];
+  optional uint32 max = 2 [(atom_bits) = 8];
+}
+
+message Element {
+  optional uint32 id = 1;
+  optional Element_Link link = 2;
+  optional uint32 callback_id = 3;
+  optional uint32 last_id = 4;
+  optional bool closed = 5;
+  optional uint32 first_id = 6;
+  optional uint32 previous_id = 7;
+  optional Element_Result result = 8;
+  optional Value value = 9;
+  optional Value reason = 10;
+}
+
+message CollectionIterator {
+  optional uint32 collection_id = 1;
+  optional CollectionIterator_IterationMode iteration_mode = 2;
+  optional CollectionIterator_CollectionCursor collection_cursor = 3;
+  optional uint32 after_index = 4;
+}
+
+enum SavedProgram_Origin {
+  ORIGIN_SOURCE = 0;
+  ORIGIN_DETACHED = 1;
+  ORIGIN_INHERITED = 2;
+  ORIGIN_ADAPTER = 3;
+}
+
+enum SavedProgram_LoadKind {
+  LOAD_NONE = 0;
+  LOAD_LOCAL = 1;
+  LOAD_TYPED_LOCAL = 2;
+  LOAD_SHARED = 3;
+}
+
+enum SavedProgram_Completion {
+  LOAD_PENDING = 0;
+  LOAD_FULFILLED = 1;
+  LOAD_REJECTED = 2;
+}
+
+enum Program_SourceFormat {
+  SCRIPT = 0;
+  MODULE = 1;
+  EVAL = 2;
+  SCRIPT_SURROGATES = 128;
+  MODULE_SURROGATES = 129;
+  EVAL_SURROGATES = 130;
+}
+
+enum Slot_Kind {
+  SLOT_ROOT = 0;
+  SLOT_STRING = 1;
+  SLOT_SYMBOL = 2;
+  SLOT_REGISTERED_SYMBOL = 3;
+  SLOT_OBJECT = 4;
+  SLOT_PROPERTY = 5;
+  SLOT_PARAMETER = 6;
+  SLOT_BOUND_ARGUMENT = 7;
+  SLOT_TEMPLATE = 8;
+  SLOT_FOR_IN_KEY = 9;
+  SLOT_FOR_IN = 10;
+  SLOT_MAPPED_PARAMETER = 11;
+  SLOT_CLASS_FIELD = 12;
+  SLOT_ARGUMENT = 13;
+  SLOT_PRIVATE = 15;
+  SLOT_EXPORT = 16;
+  SLOT_NAMESPACE = 17;
+  SLOT_RESOURCE = 18;
+  SLOT_DURATION_TAIL = 20;
+  SLOT_FINALIZATION_CELL = 25;
+  SLOT_JOINT_ITEM = 28;
+  SLOT_REALM = 90;
+  SLOT_REALM_OBJECT = 91;
+  SLOT_REGEXP_HEAD = 104;
+  SLOT_REGEXP_TAIL = 105;
+  SLOT_STRING_APPEND = 106;
+  SLOT_STRING_VIEW = 107;
+  SLOT_COMPACT_ROOT = 108;
+}
+
+enum Slot_SubjectKind {
+  SUBJECT_NONE = 0;
+  SUBJECT_STRING = 1;
+  SUBJECT_INLINE = 2;
+}
+
+enum Slot_MemberKind {
+  PRIVATE_FIELD = 0;
+  PRIVATE_METHOD = 1;
+  PRIVATE_ACCESSOR = 2;
+  PRIVATE_METHOD_DEFINITION = 3;
+  PRIVATE_ACCESSOR_DEFINITION = 4;
+  PRIVATE_INSTANCE = 5;
+}
+
+enum Slot_KeyRole {
+  KEY_CONSUMED = 0;
+  KEY_PENDING = 1;
+  KEY_VISITED = 2;
+}
+
+enum Slot_Action {
+  RESOURCE_USE = 0;
+  RESOURCE_ADOPT = 1;
+  RESOURCE_DEFER = 2;
+  RESOURCE_EMPTY = 3;
+}
+
+enum Object_Kind {
+  OBJECT_ORDINARY = 0;
+  OBJECT_ERROR = 1;
+  OBJECT_BUILTIN = 2;
+  OBJECT_ARRAY = 3;
+  OBJECT_BOOLEAN = 4;
+  OBJECT_NUMBER = 5;
+  OBJECT_DATE = 6;
+  OBJECT_STRING = 7;
+  OBJECT_SYMBOL = 8;
+  OBJECT_STRING_ITERATOR = 9;
+  OBJECT_ARRAY_ITERATOR = 10;
+  OBJECT_HOST_FUNCTION = 11;
+  OBJECT_FUNCTION = 12;
+  OBJECT_BOUND_FUNCTION = 13;
+  OBJECT_PROMISE = 14;
+  OBJECT_PROMISE_FUNCTION = 15;
+  OBJECT_BIGINT = 16;
+  OBJECT_LEGACY_REGEXP = 17;
+  OBJECT_SEGMENTER = 18;
+  OBJECT_SEGMENTS = 19;
+  OBJECT_SEGMENT_ITERATOR = 20;
+  OBJECT_RAW_JSON = 21;
+  OBJECT_ARGUMENTS = 22;
+  OBJECT_LOCALE = 23;
+  OBJECT_DATE_TIME_FORMAT = 24;
+  OBJECT_FORMAT_FUNCTION = 25;
+  OBJECT_NUMBER_FORMAT = 26;
+  OBJECT_ARRAY_BUFFER = 31;
+  OBJECT_TYPED_ARRAY = 32;
+  OBJECT_DATA_VIEW = 33;
+  OBJECT_REGEXP_STRING_ITERATOR = 35;
+  OBJECT_COLLECTION = 36;
+  OBJECT_COLLECTION_ITERATOR = 37;
+  OBJECT_GENERATOR = 40;
+  OBJECT_ASYNC_GENERATOR = 41;
+  OBJECT_AWAIT = 42;
+  OBJECT_FUNCTION_WITH_HOME = 45;
+  OBJECT_DISPOSABLE_STACK = 46;
+  OBJECT_HTML_DDA = 48;
+  OBJECT_COLLATOR = 52;
+  OBJECT_WEAK_REF = 53;
+  OBJECT_FINALIZATION_REGISTRY = 54;
+  OBJECT_MODULE_NAMESPACE = 55;
+  OBJECT_ASYNC_FROM_SYNC = 61;
+  OBJECT_ITERATOR_UNWRAP = 62;
+  OBJECT_ITERATOR_REJECT = 63;
+  OBJECT_WRAPPED_ITERATOR = 70;
+  OBJECT_ITERATOR_HELPER = 71;
+  OBJECT_JOINT_ITERATOR = 72;
+  OBJECT_DISPLAY_NAMES = 73;
+  OBJECT_PLURAL_RULES = 74;
+  OBJECT_DURATION_FORMAT = 77;
+  OBJECT_LIST_FORMAT = 78;
+  OBJECT_RELATIVE_TIME_FORMAT = 79;
+  OBJECT_TEMPORAL = 80;
+  OBJECT_DURATION = 81;
+  OBJECT_PROXY = 82;
+  OBJECT_PROXY_REVOKER = 83;
+  OBJECT_INTL = 84;
+  OBJECT_REGEXP = 104;
+}
+
+enum Object_ElementType {
+  ELEMENT_INT8 = 0;
+  ELEMENT_UINT8 = 1;
+  ELEMENT_UINT8_CLAMPED = 2;
+  ELEMENT_INT16 = 3;
+  ELEMENT_UINT16 = 4;
+  ELEMENT_INT32 = 5;
+  ELEMENT_UINT32 = 6;
+  ELEMENT_FLOAT16 = 7;
+  ELEMENT_FLOAT32 = 8;
+  ELEMENT_FLOAT64 = 9;
+  ELEMENT_BIGINT64 = 10;
+  ELEMENT_BIGUINT64 = 11;
+}
+
+enum Object_ProxyKind {
+  PROXY_OBJECT = 0;
+  PROXY_FUNCTION = 1;
+  PROXY_CONSTRUCTOR = 2;
+}
+
+enum Object_GeneratorState {
+  GENERATOR_SUSPENDED_START = 0;
+  GENERATOR_SUSPENDED_YIELD = 1;
+  GENERATOR_COMPLETED = 2;
+}
+
+enum Object_JointKind {
+  JOINT_CONCAT = 0;
+  JOINT_ZIP = 1;
+}
+
+enum Object_IteratorState {
+  ITERATOR_COMPLETED = 0;
+  ITERATOR_SUSPENDED_START = 1;
+  ITERATOR_SUSPENDED_YIELD = 2;
+  ITERATOR_BUFFERED = 3;
+}
+
+enum Object_Operation {
+  ITERATOR_TAKE = 0;
+  ITERATOR_DROP = 1;
+  ITERATOR_MAP = 2;
+  ITERATOR_FILTER = 3;
+  ITERATOR_FLAT_MAP = 4;
+  ITERATOR_INNER = 5;
+}
+
+enum Object_WindowKind {
+  WINDOW_CHUNKS = 0;
+  WINDOW_WINDOWS = 1;
+  WINDOW_SLIDING = 2;
+}
+
+enum Object_AsyncGeneratorState {
+  ASYNC_GENERATOR_SUSPENDED_START = 0;
+  ASYNC_GENERATOR_SUSPENDED_YIELD = 1;
+  ASYNC_GENERATOR_COMPLETED = 2;
+  ASYNC_GENERATOR_EXECUTING = 3;
+  ASYNC_GENERATOR_DRAINING = 4;
+}
+
+enum Object_ZipMode {
+  ZIP_SHORTEST = 0;
+  ZIP_LONGEST = 1;
+  ZIP_STRICT = 2;
+}
+
+enum Object_StackKind {
+  STACK_ORIGINAL = 0;
+  STACK_MOVED = 1;
+}
+
+enum Object_TemporalKind {
+  TEMPORAL_INSTANT = 0;
+  TEMPORAL_PLAIN_DATE = 1;
+  TEMPORAL_PLAIN_TIME = 2;
+  TEMPORAL_PLAIN_DATE_TIME = 3;
+  TEMPORAL_ZONED_DATE_TIME = 4;
+  TEMPORAL_PLAIN_YEAR_MONTH = 5;
+  TEMPORAL_PLAIN_MONTH_DAY = 6;
+}
+
+enum Object_NumberStyle {
+  NUMBER_DECIMAL = 0;
+  NUMBER_PERCENT = 1;
+  NUMBER_CURRENCY = 2;
+  NUMBER_UNIT = 3;
+}
+
+enum Object_Precision {
+  PRECISION_FRACTION = 0;
+  PRECISION_SIGNIFICANT = 1;
+  PRECISION_MORE = 2;
+  PRECISION_LESS = 3;
+}
+
+enum Object_IterationKind {
+  ITERATE_KEY = 0;
+  ITERATE_VALUE = 1;
+  ITERATE_ENTRY = 2;
+}
+
+enum Property_DescriptorKind {
+  DESCRIPTOR_DATA = 0;
+  DESCRIPTOR_ACCESSOR = 1;
+}
+
+enum Value_Tag {
+  UNDEFINED = 0;
+  NULL_VALUE = 1;
+  FALSE_VALUE = 2;
+  TRUE_VALUE = 3;
+  NUMBER = 4;
+  STRING = 5;
+  OBJECT = 6;
+  SYMBOL = 7;
+  BIGINT = 8;
+}
+
+enum Promise_State {
+  PROMISE_OPEN = 0;
+  PROMISE_THENABLE = 1;
+  PROMISE_FULFILLED = 2;
+  PROMISE_REJECTED = 3;
+  PROMISE_IMPORT = 4;
+  PROMISE_WAITING = 5;
+  PROMISE_TIMED_WAIT = 6;
+  PROMISE_IMPORTED = 7;
+  PROMISE_IMPORT_REACTION = 8;
+}
+
+enum PromiseFunction_Kind {
+  PROMISE_FN_RESOLVE = 0;
+  PROMISE_FN_REJECT = 1;
+  PROMISE_FN_EXECUTOR = 2;
+  PROMISE_FN_FINALLY = 3;
+  PROMISE_FN_FULFILL_THUNK = 4;
+  PROMISE_FN_REJECT_THUNK = 5;
+  PROMISE_FN_ELEMENT = 6;
+  PROMISE_FN_REJECT_ELEMENT = 7;
+}
+
+enum PromiseFunction_Capture {
+  CAPTURE_EMPTY = 0;
+  CAPTURE_INVALID = 1;
+  CAPTURE_READY = 2;
+}
+
+enum Reaction_Kind {
+  REACTION_NO_FULFILLED_HANDLER = 0;
+  REACTION_FULFILLED_HANDLER = 1;
+  REACTION_IMPORT = 4;
+}
+
+enum Environment_Kind {
+  ENV_LEXICAL_OR_MODULE = 0;
+  ENV_MUTABLE = 1;
+  ENV_IMMUTABLE = 2;
+  ENV_FUNCTION_NAME = 3;
+  ENV_IMPORT = 4;
+  ENV_EVAL_VAR = 5;
+  ENV_PARAMETER = 6;
+  ENV_FUNCTION = 7;
+  ENV_WITH = 8;
+  ENV_PRIVATE = 9;
+  ENV_UNINITIALIZED_THIS = 10;
+  ENV_MUTABLE_EXPORT = 11;
+  ENV_IMMUTABLE_EXPORT = 12;
+  ENV_GLOBAL = 16;
+  ENV_CATCH = 17;
+}
+
+enum Frame_Role {
+  FRAME_GENERATOR = 0;
+  FRAME_ASYNC_GENERATOR = 1;
+  FRAME_FUNCTION = 2;
+  FRAME_EXECUTING = 3;
+  FRAME_DRAINING = 4;
+  FRAME_ARRAY = 5;
+  FRAME_MODULE = 6;
+}
+
+enum Buffer_BufferKind {
+  BUFFER_ORDINARY = 0;
+  BUFFER_SHARED = 1;
+  BUFFER_DETACHED = 2;
+  BUFFER_IMMUTABLE = 3;
+  BUFFER_PROTECTED = 4;
+}
+
+enum Buffer_Sharing {
+  SHARING_LOCAL = 0;
+  SHARING_ESCROW = 1;
+  SHARING_FIXED = 2;
+  SHARING_PREFIX = 3;
+  SHARING_MIRRORED = 4;
+}
+
+enum Job_Kind {
+  JOB_REACTION = 0;
+  JOB_THENABLE = 1;
+  JOB_IMPORT = 2;
+  JOB_IMPORTED = 3;
+  JOB_IMPORT_REACTION = 4;
+  JOB_TYPED_IMPORT = 5;
+  JOB_SOURCE_PREFIX = 254;
+  JOB_REALM_PREFIX = 255;
+}
+
+enum Job_PrefixedKind {
+  REALM_JOB_REACTION = 0;
+  REALM_JOB_THENABLE = 1;
+  REALM_JOB_IMPORT = 2;
+  REALM_JOB_IMPORTED = 3;
+  REALM_JOB_IMPORT_REACTION = 4;
+  REALM_JOB_TYPED_IMPORT = 5;
+  REALM_JOB_SOURCE_PREFIX = 254;
+}
+
+enum Job_SourcedKind {
+  SOURCED_JOB_REACTION = 0;
+  SOURCED_JOB_THENABLE = 1;
+  SOURCED_JOB_IMPORT_REACTION = 4;
+}
+
+enum CollectionSlot_Kind {
+  COLLECTION_MAP = 0;
+  COLLECTION_SET = 1;
+  COLLECTION_WEAK_MAP = 2;
+  COLLECTION_WEAK_SET = 3;
+  COLLECTION_CLEARED = 4;
+  COLLECTION_ITEM = 5;
+}
+
+enum ArrayAwait_Point {
+  ARRAY_AWAIT_ITEM = 0;
+  ARRAY_AWAIT_MAPPED_ITEM = 1;
+  ARRAY_AWAIT_NEXT = 2;
+  ARRAY_AWAIT_MAPPED_NEXT = 3;
+  ARRAY_AWAIT_CLOSE_TYPE = 4;
+  ARRAY_AWAIT_CLOSE_THROW = 5;
+  ARRAY_AWAIT_CLOSE_REFERENCE = 6;
+}
+
+enum Request_Completion {
+  REQUEST_NEXT = 0;
+  REQUEST_RETURN = 1;
+  REQUEST_THROW = 2;
+}
+
+enum ModuleRecord_Kind {
+  MODULE_LINKED = 0;
+  MODULE_WAITING = 1;
+  MODULE_RUNNING = 2;
+  MODULE_DONE = 3;
+  MODULE_FAILED = 4;
+  MODULE_EDGE = 5;
+  MODULE_DEPENDENCY_LINKED = 8;
+  MODULE_DEPENDENCY_WAITING = 9;
+  MODULE_DEPENDENCY_RUNNING = 10;
+  MODULE_DEPENDENCY_DONE = 11;
+  MODULE_DEPENDENCY_FAILED = 12;
+}
+
+enum Element_Link {
+  ELEMENT_ALL = 0;
+  ELEMENT_ALL_SETTLED = 1;
+  ELEMENT_ANY = 2;
+  ELEMENT_FOLLOWING = 3;
+}
+
+enum Element_Result {
+  ELEMENT_PENDING = 0;
+  ELEMENT_FULFILLED = 1;
+  ELEMENT_REJECTED = 2;
+}
+
+enum CollectionIterator_IterationMode {
+  COLLECTION_KEYS = 0;
+  COLLECTION_VALUES = 1;
+  COLLECTION_ENTRIES = 2;
+}
+
+enum CollectionIterator_CollectionCursor {
+  CURSOR_START = 0;
+  CURSOR_DONE = 1;
+  CURSOR_AFTER = 2;
+}

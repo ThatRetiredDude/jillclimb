@@ -3,6 +3,7 @@
 load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
 load("@rules_rs//rs:rust_binary.bzl", "rust_binary")
 load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_proc_macro.bzl", "rust_proc_macro")
 load("@rules_rs//rs:rust_shared_library.bzl", "rust_shared_library")
 load("@rules_rs//rs:rust_test.bzl", "rust_test")
 load("@rules_rust//rust:defs.bzl", "rust_clippy_aspect", "rust_clippy_test", "rust_common", "rustfmt_aspect", "rustfmt_test")
@@ -14,7 +15,10 @@ load("//build/toolchains:coverage.bzl", "coverage_flags")
 _Interpreter = provider(fields = {
     "tree": "The policy target that owns this library.",
     "services": "Host services reachable within the tree, keyed by canonical label.",
+    "plugin_dirs": "Transitive compiler search paths for declared proc macros.",
 })
+
+_CompilerMacro = provider()
 
 def _core_only_impl(settings, _attr):
     # The transition also runs between interpreter crates. Preserve wasm64
@@ -52,6 +56,13 @@ tool_checks = rule(
 )
 
 def _dependency_policy(ctx, lib):
+    # rules_rust resolves both sets of labels in both configurations. Even
+    # a configurable alias must not add a runtime crate via a macro edge.
+    crate = lib[rust_common.crate_info]
+    for actual, declared in [(crate.deps, ctx.attr.deps), (crate.proc_macro_deps, ctx.attr.proc_macro_deps)]:
+        if {d.crate_info.owner: True for d in actual.to_list()} != {d[rust_common.crate_info].owner: True for d in declared}:
+            fail("%s resolves different compiler and interpreter dependencies" % ctx.label)
+
     # Propagate services within their owning tree. Crossing an engine
     # boundary is governed by interpreter_tree.
     services = {}
@@ -66,13 +77,20 @@ def _dependency_policy(ctx, lib):
     if ctx.attr.limit_deps or ctx.attr.forbidden_deps:
         # Use the transitioned Rust closure. Import aliases do not change
         # the owning target. Strip the private suffix to match public labels.
-        reached = {str(c.owner).removesuffix("_core_only"): True for c in lib[rust_common.dep_info].transitive_crates.to_list()}
+        reached = {str(c.owner).removesuffix("_core_only"): True for c in lib[rust_common.dep_info].transitive_crates.to_list() if c.type != "proc-macro"}
         if ctx.attr.limit_deps and sorted(reached) != sorted(ctx.attr.expected_deps):
             fail("%s declares expected_deps = %s but reaches %s" % (ctx.label, ctx.attr.expected_deps, sorted(reached)))
         for forbidden in ctx.attr.forbidden_deps:
             if forbidden in reached:
                 fail("%s must stay independent of %s" % (ctx.label, forbidden))
-    return _Interpreter(tree = ctx.attr.tree.label, services = services)
+
+    # Reading a dependency's metadata can require its derive macros. Their
+    # paths are compiler inputs, but never interpreter archives to link.
+    plugin_dirs = depset(
+        [dep.crate_info.output.dirname for dep in crate.proc_macro_deps.to_list()],
+        transitive = [dep[_Interpreter].plugin_dirs for dep in ctx.attr.deps],
+    )
+    return _Interpreter(tree = ctx.attr.tree.label, services = services, plugin_dirs = plugin_dirs)
 
 def _boundary_impl(ctx):
     lib = ctx.attr.lib[0]
@@ -81,16 +99,21 @@ def _boundary_impl(ctx):
     package = ctx.label.package
     if not any([package == p or package.startswith(p + "/") for p in tree.roots]):
         fail("%s is outside the roots of %s" % (ctx.label, ctx.attr.tree.label))
-    check_invocations(ctx, lib, tree.prefix, core_root = checked_sysroot.to_list()[0].root.path, tree = tree)
+    policy = _dependency_policy(ctx, lib)
+    check_invocations(ctx, lib, tree.prefix, core_root = checked_sysroot.to_list()[0].root.path, tree = tree, plugin_dirs = policy.plugin_dirs)
     groups = lib[OutputGroupInfo]
     return [
-        _dependency_policy(ctx, lib),
+        policy,
         cargo_package(lib[rust_common.crate_info], ctx.files.compile_data),
         lib[DefaultInfo],
         lib[rust_common.crate_info],
         lib[rust_common.dep_info],
         lib[CcInfo],
         OutputGroupInfo(
+            interpreter_rlibs = depset(
+                [lib[rust_common.crate_info].output],
+                transitive = [dep[OutputGroupInfo].interpreter_rlibs for dep in ctx.attr.deps],
+            ),
             clippy_checks = groups.clippy_checks,
             rustfmt_checks = groups.rustfmt_checks,
             _validation = depset(ctx.files.validations, transitive = [groups.clippy_checks, groups.rustfmt_checks, checked_sysroot, ctx.attr._tool_checks[DefaultInfo].files]),
@@ -102,6 +125,7 @@ _boundary = rule(
     attrs = {
         "compile_data": attr.label_list(cfg = _core_only, allow_files = True),
         "deps": attr.label_list(cfg = _core_only, providers = [_Interpreter]),
+        "proc_macro_deps": attr.label_list(cfg = "exec", providers = [_CompilerMacro]),
         "host_service": attr.bool(),
         "uses_services": attr.string_list(),
         "limit_deps": attr.bool(),
@@ -211,6 +235,7 @@ def interpreter_library(
         name,
         src,
         deps = [],
+        proc_macro_deps = [],
         visibility = None,
         compile_data = [],
         crate_name = None,
@@ -238,6 +263,7 @@ def interpreter_library(
         rustc_flags = INTERPRETER_FLAGS,
         compile_data = compile_data,
         deps = deps,
+        proc_macro_deps = proc_macro_deps,
         crate_name = crate_name or _crate_name(name, True, namespace or tree),
         target_compatible_with = ["//build:core_only"],
         visibility = ["//visibility:private"],
@@ -250,6 +276,7 @@ def interpreter_library(
         lib = ":" + inner,
         tree = "//%s:rust_tree" % tree,
         deps = deps,
+        proc_macro_deps = proc_macro_deps,
         validations = validations,
         host_service = host_service,
         uses_services = _labels(uses_services),
@@ -281,3 +308,36 @@ def host_test(name, src, **kwargs):
 def host_library(name, src, **kwargs):
     _check_library_name(name)
     _host(rust_library, name, src, **kwargs)
+
+def _proc_macro_impl(ctx):
+    tool = ctx.attr.tool
+    return [_CompilerMacro(), tool[DefaultInfo], tool[rust_common.crate_info], tool[rust_common.dep_info]]
+
+# rules_rust examines each dependency in *both* configurations. Never
+# configure a tool against a core-only or cross-compiled target sysroot.
+_proc_macro = rule(
+    implementation = _proc_macro_impl,
+    attrs = {"tool": attr.label(mandatory = True, cfg = "exec")},
+)
+
+def host_proc_macro(name, src, visibility):
+    """A dependency-free compiler plugin, also exported by the Cargo workspace."""
+    _check_library_name(name)
+    tool = name + "_host"
+    _crate(
+        rust_proc_macro,
+        tool,
+        src,
+        "global",
+        crate_name = _crate_name(name, True, native.module_name()),
+        tags = ["manual"],
+        visibility = ["//visibility:private"],
+    )
+    rust_clippy_test(name = name + "_clippy", targets = [":" + tool], size = "small")
+    rustfmt_test(name = name + "_fmt", targets = [":" + tool], size = "small")
+    _proc_macro(
+        name = name,
+        package_metadata = ["//:license"],
+        tool = ":" + tool,
+        visibility = visibility,
+    )

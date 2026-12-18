@@ -2,16 +2,22 @@
 
 CargoPackages = provider("Interpreter libraries in this subtree.", fields = ["packages"])
 
-def cargo_package(crate, compile_data):
-    """Keep the declared inputs, not rustc response files or coverage metadata."""
-    package = struct(
+def _package(crate, compile_data):
+    return struct(
         name = crate.name,
         edition = crate.edition,
         root = crate.root,
         data = tuple(compile_data),
-        deps = tuple(sorted([dep.crate_info.name for dep in crate.deps.to_list()])),
+        proc_macro = crate.type == "proc-macro",
+        deps = tuple(sorted([dep.crate_info.name for dep in crate.deps.to_list() + crate.proc_macro_deps.to_list()])),
     )
-    return CargoPackages(packages = depset([package]))
+
+def cargo_package(crate, compile_data):
+    """Keep the declared inputs, not rustc response files or coverage metadata."""
+    packages = [_package(crate, compile_data)]
+    for dep in crate.proc_macro_deps.to_list():
+        packages.append(_package(dep.crate_info, []))
+    return CargoPackages(packages = depset(packages))
 
 def _write(ctx, path, text):
     file = ctx.actions.declare_file(ctx.label.name + "_inputs/" + path)
@@ -71,13 +77,13 @@ path = "lib.rs"
 publish.workspace = true
 
 [lib]
-path = %s
+path = %s%s
 
 [lints.rust]
 unsafe_code = "forbid"
 
 [dependencies]
-""" % json.encode(package.root.basename)
+""" % (json.encode(package.root.basename), "\nproc-macro = true" if package.proc_macro else "")
             for dep in package.deps:
                 if dep not in by_name:
                     fail("%s depends on missing Cargo package %s" % (name, dep))

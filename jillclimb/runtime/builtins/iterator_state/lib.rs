@@ -84,44 +84,44 @@ impl State {
     {
         let cursor = match self {
             Self::Executing => return Err(SnapshotError::Invalid),
-            Self::Completed => return out.u8(0),
+            Self::Completed => return out.named_u8("iterator_state", 0),
             Self::Buffered(buffer) => {
-                out.u8(3)?;
+                out.named_u8("iterator_state", 3)?;
                 return buffer.write(out);
             }
             Self::Suspended(cursor) => cursor,
         };
-        out.u8(if cursor.yielded { 2 } else { 1 })?;
-        out.u32(cursor.iterator.index())?;
-        out.flag(cursor.next.is_some())?;
+        out.named_u8("iterator_state", if cursor.yielded { 2 } else { 1 })?;
+        out.named_u32("iterator_id", cursor.iterator.index())?;
+        out.named_flag("has_next", cursor.next.is_some())?;
         if let Some(next) = cursor.next {
-            out.u32(next.index())?;
+            out.named_u32("next_id", next.index())?;
         }
-        out.u64(cursor.count.to_bits())?;
+        out.named_u64("count_bits", cursor.count.to_bits())?;
         match cursor.operation {
-            Operation::Take => out.u8(0),
-            Operation::Drop => out.u8(1),
+            Operation::Take => out.named_u8("operation", 0),
+            Operation::Drop => out.named_u8("operation", 1),
             Operation::Map(f) => {
-                out.u8(2)?;
-                out.u32(f.index())
+                out.named_u8("operation", 2)?;
+                out.named_u32("mapper_id", f.index())
             }
             Operation::Filter(f) => {
-                out.u8(3)?;
-                out.u32(f.index())
+                out.named_u8("operation", 3)?;
+                out.named_u32("predicate_id", f.index())
             }
             Operation::FlatMap(f) => {
-                out.u8(4)?;
-                out.u32(f.index())
+                out.named_u8("operation", 4)?;
+                out.named_u32("mapper_id", f.index())
             }
             Operation::Inner {
                 mapper,
                 iterator,
                 next,
             } => {
-                out.u8(5)?;
-                out.u32(mapper.index())?;
-                out.u32(iterator.index())?;
-                out.u32(next.index())
+                out.named_u8("operation", 5)?;
+                out.named_u32("mapper_id", mapper.index())?;
+                out.named_u32("inner_iterator_id", iterator.index())?;
+                out.named_u32("inner_next_id", next.index())
             }
         }
     }
@@ -142,7 +142,7 @@ impl State {
         H: Host,
         R: Reader,
     {
-        let tag = input.u8()?;
+        let tag = input.named_u8("iterator_state")?;
         let yielded = match tag {
             0 => return Ok(Self::Completed),
             1 => false,
@@ -151,7 +151,7 @@ impl State {
             _ => return Err(SnapshotError::Invalid),
         };
         let Captured { iterator, next } = Captured::read(input)?;
-        let count = f64::from_bits(input.u64()?);
+        let count = f64::from_bits(input.named_u64("count_bits")?);
         let operation = Operation::read(input)?;
         let cursor = Cursor {
             iterator,
@@ -232,16 +232,16 @@ impl Operation {
         H: Host,
         R: Reader,
     {
-        Ok(match input.u8()? {
+        Ok(match input.named_u8("operation")? {
             0 => Self::Take,
             1 => Self::Drop,
-            2 => Self::Map(ObjectId::new(input.u32()?)),
-            3 => Self::Filter(ObjectId::new(input.u32()?)),
-            4 => Self::FlatMap(ObjectId::new(input.u32()?)),
+            2 => Self::Map(ObjectId::new(input.named_u32("mapper_id")?)),
+            3 => Self::Filter(ObjectId::new(input.named_u32("predicate_id")?)),
+            4 => Self::FlatMap(ObjectId::new(input.named_u32("mapper_id")?)),
             5 => Self::Inner {
-                mapper: ObjectId::new(input.u32()?),
-                iterator: ObjectId::new(input.u32()?),
-                next: ObjectId::new(input.u32()?),
+                mapper: ObjectId::new(input.named_u32("mapper_id")?),
+                iterator: ObjectId::new(input.named_u32("inner_iterator_id")?),
+                next: ObjectId::new(input.named_u32("inner_next_id")?),
             },
             _ => return Err(SnapshotError::Invalid),
         })
@@ -296,27 +296,27 @@ impl Buffered {
         H: Host,
         W: Writer,
     {
-        out.u32(self.iterator.index())?;
-        out.flag(self.next.is_some())?;
+        out.named_u32("iterator_id", self.iterator.index())?;
+        out.named_flag("has_next", self.next.is_some())?;
         if let Some(next) = self.next {
-            out.u32(next.index())?;
+            out.named_u32("next_id", next.index())?;
         }
-        out.u32(self.width.get())?;
+        out.named_u32("width", self.width.get())?;
         match self.kind {
             BufferKind::Chunks { yielded } => {
-                out.u8(0)?;
-                out.flag(yielded)
+                out.named_u8("window_kind", 0)?;
+                out.named_flag("yielded", yielded)
             }
             BufferKind::Windows { partial } => {
-                out.u8(1)?;
-                out.flag(partial)
+                out.named_u8("window_kind", 1)?;
+                out.named_flag("partial", partial)
             }
             BufferKind::Sliding { full, tail } => {
-                out.u8(2)?;
-                out.u32(full)?;
-                out.flag(tail.is_some())?;
+                out.named_u8("window_kind", 2)?;
+                out.named_u32("full", full)?;
+                out.named_flag("has_tail", tail.is_some())?;
                 if let Some(tail) = tail {
-                    out.u32(tail)?;
+                    out.named_u32("tail", tail)?;
                 }
                 Ok(())
             }
@@ -329,18 +329,18 @@ impl Buffered {
         R: Reader,
     {
         let Captured { iterator, next } = Captured::read(input)?;
-        let width = NonZeroU32::new(input.u32()?).ok_or(SnapshotError::Invalid)?;
-        let kind = match input.u8()? {
+        let width = NonZeroU32::new(input.named_u32("width")?).ok_or(SnapshotError::Invalid)?;
+        let kind = match input.named_u8("window_kind")? {
             0 => BufferKind::Chunks {
-                yielded: input.flag()?,
+                yielded: input.named_flag("yielded")?,
             },
             1 => BufferKind::Windows {
-                partial: input.flag()?,
+                partial: input.named_flag("partial")?,
             },
             2 => {
-                let full = input.u32()?;
-                let tail = if input.flag()? {
-                    Some(input.u32()?)
+                let full = input.named_u32("full")?;
+                let tail = if input.named_flag("has_tail")? {
+                    Some(input.named_u32("tail")?)
                 } else {
                     None
                 };
@@ -385,9 +385,9 @@ impl Captured {
         H: Host,
         R: Reader,
     {
-        let iterator = ObjectId::new(input.u32()?);
-        let next = if input.flag()? {
-            Some(ObjectId::new(input.u32()?))
+        let iterator = ObjectId::new(input.named_u32("iterator_id")?);
+        let next = if input.named_flag("has_next")? {
+            Some(ObjectId::new(input.named_u32("next_id")?))
         } else {
             None
         };

@@ -1,0 +1,192 @@
+# proto-file: snapshot.proto
+# proto-message: jillclimb.fixture.Fixture
+checkpoint {
+  logical_bytes: 3178
+  memory_bytes: 3128
+}
+stream_sha256: "72e9f136251c8381e34cb152a07d28cdad5bb51f9a1f4f1ed189aa52c0a658a5"
+
+standalone {
+  version: 1
+  program {
+    bytecode_version: 22
+    source_format: SCRIPT
+    strict: false
+    source_bytes: 613
+    registers: 8
+    constant_count: 53
+    instruction_count: 100
+    text_units: 306
+    function_count: 1
+    module_entry_count: 0
+    verification_work: 474
+    payload {
+      source_line: "// Named locales have a different wire representation from the English\n"
+      source_line: "// default. Save both their resolved options and observable results.\n"
+      source_line: "const elapsed = new Intl.DurationFormat(\"de\", {style: \"digital\", fractionalDigits: 2});\n"
+      source_line: "const relative = new Intl.RelativeTimeFormat(\"de\", {numeric: \"always\"});\n"
+      source_line: "const clock = new Intl.DateTimeFormat(\"de\", {\n"
+      source_line: "    timeZone: \"UTC\", second: \"numeric\", fractionalSecondDigits: 3\n"
+      source_line: "});\n"
+      source_line: "function sample() {\n"
+      source_line: "    return [elapsed.format(\"PT1M1.239S\"), relative.format(-1, \"day\"), clock.format(123)];\n"
+      source_line: "}\n"
+      source_line: "const original = sample();\n"
+      source_line: "original[1].includes(\"1\") && original[2].includes(\"123\")\n"
+      constant { id: 0 text: "elapsed" }
+      constant { id: 1 text: "relative" }
+      constant { id: 2 text: "clock" }
+      constant { id: 3 text: "sample" }
+      constant { id: 4 text: "original" }
+      constant { id: 5 text: "elapsed" }
+      constant { id: 6 text: "Intl" }
+      constant { id: 7 text: "DurationFormat" }
+      constant { id: 8 text: "de" }
+      constant { id: 9 text: "style" }
+      constant { id: 10 text: "digital" }
+      constant { id: 11 text: "fractionalDigits" }
+      constant { id: 12 number_bits: 4611686018427387904 }
+      constant { id: 13 text: "relative" }
+      constant { id: 14 text: "Intl" }
+      constant { id: 15 text: "RelativeTimeFormat" }
+      constant { id: 16 text: "de" }
+      constant { id: 17 text: "numeric" }
+      constant { id: 18 text: "always" }
+      constant { id: 19 text: "clock" }
+      constant { id: 20 text: "Intl" }
+      constant { id: 21 text: "DateTimeFormat" }
+      constant { id: 22 text: "de" }
+      constant { id: 23 text: "timeZone" }
+      constant { id: 24 text: "UTC" }
+      constant { id: 25 text: "second" }
+      constant { id: 26 text: "numeric" }
+      constant { id: 27 text: "fractionalSecondDigits" }
+      constant { id: 28 number_bits: 4613937818241073152 }
+      constant { id: 29 text: "original" }
+      constant { id: 30 text: "sample" }
+      constant { id: 31 text: "original" }
+      constant { id: 32 number_bits: 4607182418800017408 }
+      constant { id: 33 text: "includes" }
+      constant { id: 34 text: "1" }
+      constant { id: 35 text: "original" }
+      constant { id: 36 number_bits: 4611686018427387904 }
+      constant { id: 37 text: "includes" }
+      constant { id: 38 text: "123" }
+      constant { id: 39 number_bits: 0 }
+      constant { id: 40 text: "elapsed" }
+      constant { id: 41 text: "format" }
+      constant { id: 42 text: "PT1M1.239S" }
+      constant { id: 43 number_bits: 4607182418800017408 }
+      constant { id: 44 text: "relative" }
+      constant { id: 45 text: "format" }
+      constant { id: 46 number_bits: 4607182418800017408 }
+      constant { id: 47 text: "day" }
+      constant { id: 48 number_bits: 4611686018427387904 }
+      constant { id: 49 text: "clock" }
+      constant { id: 50 text: "format" }
+      constant { id: 51 number_bits: 4638355772470722560 }
+      constant { id: 52 special: UNDEFINED }
+      function { id: 0 kind: "Normal" strict: false entry_pc: 69 registers: 6 length: 0 name_constant: 3 source_start: 417 source_end: 528 }
+      instruction { pc: 0 opcode: "Declare" name: 0 kind: "Const" }
+      instruction { pc: 1 opcode: "Declare" name: 1 kind: "Const" }
+      instruction { pc: 2 opcode: "Declare" name: 2 kind: "Const" }
+      instruction { pc: 3 opcode: "Declare" name: 3 kind: "GlobalFunction" }
+      instruction { pc: 4 opcode: "Declare" name: 4 kind: "Const" }
+      instruction { pc: 5 opcode: "Closure" dst: 1 function: 0 }
+      instruction { pc: 6 opcode: "StoreScriptFunction" name: 3 src: 1 }
+      instruction { pc: 7 opcode: "LoadName" dst: 1 name: 6 strict: false }
+      instruction { pc: 8 opcode: "LoadConstant" dst: 2 constant: 7 }
+      instruction { pc: 9 opcode: "GetProperty" dst: 1 object: 1 key: 2 }
+      instruction { pc: 10 opcode: "LoadConstant" dst: 2 constant: 8 }
+      instruction { pc: 11 opcode: "NewObject" dst: 3 }
+      instruction { pc: 12 opcode: "LoadConstant" dst: 4 constant: 9 }
+      instruction { pc: 13 opcode: "LoadConstant" dst: 5 constant: 10 }
+      instruction { pc: 14 opcode: "DefineProperty" object: 3 key: 4 value: 5 }
+      instruction { pc: 15 opcode: "LoadConstant" dst: 4 constant: 11 }
+      instruction { pc: 16 opcode: "LoadConstant" dst: 5 constant: 12 }
+      instruction { pc: 17 opcode: "DefineProperty" object: 3 key: 4 value: 5 }
+      instruction { pc: 18 opcode: "Construct" dst: 1 callee: 1 count: 2 }
+      instruction { pc: 19 opcode: "Initialize" name: 5 src: 1 }
+      instruction { pc: 20 opcode: "LoadName" dst: 1 name: 14 strict: false }
+      instruction { pc: 21 opcode: "LoadConstant" dst: 2 constant: 15 }
+      instruction { pc: 22 opcode: "GetProperty" dst: 1 object: 1 key: 2 }
+      instruction { pc: 23 opcode: "LoadConstant" dst: 2 constant: 16 }
+      instruction { pc: 24 opcode: "NewObject" dst: 3 }
+      instruction { pc: 25 opcode: "LoadConstant" dst: 4 constant: 17 }
+      instruction { pc: 26 opcode: "LoadConstant" dst: 5 constant: 18 }
+      instruction { pc: 27 opcode: "DefineProperty" object: 3 key: 4 value: 5 }
+      instruction { pc: 28 opcode: "Construct" dst: 1 callee: 1 count: 2 }
+      instruction { pc: 29 opcode: "Initialize" name: 13 src: 1 }
+      instruction { pc: 30 opcode: "LoadName" dst: 1 name: 20 strict: false }
+      instruction { pc: 31 opcode: "LoadConstant" dst: 2 constant: 21 }
+      instruction { pc: 32 opcode: "GetProperty" dst: 1 object: 1 key: 2 }
+      instruction { pc: 33 opcode: "LoadConstant" dst: 2 constant: 22 }
+      instruction { pc: 34 opcode: "NewObject" dst: 3 }
+      instruction { pc: 35 opcode: "LoadConstant" dst: 4 constant: 23 }
+      instruction { pc: 36 opcode: "LoadConstant" dst: 5 constant: 24 }
+      instruction { pc: 37 opcode: "DefineProperty" object: 3 key: 4 value: 5 }
+      instruction { pc: 38 opcode: "LoadConstant" dst: 4 constant: 25 }
+      instruction { pc: 39 opcode: "LoadConstant" dst: 5 constant: 26 }
+      instruction { pc: 40 opcode: "DefineProperty" object: 3 key: 4 value: 5 }
+      instruction { pc: 41 opcode: "LoadConstant" dst: 4 constant: 27 }
+      instruction { pc: 42 opcode: "LoadConstant" dst: 5 constant: 28 }
+      instruction { pc: 43 opcode: "DefineProperty" object: 3 key: 4 value: 5 }
+      instruction { pc: 44 opcode: "Construct" dst: 1 callee: 1 count: 2 }
+      instruction { pc: 45 opcode: "Initialize" name: 19 src: 1 }
+      instruction { pc: 46 opcode: "ResolveName" dst: 0 name: 30 }
+      instruction { pc: 47 opcode: "GetResolved" dst: 1 reference: 0 strict: false }
+      instruction { pc: 48 opcode: "WithBase" dst: 2 reference: 0 }
+      instruction { pc: 49 opcode: "Call" dst: 1 callee: 1 count: 0 }
+      instruction { pc: 50 opcode: "Initialize" name: 29 src: 1 }
+      instruction { pc: 51 opcode: "LoadName" dst: 0 name: 31 strict: false }
+      instruction { pc: 52 opcode: "LoadConstant" dst: 1 constant: 32 }
+      instruction { pc: 53 opcode: "GetProperty" dst: 0 object: 0 key: 1 }
+      instruction { pc: 54 opcode: "Move" dst: 1 src: 0 }
+      instruction { pc: 55 opcode: "LoadConstant" dst: 2 constant: 33 }
+      instruction { pc: 56 opcode: "GetProperty" dst: 0 object: 0 key: 2 }
+      instruction { pc: 57 opcode: "LoadConstant" dst: 2 constant: 34 }
+      instruction { pc: 58 opcode: "Call" dst: 0 callee: 0 count: 1 }
+      instruction { pc: 59 opcode: "Branch" test: 0 target: 68 when: "Falsy" }
+      instruction { pc: 60 opcode: "LoadName" dst: 0 name: 35 strict: false }
+      instruction { pc: 61 opcode: "LoadConstant" dst: 1 constant: 36 }
+      instruction { pc: 62 opcode: "GetProperty" dst: 0 object: 0 key: 1 }
+      instruction { pc: 63 opcode: "Move" dst: 1 src: 0 }
+      instruction { pc: 64 opcode: "LoadConstant" dst: 2 constant: 37 }
+      instruction { pc: 65 opcode: "GetProperty" dst: 0 object: 0 key: 2 }
+      instruction { pc: 66 opcode: "LoadConstant" dst: 2 constant: 38 }
+      instruction { pc: 67 opcode: "Call" dst: 0 callee: 0 count: 1 }
+      instruction { pc: 68 opcode: "Return" src: 0 }
+      instruction { pc: 69 opcode: "EnterBody" parameter_expressions: false }
+      instruction { pc: 70 opcode: "NewArray" dst: 0 }
+      instruction { pc: 71 opcode: "LoadConstant" dst: 1 constant: 39 }
+      instruction { pc: 72 opcode: "LoadName" dst: 2 name: 40 strict: false }
+      instruction { pc: 73 opcode: "Move" dst: 3 src: 2 }
+      instruction { pc: 74 opcode: "LoadConstant" dst: 4 constant: 41 }
+      instruction { pc: 75 opcode: "GetProperty" dst: 2 object: 2 key: 4 }
+      instruction { pc: 76 opcode: "LoadConstant" dst: 4 constant: 42 }
+      instruction { pc: 77 opcode: "Call" dst: 2 callee: 2 count: 1 }
+      instruction { pc: 78 opcode: "DefineProperty" object: 0 key: 1 value: 2 }
+      instruction { pc: 79 opcode: "LoadConstant" dst: 1 constant: 43 }
+      instruction { pc: 80 opcode: "LoadName" dst: 2 name: 44 strict: false }
+      instruction { pc: 81 opcode: "Move" dst: 3 src: 2 }
+      instruction { pc: 82 opcode: "LoadConstant" dst: 4 constant: 45 }
+      instruction { pc: 83 opcode: "GetProperty" dst: 2 object: 2 key: 4 }
+      instruction { pc: 84 opcode: "LoadConstant" dst: 4 constant: 46 }
+      instruction { pc: 85 opcode: "Unary" dst: 4 src: 4 op: "Minus" }
+      instruction { pc: 86 opcode: "LoadConstant" dst: 5 constant: 47 }
+      instruction { pc: 87 opcode: "Call" dst: 2 callee: 2 count: 2 }
+      instruction { pc: 88 opcode: "DefineProperty" object: 0 key: 1 value: 2 }
+      instruction { pc: 89 opcode: "LoadConstant" dst: 1 constant: 48 }
+      instruction { pc: 90 opcode: "LoadName" dst: 2 name: 49 strict: false }
+      instruction { pc: 91 opcode: "Move" dst: 3 src: 2 }
+      instruction { pc: 92 opcode: "LoadConstant" dst: 4 constant: 50 }
+      instruction { pc: 93 opcode: "GetProperty" dst: 2 object: 2 key: 4 }
+      instruction { pc: 94 opcode: "LoadConstant" dst: 4 constant: 51 }
+      instruction { pc: 95 opcode: "Call" dst: 2 callee: 2 count: 1 }
+      instruction { pc: 96 opcode: "DefineProperty" object: 0 key: 1 value: 2 }
+      instruction { pc: 97 opcode: "Return" src: 0 }
+      instruction { pc: 98 opcode: "LoadConstant" dst: 0 constant: 52 }
+      instruction { pc: 99 opcode: "Return" src: 0 }
+    }
+  }
+}

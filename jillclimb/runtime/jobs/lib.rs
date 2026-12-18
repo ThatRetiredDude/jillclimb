@@ -469,8 +469,9 @@ impl<H: JobHost> Jobs<H> {
     where
         R: Reader,
     {
-        let capacity = input.size()?;
-        let ready = input.u32()?;
+        input.begin("jobs")?;
+        let capacity = input.named_size("capacity")?;
+        let ready = input.named_u32("ready_count")?;
         let count = index(ready)?;
         let total = input.expected(Resource::Jobs);
         // Timed waits already validated in the heap consume the same quota
@@ -487,12 +488,11 @@ impl<H: JobHost> Jobs<H> {
             .and_then(|bytes| bytes.checked_add(requests.checked_mul(10)?))
             .ok_or(SnapshotError::Invalid)?;
         input.require_remaining(minimum)?;
-        input.require_memory(
-            budget,
-            capacity
-                .checked_mul(size_of::<JobSlot>())
-                .ok_or(SnapshotError::Invalid)?,
-        )?;
+        if input.legacy_jobs() {
+            input.reprice_store::<LegacyJobSlot, JobSlot>(budget, capacity)?;
+        } else {
+            input.require_store::<JobSlot>(budget, capacity)?;
+        }
         input.check()?;
         let mut quota = budget.reserve(host, Resource::Jobs, total)?;
         let mut memory = quota.reserve(host, Resource::MemoryBytes, 0)?;
@@ -510,6 +510,7 @@ impl<H: JobHost> Jobs<H> {
             requests,
         };
         decode(input, ready, &mut staged)?;
+        input.end()?;
         if staged.requests != 0 || jobs.ready() != ready {
             return Err(SnapshotError::Invalid);
         }
@@ -818,31 +819,35 @@ impl Promise {
         H: Host,
         W: Writer,
     {
+        out.begin("promise")?;
         self.pair.write_snapshot(out)?;
-        out.flag(self.handled())?;
+        out.named_flag("handled", self.handled())?;
         match self.state {
             State::Pending {
                 phase: Phase::Open, ..
-            } => out.u8(0),
+            } => out.named_u8("state", 0),
             State::Pending {
                 phase: Phase::Queued(owner),
                 ..
-            } => out.u8(match owner {
-                Owner::Thenable => 1,
-                Owner::Import => 4,
-                Owner::Imported => 7,
-                Owner::ImportReaction => 8,
-            }),
+            } => out.named_u8(
+                "state",
+                match owner {
+                    Owner::Thenable => 1,
+                    Owner::Import => 4,
+                    Owner::Imported => 7,
+                    Owner::ImportReaction => 8,
+                },
+            ),
             State::Waiting { waiter, .. } => {
                 if let Some(deadline) = waiter.deadline {
-                    out.u8(6)?;
-                    out.u64(deadline.as_millis().cast_unsigned())?;
+                    out.named_u8("state", 6)?;
+                    out.named_u64("deadline_ms", deadline.as_millis().cast_unsigned())?;
                 } else {
-                    out.u8(5)?;
+                    out.named_u8("state", 5)?;
                 }
-                out.u32(waiter.buffer.index())?;
-                out.size(waiter.byte_offset)?;
-                out.u32(waiter.resolve.index())
+                out.named_u32("buffer_id", waiter.buffer.index())?;
+                out.named_size("byte_offset", waiter.byte_offset)?;
+                out.named_u32("resolve_id", waiter.resolve.index())
             }
             State::Pending {
                 phase: Phase::Claimed,
@@ -856,17 +861,18 @@ impl Promise {
                 result: Settlement::Fulfilled(value),
                 ..
             } => {
-                out.u8(2)?;
-                out.value(value)
+                out.named_u8("state", 2)?;
+                out.named_value("result", value)
             }
             State::Settled {
                 result: Settlement::Rejected(value),
                 ..
             } => {
-                out.u8(3)?;
-                out.value(value)
+                out.named_u8("state", 3)?;
+                out.named_value("result", value)
             }
-        }
+        }?;
+        out.end()
     }
 
     /// Produces provisional slots. Job restore checks the owner, links
@@ -878,9 +884,10 @@ impl Promise {
         H: Host,
         R: Reader,
     {
+        input.begin("promise")?;
         let pair = Resolver::read_snapshot(input)?;
-        let handled = input.flag()?;
-        let tag = input.u8()?;
+        let handled = input.named_flag("handled")?;
+        let tag = input.named_u8("state")?;
         let state = match tag {
             0 => State::pending(Phase::Open, handled),
             1 if pair.round != 0 => State::pending(Phase::Unlinked(Owner::Thenable), handled),
@@ -888,7 +895,7 @@ impl Promise {
             7 if pair.round == 0 => State::pending(Phase::Unlinked(Owner::Imported), handled),
             8 if pair.round == 0 => State::pending(Phase::Unlinked(Owner::ImportReaction), handled),
             2 => {
-                let value = input.value()?;
+                let value = input.named_value("result")?;
                 if value == Value::Object(pair.promise) {
                     return Err(SnapshotError::Invalid);
                 }
@@ -898,26 +905,27 @@ impl Promise {
                 }
             }
             3 => State::Settled {
-                result: Settlement::Rejected(input.value()?),
+                result: Settlement::Rejected(input.named_value("result")?),
                 handled,
             },
             tag @ (5 | 6) if pair.round == 0 => {
                 let deadline = if tag == 6 {
-                    let millis = input.u64()?.cast_signed();
+                    let millis = input.named_u64("deadline_ms")?.cast_signed();
                     Some(Deadline::from_millis(millis).ok_or(SnapshotError::Invalid)?)
                 } else {
                     None
                 };
                 let waiter = Waiter {
                     deadline,
-                    buffer: ObjectId::new(input.u32()?),
-                    byte_offset: input.size()?,
-                    resolve: ObjectId::new(input.u32()?),
+                    buffer: ObjectId::new(input.named_u32("buffer_id")?),
+                    byte_offset: input.named_size("byte_offset")?,
+                    resolve: ObjectId::new(input.named_u32("resolve_id")?),
                 };
                 State::waiting(pair.promise, waiter, handled).ok_or(SnapshotError::Invalid)?
             }
             _ => return Err(SnapshotError::Invalid),
         };
+        input.end()?;
         Ok(Self { pair, state })
     }
 
@@ -1127,13 +1135,14 @@ impl Function {
         H: Host,
         W: Writer,
     {
+        out.begin("promise_function")?;
         match *self {
             Self::Resolve(pair) => {
-                out.u8(0)?;
+                out.named_u8("kind", 0)?;
                 pair.write_snapshot(out)
             }
             Self::Reject(pair) => {
-                out.u8(1)?;
+                out.named_u8("kind", 1)?;
                 pair.write_snapshot(out)
             }
             Self::Finally {
@@ -1141,41 +1150,42 @@ impl Function {
                 callback,
                 rejected,
             } => {
-                out.u8(3)?;
-                out.u32(ctor.index())?;
-                out.u32(callback.index())?;
-                out.flag(rejected)
+                out.named_u8("kind", 3)?;
+                out.named_u32("constructor_id", ctor.index())?;
+                out.named_u32("callback_id", callback.index())?;
+                out.named_flag("rejected", rejected)
             }
             Self::Element(element) => {
-                out.u8(6)?;
+                out.named_u8("kind", 6)?;
                 element.write_snapshot(out)
             }
             Self::RejectElement(id) => {
-                out.u8(7)?;
-                out.u32(id.index())
+                out.named_u8("kind", 7)?;
+                out.named_u32("primary_id", id.index())
             }
             Self::Thunk(Settlement::Fulfilled(value)) => {
-                out.u8(4)?;
-                out.value(value)
+                out.named_u8("kind", 4)?;
+                out.named_value("result", value)
             }
             Self::Thunk(Settlement::Rejected(value)) => {
-                out.u8(5)?;
-                out.value(value)
+                out.named_u8("kind", 5)?;
+                out.named_value("result", value)
             }
             Self::Executor { id, capture } => {
-                out.u8(2)?;
-                out.u32(id.index())?;
+                out.named_u8("kind", 2)?;
+                out.named_u32("executor_id", id.index())?;
                 match capture {
-                    Capture::Empty => out.u8(0),
-                    Capture::Invalid => out.u8(1),
+                    Capture::Empty => out.named_u8("capture", 0),
+                    Capture::Invalid => out.named_u8("capture", 1),
                     Capture::Ready(callbacks) => {
-                        out.u8(2)?;
-                        out.u32(callbacks.resolve.index())?;
-                        out.u32(callbacks.reject.index())
+                        out.named_u8("capture", 2)?;
+                        out.named_u32("resolve_id", callbacks.resolve.index())?;
+                        out.named_u32("reject_id", callbacks.reject.index())
                     }
                 }
             }
-        }
+        }?;
+        out.end()
     }
 
     pub fn read_snapshot<H, R>(
@@ -1185,33 +1195,36 @@ impl Function {
         H: Host,
         R: Reader,
     {
-        match input.u8()? {
-            0 => Ok(Self::Resolve(Resolver::read_snapshot(input)?)),
-            1 => Ok(Self::Reject(Resolver::read_snapshot(input)?)),
+        input.begin("promise_function")?;
+        let function = match input.named_u8("kind")? {
+            0 => Self::Resolve(Resolver::read_snapshot(input)?),
+            1 => Self::Reject(Resolver::read_snapshot(input)?),
             2 => {
-                let id = ObjectId::new(input.u32()?);
-                let capture = match input.u8()? {
+                let id = ObjectId::new(input.named_u32("executor_id")?);
+                let capture = match input.named_u8("capture")? {
                     0 => Capture::Empty,
                     1 => Capture::Invalid,
                     2 => Capture::Ready(Callbacks {
-                        resolve: ObjectId::new(input.u32()?),
-                        reject: ObjectId::new(input.u32()?),
+                        resolve: ObjectId::new(input.named_u32("resolve_id")?),
+                        reject: ObjectId::new(input.named_u32("reject_id")?),
                     }),
                     _ => return Err(SnapshotError::Invalid),
                 };
-                Ok(Self::Executor { id, capture })
+                Self::Executor { id, capture }
             }
-            3 => Ok(Self::Finally {
-                ctor: ObjectId::new(input.u32()?),
-                callback: ObjectId::new(input.u32()?),
-                rejected: input.flag()?,
-            }),
-            4 => Ok(Self::Thunk(Settlement::Fulfilled(input.value()?))),
-            5 => Ok(Self::Thunk(Settlement::Rejected(input.value()?))),
-            6 => Ok(Self::Element(Element::read_snapshot(input)?)),
-            7 => Ok(Self::RejectElement(ObjectId::new(input.u32()?))),
-            _ => Err(SnapshotError::Invalid),
-        }
+            3 => Self::Finally {
+                ctor: ObjectId::new(input.named_u32("constructor_id")?),
+                callback: ObjectId::new(input.named_u32("callback_id")?),
+                rejected: input.named_flag("rejected")?,
+            },
+            4 => Self::Thunk(Settlement::Fulfilled(input.named_value("result")?)),
+            5 => Self::Thunk(Settlement::Rejected(input.named_value("result")?)),
+            6 => Self::Element(Element::read_snapshot(input)?),
+            7 => Self::RejectElement(ObjectId::new(input.named_u32("primary_id")?)),
+            _ => return Err(SnapshotError::Invalid),
+        };
+        input.end()?;
+        Ok(function)
     }
 }
 
@@ -1259,8 +1272,8 @@ impl Resolver {
         H: Host,
         W: Writer,
     {
-        out.u32(self.promise.index())?;
-        out.u32(self.round)
+        out.named_u32("promise_id", self.promise.index())?;
+        out.named_u32("round", self.round)
     }
 
     fn read_snapshot<H, R>(
@@ -1271,8 +1284,8 @@ impl Resolver {
         R: Reader,
     {
         Ok(Self {
-            promise: ObjectId::new(input.u32()?),
-            round: input.u32()?,
+            promise: ObjectId::new(input.named_u32("promise_id")?),
+            round: input.named_u32("round")?,
         })
     }
 }
@@ -1570,7 +1583,8 @@ impl<H: JobHost> Restore<'_, H> {
     where
         R: Reader,
     {
-        let count = index(input.u32()?)?;
+        input.begin("queue")?;
+        let count = index(input.named_u32("request_count")?)?;
         if count == 0 || count > self.requests {
             return Err(SnapshotError::Invalid);
         }
@@ -1580,8 +1594,9 @@ impl<H: JobHost> Restore<'_, H> {
             if self.jobs.free.is_none() {
                 return Err(SnapshotError::Invalid);
             }
-            let tag = input.u8()?;
-            let value = input.value()?;
+            input.begin("request")?;
+            let tag = input.named_u8("completion")?;
+            let value = input.named_value("value")?;
             let completion = match tag {
                 0 => Resumption::Next(value),
                 1 => Resumption::Return(value),
@@ -1589,9 +1604,10 @@ impl<H: JobHost> Restore<'_, H> {
                 _ => return Err(SnapshotError::Invalid),
             };
             let callbacks = Callbacks {
-                resolve: ObjectId::new(input.u32()?),
-                reject: ObjectId::new(input.u32()?),
+                resolve: ObjectId::new(input.named_u32("resolve_id")?),
+                reject: ObjectId::new(input.named_u32("reject_id")?),
             };
+            input.end()?;
             validate(value, callbacks).map_err(SnapshotError::link)?;
             self.jobs.link(
                 self.host,
@@ -1606,6 +1622,7 @@ impl<H: JobHost> Restore<'_, H> {
                 Some(&mut queue.0),
             )?;
         }
+        input.end()?;
         self.requests = self
             .requests
             .checked_sub(count)
@@ -1769,19 +1786,22 @@ impl Requests {
         if self.count() == 0 {
             return Err(SnapshotError::Invalid);
         }
-        out.u32(self.count())?;
+        out.begin("queue")?;
+        out.named_u32("request_count", self.count())?;
         while let Some(request) = self.0.next(jobs, |v| v.request(owner))? {
             let (tag, value) = match request.completion {
                 Resumption::Next(value) => (0, value),
                 Resumption::Return(value) => (1, value),
                 Resumption::Throw(value) => (2, value),
             };
-            out.u8(tag)?;
-            out.value(value)?;
-            out.u32(request.callbacks.resolve.index())?;
-            out.u32(request.callbacks.reject.index())?;
+            out.begin("request")?;
+            out.named_u8("completion", tag)?;
+            out.named_value("value", value)?;
+            out.named_u32("resolve_id", request.callbacks.resolve.index())?;
+            out.named_u32("reject_id", request.callbacks.reject.index())?;
+            out.end()?;
         }
-        Ok(())
+        out.end()
     }
 }
 
@@ -1805,9 +1825,13 @@ pub struct JobSlot {
     next: Option<u32>,
 }
 
+// Through v32 a queued job retained only its realm, not the script or
+// module that scheduled it. The checkpoint charged for every slot.
+type LegacyJobSlot = (Option<Payload<(Job, RealmId)>>, Option<u32>);
+
 #[derive(Clone, Copy)]
-enum Payload {
-    Job(Queued),
+enum Payload<Q = Queued> {
+    Job(Q),
     Request(ObjectId, Request),
 }
 

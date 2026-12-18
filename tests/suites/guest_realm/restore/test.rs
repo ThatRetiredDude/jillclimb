@@ -531,7 +531,7 @@ fn malformed_realm_links() {
         (right, fields[left]),
         (mapped, fields[unmapped]),
         (unmapped, fields[mapped]),
-        (0, Atom::U32(version - 1)),
+        (0, Atom::U32(version + 1)),
         (1, Atom::U8(0)),
         (1, Atom::U8(2)),
         (first, fields[second]),

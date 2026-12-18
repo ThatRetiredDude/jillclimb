@@ -3,21 +3,12 @@
 
 #![no_std]
 
-use jillclimb_duration_style::{Builder, Locale, Options, Style, UnitOptions, UnitStyle};
+use jillclimb_duration_style::{Builder, Locale, Options, Style, UnitOptions};
 use jillclimb_policy::Host;
-use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
+use jillclimb_snapshot::{Decoder, Encoder, Reader, Snapshot, SnapshotError, Writer};
 
-// Wire tokens use these fixed orders independent of enum representation.
 const VERSION: u8 = 1;
 const NAMED: u8 = 0x80 | VERSION;
-const STYLES: [Style; 4] = [Style::Short, Style::Long, Style::Narrow, Style::Digital];
-const UNITS: [UnitStyle; 5] = [
-    UnitStyle::Short,
-    UnitStyle::Long,
-    UnitStyle::Narrow,
-    UnitStyle::Numeric,
-    UnitStyle::TwoDigit,
-];
 
 pub fn write<H, W>(
     out: &mut Encoder<'_, H, W>,
@@ -28,19 +19,21 @@ where
     W: Writer,
 {
     if options.locale() == Locale::English {
-        out.u8(VERSION)?;
+        out.named_u8("duration_version", VERSION)?;
     } else {
-        out.u8(NAMED)?;
+        out.named_u8("duration_version", NAMED)?;
         jillclimb_number_record::write_number_locale(out, options.locale())?;
     }
     jillclimb_number_record::write_system(out, options.system())?;
-    out.flag(options.extension().is_some())?;
-    out.u8(token(&STYLES, options.style()).ok_or(SnapshotError::Invalid)?)?;
+    out.named_flag("duration_extension", options.extension().is_some())?;
+    options.style().write_snapshot(out, "duration_style")?;
     for field in options.units() {
-        out.u8(token(&UNITS, field.style).ok_or(SnapshotError::Invalid)?)?;
-        out.flag(field.always)?;
+        field.write_snapshot(out, "duration_unit")?;
     }
-    out.u8(options.digits().unwrap_or(u8::MAX))
+    out.named_u8(
+        "duration_fractional_digits",
+        options.digits().unwrap_or(u8::MAX),
+    )
 }
 
 pub fn read<H, R>(
@@ -50,7 +43,7 @@ where
     H: Host,
     R: Reader,
 {
-    let locale = match input.u8()? {
+    let locale = match input.named_u8("duration_version")? {
         VERSION => Locale::English,
         NAMED => {
             let name = jillclimb_number_record::read_number_locale(input)?;
@@ -62,30 +55,17 @@ where
         _ => return Err(SnapshotError::Version),
     };
     let system = jillclimb_number_record::read_system(input)?;
-    let extension = input.flag()?;
-    let style = *STYLES
-        .get(usize::from(input.u8()?))
-        .ok_or(SnapshotError::Invalid)?;
+    let extension = input.named_flag("duration_extension")?;
+    let style = Style::read_snapshot(input, "duration_style")?;
     let mut builder = Builder::new(locale, system, extension, style);
     while builder.unit().is_some() {
-        let style = *UNITS
-            .get(usize::from(input.u8()?))
-            .ok_or(SnapshotError::Invalid)?;
-        let always = input.flag()?;
-        if builder.push(Some(style), Some(always)) != Some(UnitOptions { style, always }) {
+        let unit = UnitOptions::read_snapshot(input, "duration_unit")?;
+        if builder.push(Some(unit.style), Some(unit.always)) != Some(unit) {
             return Err(SnapshotError::Invalid);
         }
     }
-    let digits = input.u8()?;
+    let digits = input.named_u8("duration_fractional_digits")?;
     builder
         .finish((digits != u8::MAX).then_some(digits))
         .ok_or(SnapshotError::Invalid)
-}
-
-fn token<T>(list: &[T], value: T) -> Option<u8>
-where
-    T: Copy + PartialEq,
-{
-    let i = list.iter().position(|v| *v == value)?;
-    u8::try_from(i).ok()
 }

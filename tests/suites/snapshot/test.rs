@@ -10,9 +10,11 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_snapshot::{
-    Atom, Checkpoint, Decoder, Encoder, Reader, SNAPSHOT_VERSION, SnapshotError,
-    SnapshotRecordError, Writer,
+    Atom, Checkpoint, Decoder, Encoder, FieldKind, OLDEST_SNAPSHOT_VERSION, Reader,
+    SNAPSHOT_VERSION, Schema, Snapshot, SnapshotError, SnapshotRecordError, Structure,
+    ValidateSnapshot, Writer,
 };
+use jillclimb_snapshot_derive::Snapshot;
 use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};
 
 const VERSION: u32 = 1;
@@ -66,14 +68,253 @@ impl Reader for Refuse {
     }
 }
 
-/// A mismatched realm version must fail before any section is consumed.
+#[derive(Default)]
+struct Structured {
+    fields: Fields,
+    events: VecDeque<Structure>,
+}
+
+impl Writer for Structured {
+    type Error = Infallible;
+
+    fn structure(&mut self, event: Structure) -> Result<(), Infallible> {
+        self.events.push_back(event);
+        Ok(())
+    }
+
+    fn write(&mut self, atom: Atom) -> Result<(), Infallible> {
+        self.fields.write(atom)
+    }
+}
+
+impl Reader for Structured {
+    type Error = fmt::Error;
+
+    fn structure(&mut self, event: Structure) -> Result<(), fmt::Error> {
+        if self.events.pop_front() == Some(event) {
+            Ok(())
+        } else {
+            Err(fmt::Error)
+        }
+    }
+
+    fn read(&mut self) -> Result<Option<Atom>, fmt::Error> {
+        Ok(self.fields.0.pop_front())
+    }
+}
+
+#[derive(Debug, Eq, PartialEq, Snapshot)]
+struct Cursor {
+    mode: Mode,
+    bounds: Bounds,
+    active: bool,
+}
+
+#[derive(Debug, Eq, PartialEq, Snapshot)]
+enum Mode {
+    #[snapshot(tag = 7)]
+    Forward,
+    #[snapshot(tag = 2)]
+    Backward,
+}
+
+#[derive(Debug, Eq, PartialEq, Snapshot)]
+#[snapshot(validate)]
+struct Bounds {
+    #[snapshot(rename = "start")]
+    first: u32,
+    end: u32,
+}
+
+impl ValidateSnapshot for Bounds {
+    fn validate_snapshot(&self) -> bool {
+        self.first <= self.end
+    }
+}
+
+/// The schema, structured codec and positional stream must agree even if
+/// Rust field names change or the wire tags are not declaration indices.
 #[test]
-fn require_current_version() {
+fn derived_record() {
+    assert_eq!(
+        Cursor::SCHEMA,
+        Schema::Record(&[
+            ("mode", Schema::Enum(&[("Forward", 7), ("Backward", 2)])),
+            (
+                "bounds",
+                Schema::Record(&[
+                    ("start", Schema::Scalar(FieldKind::U32)),
+                    ("end", Schema::Scalar(FieldKind::U32)),
+                ]),
+            ),
+            ("active", Schema::Scalar(FieldKind::Flag)),
+        ])
+    );
+    let host = TestHost::default();
+    let policy = Policy::default();
+    let budget = Budget::new(&policy);
+    for (mode, tag) in [(Mode::Forward, 7), (Mode::Backward, 2)] {
+        let cursor = Cursor {
+            mode,
+            bounds: Bounds { first: 4, end: 9 },
+            active: true,
+        };
+        let mut stream = Structured::default();
+        let mut out = Encoder::new(&host, &mut stream, &budget, VERSION).unwrap();
+        cursor.write_snapshot(&mut out, "cursor").unwrap();
+        let checkpoint = out.finish().unwrap();
+        assert_eq!(checkpoint.bytes(), 14);
+        assert_eq!(
+            stream.fields.0,
+            [
+                Atom::U32(VERSION),
+                Atom::U8(tag),
+                Atom::U32(4),
+                Atom::U32(9),
+                Atom::U8(1),
+            ]
+        );
+        assert_eq!(
+            stream.events,
+            [
+                Structure::Begin("standalone"),
+                Structure::Field("version", FieldKind::U32),
+                Structure::Begin("cursor"),
+                Structure::Field("mode", FieldKind::U8),
+                Structure::Begin("bounds"),
+                Structure::Field("start", FieldKind::U32),
+                Structure::Field("end", FieldKind::U32),
+                Structure::End,
+                Structure::Field("active", FieldKind::Flag),
+                Structure::End,
+                Structure::End,
+            ]
+        );
+        let (mut input, _) =
+            Decoder::new(&host, &mut stream, &checkpoint, &policy, VERSION).unwrap();
+        assert_eq!(Cursor::read_snapshot(&mut input, "cursor").unwrap(), cursor);
+        input.finish().unwrap();
+        assert!(stream.events.is_empty());
+    }
+}
+
+/// Unknown tags and invalid nested records must fail before the next field.
+#[test]
+fn derived_rejections() {
+    let host = TestHost::default();
+    let policy = Policy::default();
+    let checkpoint = Checkpoint::from_trusted_parts(&host, &Budget::new(&policy), 14).unwrap();
+    for (tag, start, remaining) in [(0, 1, 3), (7, 3, 1)] {
+        let mut stream = Fields(
+            [
+                Atom::U32(VERSION),
+                Atom::U8(tag),
+                Atom::U32(start),
+                Atom::U32(2),
+                Atom::U8(0),
+            ]
+            .into(),
+        );
+        let (mut input, _) =
+            Decoder::new(&host, &mut stream, &checkpoint, &policy, VERSION).unwrap();
+        assert_eq!(
+            Cursor::read_snapshot(&mut input, "cursor"),
+            Err(SnapshotError::Invalid)
+        );
+        assert_eq!(stream.0.len(), remaining);
+    }
+}
+
+/// A codec error closing the record takes precedence over semantic rejection.
+#[test]
+fn derived_codec_refusal() {
+    let host = TestHost::default();
+    let policy = Policy::default();
+    let budget = Budget::new(&policy);
+    let mut stream = Structured::default();
+    let mut out = Encoder::new(&host, &mut stream, &budget, VERSION).unwrap();
+    Bounds { first: 2, end: 1 }
+        .write_snapshot(&mut out, "bounds")
+        .unwrap();
+    let checkpoint = out.finish().unwrap();
+    stream.events.pop_back();
+    stream.events.pop_back();
+    let (mut input, _) = Decoder::new(&host, &mut stream, &checkpoint, &policy, VERSION).unwrap();
+    assert_eq!(
+        Bounds::read_snapshot(&mut input, "bounds"),
+        Err(SnapshotError::Codec(fmt::Error))
+    );
+}
+
+/// A host can insist on names and nesting without changing the logical
+/// extent or the atoms that a positional host would see.
+#[test]
+fn structured_fields() {
+    let host = TestHost::default();
+    let policy = Policy::permissive();
+    let budget = Budget::new(&policy);
+    let mut stream = Structured::default();
+    let mut out = Encoder::new(&host, &mut stream, &budget, VERSION).unwrap();
+    out.named_value("item", Value::Number(-0.0)).unwrap();
+    let checkpoint = out.finish().unwrap();
+    assert_eq!(checkpoint.bytes(), 13);
+    assert_eq!(
+        stream.fields.0,
+        [Atom::U32(VERSION), Atom::U8(4), Atom::U64(1 << 63)]
+    );
+    assert_eq!(
+        stream.events,
+        [
+            Structure::Begin("standalone"),
+            Structure::Field("version", FieldKind::U32),
+            Structure::Begin("item"),
+            Structure::Field("tag", FieldKind::U8),
+            Structure::Field("number_bits", FieldKind::U64),
+            Structure::End,
+            Structure::End,
+        ]
+    );
+    let (mut input, _) = Decoder::new(&host, &mut stream, &checkpoint, &policy, VERSION).unwrap();
+    input.named_value("item").unwrap();
+    input.finish().unwrap();
+    assert!(stream.events.is_empty());
+}
+
+/// A codec may refuse a field before reading its value. A nested parser
+/// cannot swallow that error and let the next atom stand in for the field.
+#[test]
+fn refused_field() {
+    let host = TestHost::default();
+    let policy = Policy::permissive();
+    let budget = Budget::new(&policy);
+    let mut stream = Structured::default();
+    let mut out = Encoder::new(&host, &mut stream, &budget, VERSION).unwrap();
+    out.named_u32("count", 5).unwrap();
+    let checkpoint = out.finish().unwrap();
+    let (mut input, _) = Decoder::new(&host, &mut stream, &checkpoint, &policy, VERSION).unwrap();
+    let result = input.fields(|fields| {
+        assert_eq!(fields.named_u32("capacity"), Err(SnapshotError::Codec(())));
+        assert_eq!(fields.u32(), Err(SnapshotError::Codec(())));
+        Ok(())
+    });
+    assert!(matches!(result, Err(SnapshotError::Codec(fmt::Error))));
+    assert_eq!(stream.fields.0, [Atom::U32(5)]);
+}
+
+/// A version without a migration path must fail before the first section.
+#[test]
+fn unsupported_realm_version() {
     let host = TestHost::default();
     let policy = Policy::default();
     let budget = Budget::new(&policy);
     let saved = Checkpoint::from_trusted_parts(&host, &budget, 5).unwrap();
-    for version in [0, SNAPSHOT_VERSION - 1, SNAPSHOT_VERSION + 1, u32::MAX] {
+    for version in [
+        0,
+        OLDEST_SNAPSHOT_VERSION - 1,
+        31,
+        SNAPSHOT_VERSION + 1,
+        u32::MAX,
+    ] {
         let mut fields = Fields([Atom::U32(version), Atom::U8(42)].into());
         assert!(matches!(
             Decoder::realm(&host, &mut fields, &saved, &policy),
@@ -81,6 +322,20 @@ fn require_current_version() {
         ));
         assert_eq!(fields.0, [Atom::U8(42)]);
     }
+}
+
+/// Realm migrations cannot relax framing for separately versioned records.
+#[test]
+fn standalone_version_is_exact() {
+    let host = TestHost::default();
+    let policy = Policy::default();
+    let saved = Checkpoint::from_trusted_parts(&host, &Budget::new(&policy), 5).unwrap();
+    let mut fields = Fields([Atom::U32(26), Atom::U8(42)].into());
+    assert!(matches!(
+        Decoder::new(&host, &mut fields, &saved, &policy, 27),
+        Err(SnapshotError::Version)
+    ));
+    assert_eq!(fields.0, [Atom::U8(42)]);
 }
 
 /// Field types preserve signed zero, UTF-16 code units and handle identities.
@@ -286,6 +541,7 @@ fn snapshot_diagnostics() {
         SnapshotRecordError::Size,
         SnapshotRecordError::Usage(Resource::Modules),
         SnapshotRecordError::RealmFlag,
+        SnapshotRecordError::MissingImportGraph,
         SnapshotRecordError::Reference,
     ] {
         let failure = Failure::from(reason);

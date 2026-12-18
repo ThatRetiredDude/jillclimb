@@ -1,5 +1,6 @@
 load("//build:rust.bzl", "host_binary", "host_library")
 load("//tests/conformance/additional:profiles.bzl", "PROFILES")
+load(":snapshots.bzl", "snapshot_coverage")
 
 host_library(
     name = "coverage",
@@ -22,4 +23,20 @@ host_binary(
     name = "collect",
     src = "collect.rs",
     deps = [":coverage"],
+)
+
+host_binary(
+    name = "snapshot_action",
+    src = "snapshot_action.rs",
+)
+
+snapshot_coverage(
+    name = "snapshots",
+    testonly = True,
+    corpus = "//tests/suites/compatibility:compatibility_test",
+    inventory = "//jillclimb:_rust_inventory",
+    modules = "//tests/suites/module_jobs:module_jobs_test",
+    review = "//tests/suites/compatibility:restore.txt",
+    tags = ["manual"],
+    web = "//bin/web:web_test",
 )

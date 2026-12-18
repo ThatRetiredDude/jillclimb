@@ -1501,8 +1501,15 @@ where
         H: Host<Error = E>,
         W: Writer,
     {
-        out.u32(u32::try_from(self.slots.capacity()).map_err(|_| Fault::Overflow)?)?;
-        out.u32(u32::try_from(self.len).map_err(|_| Fault::Overflow)?)?;
+        out.begin("environments")?;
+        out.named_u32(
+            "capacity",
+            u32::try_from(self.slots.capacity()).map_err(|_| Fault::Overflow)?,
+        )?;
+        out.named_u32(
+            "count",
+            u32::try_from(self.len).map_err(|_| Fault::Overflow)?,
+        )?;
         let slots = self.slots.read()?;
         for (position, slot) in slots
             .get(..self.len)
@@ -1510,6 +1517,7 @@ where
             .iter()
             .enumerate()
         {
+            out.begin("environment")?;
             match slot.0 {
                 Record::Vacant => return Err(Fault::InvalidState.into()),
                 Record::Scope(scope) => scope.write(out)?,
@@ -1517,14 +1525,15 @@ where
                     if self.position(key.id.index())? != position {
                         return Err(Fault::InvalidState.into());
                     }
-                    out.u8(9)?;
-                    out.u32(key.owner.index())?;
-                    out.u32(key.name.index())?;
+                    out.named_u8("kind", 9)?;
+                    out.named_u32("owner", key.owner.index())?;
+                    out.named_u32("name_id", key.name.index())?;
                 }
                 Record::Binding(binding) => binding.write(out)?,
             }
+            out.end()?;
         }
-        Ok(())
+        out.end()
     }
 
     /// Check mapped bindings together so a function invocation can own
@@ -1718,9 +1727,11 @@ where
         V: Fn(Value) -> Result<bool, Fault<E>>,
         L: FnMut(SnapshotLink) -> Result<bool, Fault<E>>,
     {
+        input.begin("environments")?;
         let (capacity, len) = Self::read_capacity(input, budget)?;
         let mut env = Self::new();
         if capacity == 0 {
+            input.end()?;
             return Ok(env);
         }
         let (slots, mut guard) = pin!(budget.storage(host, capacity, || {
@@ -1730,6 +1741,7 @@ where
         .map_err(|fault| fault.map_host(Into::into))?;
         env.slots = Storage::accepted(slots, capacity);
         for _ in 0..len {
+            input.begin("environment")?;
             match env.read_header(input, &links.valid_value)? {
                 Header::Global(realm) => {
                     let scope = env.next_index()?;
@@ -1754,7 +1766,9 @@ where
                     env.read_binding(host, &mut guard, input, record, &mut links)?;
                 }
             }
+            input.end()?;
         }
+        input.end()?;
         guard.poll(host).map_err(Stop::fault)?;
         guard.keep();
         env.retain_scopes();
@@ -1769,8 +1783,9 @@ where
         H: Host<Error = E>,
         R: Reader,
     {
-        let capacity = usize::try_from(input.u32()?).map_err(|_| SnapshotError::Invalid)?;
-        let len = usize::try_from(input.u32()?).map_err(|_| SnapshotError::Invalid)?;
+        let capacity =
+            usize::try_from(input.named_u32("capacity")?).map_err(|_| SnapshotError::Invalid)?;
+        let len = usize::try_from(input.named_u32("count")?).map_err(|_| SnapshotError::Invalid)?;
         if len > capacity {
             return Err(SnapshotError::Invalid);
         }
@@ -1789,17 +1804,17 @@ where
         H: Host<Error = E>,
         R: Reader,
     {
-        let number = NonZeroU8::new(input.u8()?);
-        let owner = input.u32()?;
+        let number = NonZeroU8::new(input.named_u8("kind")?);
+        let owner = input.named_u32("owner")?;
         let prefix = match number {
             Some(number) => Prefix::Tagged(number),
-            None if input.flag()? => Prefix::Receiver,
+            None if input.named_flag("scope_flag")? => Prefix::Receiver,
             None => Prefix::Lexical,
         };
         let tag = prefix.tag();
         if tag == 16 {
             let realm = RealmId::new(owner);
-            if input.flag()? || realm == RealmId::PRIMARY {
+            if input.named_flag("reserved")? || realm == RealmId::PRIMARY {
                 return Err(SnapshotError::Invalid);
             }
             return Ok(Header::Global(realm));
@@ -1811,7 +1826,7 @@ where
         if self.with_object(parent)?.is_some() {
             return Err(SnapshotError::Invalid);
         }
-        let name = StringId::new(input.u32()?);
+        let name = StringId::new(input.named_u32("name_id")?);
         SnapshotError::require_link(valid_value(Value::String(name)))?;
         Ok(Header::Binding(BindingHeader { parent, name, tag }))
     }
@@ -1924,7 +1939,7 @@ where
             2 => BindingKind::Immutable,
             3 => BindingKind::FunctionName,
             4 => BindingKind::Import(BindingId(
-                NonZeroU32::new(input.u32()?).ok_or(SnapshotError::Invalid)?,
+                NonZeroU32::new(input.named_u32("import_id")?).ok_or(SnapshotError::Invalid)?,
             )),
             5 => BindingKind::EvalVar,
             6 => {
@@ -1939,7 +1954,8 @@ where
                 if !self.scope(parent)?.accepts_exports() {
                     return Err(SnapshotError::Invalid);
                 }
-                let id = ExportId::new(input.u32()?).ok_or(SnapshotError::Invalid)?;
+                let id =
+                    ExportId::new(input.named_u32("shared_id")?).ok_or(SnapshotError::Invalid)?;
                 return Ok(if tag == 11 {
                     PendingDeclaration::MutableExport(id)
                 } else {
@@ -1948,8 +1964,8 @@ where
             }
             _ => return Err(SnapshotError::Invalid),
         };
-        let value = if input.flag()? {
-            let v = input.value()?;
+        let value = if input.named_flag("initialized")? {
+            let v = input.named_value("value")?;
             SnapshotError::require_link((links.valid_value)(v))?;
             Some(v)
         } else {
@@ -1969,7 +1985,7 @@ where
         R: Reader,
         L: FnMut(SnapshotLink) -> Result<bool, Fault<E>>,
     {
-        let id = ParameterId::new(input.u32()?).ok_or(SnapshotError::Invalid)?;
+        let id = ParameterId::new(input.named_u32("shared_id")?).ok_or(SnapshotError::Invalid)?;
         let ScopeKind::Function(FunctionBinding {
             callee: Some(callee),
             ..
@@ -2408,8 +2424,8 @@ impl FunctionBinding {
         if let Some(value) = this {
             SnapshotError::require_link(valid_value(value))?;
         }
-        let new_target = if this.is_none() || input.flag()? {
-            let target = ObjectId::new(input.u32()?);
+        let new_target = if this.is_none() || input.named_flag("has_new_target")? {
+            let target = ObjectId::new(input.named_u32("new_target_id")?);
             SnapshotError::require_link(valid_value(Value::Object(target)))?;
             if !is_constructor(input, target)? {
                 return Err(SnapshotRecordError::Reference.into());
@@ -2445,15 +2461,15 @@ impl FunctionBinding {
             (None, Some(_)) => 10,
             (None, None) => return Err(Fault::InvalidState.into()),
         };
-        out.u8(tag)?;
-        out.u32(parent.index())?;
-        out.u32(callee.index())?;
+        out.named_u8("kind", tag)?;
+        out.named_u32("owner", parent.index())?;
+        out.named_u32("object_id", callee.index())?;
         if let Some(receiver) = self.this {
-            out.value(receiver)?;
-            out.flag(self.new_target.is_some())?;
+            out.named_value("receiver", receiver)?;
+            out.named_flag("has_new_target", self.new_target.is_some())?;
         }
         if let Some(target) = self.new_target {
-            return out.u32(target.index());
+            return out.named_u32("new_target_id", target.index());
         }
         Ok(())
     }
@@ -2842,41 +2858,44 @@ impl Scope {
             if self.realm == RealmId::PRIMARY || !matches!(self.kind, ScopeKind::Lexical) {
                 return Err(Fault::InvalidState.into());
             }
-            out.u8(16)?;
-            out.u32(self.realm.index())?;
-            return out.flag(false);
+            out.named_u8("kind", 16)?;
+            out.named_u32("owner", self.realm.index())?;
+            return out.named_flag("reserved", false);
         };
         let parent = outer.index();
         match self.kind {
             ScopeKind::Lexical | ScopeKind::Class(_) | ScopeKind::Catch => {
-                out.u8(if matches!(self.kind, ScopeKind::Catch) {
-                    17
-                } else {
-                    0
-                })?;
-                out.u32(parent)?;
-                out.flag(false)
+                out.named_u8(
+                    "kind",
+                    if matches!(self.kind, ScopeKind::Catch) {
+                        17
+                    } else {
+                        0
+                    },
+                )?;
+                out.named_u32("owner", parent)?;
+                out.named_flag("scope_flag", false)
             }
             ScopeKind::Module(ModuleBinding {
                 program,
                 evaluation,
                 ..
             }) => {
-                out.u8(0)?;
-                out.u32(parent)?;
-                out.flag(true)?;
-                out.u32(program)?;
-                out.flag(evaluation.is_some())?;
+                out.named_u8("kind", 0)?;
+                out.named_u32("owner", parent)?;
+                out.named_flag("scope_flag", true)?;
+                out.named_u32("program", program)?;
+                out.named_flag("has_evaluation", evaluation.is_some())?;
                 if let Some(id) = evaluation {
-                    out.u32(id.index())?;
+                    out.named_u32("evaluation", id.index())?;
                 }
                 Ok(())
             }
             ScopeKind::Function(binding) => binding.write(out, outer),
             ScopeKind::With(id) => {
-                out.u8(8)?;
-                out.u32(parent)?;
-                out.u32(id.index())
+                out.named_u8("kind", 8)?;
+                out.named_u32("owner", parent)?;
+                out.named_u32("object_id", id.index())
             }
         }
     }
@@ -2913,19 +2932,19 @@ impl ScopeKind {
     {
         let tag = prefix.tag();
         let callee = match tag {
-            17 if !input.flag()? => return Ok(Self::Catch),
+            17 if !input.named_flag("scope_flag")? => return Ok(Self::Catch),
             0 if prefix == Prefix::Lexical => return Ok(Self::Lexical),
             0 => {
-                let program = input.u32()?;
-                let evaluation = if input.flag()? {
-                    Some(ObjectId::new(input.u32()?))
+                let program = input.named_u32("program")?;
+                let evaluation = if input.named_flag("has_evaluation")? {
+                    Some(ObjectId::new(input.named_u32("evaluation")?))
                 } else {
                     None
                 };
                 return Ok(Self::Module(ModuleBinding::new(program, evaluation)));
             }
             7 | 8 | 10 => {
-                let id = ObjectId::new(input.u32()?);
+                let id = ObjectId::new(input.named_u32("object_id")?);
                 SnapshotError::require_link(valid_value(Value::Object(id)))?;
                 if tag == 8 {
                     return Ok(Self::With(id));
@@ -2937,7 +2956,7 @@ impl ScopeKind {
         let this = if tag == 10 {
             None
         } else {
-            Some(input.value()?)
+            Some(input.named_value("receiver")?)
         };
         let binding = FunctionBinding::read(input, callee, this, valid_value, is_constructor)?;
         Ok(Self::Function(binding))
@@ -3026,18 +3045,18 @@ impl Binding {
                 (tag, None)
             }
         };
-        out.u8(tag)?;
-        out.u32(self.owner.index())?;
-        out.u32(self.name.index())?;
+        out.named_u8("kind", tag)?;
+        out.named_u32("owner", self.owner.index())?;
+        out.named_u32("name_id", self.name.index())?;
         if let Some(index) = shared {
-            return out.u32(index);
+            return out.named_u32("shared_id", index);
         }
         if let BindingKind::Import(id) = self.kind {
-            out.u32(id.index())?;
+            out.named_u32("import_id", id.index())?;
         }
-        out.flag(self.value().is_some())?;
+        out.named_flag("initialized", self.value().is_some())?;
         if let Some(value) = self.value() {
-            return out.value(value);
+            return out.named_value("value", value);
         }
         Ok(())
     }

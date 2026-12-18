@@ -1,0 +1,127 @@
+# proto-file: snapshot.proto
+# proto-message: jillclimb.fixture.Fixture
+checkpoint {
+  logical_bytes: 6138
+  memory_bytes: 6088
+}
+stream_sha256: "23f0e7fc34b199c8971c48bf27cdcd993e4fe71aaa2cca8f2e0280eebb6fced7"
+
+standalone {
+  version: 1
+  program {
+    bytecode_version: 24
+    source_format: MODULE
+    strict: false
+    source_bytes: 1920
+    registers: 7
+    constant_count: 34
+    instruction_count: 35
+    text_units: 1595
+    function_count: 2
+    module_entry_count: 13
+    verification_work: 8550
+    payload {
+      source_line: "// Forward aliases stop at the first var. Two export names share the first\n"
+      source_line: "// 512 UTF-16 units, while a third differs in the first comparison block.\n"
+      source_line: "export {\n"
+      source_line: "    x as first,\n"
+      source_line: "    x as second,\n"
+      source_line: "    x as \"abcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefgha\",\n"
+      source_line: "    x as \"abcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghb\",\n"
+      source_line: "    y as \"ABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHc\",\n"
+      source_line: "    y as \"\"\n"
+      source_line: "};\n"
+      source_line: "var z = 1;\n"
+      source_line: "var x = 39;\n"
+      source_line: "var x;\n"
+      source_line: "var x;\n"
+      source_line: "var y = 2;\n"
+      source_line: "export function step() { return x += y + z; }\n"
+      source_line: "globalThis.saved = {step, read: () => x};\n"
+      constant { id: 0 text: "z" }
+      constant { id: 1 text: "x" }
+      constant { id: 2 text: "x" }
+      constant { id: 3 text: "x" }
+      constant { id: 4 text: "y" }
+      constant { id: 5 text: "x" }
+      constant { id: 6 text: "first" }
+      constant { id: 7 text: "x" }
+      constant { id: 8 text: "second" }
+      constant { id: 9 text: "x" }
+      constant { id: 10 text: "abcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefgha" }
+      constant { id: 11 text: "x" }
+      constant { id: 12 text: "abcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghb" }
+      constant { id: 13 text: "y" }
+      constant { id: 14 text: "ABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHc" }
+      constant { id: 15 text: "y" }
+      constant { id: 16 text: "" }
+      constant { id: 17 text: "z" }
+      constant { id: 18 number_bits: 4607182418800017408 }
+      constant { id: 19 text: "x" }
+      constant { id: 20 number_bits: 4630685579355357184 }
+      constant { id: 21 text: "y" }
+      constant { id: 22 number_bits: 4611686018427387904 }
+      constant { id: 23 text: "step" }
+      constant { id: 24 text: "globalThis" }
+      constant { id: 25 text: "saved" }
+      constant { id: 26 text: "step" }
+      constant { id: 27 text: "read" }
+      constant { id: 28 special: UNDEFINED }
+      constant { id: 29 text: "x" }
+      constant { id: 30 text: "y" }
+      constant { id: 31 text: "z" }
+      constant { id: 32 special: UNDEFINED }
+      constant { id: 33 text: "x" }
+      function { id: 0 kind: "Normal" strict: true entry_pc: 22 registers: 5 length: 0 name_constant: 23 source_start: 1839 source_end: 1877 }
+      function { id: 1 kind: "Arrow" strict: true entry_pc: 33 registers: 1 length: 0 name_constant: 27 source_start: 1910 source_end: 1917 }
+      module_entry { id: 0 opcode: "Binding" name: 0 kind: "Var" }
+      module_entry { id: 1 opcode: "Binding" name: 1 kind: "Var" }
+      module_entry { id: 2 opcode: "Binding" name: 2 kind: "Var" }
+      module_entry { id: 3 opcode: "Binding" name: 3 kind: "Var" }
+      module_entry { id: 4 opcode: "Binding" name: 4 kind: "Var" }
+      module_entry { id: 5 opcode: "Export" local: 5 exported: 6 }
+      module_entry { id: 6 opcode: "Export" local: 7 exported: 8 }
+      module_entry { id: 7 opcode: "Export" local: 9 exported: 10 }
+      module_entry { id: 8 opcode: "Export" local: 11 exported: 12 }
+      module_entry { id: 9 opcode: "Export" local: 13 exported: 14 }
+      module_entry { id: 10 opcode: "Export" local: 15 exported: 16 }
+      module_entry { id: 11 opcode: "Function" name: 23 function: 0 }
+      module_entry { id: 12 opcode: "Export" local: 23 exported: 23 }
+      instruction { pc: 0 opcode: "ResolveName" dst: 0 name: 17 }
+      instruction { pc: 1 opcode: "LoadConstant" dst: 1 constant: 18 }
+      instruction { pc: 2 opcode: "PutResolved" reference: 0 value: 1 strict: true }
+      instruction { pc: 3 opcode: "ResolveName" dst: 0 name: 19 }
+      instruction { pc: 4 opcode: "LoadConstant" dst: 1 constant: 20 }
+      instruction { pc: 5 opcode: "PutResolved" reference: 0 value: 1 strict: true }
+      instruction { pc: 6 opcode: "ResolveName" dst: 0 name: 21 }
+      instruction { pc: 7 opcode: "LoadConstant" dst: 1 constant: 22 }
+      instruction { pc: 8 opcode: "PutResolved" reference: 0 value: 1 strict: true }
+      instruction { pc: 9 opcode: "LoadName" dst: 0 name: 24 strict: false }
+      instruction { pc: 10 opcode: "LoadConstant" dst: 1 constant: 25 }
+      instruction { pc: 11 opcode: "NewObject" dst: 2 }
+      instruction { pc: 12 opcode: "LoadConstant" dst: 3 constant: 26 }
+      instruction { pc: 13 opcode: "LoadName" dst: 4 name: 26 strict: false }
+      instruction { pc: 14 opcode: "DefineProperty" object: 2 key: 3 value: 4 }
+      instruction { pc: 15 opcode: "LoadConstant" dst: 3 constant: 27 }
+      instruction { pc: 16 opcode: "Closure" dst: 4 function: 1 }
+      instruction { pc: 17 opcode: "DefineProperty" object: 2 key: 3 value: 4 }
+      instruction { pc: 18 opcode: "SetProperty" object: 0 key: 1 value: 2 strict: true }
+      instruction { pc: 19 opcode: "Move" dst: 0 src: 2 }
+      instruction { pc: 20 opcode: "LoadConstant" dst: 0 constant: 28 }
+      instruction { pc: 21 opcode: "Return" src: 0 }
+      instruction { pc: 22 opcode: "EnterBody" parameter_expressions: false }
+      instruction { pc: 23 opcode: "ResolveName" dst: 0 name: 29 }
+      instruction { pc: 24 opcode: "GetResolved" dst: 0 reference: 0 strict: false }
+      instruction { pc: 25 opcode: "LoadName" dst: 1 name: 30 strict: false }
+      instruction { pc: 26 opcode: "LoadName" dst: 2 name: 31 strict: false }
+      instruction { pc: 27 opcode: "Binary" dst: 1 left: 1 right: 2 op: "Add" }
+      instruction { pc: 28 opcode: "Binary" dst: 0 left: 0 right: 1 op: "Add" }
+      instruction { pc: 29 opcode: "PutResolved" reference: 0 value: 0 strict: true }
+      instruction { pc: 30 opcode: "Return" src: 0 }
+      instruction { pc: 31 opcode: "LoadConstant" dst: 0 constant: 32 }
+      instruction { pc: 32 opcode: "Return" src: 0 }
+      instruction { pc: 33 opcode: "LoadName" dst: 0 name: 33 strict: false }
+      instruction { pc: 34 opcode: "Return" src: 0 }
+    }
+  }
+}

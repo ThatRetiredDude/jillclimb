@@ -1,0 +1,134 @@
+# proto-file: snapshot.proto
+# proto-message: jillclimb.fixture.Fixture
+checkpoint {
+  logical_bytes: 1986
+  memory_bytes: 1936
+}
+stream_sha256: "03e56d3cf4bae0c9d85fb5e3baf16f195b600ab0bdedc36203d98925adce81ee"
+
+standalone {
+  version: 1
+  program {
+    bytecode_version: 24
+    source_format: SCRIPT
+    strict: false
+    source_bytes: 413
+    registers: 6
+    constant_count: 35
+    instruction_count: 62
+    text_units: 157
+    function_count: 1
+    module_entry_count: 0
+    verification_work: 265
+    payload {
+      source_line: "// A new spelling after a slice must join the deferred string index.\n"
+      source_line: "const source = \"prefix:deferred-37\";\n"
+      source_line: "const key = source.slice(7);\n"
+      source_line: "const label = key + \"!\";\n"
+      source_line: "\n"
+      source_line: "// A proxy checks the constructor behind both bound wrappers on restore.\n"
+      source_line: "function Tag(prefix, suffix) { this.text = prefix + suffix; }\n"
+      source_line: "const Wrapped = new Proxy(Tag.bind(null, key).bind(null), {});\n"
+      source_line: "const saved = new Wrapped(\"!\");\n"
+      source_line: "saved.text === label;\n"
+      constant { id: 0 text: "source" }
+      constant { id: 1 text: "key" }
+      constant { id: 2 text: "label" }
+      constant { id: 3 text: "Tag" }
+      constant { id: 4 text: "Wrapped" }
+      constant { id: 5 text: "saved" }
+      constant { id: 6 text: "source" }
+      constant { id: 7 text: "prefix:deferred-37" }
+      constant { id: 8 text: "key" }
+      constant { id: 9 text: "source" }
+      constant { id: 10 text: "slice" }
+      constant { id: 11 number_bits: 4619567317775286272 }
+      constant { id: 12 text: "label" }
+      constant { id: 13 text: "key" }
+      constant { id: 14 text: "!" }
+      constant { id: 15 text: "Wrapped" }
+      constant { id: 16 text: "Proxy" }
+      constant { id: 17 text: "Tag" }
+      constant { id: 18 text: "bind" }
+      constant { id: 19 special: NULL_VALUE }
+      constant { id: 20 text: "key" }
+      constant { id: 21 text: "bind" }
+      constant { id: 22 special: NULL_VALUE }
+      constant { id: 23 text: "saved" }
+      constant { id: 24 text: "Wrapped" }
+      constant { id: 25 text: "!" }
+      constant { id: 26 text: "saved" }
+      constant { id: 27 text: "text" }
+      constant { id: 28 text: "label" }
+      constant { id: 29 text: "suffix" }
+      constant { id: 30 text: "prefix" }
+      constant { id: 31 text: "text" }
+      constant { id: 32 text: "prefix" }
+      constant { id: 33 text: "suffix" }
+      constant { id: 34 special: UNDEFINED }
+      function { id: 0 kind: "Normal" strict: false entry_pc: 47 registers: 4 length: 2 name_constant: 3 source_start: 234 source_end: 295 }
+      instruction { pc: 0 opcode: "Declare" name: 0 kind: "Const" }
+      instruction { pc: 1 opcode: "Declare" name: 1 kind: "Const" }
+      instruction { pc: 2 opcode: "Declare" name: 2 kind: "Const" }
+      instruction { pc: 3 opcode: "Declare" name: 3 kind: "GlobalFunction" }
+      instruction { pc: 4 opcode: "Declare" name: 4 kind: "Const" }
+      instruction { pc: 5 opcode: "Declare" name: 5 kind: "Const" }
+      instruction { pc: 6 opcode: "Closure" dst: 1 function: 0 }
+      instruction { pc: 7 opcode: "StoreScriptFunction" name: 3 src: 1 }
+      instruction { pc: 8 opcode: "LoadConstant" dst: 1 constant: 7 }
+      instruction { pc: 9 opcode: "Initialize" name: 6 src: 1 }
+      instruction { pc: 10 opcode: "LoadName" dst: 1 name: 9 strict: false }
+      instruction { pc: 11 opcode: "Move" dst: 2 src: 1 }
+      instruction { pc: 12 opcode: "LoadConstant" dst: 3 constant: 10 }
+      instruction { pc: 13 opcode: "GetProperty" dst: 1 object: 1 key: 3 }
+      instruction { pc: 14 opcode: "LoadConstant" dst: 3 constant: 11 }
+      instruction { pc: 15 opcode: "Call" dst: 1 callee: 1 count: 1 }
+      instruction { pc: 16 opcode: "Initialize" name: 8 src: 1 }
+      instruction { pc: 17 opcode: "LoadName" dst: 1 name: 13 strict: false }
+      instruction { pc: 18 opcode: "LoadConstant" dst: 2 constant: 14 }
+      instruction { pc: 19 opcode: "Binary" dst: 1 left: 1 right: 2 op: "Add" }
+      instruction { pc: 20 opcode: "Initialize" name: 12 src: 1 }
+      instruction { pc: 21 opcode: "LoadName" dst: 1 name: 16 strict: false }
+      instruction { pc: 22 opcode: "LoadName" dst: 2 name: 17 strict: false }
+      instruction { pc: 23 opcode: "Move" dst: 3 src: 2 }
+      instruction { pc: 24 opcode: "LoadConstant" dst: 4 constant: 18 }
+      instruction { pc: 25 opcode: "GetProperty" dst: 2 object: 2 key: 4 }
+      instruction { pc: 26 opcode: "LoadConstant" dst: 4 constant: 19 }
+      instruction { pc: 27 opcode: "LoadName" dst: 5 name: 20 strict: false }
+      instruction { pc: 28 opcode: "Call" dst: 2 callee: 2 count: 2 }
+      instruction { pc: 29 opcode: "Move" dst: 3 src: 2 }
+      instruction { pc: 30 opcode: "LoadConstant" dst: 4 constant: 21 }
+      instruction { pc: 31 opcode: "GetProperty" dst: 2 object: 2 key: 4 }
+      instruction { pc: 32 opcode: "LoadConstant" dst: 4 constant: 22 }
+      instruction { pc: 33 opcode: "Call" dst: 2 callee: 2 count: 1 }
+      instruction { pc: 34 opcode: "NewObject" dst: 3 }
+      instruction { pc: 35 opcode: "Construct" dst: 1 callee: 1 count: 2 }
+      instruction { pc: 36 opcode: "Initialize" name: 15 src: 1 }
+      instruction { pc: 37 opcode: "LoadName" dst: 1 name: 24 strict: false }
+      instruction { pc: 38 opcode: "LoadConstant" dst: 2 constant: 25 }
+      instruction { pc: 39 opcode: "Construct" dst: 1 callee: 1 count: 1 }
+      instruction { pc: 40 opcode: "Initialize" name: 23 src: 1 }
+      instruction { pc: 41 opcode: "LoadName" dst: 0 name: 26 strict: false }
+      instruction { pc: 42 opcode: "LoadConstant" dst: 1 constant: 27 }
+      instruction { pc: 43 opcode: "GetProperty" dst: 0 object: 0 key: 1 }
+      instruction { pc: 44 opcode: "LoadName" dst: 1 name: 28 strict: false }
+      instruction { pc: 45 opcode: "Binary" dst: 0 left: 0 right: 1 op: "StrictEqual" }
+      instruction { pc: 46 opcode: "Return" src: 0 }
+      instruction { pc: 47 opcode: "Declare" name: 29 kind: "Var" }
+      instruction { pc: 48 opcode: "Declare" name: 30 kind: "Var" }
+      instruction { pc: 49 opcode: "Argument" dst: 0 index: 0 }
+      instruction { pc: 50 opcode: "StoreName" name: 30 src: 0 strict: false }
+      instruction { pc: 51 opcode: "Argument" dst: 0 index: 1 }
+      instruction { pc: 52 opcode: "StoreName" name: 29 src: 0 strict: false }
+      instruction { pc: 53 opcode: "EnterBody" parameter_expressions: false }
+      instruction { pc: 54 opcode: "This" dst: 0 }
+      instruction { pc: 55 opcode: "LoadConstant" dst: 1 constant: 31 }
+      instruction { pc: 56 opcode: "LoadName" dst: 2 name: 32 strict: false }
+      instruction { pc: 57 opcode: "LoadName" dst: 3 name: 33 strict: false }
+      instruction { pc: 58 opcode: "Binary" dst: 2 left: 2 right: 3 op: "Add" }
+      instruction { pc: 59 opcode: "SetProperty" object: 0 key: 1 value: 2 strict: false }
+      instruction { pc: 60 opcode: "LoadConstant" dst: 0 constant: 34 }
+      instruction { pc: 61 opcode: "Return" src: 0 }
+    }
+  }
+}

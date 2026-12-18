@@ -584,8 +584,10 @@ impl<H: BufferHost> Buffers<H> {
     where
         W: Writer,
     {
-        out.size(self.count)?;
+        out.begin("buffers")?;
+        out.named_size("count", self.count)?;
         for index in 0..self.count {
+            out.begin("buffer")?;
             let id = BufferId(u32::try_from(index).map_err(|_| Fault::Overflow)?);
             if let Slot::Shared(grant) = self.slot(id)? {
                 out.check()?;
@@ -595,21 +597,25 @@ impl<H: BufferHost> Buffers<H> {
                 let token = token.ok_or(Fault::Unsupported)?;
                 let block = grant.resolve(host.shared_memory(key))?;
                 block.shape()?.write_snapshot(out)?;
-                out.flag(true)?;
-                out.u64(token.get())?;
+                out.named_u8("sharing", 1)?;
+                out.named_u64("token", token.get())?;
                 let waiters = block.memory().waiter_capacity();
-                out.flag(waiters.is_some())?;
+                out.named_flag("has_waiters", waiters.is_some())?;
                 if let Some(capacity) = waiters {
-                    out.size(capacity)?;
+                    out.named_size("waiter_capacity", capacity)?;
                 }
+                out.end()?;
                 continue;
             }
             let bytes = match self.slot(id)? {
                 Slot::Fixed(base) => {
                     fixed_shape(base.length)?.write_snapshot(out)?;
                     let owned = base.mirror != Mirror::Unbound;
-                    out.u8(if owned { MIRRORED_SHARED } else { FIXED_SHARED })?;
-                    out.size(base.first)?;
+                    out.named_u8(
+                        "sharing",
+                        if owned { MIRRORED_SHARED } else { FIXED_SHARED },
+                    )?;
+                    out.named_size("first", base.first)?;
                     if owned {
                         base.mirror.write_snapshot(out)?;
                     }
@@ -617,16 +623,21 @@ impl<H: BufferHost> Buffers<H> {
                 }
                 Slot::Prefix { owner, shape } => {
                     shape.write_snapshot(out)?;
-                    out.u8(3)?;
-                    out.u32(owner.index())?;
+                    out.named_u8("sharing", 3)?;
+                    out.named_u32("owner_id", owner.index())?;
+                    out.end()?;
                     continue;
                 }
                 Slot::Local(entry) => {
                     entry.shape.write_snapshot(out)?;
                     if entry.shape.is_shared() {
-                        out.flag(false)?;
+                        out.named_u8("sharing", 0)?;
                     } else if entry.shape.is_protected() {
-                        entry.mirror.write_snapshot(out)?;
+                        let owned = entry.mirror != Mirror::Protected;
+                        out.named_flag("has_memory", owned)?;
+                        if owned {
+                            entry.mirror.write_snapshot(out)?;
+                        }
                     }
                     entry.bytes()?
                 }
@@ -635,10 +646,11 @@ impl<H: BufferHost> Buffers<H> {
                 }
             };
             for &byte in bytes {
-                out.u8(byte)?;
+                out.named_u8("byte", byte)?;
             }
+            out.end()?;
         }
-        Ok(())
+        out.end()
     }
 
     /// Restore in isolation. Guard every allocation until all fields have
@@ -652,8 +664,10 @@ impl<H: BufferHost> Buffers<H> {
     where
         R: Reader,
     {
-        let count = input.size()?;
+        input.begin("buffers")?;
+        let count = input.named_size("count")?;
         let Some(last) = count.checked_sub(1) else {
+            input.end()?;
             return Ok(Self::new());
         };
         if u32::try_from(last).is_err() {
@@ -664,7 +678,13 @@ impl<H: BufferHost> Buffers<H> {
             .ok_or(Fault::Overflow)?;
         input.require_remaining(headers)?;
         let capacity = count.checked_next_power_of_two().ok_or(Fault::Overflow)?;
-        input.require_store::<BufferSlot<H::BufferBytes>>(budget, capacity)?;
+        if input.legacy_mirrors() {
+            input.reprice_store::<Slot<H::BufferBytes, bool>, BufferSlot<H::BufferBytes>>(
+                budget, capacity,
+            )?;
+        } else {
+            input.require_store::<BufferSlot<H::BufferBytes>>(budget, capacity)?;
+        }
         input.check()?;
         let (buffer, mut memory) =
             pin!(budget.storage(host, capacity, || host.buffer_slots(capacity))).await?;
@@ -672,6 +692,7 @@ impl<H: BufferHost> Buffers<H> {
         Self::initialize_slots(host, &mut memory, &mut slots)?;
         let mut incomplete = 0usize;
         for index in 0..count {
+            input.begin("buffer")?;
             let id = BufferId(u32::try_from(index).map_err(|_| Fault::Overflow)?);
             let shape = Buffer::read_snapshot(input)?;
             if !Self::addressable(shape) {
@@ -681,11 +702,15 @@ impl<H: BufferHost> Buffers<H> {
             headers = headers
                 .checked_sub(Buffer::MIN_SNAPSHOT_BYTES)
                 .ok_or(Fault::Overflow)?;
-            let tag = if shape.is_shared() { input.u8()? } else { 0 };
+            let tag = if shape.is_shared() {
+                input.named_u8("sharing")?
+            } else {
+                0
+            };
             if tag == 1 {
-                let token = SharedToken::new(input.u64()?);
-                let waiters = if input.flag()? {
-                    Some(input.size()?)
+                let token = SharedToken::new(input.named_u64("token")?);
+                let waiters = if input.named_flag("has_waiters")? {
+                    Some(input.named_size("waiter_capacity")?)
                 } else {
                     None
                 };
@@ -699,12 +724,13 @@ impl<H: BufferHost> Buffers<H> {
                     shape,
                     waiters,
                 });
+                input.end()?;
                 continue;
             }
             let first = match tag {
                 0 => None,
                 FIXED_SHARED | MIRRORED_SHARED if shape.is_fixed_length() => {
-                    let first = input.size()?;
+                    let first = input.named_size("first")?;
                     if first > shape.byte_length() {
                         return Err(SnapshotError::Invalid);
                     }
@@ -714,7 +740,7 @@ impl<H: BufferHost> Buffers<H> {
                     Some(first)
                 }
                 3 if shape.is_fixed_length() => {
-                    let owner = BufferId(input.u32()?);
+                    let owner = BufferId(input.named_u32("owner_id")?);
                     let base = owner
                         .slot::<H::Error>(index)
                         .map_err(|_| SnapshotError::Invalid)?;
@@ -747,12 +773,24 @@ impl<H: BufferHost> Buffers<H> {
                     };
                     base_slot.last = id;
                     slice.get_mut(index).ok_or(Fault::Capacity)?.0 = Slot::Prefix { owner, shape };
+                    input.end()?;
                     continue;
                 }
                 _ => return Err(SnapshotRecordError::Flag.into()),
             };
-            let mirror = if tag == MIRRORED_SHARED || shape.is_protected() {
+            let mirror = if tag == MIRRORED_SHARED {
+                if input.legacy_mirrors() {
+                    return Err(SnapshotError::Invalid);
+                }
                 Mirror::read_snapshot(input)?
+            } else if shape.is_protected() {
+                if input.legacy_mirrors() {
+                    Mirror::Protected
+                } else if input.requires_mirror_owner() || input.named_flag("has_memory")? {
+                    Mirror::read_snapshot(input)?
+                } else {
+                    Mirror::Protected
+                }
             } else {
                 Mirror::Unbound
             };
@@ -764,8 +802,9 @@ impl<H: BufferHost> Buffers<H> {
             input.require_memory(&memory, shape.byte_length())?;
             let mut entry = pin!(Self::allocate(host, &mut memory, shape)).await?;
             for byte in entry.bytes_mut()? {
-                *byte = input.u8()?;
+                *byte = input.named_u8("byte")?;
             }
+            input.end()?;
             let slot = slots.write()?.get_mut(index).ok_or(Fault::Capacity)?;
             slot.0 = match first {
                 Some(first) => Slot::Fixed(Fixed {
@@ -781,6 +820,7 @@ impl<H: BufferHost> Buffers<H> {
                 }
             };
         }
+        input.end()?;
         if incomplete != 0 {
             return Err(SnapshotError::Invalid);
         }
@@ -1061,10 +1101,10 @@ impl<B> Default for BufferSlot<B> {
     }
 }
 
-enum Slot<B> {
+enum Slot<B, M = Mirror> {
     Vacant,
-    Local(Entry<B>),
-    Fixed(Fixed<B>),
+    Local(Entry<B, M>),
+    Fixed(Fixed<B, M>),
     Prefix { owner: BufferId, shape: Buffer },
     Shared(Grant),
     Escrow(Escrow),
@@ -1082,6 +1122,8 @@ pub enum SharedPrefix<T> {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Mirror {
     Unbound,
+    // A pre-v32 detach key is not permission to initialize or release a mirror.
+    Protected,
     Clean(MemoryId),
     Dirty(MemoryId),
 }
@@ -1149,10 +1191,10 @@ impl Mirror {
         W: Writer,
     {
         match self {
-            Self::Unbound => Err(SnapshotError::Invalid),
+            Self::Unbound | Self::Protected => Err(SnapshotError::Invalid),
             Self::Clean(memory) | Self::Dirty(memory) => {
-                out.size(memory.0)?;
-                out.flag(matches!(self, Self::Dirty(_)))
+                out.named_size("memory_id", memory.0)?;
+                out.named_flag("dirty", matches!(self, Self::Dirty(_)))
             }
         }
     }
@@ -1164,8 +1206,8 @@ impl Mirror {
         H: Host,
         R: Reader,
     {
-        let memory = MemoryId(input.size()?);
-        Ok(if input.flag()? {
+        let memory = MemoryId(input.named_size("memory_id")?);
+        Ok(if input.named_flag("dirty")? {
             Self::Dirty(memory)
         } else {
             Self::Clean(memory)
@@ -1173,8 +1215,8 @@ impl Mirror {
     }
 }
 
-struct Fixed<B> {
-    mirror: Mirror,
+struct Fixed<B, M = Mirror> {
+    mirror: M,
     first: usize,
     length: usize,
     last: BufferId,
@@ -1222,8 +1264,8 @@ impl SharedToken {
     }
 }
 
-struct Entry<B> {
-    mirror: Mirror,
+struct Entry<B, M = Mirror> {
+    mirror: M,
     shape: Buffer,
     data: Option<B>,
 }

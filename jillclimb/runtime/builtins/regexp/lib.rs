@@ -18,6 +18,11 @@ pub trait Work {
 
     fn tick(&mut self) -> Result<(), Self::Error>;
 
+    /// A name index probe replaces a different scan in older bytecode.
+    fn probe(&mut self) -> Result<(), Self::Error> {
+        self.tick()
+    }
+
     fn step(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send
     where
         Self: Send,
@@ -88,7 +93,7 @@ impl<'n> Pattern<'n> {
         if capture > self.captures {
             return None;
         }
-        let Entry::Named(name) = self.slots.get(capture_index(capture)?)?.0 else {
+        let Entry::Named { name, .. } = self.slots.get(capture_index(capture)?)?.0 else {
             return None;
         };
         Some(name)
@@ -182,7 +187,16 @@ impl Slot {
 enum Entry {
     #[default]
     Unnamed,
-    Named(Id),
+    Named {
+        name: Id,
+        previous: u32,
+        depth: usize,
+        nesting: usize,
+        end: usize,
+    },
+    Prefix(Prefix),
+    Lookup(Lookup),
+    Link(Id),
     Node(Node),
     Set(SetInfo),
     Letter(Letter),
@@ -204,6 +218,324 @@ struct Letter {
 struct Name {
     start: usize,
     last_capture: u32,
+    first_cost: Option<usize>,
+}
+
+/// Literal parse charges across the program. v22 had two writers: the
+/// earlier one checked every same-name pair, the later one only neighbors.
+#[derive(Clone, Copy, Debug)]
+pub struct LegacyWork {
+    saved: usize,
+    pub current: usize,
+    pub late: Option<usize>,
+    pub early: Option<usize>,
+}
+
+impl LegacyWork {
+    pub const fn new(saved: usize) -> Self {
+        Self {
+            saved,
+            current: 0,
+            late: Some(0),
+            early: Some(0),
+        }
+    }
+}
+
+struct Meter<'a, F> {
+    spend: F,
+    current: &'a mut Option<usize>,
+    probes: &'a mut Option<usize>,
+}
+
+impl<E, F: FnMut(usize) -> Result<(), E>> Work for Meter<'_, F> {
+    type Error = E;
+
+    fn tick(&mut self) -> Result<(), E> {
+        *self.current = self.current.and_then(|n| n.checked_add(1));
+        (self.spend)(1)
+    }
+
+    fn probe(&mut self) -> Result<(), E> {
+        *self.probes = self.probes.and_then(|n| n.checked_add(1));
+        self.tick()
+    }
+}
+
+/// Old writers searched distinct names newest first. Each candidate
+/// cost one tick, then one per compared letter for equal-length names.
+/// Count candidates by (length, prefix) instead of repeating that scan.
+/// The spelling slots are free to reuse once verification has parsed
+/// the complete pattern. One node per letter suffices: the last letter
+/// is compared when all the *preceding* letters match.
+#[derive(Clone, Copy, Debug)]
+struct Lookup {
+    key: usize,
+    count: usize,
+    siblings: [Option<Id>; 2],
+    next: Option<Id>,
+}
+
+impl Lookup {
+    fn get<E>(slots: &mut [Slot], index: usize) -> Result<&mut Self, Error<E>> {
+        let Some(Slot(Entry::Lookup(node))) = slots.get_mut(index) else {
+            return Err(Error::InvalidState);
+        };
+        Ok(node)
+    }
+
+    fn insert<E>(
+        slots: &mut [Slot],
+        root: &mut Option<Id>,
+        parent: Option<Id>,
+        index: usize,
+        key: usize,
+    ) -> Result<Id, Error<E>> {
+        let id = Id(
+            NonZeroUsize::new(index.checked_add(1).ok_or(Error::Overflow)?)
+                .ok_or(Error::InvalidState)?,
+        );
+        *slots.get_mut(index).ok_or(Error::InvalidState)? = Slot(Entry::Lookup(Self {
+            key,
+            count: 0,
+            siblings: [None; 2],
+            next: None,
+        }));
+        let first = if let Some(parent) = parent {
+            &mut Self::get(slots, parent.index())?.next
+        } else {
+            root
+        };
+        let Some(mut at) = *first else {
+            *first = Some(id);
+            return Ok(id);
+        };
+        // As in Parser::extend, every edge consumes a bit of the key.
+        let mut bits = key;
+        for _ in 0..=usize::BITS {
+            let node = Self::get(slots, at.index())?;
+            if node.key == key {
+                *slots.get_mut(index).ok_or(Error::InvalidState)? = Slot(Entry::Link(at));
+                return Ok(at);
+            }
+            let edge = node.siblings.get_mut(bits & 1).ok_or(Error::InvalidState)?;
+            let Some(next) = *edge else {
+                *edge = Some(id);
+                return Ok(id);
+            };
+            at = next;
+            bits >>= 1;
+        }
+        Err(Error::InvalidState)
+    }
+}
+
+#[derive(Default)]
+struct Lookups {
+    root: Option<Id>,
+    distinct: usize,
+    references: usize,
+    work: Option<usize>,
+}
+
+impl Lookups {
+    fn visit<E>(
+        &mut self,
+        slots: &mut [Slot],
+        name: Id,
+        poll: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<(), Error<E>> {
+        let Entry::Name(mut spelling) = slots.get(name.index()).ok_or(Error::InvalidState)?.0
+        else {
+            return Err(Error::InvalidState);
+        };
+        let mut cost = self.distinct;
+        let mut key = name
+            .index()
+            .checked_sub(spelling.start)
+            .ok_or(Error::InvalidState)?;
+        let mut parent = None;
+        for index in spelling.start..name.index() {
+            poll().map_err(Error::Work)?;
+            let slot = slots.get(index).ok_or(Error::InvalidState)?;
+            if spelling.first_cost.is_none() {
+                let point = slot.letter().ok_or(Error::InvalidState)?;
+                let id = Lookup::insert(slots, &mut self.root, parent, index, key)?;
+                let node = Lookup::get(slots, id.index())?;
+                cost = cost.checked_add(node.count).ok_or(Error::Overflow)?;
+                node.count = node.count.checked_add(1).ok_or(Error::Overflow)?;
+                parent = Some(id);
+                key = usize::try_from(point).map_err(|_| Error::Overflow)?;
+            } else {
+                let target = if let Entry::Link(id) = slot.0 {
+                    id.index()
+                } else {
+                    index
+                };
+                let count = Lookup::get(slots, target)?.count;
+                cost = cost.checked_add(count).ok_or(Error::Overflow)?;
+            }
+        }
+        if let Some(first) = spelling.first_cost {
+            // A repeated lookup stops at its own first occurrence, so
+            // exclude exactly the candidates seen before it was inserted.
+            cost = cost.checked_sub(first).ok_or(Error::InvalidState)?;
+        } else {
+            spelling.first_cost = Some(cost);
+            *slots.get_mut(name.index()).ok_or(Error::InvalidState)? = Slot(Entry::Name(spelling));
+            self.distinct = self.distinct.checked_add(1).ok_or(Error::Overflow)?;
+        }
+        // One lookup visits at most one tick per distinct name and its
+        // letters (all in slots). Their quadratic sum need not fit the
+        // host even when a current writer's work does.
+        self.work = self.work.and_then(|sum| sum.checked_add(cost));
+        Ok(())
+    }
+
+    fn account<E>(
+        slots: &mut [Slot],
+        captures: u32,
+        base: usize,
+        mut poll: impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<usize>, Error<E>> {
+        let count = usize::try_from(captures).map_err(|_| Error::Overflow)?;
+        let mut names = Self {
+            work: Some(0),
+            ..Self::default()
+        };
+        // Merge captures (numbered at group open) with backreferences
+        // (emitted in source order), including forward references.
+        let mut cursor = count;
+        for index in 0..=count {
+            poll().map_err(Error::Work)?;
+            let (end, definition) = if index == count {
+                (slots.len(), None)
+            } else if let Entry::Named { name, end, .. } =
+                slots.get(index).ok_or(Error::InvalidState)?.0
+            {
+                (end, Some(name))
+            } else {
+                continue;
+            };
+            for i in cursor..end {
+                poll().map_err(Error::Work)?;
+                if let Entry::Node(Node::NamedBackref(id, _)) =
+                    slots.get(i).ok_or(Error::InvalidState)?.0
+                {
+                    names.references = names.references.checked_add(1).ok_or(Error::Overflow)?;
+                    names.visit(slots, id, &mut poll)?;
+                }
+            }
+            cursor = end;
+            if let Some(id) = definition {
+                names.visit(slots, id, &mut poll)?;
+            }
+        }
+        // First letter and closing '>' now each cost a step. Duplicate
+        // definitions also lost two steps (start check and first frame),
+        // and the final one-step-per-distinct-name pass disappeared.
+        let references = names.references.checked_mul(2).ok_or(Error::Overflow)?;
+        let common = base
+            .checked_sub(names.distinct)
+            .and_then(|n| n.checked_sub(references))
+            .ok_or(Error::InvalidState)?;
+        Ok(names.work.and_then(|n| n.checked_add(common)))
+    }
+}
+
+/// Older bytecode writers charged one check against *every* prior capture
+/// of a name. Reconstruct that count without replaying the quadratic scan.
+/// A capture slot becomes a stack node only after parsing has finished.
+#[derive(Clone, Copy, Debug, Default)]
+struct Prefix {
+    depth: usize,
+    outer: u32,
+    earlier: usize,
+    excess: usize,
+}
+
+impl Prefix {
+    fn read(slots: &[Slot], number: u32) -> Option<Self> {
+        let Entry::Prefix(prefix) = slots.get(capture_index(number)?)?.0 else {
+            return None;
+        };
+        Some(prefix)
+    }
+
+    fn account<E>(
+        slots: &mut [Slot],
+        captures: u32,
+        mut remaining: usize,
+        mut poll: impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<usize>, Error<E>> {
+        let count = usize::try_from(captures).map_err(|_| Error::Overflow)?;
+        for index in 0..count {
+            poll().map_err(Error::Work)?;
+            let Entry::Named {
+                previous,
+                depth,
+                nesting,
+                ..
+            } = slots.get(index).ok_or(Error::InvalidState)?.0
+            else {
+                continue;
+            };
+            let prefix = if previous == 0 {
+                Self::default()
+            } else {
+                let last = Self::read(slots, previous).ok_or(Error::InvalidState)?;
+                // The disjunction separating two captures is the shallowest
+                // one between adjacent occurrences. Keep strictly increasing
+                // depths per name: each slot is pushed and popped at most once.
+                let mut outer = previous;
+                let mut retained = last;
+                while retained.depth >= depth {
+                    poll().map_err(Error::Work)?;
+                    outer = retained.outer;
+                    retained = Self::read(slots, outer).ok_or(Error::InvalidState)?;
+                }
+                // Each older check costs one tick plus the stack walk to
+                // the disjunction. The latest check is already included.
+                // Only the retained prefix has to walk past this depth.
+                let distance = depth
+                    .checked_sub(retained.depth)
+                    .ok_or(Error::InvalidState)?;
+                let cost = nesting.checked_sub(depth).ok_or(Error::InvalidState)?;
+                let Some((excess, left)) = retained.deduct(distance, cost, last.earlier, remaining)
+                else {
+                    // These checks alone rule out the early writer.
+                    // A later writer may still match the saved cost.
+                    return Ok(None);
+                };
+                remaining = left;
+                Self {
+                    depth,
+                    outer,
+                    earlier: last.earlier.checked_add(1).ok_or(Error::Overflow)?,
+                    excess,
+                }
+            };
+            *slots.get_mut(index).ok_or(Error::InvalidState)? = Slot(Entry::Prefix(prefix));
+        }
+        Ok(Some(remaining))
+    }
+
+    fn deduct(
+        self,
+        distance: usize,
+        cost: usize,
+        earlier: usize,
+        remaining: usize,
+    ) -> Option<(usize, usize)> {
+        let excess = distance
+            .checked_mul(self.earlier)?
+            .checked_add(self.excess)?;
+        let checks = cost
+            .checked_add(2)?
+            .checked_mul(earlier)?
+            .checked_add(excess)?;
+        Some((excess, remaining.checked_sub(checks)?))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -598,7 +930,24 @@ impl<'p, 'n, E, F: Work<Error = E>> Parser<'p, 'n, F> {
             }
         }
         let index = capture_index(self.next).ok_or(Error::InvalidState)?;
-        *self.slots.get_mut(index).ok_or(Error::InvalidState)? = Slot(Entry::Named(id));
+        *self.slots.get_mut(index).ok_or(Error::InvalidState)? = Slot(Entry::Named {
+            name: id,
+            previous: name.last_capture,
+            depth: if name.last_capture == 0 {
+                0
+            } else {
+                self.slots
+                    .len()
+                    .checked_sub(frame)
+                    .ok_or(Error::InvalidState)?
+            },
+            nesting: self
+                .slots
+                .len()
+                .checked_sub(self.stack)
+                .ok_or(Error::InvalidState)?,
+            end: self.used,
+        });
         name.last_capture = self.next;
         *self.slots.get_mut(id.index()).ok_or(Error::InvalidState)? = Slot(Entry::Name(name));
         self.group(Group::Capture(self.next), branch.flags)
@@ -618,6 +967,7 @@ impl<'p, 'n, E, F: Work<Error = E>> Parser<'p, 'n, F> {
             let id = self.emit(Entry::Name(Name {
                 start: reading.start,
                 last_capture: 0,
+                first_cost: None,
             }))?;
             self.letter(prefix)?.name = Some(id);
             self.unresolved = self.unresolved.checked_add(1).ok_or(Error::Overflow)?;
@@ -665,7 +1015,7 @@ impl<'p, 'n, E, F: Work<Error = E>> Parser<'p, 'n, F> {
         };
         let mut bits = point;
         for _ in 0..=21 {
-            self.tick()?;
+            self.work.probe().map_err(Error::Work)?;
             let letter = self.letter(at)?;
             if letter.point == point {
                 return Ok(at);
@@ -1117,6 +1467,50 @@ pub fn parse_encoded<'n, E>(
 ) -> Result<Pattern<'n>, Error<E>> {
     let (cursor, flags) = Cursor::encoded(pattern, flags).ok_or(Error::Syntax(Syntax::Pattern))?;
     Parser::new(cursor, flags, slots, step)?.parse(flags)
+}
+
+/// Charge only the current parser. Historical comparisons poll for
+/// cancellation but never replay or charge the old quadratic walks.
+pub fn verify_encoded<E>(
+    pattern: &[u8],
+    flags: &[u8],
+    slots: &mut [Slot],
+    legacy: &mut Option<LegacyWork>,
+    mut spend: impl FnMut(usize) -> Result<(), E>,
+) -> Result<(), Error<E>> {
+    let Some(work) = legacy else {
+        return parse_encoded(pattern, flags, slots, || spend(1)).map(|_| ());
+    };
+    let (cursor, flags) = Cursor::encoded(pattern, flags).ok_or(Error::Syntax(Syntax::Pattern))?;
+    let mut current = Some(0);
+    let mut probes = Some(0);
+    let meter = Meter {
+        spend: &mut spend,
+        current: &mut current,
+        probes: &mut probes,
+    };
+    let parsed = Parser::new(cursor, flags, slots, meter)?.parse(flags)?;
+    let captures = parsed.captures;
+    let used = parsed.slots.len();
+    let slots = slots.get_mut(..used).ok_or(Error::InvalidState)?;
+    let current = current.ok_or(Error::Overflow)?;
+    let base = current
+        .checked_sub(probes.ok_or(Error::Overflow)?)
+        .ok_or(Error::InvalidState)?;
+    let late = Lookups::account(slots, captures, base, || spend(0))?;
+    work.current = work.current.checked_add(current).ok_or(Error::Overflow)?;
+    work.late = work.late.and_then(|n| n.checked_add(late?));
+    // A later writer can have a small charge even when the all-pairs
+    // sum overflows. Stop counting as soon as the saved total rules it out.
+    let remaining = work
+        .early
+        .and_then(|spent| work.saved.checked_sub(spent)?.checked_sub(late?));
+    work.early = remaining
+        .map(|limit| Prefix::account(slots, captures, limit, || spend(0)))
+        .transpose()?
+        .flatten()
+        .and_then(|left| work.saved.checked_sub(left));
+    Ok(())
 }
 
 /// Parse one complete token including both slash delimiters and flags.
