@@ -27,31 +27,32 @@ fn capture(host: &Javascript<'_>) -> (Checkpoint, Stream) {
     (checkpoint, stream)
 }
 
-/// Link failures retain no JS reference keys. Successful imports share
-/// identity, including a value first interned by a nested instantiation.
+/// Link failures retain no externref keys. Nested imports, collection and
+/// restore preserve those keys and grant wrapper brands only to the originals.
 #[test]
 fn external_import_keys() {
-    let policy = conformance_policy();
-    let wasm = Wasm::default();
-    let js = Javascript::new(&wasm, policy.clone(), Limits::default());
-    let realm = run(jillclimb_extension_wasm::realm(&js, &policy, SERVICE)).unwrap();
     let bytes = wat(include_str!("cases/external_import_keys.wat"));
-    let code = format!(
+    let setup = format!(
         include_str!("cases/external_import_keys.js.in"),
         bytes = bytes
     );
-    let program = run(compile(&Local, &code, CompileOptions::default(), &policy)).unwrap();
-    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
-    let (_, stream) = capture(&js);
-    let keys: Vec<_> = stream
-        .0
-        .iter()
-        .filter_map(|record| match record {
-            Saved::Value(willclimb::Value::Ref(willclimb::Reference::Extern(key))) => Some(*key),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(keys, [0, 0, 0, 1]);
+    with_imports(&[&setup], |realm, host| {
+        let check = include_str!("cases/external_import_keys.js");
+        assert_eq!(script(realm, check), Value::Boolean(true));
+        let (_, stream) = capture(host);
+        let keys: Vec<_> = stream
+            .0
+            .iter()
+            .filter_map(|record| match record {
+                Saved::Value(willclimb::Value::Ref(willclimb::Reference::Extern(key))) => {
+                    Some(*key)
+                }
+                _ => None,
+            })
+            .collect();
+        let pairs = [0, 1, 2, 3, 4, 0];
+        assert_eq!(keys, [&[0, 0][..], &pairs, &pairs].concat());
+    });
 }
 
 /// Failed import reads and failed links consume no callback keys. A successful
@@ -119,7 +120,11 @@ fn paired_restore() {
     let limits = Limits::default();
     let wasm = Wasm::default();
     let js = Javascript::new(&wasm, policy.clone(), limits);
-    let realm = run(jillclimb_extension_wasm::realm(&js, &policy, SERVICE)).unwrap();
+    let key = jillclimb::HostFunctionKey(123);
+    let realm = run(jillclimb_extension_wasm::realm_with_key(
+        &js, &policy, SERVICE, key,
+    ))
+    .unwrap();
     let bytes = wat(MODULE);
     let setup = format!(include_str!("cases/paired_setup.js.in"), bytes = bytes);
     let code = run(compile(&Local, &setup, CompileOptions::default(), &policy)).unwrap();
@@ -139,15 +144,15 @@ fn paired_restore() {
     ))
     .unwrap();
     *host.bridge.lock().unwrap() = Some(bridge);
-    let resumed = run(Realm::restore(
+    let resumed = run(Realm::restore_with_functions(
         &host,
         &policy,
         &js_saved,
         &mut output.input(),
+        |candidate| Ok((candidate == key).then_some(SERVICE)),
     ))
     .unwrap();
     assert!(saved.trusted_rebind(&realm, SERVICE).is_err());
-    saved.trusted_rebind(&resumed, SERVICE).unwrap();
     let (copy, _) = capture(&host);
     assert_eq!(saved.store, copy.store);
     let read = include_str!("cases/paired_restore.js");
@@ -387,19 +392,14 @@ fn indexed_module_capture() {
 }
 
 /// A native memory and its JS backing store have exactly one pairing, even
-/// across restore. Rejected transfers cannot consume pending writes.
+/// across restore. Guest properties cannot redirect a write or a detach.
 #[test]
 fn memory_mirror_ownership() {
     let policy = conformance_policy();
     let limits = Limits::default();
     let wasm = Wasm::default();
     let js = Javascript::new(&wasm, policy.clone(), limits);
-    let realm = Realm::new(&js, &policy);
-    let probe = jillclimb::HostBinding::Function {
-        arity: 1,
-        service: SERVICE,
-    };
-    run(realm.install(None, "probe", probe)).unwrap();
+    let realm = run(jillclimb_extension_wasm::realm(&js, &policy, SERVICE)).unwrap();
     let bytes = wat(include_str!("cases/memory_mirror_ownership.wat"));
     let setup = format!(
         include_str!("cases/memory_mirror_ownership.js.in"),
@@ -435,7 +435,10 @@ fn memory_mirror_ownership() {
     let check = run(compile(&Local, check, CompileOptions::default(), &policy)).unwrap();
     let live = run(realm.execute(&check)).unwrap();
     let restored = run(resumed.execute(&check)).unwrap();
-    assert_eq!((live, restored), (Value::Number(0.0), Value::Number(0.0)));
+    assert_eq!(
+        (live, restored),
+        (Value::Boolean(true), Value::Boolean(true))
+    );
 }
 
 fn script(realm: &Realm<'_, Javascript<'_>>, source: &str) -> Value {
@@ -449,7 +452,7 @@ fn script(realm: &Realm<'_, Javascript<'_>>, source: &str) -> Value {
     run(realm.execute(&code)).unwrap()
 }
 
-fn with_imports(setup: &[&str], test: impl Fn(&Realm<'_, Javascript<'_>>)) {
+fn with_imports(setup: &[&str], test: impl Fn(&Realm<'_, Javascript<'_>>, &Javascript<'_>)) {
     let policy = conformance_policy();
     let limits = Limits::default();
     let wasm = Wasm::default();
@@ -481,8 +484,8 @@ fn with_imports(setup: &[&str], test: impl Fn(&Realm<'_, Javascript<'_>>)) {
     .unwrap();
     saved.trusted_rebind(&resumed, SERVICE).unwrap();
 
-    test(&realm);
-    test(&resumed);
+    test(&realm, &js);
+    test(&resumed, &host);
 }
 
 fn check_referrer(realm: &Realm<'_, Javascript<'_>>, source: &str) {
@@ -498,7 +501,7 @@ fn check_referrer(realm: &Realm<'_, Javascript<'_>>, source: &str) {
 /// even after the private adapter and bound functions cross a checkpoint.
 #[test]
 fn wasm_adapter_forwards_guest_referrer() {
-    with_imports(&[TABLE_IMPORT], |realm| {
+    with_imports(&[TABLE_IMPORT], |realm, _| {
         let source = include_str!("cases/wasm_adapter_forwards_guest_referrer.js");
         script(realm, source);
         check_referrer(realm, source);
@@ -509,7 +512,7 @@ fn wasm_adapter_forwards_guest_referrer() {
 /// script, even when the older guest frame belongs to a different script.
 #[test]
 fn wasm_adapter_forwards_tail_referrer() {
-    with_imports(&[TABLE_IMPORT], |realm| {
+    with_imports(&[TABLE_IMPORT], |realm, _| {
         let source = include_str!("cases/wasm_adapter_forwards_tail_referrer.js");
         script(realm, source);
         script(realm, include_str!("cases/invoke_tail.js"));
@@ -521,7 +524,7 @@ fn wasm_adapter_forwards_tail_referrer() {
 /// their own loader identity to eval.
 #[test]
 fn wasm_adapter_cannot_supply_detached_referrer() {
-    with_imports(&[TABLE_IMPORT], |realm| {
+    with_imports(&[TABLE_IMPORT], |realm, _| {
         let Value::Object(get) = script(
             realm,
             include_str!("cases/wasm_adapter_cannot_supply_detached_referrer.js"),
@@ -542,7 +545,7 @@ fn wasm_adapter_cannot_supply_detached_referrer() {
 /// that enqueued the job.
 #[test]
 fn wasm_adapter_forwards_job_referrer() {
-    with_imports(&[TABLE_IMPORT], |realm| {
+    with_imports(&[TABLE_IMPORT], |realm, _| {
         let source = include_str!("cases/wasm_adapter_forwards_job_referrer.js");
         script(realm, source);
         assert!(run(realm.run_next_job()).unwrap());
@@ -567,9 +570,30 @@ fn wasm_instantiation_forwards_referrer_after_await() {
         ("", direct, direct),
         (tail, include_str!("cases/invoke_make.js"), tail),
     ] {
-        with_imports(&[&setup, before, invoke], |realm| {
+        with_imports(&[&setup, before, invoke], |realm, _| {
             assert!(run(realm.run_next_job()).unwrap());
             check_referrer(realm, source);
         });
     }
+}
+
+/// A restored instantiation job keeps the copied bytes, reads imports once
+/// and settles its public promise despite poisoned scheduling intrinsics.
+#[test]
+fn namespace_jobs() {
+    let bytes = wat(include_str!(
+        "cases/wasm_instantiation_forwards_referrer_after_await.wat"
+    ));
+    let setup = format!(
+        include_str!("cases/wasm_instantiation_forwards_referrer_after_await.js.in"),
+        bytes = bytes
+    );
+    with_imports(
+        &[&setup, include_str!("cases/namespace_jobs.js")],
+        |realm, _| {
+            while run(realm.run_next_job()).unwrap() {}
+            let outcome = script(realm, include_str!("cases/namespace_done.js"));
+            assert_eq!(outcome, Value::Boolean(true));
+        },
+    );
 }

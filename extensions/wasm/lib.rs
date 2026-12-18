@@ -5,19 +5,34 @@
 use core::mem::size_of;
 use core::pin::pin;
 
+use climb_float::SINGLE;
 use jillclimb::{
-    self as js, ExtensionHost, ExtensionId, HostBinding, HostCall, HostResult, Realm, Runtime,
-    Value as Js,
+    self as js, ErrorKind, ExtensionHost, ExtensionId, HostArguments, HostBinding, HostCall,
+    HostResult, HostResume, ObjectId, Realm, Runtime, Value as Js,
 };
-use jillclimb_extension_metadata::{Query, Reply, TAG};
+use jillclimb_extension_definitions::{self as def, Definition, Section};
+use jillclimb_extension_execution::{self as execution, Entry, Inputs};
+use jillclimb_extension_interface::{
+    self as interface, EXCEPTION, INSTANCE as INSTANCE_BRAND, RUNTIME_ERROR,
+};
+use jillclimb_extension_items as items;
+use jillclimb_extension_metadata::{FUNC, GLOBAL, MEMORY, TABLE, TAG, name};
+use jillclimb_extension_module as module;
+use jillclimb_extension_namespace as namespace;
 use jillclimb_extension_operands::{
-    Decoded, Field, OPERAND_WORDS, TypeUse, address, at, bind, grown, integer, number, pack,
-    signature, ty, unpack,
+    Decoded, MAX_SAFE_INTEGER, MODULE_BRAND, Tag, arg, at, invoke, number, output_fault, ty,
 };
-use willclimb::module::{Item, ValType};
+use jillclimb_extension_options as options;
+use jillclimb_extension_resources::{self as resources, Failure, Image};
+use jillclimb_extension_setup as setup;
+use jillclimb_extension_strings as strings;
+use jillclimb_extension_values::{
+    self as values, ARRAY, STRUCT, bind, cached, field, get, length, ordinal, put, slot,
+};
+use willclimb::module::{HeapType, ValType};
 use willclimb::{
-    Buffer, Error, Extern, Limits, Module, Operand, ParseError, Policy, Reference, Resource,
-    SnapshotReader, SnapshotWriter, Step, Store, Value,
+    Buffer, Error, Extern, Instance, Limits, Module, Operand, ParseError, Policy, Reference,
+    Resource, SnapshotReader, SnapshotWriter, Step, Store, SyncDirection, Trap, Value,
 };
 
 pub use jillclimb_extension_snapshot::{Checkpoint, Modules, SNAPSHOT_VERSION};
@@ -50,19 +65,7 @@ pub const WEB_LIMITS: EmbeddingLimits = EmbeddingLimits {
     table_elements: 10_000_000,
 };
 
-const API: &str = include_str!("api.js");
-const NOTIFY_MEMORY: usize = 0;
-const NOTIFY_OFFSET: usize = 1;
-const NOTIFY_LIMIT: usize = 2;
-const SHARED_MEMORY_BIT: u32 = 1;
-const WIDE_MEMORY_BIT: u32 = 2;
-const PAGE_SHIFT: u32 = willclimb::module::PAGE_BYTES.trailing_zeros();
-
-#[derive(Debug)]
-pub enum SetupError<E> {
-    Compile(js::CompileError<E>),
-    Execute(js::ExecutionError<E>),
-}
+const THROW_ERROR: u32 = u32::MAX;
 
 /// One service grant per realm. Handles are local, never transferable.
 /// The host must keep exclusive ownership across refill waits.
@@ -73,9 +76,6 @@ pub struct Bridge<'a, H: Modules> {
     store: Store<'a, H>,
     inputs: H::Buffer<Value>,
     capacity: usize,
-    instance: Option<usize>,
-    exception: Option<usize>,
-    slot: Slot,
     bound: Option<js::HandleId>,
 }
 
@@ -88,9 +88,6 @@ impl<'a, H: Modules> Bridge<'a, H> {
             store: Store::new(host, policy),
             inputs: host.buffer(),
             capacity: 0,
-            instance: None,
-            exception: None,
-            slot: Slot::Stack,
             bound: None,
         }
     }
@@ -116,7 +113,7 @@ impl<'a, H: Modules> Bridge<'a, H> {
 
     /// Restore code and instance state without running any start function.
     /// Authenticate the paired snapshots before restoring either. Restore the
-    /// JS realm separately and use [`Checkpoint::trusted_rebind`] to reconnect it.
+    /// JS realm separately with its authorized key or [`Checkpoint::trusted_rebind`].
     pub async fn restore(
         host: &'a H,
         policy: Policy,
@@ -137,9 +134,6 @@ impl<'a, H: Modules> Bridge<'a, H> {
             store: state.store,
             inputs,
             capacity: saved.capacity,
-            instance: None,
-            exception: None,
-            slot: Slot::Stack,
             bound: Some(saved.binding),
         })
     }
@@ -148,105 +142,227 @@ impl<'a, H: Modules> Bridge<'a, H> {
     where
         J: ExtensionHost,
     {
-        let request = Request::decode(at(call.arguments(), 0)?);
-        if !matches!(request, Request::Bind) {
-            if self.bound.is_none() {
+        let binding = call.binding().ok_or(Error::InvalidState)?;
+        // The initial call is private. Public methods carry their own
+        // immutable ID and must resolve to this exact grant.
+        let Some(id) = call.method_id() else {
+            if self.bound.is_some() || !call.arguments().is_empty() {
                 return Err(Error::InvalidState);
             }
-            self.store.charge(1, 0).await?;
+            let api = pin!(self.install(&mut call)).await?;
+            self.bound = Some(
+                call.retain(Js::Object(binding))
+                    .map_err(|_| Error::InvalidState)?
+                    .persist()
+                    .map_err(|_| Error::InvalidState)?,
+            );
+            return Ok(HostResult::Return(Js::Object(api)));
+        };
+        let handle = self.bound.ok_or(Error::InvalidState)?;
+        if call.resolve(handle).map_err(|_| Error::InvalidState)? != Js::Object(binding) {
+            return Err(Error::InvalidState);
         }
-        let op = match request {
-            Request::Bind => {
-                if self.bound.is_some() {
-                    return Err(Error::InvalidState);
-                }
-                let Some(&Js::Object(binding)) = call.arguments().get(1) else {
-                    return Err(Error::InvalidState);
-                };
-                self.bound = Some(
-                    call.retain(Js::Object(binding))
-                        .map_err(|_| Error::InvalidState)?
-                        .persist()
-                        .map_err(|_| Error::InvalidState)?,
-                );
-                return Ok(HostResult::Return(Js::Number(Status::Success.code())));
+        self.store.charge(1, 0).await?;
+        if let Some((resume, Ok(error) | Err(error))) = call.resumed()
+            && resume.step == THROW_ERROR
+        {
+            return Ok(HostResult::Throw(error));
+        }
+        let ctx = call.context().ok_or(Error::InvalidState)?;
+        let result = match id {
+            interface::FIRST..=interface::LAST => pin!(interface::dispatch(&mut call))
+                .await
+                .map_err(output_fault),
+            namespace::FIRST..=namespace::LAST => pin!(namespace::dispatch(&mut call))
+                .await
+                .map_err(output_fault),
+            module::FIRST..=module::LAST => pin!(self.module_method(&mut call)).await,
+            options::FIRST..=options::LAST => pin!(options::dispatch(&mut call))
+                .await
+                .map_err(output_fault),
+            execution::FIRST..=execution::LAST => pin!(self.execution(&mut call, ctx, id)).await,
+            resources::FIRST..=resources::LAST => pin!(self.resources(&mut call, ctx, id)).await,
+            values::DENY => Ok(HostResult::Return(Js::Boolean(false))),
+            items::ID => pin!(items::dispatch(&mut call, ctx)).await,
+            strings::FIRST..=strings::LAST => {
+                pin!(strings::dispatch(&mut self.store, &mut call, ctx, id)).await
             }
-            Request::CallbackIntrinsic => {
-                let intrinsic = callback_intrinsic(at(call.arguments(), 2)?)?;
-                let id = call
-                    .associated_intrinsic(1, intrinsic)
-                    .map_err(|_| Error::InvalidState)?
-                    .ok_or(Error::InvalidState)?;
-                return Ok(HostResult::Return(Js::Object(id)));
-            }
-            Request::FunctionIntrinsic(intrinsic) => {
-                let Some(&Js::Object(function)) = call.arguments().get(1) else {
-                    return Err(Error::Argument);
-                };
-                return Ok(HostResult::FunctionIntrinsic {
-                    function,
-                    intrinsic,
-                });
-            }
-            Request::AliasShared => {
-                let m = Extern::Memory(at(call.arguments(), 3)?);
-                let previous = matches!(call.arguments().get(1), Some(Js::Object(_))).then_some(1);
-                let id = previous
-                    .map(|i| call.mirror_id(i))
-                    .transpose()
-                    .map_err(|_| Error::Argument)?;
-                let len = call
-                    .bytes(2)
-                    .map_err(|_| Error::InvalidState)?
-                    .ok_or(Error::Argument)?
-                    .len();
-                let owner = self.store.check_memory_alias(m, id, len)?;
-                let previous = previous.map(|i| js::SharedPrefix::Mirror(i, owner));
-                return Ok(HostResult::AliasLocalShared { previous, next: 2 });
-            }
-            Request::Detach => {
-                let m = Extern::Memory(at(call.arguments(), 2)?);
-                let id = call.mirror_id(1).map_err(|_| Error::Argument)?;
-                self.store.detach_memory_mirror(m, id, |memory| {
-                    call.release_mirror(1, memory)
-                        .map_err(|_| Error::InvalidState)
-                })?;
-                return Ok(HostResult::DetachArrayBuffer {
-                    buffer: *call.arguments().get(1).ok_or(Error::Argument)?,
-                    key: None,
-                });
-            }
-            Request::Unknown => {
-                return Ok(HostResult::Return(Js::Number(
-                    Status::InvalidArgument.code(),
-                )));
-            }
-            Request::Command(command) => command,
+            _ => Err(Error::InvalidState),
         };
-        let result = pin!(self.command(op, &mut call)).await;
-        let n = match result {
-            Ok(n) => n,
-            Err(Error::Unlinkable) => Status::LinkError.code(),
-            Err(Error::Trap(_)) if op.is_table_access() => Status::OutOfBounds.code(),
-            Err(Error::Trap(_) | Error::Exhaustion) => Status::Trap.code(),
-            Err(Error::Argument) => Status::InvalidArgument.code(),
-            Err(Error::Exception(id)) => {
-                self.exception = Some(id);
-                Status::Thrown.code()
+        let (name, message) = match result {
+            Err(Error::Argument) => return Ok(HostResult::Error(js::ErrorKind::Type)),
+            Err(Error::Trap(willclimb::Trap::TableBounds))
+                if (resources::FIRST..=resources::LAST).contains(&id) =>
+            {
+                return Ok(HostResult::Error(js::ErrorKind::Range));
             }
-            Err(
-                e @ (Error::Allocation
-                | Error::Limit(_)
-                | Error::Overflow
-                | Error::Cancelled
-                | Error::Pump(_)
-                | Error::InvalidState
-                | Error::Host(_)),
-            ) => return Err(e),
+            Err(Error::Unlinkable) => ("LinkError", "incompatible WebAssembly import"),
+            Err(Error::Trap(_) | Error::Exhaustion) => ("RuntimeError", "WebAssembly trap"),
+            other => return other,
         };
-        Ok(HostResult::Return(Js::Number(n)))
+        let root = if id == execution::FUNCTION {
+            field(&mut call, ctx, "ctx").await?
+        } else {
+            ctx
+        };
+        let message = Js::String(call.intern_str(message).await.map_err(output_fault)?);
+        invoke(
+            &mut call,
+            root,
+            name,
+            js::HostArguments::One(message),
+            THROW_ERROR,
+            Js::Undefined,
+        )
+        .await
+        .map_err(output_fault)
     }
 
+    async fn install<J>(&mut self, call: &mut HostCall<'_, J>) -> Result<ObjectId, Error>
+    where
+        J: ExtensionHost,
+    {
+        let ctx = pin!(setup::capture(call)).await.map_err(output_fault)?;
+        let api = pin!(setup::namespace_object(call, ctx))
+            .await
+            .map_err(output_fault)?;
+        let tag = pin!(self.js_tag(call, ctx)).await?;
+        call.put(ctx, "jsTag", Js::Object(tag))
+            .await
+            .map_err(output_fault)?;
+        Ok(api)
+    }
+    async fn wrap<J>(
+        &self,
+        call: &mut HostCall<'_, J>,
+        ctx: ObjectId,
+        kind: u8,
+        id: usize,
+        realm: ObjectId,
+    ) -> Result<ObjectId, Error>
+    where
+        J: ExtensionHost,
+    {
+        if let Some(object) = cached(call, ctx, kind, id).await? {
+            return Ok(object);
+        }
+        let object = match kind {
+            FUNC => {
+                pin!(execution::exported_function(
+                    &self.store,
+                    call,
+                    ctx,
+                    id,
+                    realm
+                ))
+                .await?
+            }
+            STRUCT | ARRAY => {
+                let target = call.object(None).await.map_err(output_fault)?;
+                call.freeze(target).await.map_err(output_fault)?;
+                let handler = field(call, ctx, "opaque").await?;
+                call.proxy(target, handler).await.map_err(output_fault)?
+            }
+            EXCEPTION if realm != ctx => {
+                let base = field(call, realm, "objectPrototype").await?;
+                let proto = interface::fallback(call, ctx, base, EXCEPTION)
+                    .await
+                    .map_err(output_fault)?;
+                call.object_in(realm, Some(proto))
+                    .await
+                    .map_err(output_fault)?
+            }
+            _ => {
+                let name = match kind {
+                    TABLE => "Table",
+                    MEMORY => "Memory",
+                    GLOBAL => "Global",
+                    TAG => "Tag",
+                    EXCEPTION => "Exception",
+                    _ => return Err(Error::InvalidState),
+                };
+                let ctor = field(call, ctx, name).await?;
+                let proto = field(call, ctor, "prototype").await?;
+                call.object(Some(proto)).await.map_err(output_fault)?
+            }
+        };
+        bind(call, ctx, object, kind, id).await?;
+        Ok(object)
+    }
+
+    async fn exception<J>(
+        &self,
+        call: &mut HostCall<'_, J>,
+        ctx: ObjectId,
+        id: usize,
+        realm: ObjectId,
+    ) -> Result<Js, Error>
+    where
+        J: ExtensionHost,
+    {
+        let tag = get(call, ctx, "jsTag").await?;
+        let record = slot(call, ctx, tag).await?.ok_or(Error::InvalidState)?;
+        let expected = Extern::Tag(at(&[get(call, record, "id").await?], 0)?);
+        let (actual, payload) = self.store.exception_payload(id)?;
+        if actual == expected {
+            let v = *payload.first().ok_or(Error::InvalidState)?;
+            return pin!(self.read(call, ctx, v, realm)).await;
+        }
+        Ok(Js::Object(
+            pin!(self.wrap(call, ctx, EXCEPTION, id, realm)).await?,
+        ))
+    }
+
+    async fn value(&mut self, decoded: Decoded) -> Result<Value, Error> {
+        match decoded {
+            Decoded::Value(v) => Ok(v),
+            Decoded::Wrap(r) => Ok(Value::Ref(self.store.wrap_extern(r).await?)),
+        }
+    }
+
+    async fn read<J>(
+        &self,
+        call: &mut HostCall<'_, J>,
+        ctx: ObjectId,
+        v: Value,
+        realm: ObjectId,
+    ) -> Result<Js, Error>
+    where
+        J: ExtensionHost,
+    {
+        let reference = match v {
+            Value::I32(n) => return Ok(Js::Number(f64::from(n))),
+            Value::F32(bits) => return Ok(Js::Number(SINGLE.decode(bits))),
+            Value::F64(bits) => return Ok(Js::Number(f64::from_bits(bits))),
+            Value::I64(n) => {
+                return call
+                    .bigint64(n.cast_unsigned(), true)
+                    .await
+                    .map_err(output_fault);
+            }
+            Value::V128(_) => return Err(Error::Argument),
+            Value::Ref(Reference::InternalExtern(i)) => self.store.internal_extern(i)?,
+            Value::Ref(r) => r,
+        };
+        let (kind, id) = match reference {
+            Reference::Null => return Ok(Js::Null),
+            Reference::I31(n) => return Ok(Js::Number(f64::from((n << 1).cast_signed() >> 1))),
+            Reference::Host(n) | Reference::Extern(n) => {
+                let table = field(call, ctx, "externs").await?;
+                if n >= length(call, table).await? {
+                    return Err(Error::InvalidState);
+                }
+                return get(call, table, n).await;
+            }
+            Reference::Func(i) => (FUNC, i),
+            Reference::Struct(i) => (STRUCT, i),
+            Reference::Array(i) => (ARRAY, i),
+            Reference::Exn(_) | Reference::InternalExtern(_) => return Err(Error::Argument),
+        };
+        Ok(Js::Object(
+            pin!(self.wrap(call, ctx, kind, id, realm)).await?,
+        ))
+    }
     fn module(&self, id: usize) -> Result<&'a Module<H>, Error> {
         self.modules
             .as_ref()
@@ -255,18 +371,70 @@ impl<'a, H: Modules> Bridge<'a, H> {
             .ok_or(Error::Argument)
     }
 
+    async fn module_method<J>(&mut self, call: &mut HostCall<'_, J>) -> Result<HostResult, Error>
+    where
+        J: ExtensionHost,
+    {
+        use module::Action;
+        let action = pin!(module::dispatch(call)).await.map_err(output_fault)?;
+        let (options, receiver) = match action {
+            Action::Complete(result) => return Ok(result),
+            Action::Reflect(id, op) => {
+                let view = self.module(id)?.view();
+                return Ok(HostResult::Return(
+                    pin!(op.read(view, &mut self.store, call)).await?,
+                ));
+            }
+            Action::Parse(flags, receiver) => (flags, receiver),
+        };
+        let Some(bytes) = call.bytes(0).map_err(|_| Error::InvalidState)? else {
+            return Ok(HostResult::Error(js::ErrorKind::Type));
+        };
+        let mode = if receiver.is_none() || options.duplicate {
+            ParseMode::Validate
+        } else {
+            ParseMode::Retain
+        };
+        let namespace = options
+            .namespace
+            .map(|id| call.string(id))
+            .transpose()
+            .map_err(|_| Error::InvalidState)?;
+        let parsed = pin!(self.parse(&[bytes], mode, options.strings, namespace)).await?;
+        let Some(receiver) = receiver else {
+            return Ok(HostResult::Return(Js::Boolean(
+                !options.duplicate && matches!(parsed, Parsed::Valid),
+            )));
+        };
+        let Parsed::Module(id) = parsed else {
+            return pin!(module::rejected(call, !matches!(parsed, Parsed::Invalid)))
+                .await
+                .map_err(output_fault);
+        };
+        let view = self.module(id)?.view();
+        pin!(module::publish(
+            call,
+            &mut self.store,
+            view,
+            options,
+            receiver,
+            id
+        ))
+        .await
+    }
+
     async fn parse(
         &mut self,
-        bytes: &[u8],
+        parts: &[&[u8]],
         mode: ParseMode,
         strings: bool,
         namespace: Option<&[u16]>,
-    ) -> Result<f64, Error> {
+    ) -> Result<Parsed, Error> {
         let mut remaining = self.limits;
-        let module = match pin!(self.store.parse(bytes, &mut remaining)).await? {
+        let module = match pin!(self.store.parse_parts(parts, &mut remaining)).await? {
             Ok(m) => m,
             Err(ParseError::Invalid | ParseError::Malformed | ParseError::Disallowed) => {
-                return Ok(mode.reject(Status::InvalidModule));
+                return Ok(Parsed::Invalid);
             }
             Err(ParseError::Limit) => return Err(Error::Limit(Resource::MemoryBytes)),
             Err(ParseError::Cancelled) => return Err(Error::Cancelled),
@@ -281,12 +449,12 @@ impl<'a, H: Modules> Bridge<'a, H> {
                 let units = import.module.len.checked_add(1).ok_or(Error::Overflow)?;
                 self.store.charge(work_units(units)?, 0).await?;
                 if !jillclimb_extension_metadata::compatible(&view, import, strings, namespace)? {
-                    return Ok(mode.reject(Status::InvalidBuiltin));
+                    return Ok(Parsed::InvalidBuiltin);
                 }
             }
         }
         if matches!(mode, ParseMode::Validate) {
-            return Ok(1.0);
+            return Ok(Parsed::Valid);
         }
         let retained = jillclimb_extension_snapshot::module_size::<H>(self.limits, remaining)?;
         let len = self.modules.as_ref().len();
@@ -295,144 +463,12 @@ impl<'a, H: Modules> Bridge<'a, H> {
             .reserve(len.checked_add(1).ok_or(Error::Overflow)?)?;
         self.modules
             .push(self.host.retain(module.with_catalog_id(len))?)?;
-        number(len)
+        Ok(Parsed::Module(len))
     }
 
-    async fn command<J>(&mut self, op: Command, call: &mut HostCall<'_, J>) -> Result<f64, Error>
-    where
-        J: ExtensionHost,
-    {
-        let args = call.arguments();
-        if op.needs_module_check() && self.store.check_module(self.module(at(args, 1)?)?).is_err() {
-            return Ok(Status::OutOfBounds.code());
-        }
-        match op {
-            // IDL conversion checks the brand. Options and prototype getters
-            // can resize the backing buffer before we need the actual bytes.
-            Command::BufferSource => {
-                if call.is_buffer_source(1).map_err(|_| Error::InvalidState)? {
-                    Ok(Status::Success.code())
-                } else {
-                    Err(Error::Argument)
-                }
-            }
-            Command::Parse(mode) => {
-                let bytes = call
-                    .bytes(1)
-                    .map_err(|_| Error::InvalidState)?
-                    .ok_or(Error::Argument)?;
-                let strings = matches!(args.get(2), Some(Js::Boolean(true)));
-                let namespace = match args.get(3) {
-                    Some(Js::String(id)) => {
-                        Some(call.string(*id).map_err(|_| Error::InvalidState)?)
-                    }
-                    None | Some(Js::Null) => None,
-                    _ => return Err(Error::Argument),
-                };
-                pin!(self.parse(bytes, mode, strings, namespace)).await
-            }
-            Command::Metadata(query) => {
-                let view = self.module(at(args, 1)?)?.view();
-                if query.scans_binary(args)? {
-                    self.store.charge(work_units(view.bytes.len())?, 0).await?;
-                }
-                match jillclimb_extension_metadata::query(view, query, args)? {
-                    Reply::Number(n) => Ok(n),
-                    Reply::Copy { to, bytes } => {
-                        self.store.charge(work_units(bytes.len())?, 0).await?;
-                        copy(destination(call, to)?, bytes)
-                    }
-                }
-            }
-            Command::Execute(op) => pin!(self.execute(op, args)).await,
-            Command::Depth => number(self.store.suspension_depth()),
-            Command::Abandon => {
-                self.store.abandon_to(at(args, 1)?)?;
-                Ok(Status::Success.code())
-            }
-            Command::LastInstance => number(self.instance.ok_or(Error::InvalidState)?),
-            Command::ExportAddress => {
-                let instance = self.store.instance(at(args, 1)?)?;
-                address(
-                    self.store
-                        .export_at(instance, at(args, 2)?)
-                        .ok_or(Error::Argument)?,
-                )
-            }
-            Command::FunctionIndex => Ok(f64::from(
-                self.store.function_index(Extern::Func(at(args, 1)?))?,
-            )),
-            Command::Signature => {
-                let i = at(args, 2)?;
-                let ext = if at(args, 1)? == usize::from(TAG) {
-                    Extern::Tag(i)
-                } else {
-                    Extern::Func(i)
-                };
-                signature(
-                    self.store.owner(ext)?,
-                    self.store.signature(ext)?,
-                    at(args, 3)?,
-                    at(args, 4)?,
-                )
-            }
-            Command::BeginImportChecks => {
-                let module = self.module(at(args, 1)?)?;
-                number(self.store.begin_import_checks(module))
-            }
-            Command::CheckOperand => {
-                let id = at(args, 2)?;
-                let index = at(args, 3)?;
-                let request = Request::decode(at(args, 1)?);
-                let Decoded::Value(value) = unpack(args.get(4..).ok_or(Error::Argument)?)? else {
-                    return Err(Error::Argument);
-                };
-                if matches!(
-                    request,
-                    Request::Command(Command::Execute(Invocation::Instantiate))
-                ) {
-                    let module = self.module(id)?;
-                    self.store.check_import_global(module, index, value).await?;
-                } else {
-                    self.store
-                        .check_operand(request.operand_target(id, index)?, value)
-                        .await?;
-                }
-                Ok(Status::Success.code())
-            }
-            Command::Slot => self.read_slot(at(args, 1)?, at(args, 2)?),
-            Command::Variable(op) => pin!(self.variable(op, args)).await,
-            Command::Memory(op) => pin!(self.memory(op, call)).await,
-            Command::LastException => number(self.exception.ok_or(Error::InvalidState)?),
-            Command::ExceptionTag => address(self.store.exception_payload(at(args, 1)?)?.0),
-            Command::ExceptionRead => {
-                self.slot = Slot::Exception(at(args, 1)?);
-                Ok(Status::Success.code())
-            }
-            Command::ExceptionNew => {
-                let tag = Extern::Tag(at(args, 1)?);
-                self.arguments(args, 2).await?;
-                number(self.store.exception(tag, self.inputs.as_ref()).await?)
-            }
-        }
-    }
-
-    async fn operand(&mut self, args: &[Js]) -> Result<Value, Error> {
-        match unpack(args)? {
-            Decoded::Value(value) => Ok(value),
-            Decoded::Wrap(reference) => Ok(Value::Ref(self.store.wrap_extern(reference).await?)),
-        }
-    }
-
-    async fn arguments(&mut self, args: &[Js], start: usize) -> Result<(), Error> {
-        let (parts, tail) = args
-            .get(start..)
-            .ok_or(Error::Argument)?
-            .as_chunks::<OPERAND_WORDS>();
-        if !tail.is_empty() {
-            return Err(Error::Argument);
-        }
-        let n = parts.len();
+    /// Scratch belongs only to the current native entry. A continuation
+    /// saves converted arguments on the guest heap before running guest code.
+    async fn prepare_inputs(&mut self, n: usize) -> Result<(), Error> {
         let extra = n
             .saturating_sub(self.capacity)
             .checked_mul(size_of::<Value>())
@@ -443,347 +479,1073 @@ impl<'a, H: Modules> Bridge<'a, H> {
             self.inputs.reserve(n)?;
             self.capacity = n;
         }
-        for triple in parts {
-            let v = self.operand(triple).await?;
-            self.inputs.push(v)?;
-        }
         Ok(())
     }
 
-    async fn collect_imports(
+    async fn execution<J>(
         &mut self,
-        module: &'a Module<H>,
-        mut words: &[Js],
-    ) -> Result<willclimb::CollectedImports<'_, 'a, H>, Error> {
-        const RAW_GLOBAL: i64 = -1;
-        let mut imports = self.store.imports(module).await?;
-        for import in module.view().imports {
-            let (head, tail) = words.split_first().ok_or(Error::Unlinkable)?;
-            words = tail;
-            if matches!(import.item, Item::Global(_)) && integer(head)? == RAW_GLOBAL {
-                let (operand, tail) = words
-                    .split_first_chunk::<OPERAND_WORDS>()
-                    .ok_or(Error::Unlinkable)?;
-                words = tail;
-                match unpack(operand)? {
-                    Decoded::Value(value) => imports.immutable(value)?,
-                    Decoded::Wrap(reference) => imports.wrapped(reference)?,
-                }
-            } else {
-                imports.external(bind(import.item, head).ok_or(Error::Unlinkable)?)?;
-            }
-        }
-        if !words.is_empty() {
-            return Err(Error::Unlinkable);
-        }
-        imports.finish()
-    }
-
-    async fn execute(&mut self, op: Invocation, args: &[Js]) -> Result<f64, Error> {
-        // A nested adapter may itself have been interrupted. A reply must
-        // never pop its suspension in place of the one we are answering.
-        let args = if matches!(op, Invocation::Resume | Invocation::Throw) {
-            let (last, operands) = args.split_last().ok_or(Error::Argument)?;
-            let base = usize::try_from(integer(last)?).map_err(|_| Error::Argument)?;
-            if self.store.suspension_depth().checked_sub(1) != Some(base) {
-                return Err(Error::Argument);
-            }
-            operands
-        } else {
-            args
-        };
-        self.slot = Slot::Stack;
-        let step = match op {
-            Invocation::Instantiate => {
-                let module = self.module(at(args, 1)?)?;
-                let bindings = args.get(2..).ok_or(Error::Argument)?;
-                let imports = pin!(self.collect_imports(module, bindings)).await?;
-                pin!(imports.link()).await?
-            }
-            Invocation::Call => {
-                let f = Extern::Func(at(args, 1)?);
-                self.arguments(args, 2).await?;
-                pin!(self.store.begin_invoke(f, self.inputs.as_ref())).await?
-            }
-            Invocation::Resume => {
-                self.arguments(args, 1).await?;
-                pin!(self.store.resume(Ok(self.inputs.as_ref()))).await?
-            }
-            Invocation::Throw => {
-                let thrown = integer(args.get(1).ok_or(Error::Argument)?)?;
-                let e = usize::try_from(thrown)
-                    .map_or(Error::Trap(willclimb::Trap::Unreachable), Error::Exception);
-                pin!(self.store.resume(Err(e))).await?
-            }
-        };
-        match step {
-            Step::Return => Ok(Status::Success.code()),
-            Step::Instance(instance) => {
-                self.instance = Some(instance.index());
-                Ok(Status::Success.code())
-            }
-            Step::Call { key, .. } => Ok(f64::from(key)),
-            Step::Notify {
-                memory,
-                address,
-                count,
-            } => {
-                self.slot = Slot::Notify {
-                    memory,
-                    address,
-                    count,
-                };
-                Ok(Status::Notify.code())
-            }
-        }
-    }
-
-    fn read_slot(&self, i: usize, field: usize) -> Result<f64, Error> {
-        let values = match &self.slot {
-            Slot::Single(v) => core::slice::from_ref(v),
-            Slot::Stack => self.store.values()?,
-            Slot::Notify {
-                memory,
-                address,
-                count,
-            } => {
-                return match field {
-                    NOTIFY_MEMORY => number(*memory),
-                    NOTIFY_OFFSET => number(*address),
-                    NOTIFY_LIMIT => Ok(f64::from(*count)),
-                    _ => Err(Error::Argument),
-                };
-            }
-            Slot::Exception(id) => self.store.exception_payload(*id)?.1,
-        };
-        let mut v = *values.get(i).ok_or(Error::Argument)?;
-        if let Value::Ref(Reference::InternalExtern(id)) = v {
-            v = Value::Ref(self.store.internal_extern(id)?);
-        }
-        pack(v, Field::try_from(field)?)
-    }
-
-    async fn variable(&mut self, op: Variable, args: &[Js]) -> Result<f64, Error> {
-        let id = at(args, 1)?;
-        let global = Extern::Global(id);
-        let table = Extern::Table(id);
-        match op {
-            Variable::GlobalType => {
-                let g = self.store.global_type(global)?;
-                return ty(
-                    self.store.owner(global)?,
-                    g.ty,
-                    TypeUse::Global { mutable: g.mutable },
-                );
-            }
-            Variable::GlobalGet => self.slot = Slot::Single(self.store.global(global)?),
-            Variable::GlobalSet | Variable::GlobalNew => {
-                let value = self.operand(args.get(2..).ok_or(Error::Argument)?).await?;
-                if matches!(op, Variable::GlobalNew) {
-                    let module = self.module(id)?;
-                    return address(pin!(self.store.new_global(module, value)).await?);
-                }
-                self.store.global_set(global, value).await?;
-            }
-            Variable::TableType => {
-                let (elem, bounds, _) = self.store.table_type(table)?;
-                return ty(
-                    self.store.owner(table)?,
-                    ValType::Ref(elem),
-                    TypeUse::Table { wide: bounds.wide },
-                );
-            }
-            Variable::TableLength => return number(self.store.table_type(table)?.2),
-            Variable::TableGrow | Variable::TableSet => {
-                let index = at(args, 2)?;
-                let value = self.operand(args.get(3..).ok_or(Error::Argument)?).await?;
-                if matches!(op, Variable::TableGrow) {
-                    return Ok(grown(self.store.table_grow(table, index, value).await?)?
-                        .unwrap_or(Status::OutOfBounds.code()));
-                }
-                self.store.table_set(table, index, value).await?;
-            }
-            Variable::TableGet => {
-                self.slot = Slot::Single(self.store.table_get(table, at(args, 2)?)?)
-            }
-        }
-        Ok(Status::Success.code())
-    }
-
-    async fn memory<J>(&mut self, op: Memory, call: &mut HostCall<'_, J>) -> Result<f64, Error>
+        call: &mut HostCall<'_, J>,
+        context: ObjectId,
+        id: u32,
+    ) -> Result<HostResult, Error>
     where
         J: ExtensionHost,
     {
-        let m = Extern::Memory(at(call.arguments(), 1)?);
-        match op {
-            Memory::Flags => {
-                let ty = self.store.memory_type(m)?;
-                Ok(f64::from(
-                    (u8::from(ty.wide) << WIDE_MEMORY_BIT)
-                        | (u8::from(ty.shared) << SHARED_MEMORY_BIT),
-                ))
-            }
-            Memory::Pages => number(self.store.memory(m)?.len() >> PAGE_SHIFT),
-            Memory::Grow => Ok(
-                grown(self.store.memory_grow(m, at(call.arguments(), 2)?).await?)?
-                    .unwrap_or(Status::OutOfBounds.code()),
-            ),
-            Memory::Sync(direction) => {
-                // Shared buffers stay live after growth. Only their prefix
-                // is exposed until JS asks for a larger alias.
-                let shared = self.store.memory_type(m)?.shared;
-                let id = call.mirror_id(2).map_err(|_| Error::Argument)?;
-                let len = at(call.arguments(), 3)?;
-                if len > self.store.memory(m)?.len() {
-                    return Err(Error::Argument);
-                }
-                // Charge the logical transfer regardless of which bytes changed.
-                self.store.charge(work_units(len)?, 0).await?;
-                self.store
-                    .sync_memory(m, id, len, direction, |memory, transfer| {
-                        call.sync_buffer(2, shared, memory, transfer).map_err(|e| {
-                            if matches!(e, js::Fault::InvalidState) {
-                                Error::Argument
-                            } else {
-                                Error::InvalidState
-                            }
-                        })
-                    })?;
-                Ok(Status::Success.code())
-            }
-            Memory::Generation => number(self.store.memory_epoch(m)?),
-        }
-    }
-}
-
-/// Numbers only cross the private service boundary. Keep this table in
-/// sync with api.js; each handler accepts only its own operations.
-enum Request {
-    Bind,
-    CallbackIntrinsic,
-    FunctionIntrinsic(js::RealmIntrinsic),
-    AliasShared,
-    Detach,
-    Command(Command),
-    Unknown,
-}
-
-impl Request {
-    const fn decode(selector: usize) -> Self {
-        let command = match selector {
-            0 => Command::Parse(ParseMode::Validate),
-            1 => Command::Parse(ParseMode::Retain),
-            2 => Command::Metadata(Query::ImportCount),
-            3 => Command::Metadata(Query::ExportCount),
-            4 => Command::Metadata(Query::ImportKind),
-            5 => Command::Metadata(Query::ExportKind),
-            6 => Command::Metadata(Query::Name),
-            7 => Command::Metadata(Query::CustomCount),
-            8 => Command::Metadata(Query::CustomLength),
-            9 => Command::Metadata(Query::CustomCopy),
-            10 => Command::Metadata(Query::ImportType),
-            11 => Command::Metadata(Query::ImportSignature),
-            12 => Command::Execute(Invocation::Instantiate),
-            13 => Command::LastInstance,
-            14 => Command::ExportAddress,
-            15 => Command::FunctionIndex,
-            16 => Command::Signature,
-            17 => Command::Execute(Invocation::Call),
-            18 => Command::Execute(Invocation::Resume),
-            19 => Command::Execute(Invocation::Throw),
-            20 => Command::Slot,
-            21 => Command::Variable(Variable::GlobalType),
-            22 => Command::Variable(Variable::GlobalGet),
-            23 => Command::Variable(Variable::GlobalSet),
-            24 => Command::Variable(Variable::TableType),
-            25 => Command::Variable(Variable::TableLength),
-            26 => Command::Variable(Variable::TableGrow),
-            27 => Command::Variable(Variable::TableGet),
-            28 => Command::Variable(Variable::TableSet),
-            29 => Command::Memory(Memory::Flags),
-            30 => Command::Memory(Memory::Pages),
-            31 => Command::Memory(Memory::Grow),
-            32 => Command::Memory(Memory::Sync(willclimb::SyncDirection::Publish)),
-            33 => Command::Memory(Memory::Sync(willclimb::SyncDirection::Refresh)),
-            34 => return Self::Detach,
-            35 => Command::LastException,
-            36 => Command::ExceptionTag,
-            37 => Command::ExceptionRead,
-            38 => Command::ExceptionNew,
-            39 => Command::Variable(Variable::GlobalNew),
-            40 => Command::Memory(Memory::Generation),
-            42 => return Self::AliasShared,
-            99 => return Self::Bind,
-            100 => Command::CheckOperand,
-            101 => Command::BeginImportChecks,
-            120 => return Self::FunctionIntrinsic(js::RealmIntrinsic::ObjectPrototype),
-            121 => return Self::FunctionIntrinsic(js::RealmIntrinsic::ErrorPrototype),
-            122 => Command::BufferSource,
-            130 => return Self::CallbackIntrinsic,
-            140 => Command::Depth,
-            141 => Command::Abandon,
-            _ => return Self::Unknown,
-        };
-        Self::Command(command)
-    }
-
-    const fn operand_target(self, id: usize, index: usize) -> Result<Operand, Error> {
-        let Self::Command(command) = self else {
-            return Err(Error::Argument);
-        };
-        if matches!(command, Command::Execute(Invocation::Call)) {
-            Ok(Operand::Parameter(Extern::Func(id), index))
-        } else if matches!(command, Command::Execute(Invocation::Resume)) {
-            Ok(Operand::CallbackResult(index))
-        } else if matches!(
-            command,
-            Command::Variable(Variable::TableGrow | Variable::TableSet)
-        ) {
-            Ok(Operand::TableElement(Extern::Table(id)))
-        } else if matches!(command, Command::ExceptionNew) {
-            Ok(Operand::Parameter(Extern::Tag(id), index))
+        let (ctx, realm) = if id == execution::FUNCTION {
+            (
+                field(call, context, "ctx").await?,
+                field(call, context, "realm").await?,
+            )
         } else {
-            Err(Error::Argument)
+            (context, context)
+        };
+        let (step, state, result) = match call.resumed() {
+            Some((r, result)) => (r.step, r.state, result),
+            None => (execution::START, Js::Undefined, Ok(Js::Undefined)),
+        };
+        let mut entry = Entry {
+            ctx,
+            realm,
+            base: self.store.suspension_depth(),
+            receiver: Js::Undefined,
+        };
+        if matches!(
+            step,
+            execution::CALLBACK
+                | execution::ITEMS
+                | execution::RESULT
+                | execution::CALLBACK_ERROR
+                | execution::NOTIFY_VIEW
+                | execution::NOTIFIED
+        ) {
+            let state = execution::obj(state)?;
+            entry.base = execution::size(get(call, state, "base").await?)?;
+            entry.receiver = get(call, state, "receiver").await?;
+            if self.store.suspension_depth().checked_sub(1) != Some(entry.base) {
+                return Err(Error::InvalidState);
+            }
+            let reply = pin!(self.continue_entry(call, entry, state, step, result)).await;
+            if reply.as_ref().is_err_and(|e| !terminal(e))
+                && self.store.suspension_depth() > entry.base
+            {
+                self.store.abandon_to(entry.base)?;
+            }
+            return reply;
+        }
+        let value = match result {
+            Err(reason) => return Ok(HostResult::Throw(reason)),
+            Ok(value) => value,
+        };
+        match step {
+            execution::THROW => return Ok(HostResult::Throw(value)),
+            execution::TRAP_OBJECT => {
+                return execution::request(
+                    call,
+                    ctx,
+                    "setPrototypeOf",
+                    HostArguments::Two([value, state]),
+                    execution::THROW,
+                    Js::Undefined,
+                )
+                .await;
+            }
+            _ => {}
+        }
+        if id == execution::INSTANCE {
+            return pin!(self.instantiate(call, entry, step, state, value)).await;
+        }
+        let target = Extern::Func(execution::size(get(call, context, "id").await?)?);
+        if step == execution::START {
+            execution::check_signature(&mut self.store, target).await?;
+        }
+        let state = if let Js::Object(id) = state {
+            Some(id)
+        } else {
+            None
+        };
+        let converted = (step == execution::PARAMETER).then_some(value);
+        if let Some(next) =
+            pin!(self.convert_sequence(call, entry, target, Inputs::Arguments, state, converted))
+                .await?
+        {
+            return Ok(next);
+        }
+        self.sync_memories(call, ctx, SyncDirection::Publish)
+            .await?;
+        let step = pin!(self.store.begin_invoke(target, self.inputs.as_ref())).await;
+        pin!(self.run(call, entry, step)).await
+    }
+
+    async fn instantiate<J>(
+        &mut self,
+        call: &mut HostCall<'_, J>,
+        mut entry: Entry,
+        step: u32,
+        state: Js,
+        value: Js,
+    ) -> Result<HostResult, Error>
+    where
+        J: ExtensionHost,
+    {
+        let ctx = entry.ctx;
+        let module_arg = arg(call, 0);
+        let m = slot(call, ctx, module_arg).await?.ok_or(Error::Argument)?;
+        if get(call, m, "kind").await? != MODULE_BRAND {
+            return Err(Error::Argument);
+        }
+        let module = self.module(execution::size(get(call, m, "id").await?)?)?;
+        let imports = arg(call, 1);
+        if step == execution::START {
+            let target = call.new_target().ok_or(Error::Argument)?;
+            if !matches!(imports, Js::Object(_) | Js::Undefined) {
+                return Err(Error::Argument);
+            }
+            let ctor = get(call, ctx, "Instance").await?;
+            return execution::request(
+                call,
+                ctx,
+                "prototype",
+                HostArguments::Three([Js::Object(target), ctor, execution::brand(INSTANCE_BRAND)]),
+                execution::PROTOTYPE,
+                Js::Undefined,
+            )
+            .await;
+        }
+        let view = module.view();
+        let (state, mut i) = if step == execution::PROTOTYPE {
+            if self.store.begin_import_checks(module) != 0 && imports == Js::Undefined {
+                return Err(Error::Argument);
+            }
+            let receiver = call
+                .object(Some(execution::obj(value)?))
+                .await
+                .map_err(output_fault)?;
+            let state = call.object(None).await.map_err(output_fault)?;
+            put(call, state, "receiver", Js::Object(receiver)).await?;
+            (state, 0)
+        } else {
+            let state = execution::obj(state)?;
+            (state, execution::size(get(call, state, "index").await?)?)
+        };
+        if step == execution::GROUP {
+            if !matches!(value, Js::Object(_)) {
+                return Err(Error::Argument);
+            }
+            let span = view.imports.get(i).ok_or(Error::InvalidState)?.name;
+            let key = name(&view, &mut self.store, span).await?;
+            let key = Js::String(call.intern_str(key).await.map_err(output_fault)?);
+            return execution::request(
+                call,
+                ctx,
+                "get",
+                HostArguments::Two([value, key]),
+                execution::IMPORT,
+                Js::Object(state),
+            )
+            .await;
+        }
+        let hidden = field(call, m, "hidden").await?;
+        let mut found = (step == execution::IMPORT).then_some(value);
+        while let Some(import) = view.imports.get(i) {
+            let key = ordinal(i)?;
+            let value = if let Some(value) = found.take() {
+                value
+            } else {
+                let value = get(call, hidden, key).await?;
+                if value == Js::Undefined {
+                    put(call, state, "index", execution::num(i)?).await?;
+                    let key = name(&view, &mut self.store, import.module).await?;
+                    let key = Js::String(call.intern_str(key).await.map_err(output_fault)?);
+                    return execution::request(
+                        call,
+                        ctx,
+                        "get",
+                        HostArguments::Two([imports, key]),
+                        execution::GROUP,
+                        Js::Object(state),
+                    )
+                    .await;
+                }
+                value
+            };
+            pin!(execution::check_import(
+                &mut self.store,
+                call,
+                ctx,
+                module,
+                i,
+                value
+            ))
+            .await?;
+            put(call, state, key, value).await?;
+            i = i.checked_add(1).ok_or(Error::Overflow)?;
+        }
+        entry.receiver = get(call, state, "receiver").await?;
+        self.sync_memories(call, ctx, SyncDirection::Publish)
+            .await?;
+        if self.store.check_module(module).is_err() {
+            return Ok(HostResult::Error(ErrorKind::Range));
+        }
+        let result = pin!(execution::link(
+            &mut self.store,
+            call,
+            ctx,
+            module,
+            state,
+            hidden
+        ))
+        .await;
+        pin!(self.run(call, entry, result)).await
+    }
+
+    async fn finish_instance<J>(
+        &mut self,
+        call: &mut HostCall<'_, J>,
+        entry: Entry,
+        instance: Instance,
+    ) -> Result<HostResult, Error>
+    where
+        J: ExtensionHost,
+    {
+        let ctx = entry.ctx;
+        let input = arg(call, 0);
+        let m = slot(call, ctx, input).await?.ok_or(Error::InvalidState)?;
+        let view = self
+            .module(execution::size(get(call, m, "id").await?)?)?
+            .view();
+        let exports = call.object(None).await.map_err(output_fault)?;
+        for (i, e) in (0..view.exports.len()).zip(view.exports) {
+            let ext = self
+                .store
+                .export_at(instance, i)
+                .ok_or(Error::InvalidState)?;
+            let (kind, id) = match ext {
+                Extern::Func(id) => (FUNC, id),
+                Extern::Table(id) => (TABLE, id),
+                Extern::Memory(id) => (MEMORY, id),
+                Extern::Global(id) => (GLOBAL, id),
+                Extern::Tag(id) => (TAG, id),
+                Extern::Host(_) => return Err(Error::InvalidState),
+            };
+            let key = name(&view, &mut self.store, e.name).await?;
+            let value = pin!(self.wrap(call, ctx, kind, id, ctx)).await?;
+            put(call, exports, key, Js::Object(value)).await?;
+        }
+        call.freeze(exports).await.map_err(output_fault)?;
+        let record = bind(
+            call,
+            ctx,
+            execution::obj(entry.receiver)?,
+            INSTANCE_BRAND,
+            instance.index(),
+        )
+        .await?;
+        put(call, record, "exports", Js::Object(exports)).await?;
+        Ok(HostResult::Return(entry.receiver))
+    }
+
+    async fn convert_payload<J>(
+        &mut self,
+        call: &mut HostCall<'_, J>,
+        ctx: ObjectId,
+        tag: Extern,
+        payload: ObjectId,
+        state: ObjectId,
+        converted: Option<Js>,
+    ) -> Result<Option<HostResult>, Error>
+    where
+        J: ExtensionHost,
+    {
+        let entry = Entry {
+            ctx,
+            realm: ctx,
+            receiver: Js::Undefined,
+            base: self.store.suspension_depth(),
+        };
+        pin!(self.convert_sequence(
+            call,
+            entry,
+            tag,
+            Inputs::Payload(payload),
+            Some(state),
+            converted
+        ))
+        .await
+    }
+
+    // Guest coercions can reenter and overwrite the native input buffer.
+    // Keep just their results in the continuation. After the last coercion
+    // rebuild the prefix once, without invoking any guest operation again.
+    async fn convert_sequence<J>(
+        &mut self,
+        call: &mut HostCall<'_, J>,
+        entry: Entry,
+        target: Extern,
+        source: Inputs,
+        state: Option<ObjectId>,
+        converted: Option<Js>,
+    ) -> Result<Option<HostResult>, Error>
+    where
+        J: ExtensionHost,
+    {
+        let view = self.store.owner(target)?;
+        let (params, results) = self.store.signature(target)?;
+        let (types, step) = match source {
+            Inputs::Arguments => (params, execution::PARAMETER),
+            Inputs::Payload(_) => (params, resources::PAYLOAD),
+            Inputs::Callback(_) => (results, execution::RESULT),
+        };
+        let mut i = if let Some(value) = converted {
+            let state = state.ok_or(Error::InvalidState)?;
+            let i = execution::size(get(call, state, "index").await?)?;
+            put(call, state, ordinal(i)?, value).await?;
+            i
+        } else {
+            self.prepare_inputs(types.len()).await?;
+            0
+        };
+        let replay = converted.is_some();
+        let mut converted = converted;
+        while let Some(t) = types.get(i).copied() {
+            let tag = ty(view, t)?;
+            let value = if let Some(value) = converted.take() {
+                value
+            } else {
+                let v = execution::input(call, source, i).await?;
+                if let Some(mut action) =
+                    values::conversion(call, entry.realm, tag, v, step, Js::Undefined).await?
+                {
+                    let state = match state {
+                        Some(s) => s,
+                        None => call.object(None).await.map_err(output_fault)?,
+                    };
+                    put(call, state, "index", execution::num(i)?).await?;
+                    let HostResult::Call { resume, .. } = &mut action else {
+                        return Err(Error::InvalidState);
+                    };
+                    resume.state = Js::Object(state);
+                    return Ok(Some(action));
+                }
+                v
+            };
+            let decoded = values::encode(call, entry.ctx, tag, value, None).await?;
+            if let ValType::Ref(r) = t
+                && matches!(r.heap, HeapType::Type(_))
+                && value != Js::Null
+            {
+                let v = self.value(decoded).await?;
+                let operand = if matches!(source, Inputs::Callback(_)) {
+                    Operand::CallbackResult(i)
+                } else {
+                    Operand::Parameter(target, i)
+                };
+                self.store.check_operand(operand, v).await?;
+            }
+            if !replay {
+                let value = self.value(decoded).await?;
+                self.inputs.push(value)?;
+            }
+            i = i.checked_add(1).ok_or(Error::Overflow)?;
+        }
+        if replay {
+            self.prepare_inputs(types.len()).await?;
+            let state = state.ok_or(Error::InvalidState)?;
+            for (i, t) in (0..types.len()).zip(types) {
+                let key = ordinal(i)?;
+                let v = if call.owns_index(state, key).await.map_err(output_fault)? {
+                    get(call, state, key).await?
+                } else {
+                    execution::input(call, source, i).await?
+                };
+                let decoded = values::encode(call, entry.ctx, ty(view, *t)?, v, None).await?;
+                let value = self.value(decoded).await?;
+                self.inputs.push(value)?;
+            }
+        }
+        Ok(None)
+    }
+
+    async fn run<J>(
+        &mut self,
+        call: &mut HostCall<'_, J>,
+        entry: Entry,
+        mut result: Result<Step, Error>,
+    ) -> Result<HostResult, Error>
+    where
+        J: ExtensionHost,
+    {
+        let Entry { ctx, realm, .. } = entry;
+        loop {
+            // A terminal fault can retire the store. Accessing a mirror then
+            // would replace the original fault with InvalidState.
+            if let Err(error) = &result
+                && terminal(error)
+            {
+                return Err(*error);
+            }
+            self.sync_memories(call, ctx, SyncDirection::Refresh)
+                .await?;
+            let step = match result {
+                Err(Error::Exception(id)) => {
+                    let reason = pin!(self.exception(call, ctx, id, realm)).await?;
+                    return Ok(HostResult::Throw(reason));
+                }
+                Err(Error::Trap(_) | Error::Exhaustion) if realm != ctx => {
+                    let base = field(call, realm, "errorPrototype").await?;
+                    let proto = interface::fallback(call, ctx, base, RUNTIME_ERROR)
+                        .await
+                        .map_err(output_fault)?;
+                    let msg = Js::String(
+                        call.intern_str("WebAssembly trap")
+                            .await
+                            .map_err(output_fault)?,
+                    );
+                    return execution::request(
+                        call,
+                        realm,
+                        "Error",
+                        HostArguments::One(msg),
+                        execution::TRAP_OBJECT,
+                        Js::Object(proto),
+                    )
+                    .await;
+                }
+                other => other?,
+            };
+            match step {
+                Step::Return => {
+                    let v = match self.store.values()? {
+                        [] => Js::Undefined,
+                        [value] => {
+                            let value = *value;
+                            pin!(self.read(call, ctx, value, realm)).await?
+                        }
+                        _ => Js::Object(pin!(self.read_values(call, ctx, realm)).await?),
+                    };
+                    return Ok(HostResult::Return(v));
+                }
+                Step::Instance(instance) => {
+                    return pin!(self.finish_instance(call, entry, instance)).await;
+                }
+                Step::Call { key, function } => {
+                    let callbacks = field(call, ctx, "callbacks").await?;
+                    let record = execution::obj(get(call, callbacks, key).await?)?;
+                    let realm = field(call, record, "realm").await?;
+                    let state = execution::suspension(call, entry).await?;
+                    put(call, state, "callback", Js::Object(record)).await?;
+                    match execution::check_signature(&mut self.store, function).await {
+                        Ok(()) => {}
+                        Err(Error::Argument) => {
+                            return execution::callback_error(call, realm, state).await;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                    let args = pin!(self.read_values(call, ctx, realm)).await?;
+                    let function = get(call, record, "fn").await?;
+                    return execution::request(
+                        call,
+                        realm,
+                        "apply",
+                        HostArguments::Three([function, Js::Undefined, Js::Object(args)]),
+                        execution::CALLBACK,
+                        Js::Object(state),
+                    )
+                    .await;
+                }
+                Step::Notify {
+                    memory,
+                    address,
+                    count,
+                } => {
+                    // A waitAsync registration can only cover the exposed prefix.
+                    if let Some(wrapper) = cached(call, ctx, MEMORY, memory).await?
+                        && let Some(r) = slot(call, ctx, Js::Object(wrapper)).await?
+                        && let Js::Object(buffer) = get(call, r, "buffer").await?
+                        && address < execution::size(get(call, r, "size").await?)?
+                    {
+                        let state = execution::suspension(call, entry).await?;
+                        put(call, state, "limit", Js::Number(f64::from(count))).await?;
+                        let ctor = field(call, ctx, "Int32Array").await?;
+                        return Ok(HostResult::Call {
+                            callee: ctor,
+                            receiver: Js::Undefined,
+                            new_target: Some(ctor),
+                            args: HostArguments::Three([
+                                Js::Object(buffer),
+                                execution::num(address)?,
+                                Js::Number(1.0),
+                            ]),
+                            resume: HostResume {
+                                step: execution::NOTIFY_VIEW,
+                                state: Js::Object(state),
+                            },
+                        });
+                    }
+                    result = pin!(self.store.resume(Ok(&[Value::I32(0)]))).await;
+                }
+            }
         }
     }
-}
 
-#[derive(Clone, Copy)]
-enum Command {
-    Parse(ParseMode),
-    Metadata(Query),
-    Execute(Invocation),
-    LastInstance,
-    ExportAddress,
-    FunctionIndex,
-    Signature,
-    Slot,
-    Variable(Variable),
-    Memory(Memory),
-    LastException,
-    ExceptionTag,
-    ExceptionRead,
-    ExceptionNew,
-    CheckOperand,
-    BeginImportChecks,
-    BufferSource,
-    Depth,
-    Abandon,
-}
-
-impl Command {
-    const fn is_table_access(self) -> bool {
-        matches!(
-            self,
-            Self::Variable(Variable::TableGet | Variable::TableSet)
-        )
+    async fn read_values<J>(
+        &self,
+        call: &mut HostCall<'_, J>,
+        ctx: ObjectId,
+        realm: ObjectId,
+    ) -> Result<ObjectId, Error>
+    where
+        J: ExtensionHost,
+    {
+        let array = call.array_in(realm).await.map_err(output_fault)?;
+        for i in 0..self.store.values()?.len() {
+            let v = *self.store.values()?.get(i).ok_or(Error::InvalidState)?;
+            let js = pin!(self.read(call, ctx, v, realm)).await?;
+            call.push(array, js).await.map_err(output_fault)?;
+        }
+        Ok(array)
     }
 
-    const fn needs_module_check(self) -> bool {
-        matches!(
-            self,
-            Self::Execute(Invocation::Instantiate) | Self::Variable(Variable::GlobalNew)
+    async fn continue_entry<J>(
+        &mut self,
+        call: &mut HostCall<'_, J>,
+        entry: Entry,
+        state: ObjectId,
+        step: u32,
+        result: Result<Js, Js>,
+    ) -> Result<HostResult, Error>
+    where
+        J: ExtensionHost,
+    {
+        let ctx = entry.ctx;
+        let mut thrown = None;
+        if matches!(step, execution::NOTIFY_VIEW | execution::NOTIFIED) {
+            let value = match result {
+                Ok(value) => value,
+                Err(reason) => {
+                    self.store.abandon_to(entry.base)?;
+                    return Ok(HostResult::Throw(reason));
+                }
+            };
+            if step == execution::NOTIFY_VIEW {
+                let limit = get(call, state, "limit").await?;
+                return execution::request(
+                    call,
+                    ctx,
+                    "notify",
+                    HostArguments::Three([value, Js::Number(0.0), limit]),
+                    execution::NOTIFIED,
+                    Js::Object(state),
+                )
+                .await;
+            }
+            self.prepare_inputs(1).await?;
+            self.inputs
+                .push(Value::I32(ordinal(execution::size(value)?)?.cast_signed()))?;
+        } else {
+            let record = field(call, state, "callback").await?;
+            let realm = field(call, record, "realm").await?;
+            match result {
+                Err(reason) => thrown = Some(reason),
+                Ok(value) if step == execution::CALLBACK_ERROR => thrown = Some(value),
+                Ok(value) => {
+                    let target = self.store.pending_call()?;
+                    let n = self.store.signature(target)?.1.len();
+                    if step == execution::CALLBACK && n > 1 {
+                        return execution::request(
+                            call,
+                            ctx,
+                            "items",
+                            HostArguments::Two([value, Js::Object(realm)]),
+                            execution::ITEMS,
+                            Js::Object(state),
+                        )
+                        .await;
+                    }
+                    let inputs = if step == execution::RESULT {
+                        field(call, state, "inputs").await?
+                    } else {
+                        let inputs = if step == execution::ITEMS {
+                            let items = execution::obj(value)?;
+                            if execution::size(get(call, items, "length").await?)? != n {
+                                return execution::callback_error(call, realm, state).await;
+                            }
+                            items
+                        } else {
+                            let items = call.object(None).await.map_err(output_fault)?;
+                            if n == 1 {
+                                put(call, items, 0_u32, value).await?;
+                            }
+                            items
+                        };
+                        put(call, state, "inputs", Js::Object(inputs)).await?;
+                        inputs
+                    };
+                    let converted = (step == execution::RESULT).then_some(value);
+                    let converted_result = pin!(self.convert_sequence(
+                        call,
+                        Entry { realm, ..entry },
+                        target,
+                        Inputs::Callback(inputs),
+                        Some(state),
+                        converted
+                    ))
+                    .await;
+                    match converted_result {
+                        Ok(Some(next)) => return Ok(next),
+                        Ok(None) => {}
+                        Err(Error::Argument) => {
+                            return execution::callback_error(call, realm, state).await;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+        self.sync_memories(call, ctx, SyncDirection::Publish)
+            .await?;
+        let reply = if let Some(value) = thrown {
+            let record = field(call, state, "callback").await?;
+            if get(call, record, "builtin").await? == Js::Boolean(true) {
+                Err(Error::Trap(Trap::Unreachable))
+            } else {
+                Err(Error::Exception(pin!(self.thrown(call, ctx, value)).await?))
+            }
+        } else {
+            Ok(self.inputs.as_ref())
+        };
+        let result = pin!(self.store.resume(reply)).await;
+        pin!(self.run(call, entry, result)).await
+    }
+
+    async fn thrown<J>(
+        &mut self,
+        call: &mut HostCall<'_, J>,
+        ctx: ObjectId,
+        value: Js,
+    ) -> Result<usize, Error>
+    where
+        J: ExtensionHost,
+    {
+        if let Some(r) = slot(call, ctx, value).await?
+            && get(call, r, "kind").await? == execution::brand(EXCEPTION)
+        {
+            return execution::size(get(call, r, "id").await?);
+        }
+        let tag = get(call, ctx, "jsTag").await?;
+        let r = slot(call, ctx, tag).await?.ok_or(Error::InvalidState)?;
+        let id = execution::size(get(call, r, "id").await?)?;
+        let arg = self
+            .value(values::encode(call, ctx, Tag::EXTERN.0, value, None).await?)
+            .await?;
+        self.store.exception(Extern::Tag(id), &[arg]).await
+    }
+
+    async fn resources<J>(
+        &mut self,
+        call: &mut HostCall<'_, J>,
+        ctx: ObjectId,
+        id: u32,
+    ) -> Result<HostResult, Error>
+    where
+        J: ExtensionHost,
+    {
+        use resources::Action;
+        let action = pin!(resources::dispatch(&mut self.store, call, ctx, id)).await;
+        let result = match action {
+            Err(err) => Err(err),
+            Ok(action) => match action {
+                Action::Complete(result) => Ok(result),
+                Action::Read(v) => Ok(HostResult::Return(self.read(call, ctx, v, ctx).await?)),
+                Action::GlobalInput(record, t, v) => {
+                    pin!(self.global_input(call, ctx, record, id, t, v)).await
+                }
+                Action::Write(state, v) => pin!(self.write_global(call, ctx, state, id, v)).await,
+                Action::Construct(state, receiver) => {
+                    pin!(self.new_resource(call, ctx, state, id, receiver)).await
+                }
+                Action::Indexed(state, index) => {
+                    pin!(self.indexed(call, ctx, state, id, index)).await
+                }
+                Action::Payload(state, v) => pin!(self.payload(call, ctx, state, Some(v))).await,
+            },
+        };
+        match result {
+            Ok(result) => Ok(result),
+            Err(Failure::Wasm(error)) => Err(error),
+            Err(Failure::Range) => Ok(HostResult::Error(ErrorKind::Range)),
+        }
+    }
+
+    async fn new_resource<J>(
+        &mut self,
+        call: &mut HostCall<'_, J>,
+        ctx: ObjectId,
+        state: ObjectId,
+        id: u32,
+        receiver: ObjectId,
+    ) -> Result<HostResult, Failure>
+    where
+        J: ExtensionHost,
+    {
+        let (kind, i) = match id {
+            resources::GLOBAL => {
+                let t = u16::from(resources::code(call.own_data(state, "type").await?)?);
+                let value = resources::initial(call, t).await?;
+                return self.global_input(call, ctx, state, id, t, value).await;
+            }
+            resources::TABLE => {
+                let element = resources::code(call.own_data(state, "type").await?)?;
+                let bounds = resources::bounds(call, state).await?;
+                let module =
+                    pin!(self.definition(call, ctx, Definition::Table { element, bounds }.into()))
+                        .await?
+                        .ok_or(Failure::Range)?;
+                let t = u16::from(element);
+                let value = resources::initial(call, t).await?;
+                let decoded = values::encode(call, ctx, t, value, None).await?;
+                let table = pin!(self.allocate_resource(module)).await?;
+                let Extern::Table(i) = table else {
+                    return Err(Error::InvalidState.into());
+                };
+                let value = self.value(decoded).await?;
+                if !matches!(value, Value::Ref(Reference::Null)) {
+                    for j in 0..self.store.table_type(table)?.2 {
+                        self.store.table_set(table, j, value).await?;
+                    }
+                }
+                (TABLE, i)
+            }
+            resources::MEMORY => {
+                let bounds = resources::bounds(call, state).await?;
+                let module = pin!(self.definition(call, ctx, Definition::Memory(bounds).into()))
+                    .await?
+                    .ok_or(Failure::Range)?;
+                let Extern::Memory(i) = pin!(self.allocate_resource(module)).await? else {
+                    return Err(Error::InvalidState.into());
+                };
+                (MEMORY, i)
+            }
+            resources::TAG => {
+                let params = field(call, state, "items").await?;
+                let count = resources::offset(call, params, "length").await?;
+                let bytes = resources::buffer(call, count, false).await?;
+                for i in 0..count {
+                    let t = resources::code(call.own_data(params, ordinal(i)?).await?)?;
+                    *call
+                        .bytes_mut_by_id(bytes)
+                        .map_err(|_| Error::InvalidState)?
+                        .and_then(|b| b.get_mut(i))
+                        .ok_or(Error::InvalidState)? = t;
+                }
+                let Some(module) =
+                    pin!(self.definition(call, ctx, Image::Signature(bytes))).await?
+                else {
+                    return Ok(invoke(
+                        call,
+                        ctx,
+                        "CompileError",
+                        HostArguments::None,
+                        THROW_ERROR,
+                        Js::Undefined,
+                    )
+                    .await?);
+                };
+                let Extern::Tag(i) = pin!(self.allocate_resource(module)).await? else {
+                    return Err(Error::InvalidState.into());
+                };
+                (TAG, i)
+            }
+            resources::EXCEPTION => {
+                if arg(call, 0) == call.own_data(ctx, "jsTag").await? {
+                    return Err(Error::Argument.into());
+                }
+                return pin!(self.payload(call, ctx, state, None)).await;
+            }
+            _ => return Err(Error::InvalidState.into()),
+        };
+        bind(call, ctx, receiver, kind, i).await?;
+        Ok(HostResult::Return(Js::Object(receiver)))
+    }
+
+    async fn allocate_resource(&mut self, module: &'a Module<H>) -> Result<Extern, Failure> {
+        self.store
+            .check_module(module)
+            .map_err(|_| Failure::Range)?;
+        let instance = pin!(self.store.instantiate(module, |_, _, _| None)).await?;
+        self.store
+            .export_at(instance, 0)
+            .ok_or_else(|| Error::InvalidState.into())
+    }
+
+    async fn js_tag<J>(
+        &mut self,
+        call: &mut HostCall<'_, J>,
+        ctx: ObjectId,
+    ) -> Result<ObjectId, Error>
+    where
+        J: ExtensionHost,
+    {
+        let image = Definition::Tag(&[def::EXTERNREF]);
+        let module = pin!(self.definition(call, ctx, image.into()))
+            .await?
+            .ok_or(Error::Argument)?;
+        let instance = pin!(self.store.instantiate(module, |_, _, _| None)).await?;
+        let Some(Extern::Tag(i)) = self.store.export_at(instance, 0) else {
+            return Err(Error::InvalidState);
+        };
+        self.wrap(call, ctx, TAG, i, ctx).await
+    }
+
+    /// Store only synthetic module IDs in this private cache. A hit must
+    /// match the complete binary, including every tag parameter.
+    async fn definition<J>(
+        &mut self,
+        call: &mut HostCall<'_, J>,
+        ctx: ObjectId,
+        image: Image,
+    ) -> Result<Option<&'a Module<H>>, Error>
+    where
+        J: ExtensionHost,
+    {
+        let cache = field(call, ctx, "definitions").await?;
+        let mut section = Section::default();
+        let parts = image.get(call)?.binary(&mut section)?;
+        let mut key = resources::FNV_OFFSET;
+        let mut total = 0usize;
+        for bytes in parts {
+            total = total.checked_add(bytes.len()).ok_or(Error::Overflow)?;
+            self.store.charge(work_units(bytes.len())?, 0).await?;
+            for b in bytes {
+                key = (key ^ u32::from(*b)).wrapping_mul(resources::FNV_PRIME);
+            }
+        }
+        let first = key;
+        loop {
+            let candidate = get(call, cache, key).await?;
+            if matches!(candidate, Js::Undefined) {
+                break;
+            }
+            let module = self.module(at(&[candidate], 0)?)?;
+            let bytes = module.view().bytes;
+            if bytes.len() == total {
+                self.store.charge(work_units(total)?, 0).await?;
+                let parts = image.get(call)?.binary(&mut section)?;
+                if parts
+                    .into_iter()
+                    .try_fold(bytes, |b, p| b.strip_prefix(p))
+                    .is_some()
+                {
+                    return Ok(Some(module));
+                }
+            }
+            key = key.wrapping_add(1);
+            if key == first {
+                return Err(Error::Overflow);
+            }
+        }
+        let parts = image.get(call)?.binary(&mut section)?;
+        let Parsed::Module(id) = pin!(self.parse(&parts, ParseMode::Retain, false, None)).await?
+        else {
+            return Ok(None);
+        };
+        put(call, cache, key, Js::Number(number(id)?)).await?;
+        self.module(id).map(Some)
+    }
+
+    async fn global_input<J>(
+        &mut self,
+        call: &mut HostCall<'_, J>,
+        ctx: ObjectId,
+        state: ObjectId,
+        id: u32,
+        t: u16,
+        value: Js,
+    ) -> Result<HostResult, Failure>
+    where
+        J: ExtensionHost,
+    {
+        if let Some(action) = values::conversion(
+            call,
+            ctx,
+            t,
+            value,
+            resources::GLOBAL_INPUT,
+            Js::Object(state),
         )
+        .await?
+        {
+            return Ok(action);
+        }
+        pin!(self.write_global(call, ctx, state, id, value)).await
+    }
+
+    async fn write_global<J>(
+        &mut self,
+        call: &mut HostCall<'_, J>,
+        ctx: ObjectId,
+        state: ObjectId,
+        id: u32,
+        converted: Js,
+    ) -> Result<HostResult, Failure>
+    where
+        J: ExtensionHost,
+    {
+        if id == resources::GLOBAL_SET {
+            let global = Extern::Global(resources::offset(call, state, "id").await?);
+            let info = self.store.global_type(global)?;
+            let t = ty(self.store.owner(global)?, info.ty)?;
+            let value = self
+                .value(values::encode(call, ctx, t, converted, None).await?)
+                .await?;
+            self.store.global_set(global, value).await?;
+            return Ok(HostResult::Return(Js::Undefined));
+        }
+        let t = resources::code(call.own_data(state, "type").await?)?;
+        let mutable = call.own_data(state, "mutable").await? == Js::Boolean(true);
+        let value = values::encode(call, ctx, u16::from(t), converted, None).await?;
+        let Some(module) =
+            pin!(self.definition(call, ctx, Definition::Global { ty: t, mutable }.into())).await?
+        else {
+            return Ok(invoke(
+                call,
+                ctx,
+                "CompileError",
+                HostArguments::None,
+                THROW_ERROR,
+                Js::Undefined,
+            )
+            .await?);
+        };
+        let value = self.value(value).await?;
+        self.store
+            .check_module(module)
+            .map_err(|_| Failure::Range)?;
+        let Extern::Global(i) = self.store.new_global(module, value).await? else {
+            return Err(Error::InvalidState.into());
+        };
+        let receiver = field(call, state, "receiver").await?;
+        bind(call, ctx, receiver, GLOBAL, i).await?;
+        Ok(HostResult::Return(Js::Object(receiver)))
+    }
+
+    async fn indexed<J>(
+        &mut self,
+        call: &mut HostCall<'_, J>,
+        ctx: ObjectId,
+        record: ObjectId,
+        id: u32,
+        index: u64,
+    ) -> Result<HostResult, Failure>
+    where
+        J: ExtensionHost,
+    {
+        let i = resources::offset(call, record, "id").await?;
+        match id {
+            resources::TABLE_GET => {
+                let value = self
+                    .store
+                    .table_get(Extern::Table(i), resources::position(index)?)?;
+                Ok(HostResult::Return(self.read(call, ctx, value, ctx).await?))
+            }
+            resources::TABLE_SET | resources::TABLE_GROW => {
+                let table = Extern::Table(i);
+                let (r, b, _) = self.store.table_type(table)?;
+                let t = ty(self.store.owner(table)?, ValType::Ref(r))?;
+                let raw = resources::initial(call, t).await?;
+                let value = self
+                    .value(values::encode(call, ctx, t, raw, None).await?)
+                    .await?;
+                // Type checking takes precedence over an out-of-bounds index.
+                if index > MAX_SAFE_INTEGER {
+                    self.store
+                        .check_operand(Operand::TableElement(table), value)
+                        .await?;
+                    return Err(Failure::Range);
+                }
+                let index = resources::position(index)?;
+                if id == resources::TABLE_SET {
+                    self.store.table_set(table, index, value).await?;
+                    return Ok(HostResult::Return(Js::Undefined));
+                }
+                let previous =
+                    resources::growth(self.store.table_grow(table, index, value).await?)?;
+                resources::output_size(call, previous, b.wide).await
+            }
+            resources::MEMORY_GROW => {
+                let index = resources::position(index)?;
+                let mem = Extern::Memory(i);
+                let wide = self.store.memory_type(mem)?.wide;
+                resources::sync_record(&mut self.store, call, record, SyncDirection::Publish)
+                    .await?;
+                let previous = resources::growth(self.store.memory_grow(mem, index).await?)?;
+                resources::sync_record(&mut self.store, call, record, SyncDirection::Refresh)
+                    .await?;
+                resources::output_size(call, previous, wide).await
+            }
+            resources::EXCEPTION_GET => {
+                let tag = arg(call, 0);
+                let (_, tag) = resources::slot(call, ctx, tag, TAG).await?;
+                let (target, payload) = self.store.exception_payload(i)?;
+                if target != Extern::Tag(tag) {
+                    return Err(Error::Argument.into());
+                }
+                let index = resources::position(index)?;
+                let value = *payload.get(index).ok_or(Failure::Range)?;
+                let param = self
+                    .store
+                    .signature(target)?
+                    .0
+                    .get(index)
+                    .ok_or(Error::InvalidState)?;
+                values::exposed(ty(self.store.owner(target)?, *param)?)?;
+                Ok(HostResult::Return(self.read(call, ctx, value, ctx).await?))
+            }
+            _ => Err(Error::InvalidState.into()),
+        }
+    }
+
+    async fn payload<J>(
+        &mut self,
+        call: &mut HostCall<'_, J>,
+        ctx: ObjectId,
+        state: ObjectId,
+        converted: Option<Js>,
+    ) -> Result<HostResult, Failure>
+    where
+        J: ExtensionHost,
+    {
+        let tag = Extern::Tag(resources::offset(call, state, "tag").await?);
+        let payload = field(call, state, "items").await?;
+        if self.store.signature(tag)?.0.len() != resources::offset(call, payload, "length").await? {
+            return Err(Error::Argument.into());
+        }
+        if let Some(action) =
+            pin!(self.convert_payload(call, ctx, tag, payload, state, converted)).await?
+        {
+            return Ok(action);
+        }
+        let id = self.store.exception(tag, self.inputs.as_ref()).await?;
+        let receiver = field(call, state, "receiver").await?;
+        bind(call, ctx, receiver, EXCEPTION, id).await?;
+        Ok(HostResult::Return(Js::Object(receiver)))
+    }
+
+    async fn sync_memories<J>(
+        &mut self,
+        call: &mut HostCall<'_, J>,
+        ctx: ObjectId,
+        direction: SyncDirection,
+    ) -> Result<(), Error>
+    where
+        J: ExtensionHost,
+    {
+        pin!(resources::sync_memories(
+            &mut self.store,
+            call,
+            ctx,
+            direction
+        ))
+        .await
     }
 }
 
@@ -793,82 +1555,11 @@ enum ParseMode {
     Retain,
 }
 
-impl ParseMode {
-    const fn reject(self, reason: Status) -> f64 {
-        match self {
-            Self::Validate => 0.0,
-            Self::Retain => reason.code(),
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Invocation {
-    Instantiate,
-    Call,
-    Resume,
-    Throw,
-}
-
-#[derive(Clone, Copy)]
-enum Variable {
-    GlobalType,
-    GlobalGet,
-    GlobalSet,
-    GlobalNew,
-    TableType,
-    TableLength,
-    TableGrow,
-    TableGet,
-    TableSet,
-}
-
-#[derive(Clone, Copy)]
-enum Memory {
-    Flags,
-    Pages,
-    Grow,
-    Sync(willclimb::SyncDirection),
-    Generation,
-}
-
-enum Status {
-    Success,
-    InvalidModule,
-    LinkError,
-    Trap,
-    InvalidArgument,
-    OutOfBounds,
-    Thrown,
-    Notify,
+enum Parsed {
+    Valid,
+    Invalid,
     InvalidBuiltin,
-}
-
-impl Status {
-    const fn code(self) -> f64 {
-        match self {
-            Self::Success => 0.0,
-            Self::InvalidModule => -1.0,
-            Self::LinkError => -2.0,
-            Self::Trap => -3.0,
-            Self::InvalidArgument => -4.0,
-            Self::OutOfBounds => -5.0,
-            Self::Thrown => -6.0,
-            Self::Notify => -7.0,
-            Self::InvalidBuiltin => -8.0,
-        }
-    }
-}
-
-enum Slot {
-    Notify {
-        memory: usize,
-        address: usize,
-        count: u32,
-    },
-    Stack,
-    Single(Value),
-    Exception(usize),
+    Module(usize),
 }
 
 /// Install only in a pristine realm. Guest code never sees the raw service
@@ -877,63 +1568,67 @@ pub async fn realm<'h, J>(
     host: &'h J,
     policy: &js::Policy,
     service: ExtensionId,
-) -> Result<Realm<'h, J>, SetupError<J::Error>>
+) -> Result<Realm<'h, J>, js::ExecutionError<J::Error>>
 where
     J: Runtime,
 {
-    let program = pin!(js::compile(
+    setup(host, policy, HostBinding::Function { arity: 1, service }).await
+}
+
+/// Install a bridge with a host-selected identity. On resume, grant this
+/// key through `Realm::restore_with_functions` only for the authenticated
+/// pair and the service attached to its restored Wasm store.
+pub async fn realm_with_key<'h, J>(
+    host: &'h J,
+    policy: &js::Policy,
+    service: ExtensionId,
+    key: js::HostFunctionKey,
+) -> Result<Realm<'h, J>, js::ExecutionError<J::Error>>
+where
+    J: Runtime,
+{
+    setup(
         host,
-        API,
-        js::CompileOptions::default(),
-        policy
-    ))
+        policy,
+        HostBinding::KeyedFunction {
+            arity: 1,
+            service,
+            key,
+        },
+    )
     .await
-    .map_err(SetupError::Compile)?;
+}
+
+async fn setup<'h, J>(
+    host: &'h J,
+    policy: &js::Policy,
+    binding: HostBinding,
+) -> Result<Realm<'h, J>, js::ExecutionError<J::Error>>
+where
+    J: Runtime,
+{
     let realm = Realm::new(host, policy);
-    pin!(realm.install(
-        None,
-        "__willclimb",
-        HostBinding::Function { arity: 1, service }
-    ))
-    .await
-    .map_err(SetupError::Execute)?;
-    pin!(realm.install_adapter(&program))
-        .await
-        .map_err(SetupError::Execute)?;
+    pin!(realm.install_extension("WebAssembly", binding)).await?;
     Ok(realm)
 }
 
-const fn callback_intrinsic(selector: usize) -> Result<js::RealmIntrinsic, Error> {
-    Ok(match selector {
-        0 => js::RealmIntrinsic::TypeError,
-        1 => js::RealmIntrinsic::ReflectApply,
-        2 => js::RealmIntrinsic::BigIntAsIntN,
-        3 => js::RealmIntrinsic::MathMax,
-        4 => js::RealmIntrinsic::ReflectGet,
-        5 => js::RealmIntrinsic::Object,
-        6 => js::RealmIntrinsic::FunctionPrototype,
-        7 => js::RealmIntrinsic::Proxy,
-        8 => js::RealmIntrinsic::Array,
-        9 => js::RealmIntrinsic::Error,
-        _ => return Err(Error::InvalidState),
-    })
-}
-
-fn destination<'a, J>(call: &'a mut HostCall<'_, J>, i: usize) -> Result<&'a mut [u8], Error>
-where
-    J: ExtensionHost,
-{
-    call.bytes_mut(i)
-        .map_err(|_| Error::InvalidState)?
-        .ok_or(Error::Argument)
-}
-const fn copy(target: &mut [u8], source: &[u8]) -> Result<f64, Error> {
-    if target.len() != source.len() {
-        return Err(Error::Argument);
-    }
-    target.copy_from_slice(source);
-    Ok(Status::Success.code())
-}
 fn work_units(n: usize) -> Result<u64, Error> {
     u64::try_from(n).map_err(|_| Error::Overflow)
+}
+
+const fn terminal(error: &Error) -> bool {
+    match error {
+        Error::Argument
+        | Error::Unlinkable
+        | Error::Trap(_)
+        | Error::Exception(_)
+        | Error::Exhaustion => false,
+        Error::Allocation
+        | Error::Overflow
+        | Error::Limit(_)
+        | Error::Pump(_)
+        | Error::Cancelled
+        | Error::InvalidState
+        | Error::Host(_) => true,
+    }
 }

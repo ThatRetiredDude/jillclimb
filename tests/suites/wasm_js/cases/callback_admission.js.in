@@ -1,5 +1,7 @@
 
         const mod = new WebAssembly.Module(new Uint8Array({bytes:?}));
+        // An exposed mirror must not mask a denied callback after retirement.
+        new WebAssembly.Memory({{initial: 0}}).buffer;
         let count = 0;
         const inst = new WebAssembly.Instance(mod, {{app: {{
             call() {{ return ++count === 1 ? inst.exports.call() : 42; }}

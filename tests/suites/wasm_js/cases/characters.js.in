@@ -1,0 +1,11 @@
+const module = new WebAssembly.Module(new Uint8Array({bytes:?}), {{builtins: ["js-string"]}});
+const {{read, write}} = new WebAssembly.Instance(module, {{}}).exports;
+const text = "\ud800\udc00\udfff";
+function traps(f) {{
+  try {{ f(); return false; }}
+  catch (e) {{ return e instanceof WebAssembly.RuntimeError; }}
+}}
+write(text, 1) === 3 && read(1, 4) === text && read(4, 4) === ""
+  && traps(() => write("AB", 3)) && traps(() => read(2, 1))
+  && traps(() => read(0, -1)) && traps(() => write(null, 1))
+  && read(0, 4) === "\0" + text;

@@ -17,7 +17,7 @@ use jillclimb_derived::{Derived, Fields};
 use jillclimb_environment::{
     EnvironmentAccess, EnvironmentArena, EnvironmentId, Environments, ScopeBuffer, TailScopes,
 };
-use jillclimb_extension::{ExtensionHost, HostResult, RealmSetup};
+use jillclimb_extension::{ExtensionHost, HostResult, HostResume, RealmSetup, Target};
 use jillclimb_frames::{Arguments, Frame, FrameStack, JobFrame, Stack, StackHost};
 use jillclimb_functions::{Closure, Construction, Invocation};
 use jillclimb_heap::{ArgumentList, Heap, HeapHost, ObjectKind};
@@ -334,6 +334,7 @@ impl Native {
 
 #[derive(Clone, Copy, Debug)]
 pub enum Resume {
+    Host(HostResume),
     Async(AfterAsync),
     Checkpoint,
     Method(Method),
@@ -1024,6 +1025,32 @@ where
         + BufferHost
         + CollectionAccess<CollectionError = <H as Host>::Error>,
 {
+    async fn extension(
+        &mut self,
+        stack: &mut Stack<'_, H, Activation>,
+        target: Target,
+    ) -> Result<Flow, Fault<H::Error>> {
+        let view = stack.top()?;
+        let Activation::Native(native) = view.context else {
+            return Err(Fault::InvalidState);
+        };
+        let response = pin!(jillclimb_extension::invoke(
+            self.host,
+            view.budget,
+            self.heap,
+            jillclimb_extension::HostStores {
+                integers: self.integers,
+                buffers: self.buffers,
+                collections: self.collections,
+                roots: Some(self.roots)
+            },
+            target,
+            native.call(view.arguments)?
+        ))
+        .await?;
+        pin!(self.host_result(stack, response)).await
+    }
+
     /// Apply the checked response after releasing the host operation.
     async fn host_result(
         &mut self,
@@ -1033,6 +1060,22 @@ where
         let done = match result {
             HostResult::Return(value) => BuiltinStep::Return(value),
             HostResult::Throw(value) => BuiltinStep::Throw(value),
+            HostResult::Call {
+                callee,
+                receiver,
+                new_target,
+                args,
+                resume,
+            } => {
+                let step = CallStep::Forward {
+                    callee,
+                    receiver,
+                    new_target,
+                    args: args.into(),
+                    resume,
+                };
+                return advance(self.host, stack, &step, Resume::Host);
+            }
             HostResult::CollectGarbage => {
                 pin!(self.collections.collect(self.host, stack.budget())).await?;
                 pin!(self.heap.collect(self.host, stack.budget())).await?;
@@ -1768,21 +1811,14 @@ where
                 Method::ProxyCall,
                 jillclimb_proxy_call::begin(host, view.budget, self.heap, slots, call)
             );
-        } else if let ObjectKind::HostFunction(service) | ObjectKind::HtmlDda(service) = kind {
-            let response = pin!(jillclimb_extension::invoke(
-                host,
-                view.budget,
-                self.heap,
-                self.integers,
-                self.buffers,
-                jillclimb_extension::Service {
-                    id: service,
-                    roots: Some(self.roots)
-                },
-                call
-            ))
-            .await?;
-            return pin!(self.host_result(stack, response)).await;
+        } else if matches!(
+            kind,
+            ObjectKind::HostFunction(_)
+                | ObjectKind::KeyedHostFunction { .. }
+                | ObjectKind::HostMethod { .. }
+                | ObjectKind::HtmlDda(_)
+        ) {
+            return pin!(self.extension(stack, Target::Start(target.callee))).await;
         } else if let Some(method) = jillclimb_numeric_call::resolve(self.heap, kind)? {
             jillclimb_builtin::check_call(host, view.budget, self.heap, call)?;
             invoke!(
@@ -1971,6 +2007,11 @@ where
         let host = self.host;
         let mut output = Err(Fault::InvalidState);
         match native.resume.take().ok_or(Fault::InvalidState)? {
+            Resume::Host(resume) => {
+                let target = native.target.ok_or(Fault::InvalidState)?;
+                return pin!(self.extension(stack, Target::Resume(target.callee, resume, result)))
+                    .await;
+            }
             Resume::Checkpoint => {
                 return match result {
                     Err(reason) => complete(host, stack, BuiltinStep::Throw(reason)),

@@ -42,6 +42,7 @@ const REALMS: &[(u32, u32)] = &[
     (34, 24),
     (35, 25),
     (36, 25),
+    (37, 25),
 ];
 
 // Mutate logical fields, not byte offsets in a particular host encoding.
@@ -918,6 +919,65 @@ fn damaged_programs() {
             );
             atoms[index] = old;
         }
+    }
+}
+
+/// A pre-key writer cannot ask the receiving host to authorize a function.
+#[test]
+fn damaged_function_key_version() {
+    let (checkpoint, mut atoms) = fields("function_key/realm-37-25.textproto");
+    atoms[0] = Atom::U32(36);
+    assert!(matches!(
+        run(Realm::restore_with_functions(
+            &Local,
+            &Policy::permissive(),
+            &checkpoint,
+            &mut Fields(atoms.iter()),
+            |_| panic!("unkeyed snapshot requested a function grant"),
+        )),
+        Err(SnapshotError::Invalid)
+    ));
+}
+
+/// Methods cannot point forward, name an ordinary object as their grant,
+/// or claim a constructor flag inconsistent with saved proxy eligibility.
+#[test]
+fn damaged_host_methods() {
+    use Atom::{U8, U32};
+
+    // Object IDs pinned by this writer, independent of the current allocator.
+    const METHOD_ID: u32 = 4933;
+    const CONSTRUCTOR_ID: u32 = 4938;
+    let (checkpoint, mut atoms) = fields("host_methods/realm-37-25.textproto");
+    let constructor = atoms
+        .windows(5)
+        .position(|w| matches!(w, [U8(86), U32(_), U32(_), U32(0), U8(1)]))
+        .unwrap();
+    let context = atoms[constructor + 2];
+    for (index, value) in [
+        (0, U32(36)),
+        (constructor + 1, U32(u32::MAX)),
+        (constructor + 1, U32(METHOD_ID)),
+        (constructor + 1, context),
+        (constructor + 2, U32(CONSTRUCTOR_ID)),
+        (constructor + 2, U32(u32::MAX)),
+        (constructor + 2, U32(0)),
+        (constructor + 4, U8(0)),
+        (constructor + 4, U8(2)),
+    ] {
+        let old = std::mem::replace(&mut atoms[index], value);
+        let outcome = run(Realm::restore_with_functions(
+            &Local,
+            &Policy::permissive(),
+            &checkpoint,
+            &mut Fields(atoms.iter()),
+            |_| panic!("invalid method requested a grant"),
+        ));
+        assert!(matches!(
+            outcome,
+            Err(SnapshotError::Invalid | SnapshotError::Record(_))
+        ));
+        atoms[index] = old;
     }
 }
 

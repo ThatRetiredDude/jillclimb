@@ -5491,6 +5491,7 @@ impl<H: HeapHost> Heap<H> {
             | ObjectKind::Error
             | ObjectKind::Builtin(_)
             | ObjectKind::HostFunction(None)
+            | ObjectKind::KeyedHostFunction { service: None, .. }
             | ObjectKind::HtmlDda(None)
             | ObjectKind::Number(_)
             | ObjectKind::Boolean(_)
@@ -5672,11 +5673,41 @@ impl<H: HeapHost> Heap<H> {
                 self.string(text)?;
             }
             ObjectKind::ModuleNamespace { .. } => self.check_namespace_tag(index, object)?,
-            ObjectKind::HostFunction(Some(_)) | ObjectKind::HtmlDda(Some(_)) => {
+            ObjectKind::HostMethod {
+                binding, context, ..
+            } => {
+                return SnapshotError::require_link(
+                    self.host_method_links(index, binding, context)
+                        .map_err(Fault::widen),
+                );
+            }
+            ObjectKind::HostFunction(Some(_))
+            | ObjectKind::KeyedHostFunction {
+                service: Some(_), ..
+            }
+            | ObjectKind::HtmlDda(Some(_)) => {
                 return Err(SnapshotError::Invalid);
             }
         }
         Ok(())
+    }
+
+    /// A method must use a direct grant. Linking to another method
+    /// could admit a cycle or change the meaning of its context.
+    fn host_method_links(
+        &self,
+        index: u32,
+        binding: ObjectId,
+        context: ObjectId,
+    ) -> Result<bool, Fault<Infallible>> {
+        if binding.index() >= index || context.index() >= index {
+            return Ok(false);
+        }
+        self.object(context)?;
+        Ok(matches!(
+            self.kind_compact(binding)?,
+            ObjectKind::HostFunction(_) | ObjectKind::KeyedHostFunction { .. }
+        ))
     }
 
     /// The VM separately checks constructor eligibility, including indirect

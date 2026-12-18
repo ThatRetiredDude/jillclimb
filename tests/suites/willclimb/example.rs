@@ -41,6 +41,38 @@ where
     }
 }
 
+/// Splitting the header and instructions doesn't change the validated image.
+/// Even empty pieces cost work, but framing needs no extra module storage.
+#[test]
+fn parse_borrowed_parts() {
+    let host = Local::default();
+    let bytes = wat(ADD);
+    let mut policy = Policy::permissive();
+    policy.set(Resource::Fuel, Limit::Finite(0));
+    policy.set(Resource::MemoryBytes, Limit::Finite(0));
+    let mut store = Store::new(&host, policy);
+    let mut plain = Limits::default();
+    let original = fund(&host, store.parse(&bytes, &mut plain))
+        .unwrap()
+        .unwrap();
+    let mut parts: Vec<_> = bytes.chunks(1).collect();
+    parts.push(&[]);
+    let mut split = Limits::default();
+    let copy = fund(&host, store.parse_parts(&parts, &mut split))
+        .unwrap()
+        .unwrap();
+    assert_eq!(copy.view().bytes, original.view().bytes);
+    assert_eq!(split.bytes, plain.bytes);
+    assert_eq!(plain.work - split.work, parts.len());
+
+    let mut tiny = Limits {
+        work: 1,
+        ..Limits::default()
+    };
+    let rejected = fund(&host, store.parse_parts(&[&[], &[]], &mut tiny)).unwrap();
+    assert_eq!(rejected.err(), Some(willclimb::ParseError::Limit));
+}
+
 /// The source can go away. Two stores borrow one immutable module and keep
 /// independent credit and global values while one is parked.
 #[test]

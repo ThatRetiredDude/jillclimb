@@ -94,4 +94,26 @@ const r = new WebAssembly.Instance(mod, {
   },
 }).exports;
 if (bad(r.number, 1)) failures |= 16384;
+
+// Finish iteration before conversion. A nested entry can reuse the native
+// argument buffer without replacing earlier results or replaying valueOf.
+let trace = "";
+foreign.answer = (function*() {
+  yield {
+    valueOf() {
+      trace += "a";
+      return 7;
+    },
+  };
+  yield {
+    valueOf() {
+      trace += "b";
+      foreign.answer = 9;
+      return e.number();
+    },
+  };
+  trace += "i";
+})();
+const pair = e.pair();
+if (trace !== "iab" || pair[0] !== 7 || pair[1] !== 9) failures |= 32768;
 failures;

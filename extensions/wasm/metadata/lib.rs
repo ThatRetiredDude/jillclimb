@@ -2,161 +2,151 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use jillclimb::Value as Js;
-use jillclimb_extension_operands::{TypeUse, at, index, number, signature, ty};
-use willclimb::Error;
+use jillclimb::{ExtensionHost, HostCall, ObjectId, OutputError, Value as Js};
+use jillclimb_extension_operands::{index, output_fault};
 use willclimb::module::{
-    Composite, HeapType, Import, Item, Packed, Reader, RefType, Type, ValType, View,
+    Composite, HeapType, Import, Item, Packed, Reader, RefType, Span, Type, ValType, View,
 };
+use willclimb::{Error, Host, Store};
 
-const FUNC: u8 = 0;
-const TABLE: u8 = 1;
-const MEMORY: u8 = 2;
-const GLOBAL: u8 = 3;
+pub const FUNC: u8 = 0;
+pub const TABLE: u8 = 1;
+pub const MEMORY: u8 = 2;
+pub const GLOBAL: u8 = 3;
 pub const TAG: u8 = 4;
 
-const IMPORT_MODULE: usize = 0;
-const IMPORT_NAME: usize = 1;
-const EXPORT_NAME: usize = 2;
-const CUSTOM_NAME: usize = 3;
 const MODULE_HEADER_BYTES: usize = 8;
 const CUSTOM_SECTION: u8 = 0;
 
 #[derive(Clone, Copy)]
-pub enum Query {
-    ImportCount,
-    ExportCount,
-    ImportKind,
-    ExportKind,
-    Name,
-    CustomCount,
-    CustomLength,
-    CustomCopy,
-    ImportType,
-    ImportSignature,
+pub enum Reflection {
+    Imports(ObjectId),
+    Exports,
+    CustomSections(jillclimb::StringId),
 }
 
-impl Query {
-    /// The interpreter doesn't index custom sections. Charge the walk
-    /// before inspecting any section, even for a missing index.
-    pub fn scans_binary(self, args: &[Js]) -> Result<bool, Error> {
-        Ok(match self {
-            Self::CustomCount | Self::CustomLength | Self::CustomCopy => true,
-            Self::Name => at(args, 2)? == CUSTOM_NAME,
-            Self::ImportCount
-            | Self::ExportCount
-            | Self::ImportKind
-            | Self::ExportKind
-            | Self::ImportType
-            | Self::ImportSignature => false,
-        })
+impl Reflection {
+    pub async fn read<H, J>(
+        self,
+        view: View<'_>,
+        store: &mut Store<'_, H>,
+        call: &mut HostCall<'_, J>,
+    ) -> Result<Js, Error>
+    where
+        H: Host,
+        J: ExtensionHost,
+    {
+        match self {
+            Self::Imports(hidden) => {
+                let out = call.array().await.map_err(output_fault)?;
+                for (i, import) in (0..view.imports.len()).zip(view.imports) {
+                    let index = u32::try_from(i).map_err(|_| Error::Overflow)?;
+                    if call.owns_index(hidden, index).await.map_err(output_fault)? {
+                        continue;
+                    }
+                    descriptor(
+                        call,
+                        out,
+                        Some(name(&view, store, import.module).await?),
+                        name(&view, store, import.name).await?,
+                        import.item,
+                    )
+                    .await
+                    .map_err(output_fault)?;
+                }
+                Ok(Js::Object(out))
+            }
+            Self::Exports => {
+                let out = call.array().await.map_err(output_fault)?;
+                for export in view.exports {
+                    descriptor(
+                        call,
+                        out,
+                        None,
+                        name(&view, store, export.name).await?,
+                        export.item,
+                    )
+                    .await
+                    .map_err(output_fault)?;
+                }
+                Ok(Js::Object(out))
+            }
+            Self::CustomSections(key) => {
+                let out = call.array().await.map_err(output_fault)?;
+                // The core store does not index custom sections. One walk
+                // preserves duplicates and the order in the original binary.
+                let mut reader = Reader::new(view.bytes, MODULE_HEADER_BYTES);
+                while !reader.done() {
+                    store.charge(1, 0).await?;
+                    let id = reader.byte()?;
+                    let mut section = reader.section()?;
+                    if id != CUSTOM_SECTION {
+                        continue;
+                    }
+                    let name = name(&view, store, section.string()?).await?;
+                    let units = call.string(key).map_err(|_| Error::InvalidState)?;
+                    if !name.encode_utf16().eq(units.iter().copied()) {
+                        continue;
+                    }
+                    let bytes = section
+                        .bytes
+                        .get(section.pos..)
+                        .ok_or(Error::InvalidState)?;
+                    let buffer = call.array_buffer(bytes).await.map_err(output_fault)?;
+                    call.push(out, Js::Object(buffer))
+                        .await
+                        .map_err(output_fault)?;
+                }
+                Ok(Js::Object(out))
+            }
+        }
     }
 }
 
-pub enum Reply<'a> {
-    Number(f64),
-    Copy { to: usize, bytes: &'a [u8] },
+/// Rechecking UTF-8 scans the name even if JS already interned it.
+pub async fn name<'a, H>(
+    view: &View<'a>,
+    store: &mut Store<'_, H>,
+    span: Span,
+) -> Result<&'a str, Error>
+where
+    H: Host,
+{
+    store
+        .charge(u64::try_from(span.len).map_err(|_| Error::Overflow)?, 0)
+        .await?;
+    Ok(view.name(span)?)
 }
 
-struct Custom<'a> {
-    name: &'a [u8],
-    payload: &'a [u8],
-    count: usize,
-}
-
-pub fn query<'a>(view: View<'a>, op: Query, args: &[Js]) -> Result<Reply<'a>, Error> {
-    let import = |i: usize| view.imports.get(i).ok_or(Error::Argument);
-    let export = |i: usize| view.exports.get(i).ok_or(Error::Argument);
-    let idx = || at(args, 2);
-    let n = match op {
-        Query::ImportCount => number(view.imports.len())?,
-        Query::ExportCount => number(view.exports.len())?,
-        Query::ImportKind => kind(import(idx()?)?.item),
-        Query::ExportKind => kind(export(idx()?)?.item),
-        Query::Name => {
-            let i = at(args, 3)?;
-            let bytes = match idx()? {
-                IMPORT_MODULE => import(i)?.module.slice(view.bytes)?,
-                IMPORT_NAME => import(i)?.name.slice(view.bytes)?,
-                EXPORT_NAME => export(i)?.name.slice(view.bytes)?,
-                CUSTOM_NAME => custom(view.bytes, Some(i))?.name,
-                _ => return Err(Error::Argument),
-            };
-            if matches!(args.get(4), Some(Js::Object(_))) {
-                return Ok(Reply::Copy { to: 4, bytes });
-            }
-            number(bytes.len())?
-        }
-        Query::CustomCount => number(custom(view.bytes, None)?.count)?,
-        Query::CustomLength => number(custom(view.bytes, Some(idx()?))?.payload.len())?,
-        Query::CustomCopy => {
-            return Ok(Reply::Copy {
-                to: 3,
-                bytes: custom(view.bytes, Some(idx()?))?.payload,
-            });
-        }
-        Query::ImportType => {
-            let Item::Global(i) = import(idx()?)?.item else {
-                return Err(Error::Argument);
-            };
-            let g = view.globals.get(index(i)?).ok_or(Error::InvalidState)?;
-            ty(view, g.ty, TypeUse::Global { mutable: g.mutable })?
-        }
-        Query::ImportSignature => {
-            let item = import(idx()?)?.item;
-            let t = match item {
-                Item::Func(i) => view.funcs.get(index(i)?).ok_or(Error::InvalidState)?.ty,
-                Item::Tag(i) => *view.tags.get(index(i)?).ok_or(Error::InvalidState)?,
-                Item::Table(_) | Item::Global(_) | Item::Memory(_) => return Err(Error::Argument),
-            };
-            signature(view, view.signature(t)?, at(args, 3)?, at(args, 4)?)?
-        }
+async fn descriptor<J>(
+    call: &mut HostCall<'_, J>,
+    out: ObjectId,
+    module: Option<&str>,
+    name: &str,
+    item: Item,
+) -> Result<(), OutputError>
+where
+    J: ExtensionHost,
+{
+    let name = ("name", Js::String(call.intern_str(name).await?));
+    let kind = ("kind", Js::String(call.intern_str(kind_name(item)).await?));
+    let record = if let Some(module) = module {
+        let module = ("module", Js::String(call.intern_str(module).await?));
+        call.record(&[module, name, kind]).await?
+    } else {
+        call.record(&[name, kind]).await?
     };
-    Ok(Reply::Number(n))
+    call.push(out, Js::Object(record)).await
 }
 
-fn kind(item: Item) -> f64 {
-    f64::from(match item {
-        Item::Func(_) => FUNC,
-        Item::Table(_) => TABLE,
-        Item::Memory(_) => MEMORY,
-        Item::Global(_) => GLOBAL,
-        Item::Tag(_) => TAG,
-    })
-}
-
-/// The core interpreter deliberately ignores custom sections. Walk
-/// section lengths only, preserving duplicates and original order.
-fn custom(bytes: &[u8], target: Option<usize>) -> Result<Custom<'_>, Error> {
-    let mut r = Reader::new(bytes, MODULE_HEADER_BYTES);
-    let mut count = 0_usize;
-    while !r.done() {
-        let id = r.byte()?;
-        let mut section = r.section()?;
-        if id == CUSTOM_SECTION {
-            if target == Some(count) {
-                let name = section.string()?.slice(bytes)?;
-                let payload = section
-                    .bytes
-                    .get(section.pos..)
-                    .ok_or(Error::InvalidState)?;
-                return Ok(Custom {
-                    name,
-                    payload,
-                    count,
-                });
-            }
-            count = count.checked_add(1).ok_or(Error::Overflow)?;
-        }
+const fn kind_name(item: Item) -> &'static str {
+    match item {
+        Item::Func(_) => "function",
+        Item::Table(_) => "table",
+        Item::Memory(_) => "memory",
+        Item::Global(_) => "global",
+        Item::Tag(_) => "tag",
     }
-    if target.is_some() {
-        return Err(Error::Argument);
-    }
-    Ok(Custom {
-        name: &[],
-        payload: &[],
-        count,
-    })
 }
 
 /// Both validation and compilation recognize the same hidden imports.

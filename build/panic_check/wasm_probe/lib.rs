@@ -196,12 +196,14 @@ pub fn compiler_root(
     host: &Callbacks,
     store: &mut Store<'_>,
     bytes: &[u8],
+    parts: &[&[u8]],
     limits: &mut wasm::Limits,
     layout: &wasm::CacheLayout,
 ) {
     observe(wasm::parse(host, bytes, *limits));
     observe(wasm::module::parse_metered(host, bytes, limits, layout));
     expose(drive, store.parse(bytes, limits));
+    expose(drive, store.parse_parts(parts, limits));
 }
 
 #[inline(never)]

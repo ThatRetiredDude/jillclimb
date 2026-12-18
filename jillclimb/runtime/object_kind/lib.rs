@@ -27,6 +27,19 @@ pub enum ObjectKind {
     /// The embedder grants a service to this object in one runtime.
     /// Snapshots always restore it without a binding.
     HostFunction(Option<ExtensionId>),
+    /// Only the stable key crosses the snapshot boundary.
+    KeyedHostFunction {
+        key: HostFunctionKey,
+        service: Option<ExtensionId>,
+    },
+    /// Dispatches through an earlier host function. Neither the context
+    /// nor the method ID grants access to a service.
+    HostMethod {
+        binding: ObjectId,
+        context: ObjectId,
+        method: u32,
+        constructor: bool,
+    },
     /// Host callable with the optional Annex B `[[IsHTMLDDA]]` internal slot.
     HtmlDda(Option<ExtensionId>),
     ArrayIterator {
@@ -173,6 +186,12 @@ impl ObjectKind {
                     *id = gc.index(Space::Heap, *id)?;
                 }
             }
+            Self::HostMethod {
+                binding, context, ..
+            } => {
+                *binding = gc.object(*binding)?;
+                *context = gc.object(*context)?;
+            }
             Self::ArrayIterator { array: target, .. }
             | Self::ProxyRevoker(target)
             | Self::Collator { bound: target, .. } => optional(gc, target)?,
@@ -274,6 +293,7 @@ impl ObjectKind {
             | Self::Array { .. }
             | Self::Builtin(_)
             | Self::HostFunction(_)
+            | Self::KeyedHostFunction { .. }
             | Self::HtmlDda(_)
             | Self::IteratorUnwrap(_)
             | Self::Boolean(_)
@@ -305,6 +325,8 @@ impl ObjectKind {
                 | Self::IteratorUnwrap(_)
                 | Self::IteratorReject(_)
                 | Self::HostFunction(_)
+                | Self::KeyedHostFunction { .. }
+                | Self::HostMethod { .. }
                 | Self::HtmlDda(_)
                 | Self::FormatFunction(_)
                 | Self::Function { .. }
@@ -340,6 +362,14 @@ pub struct ProxySlots {
     pub target: ObjectId,
     pub handler: ObjectId,
 }
+
+/// Stable identifier for a host function across authenticated snapshots.
+/// A host can implement `From<MyService> for HostFunctionKey` with fixed
+/// numeric IDs. Rust's `Hash` output need not be stable across builds.
+/// Give distinct capabilities distinct keys. Never reuse a key for a
+/// different capability while any snapshot naming it can still be restored.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct HostFunctionKey(pub u64);
 
 /// Runtime-local selector chosen by the embedder. Never accept one from
 /// source text, an imported program or a snapshot.

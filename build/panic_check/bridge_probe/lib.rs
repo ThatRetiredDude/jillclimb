@@ -73,6 +73,7 @@ pub struct Inputs<'a> {
     policy: &'a wasm::Policy,
     limits: wasm::Limits,
     service: js::ExtensionId,
+    key: js::HostFunctionKey,
 }
 
 #[inline(never)]
@@ -83,6 +84,15 @@ pub fn bridge_root(drive: Driver, inputs: &Inputs<'_>) {
         inputs.limits,
     ));
     expose(drive, realm(inputs.js, inputs.policy, inputs.service));
+    expose(
+        drive,
+        jillclimb_extension_wasm::realm_with_key(
+            inputs.js,
+            inputs.policy,
+            inputs.service,
+            inputs.key,
+        ),
+    );
 }
 
 /// Accept a live bridge and an unknown guest request so all operations

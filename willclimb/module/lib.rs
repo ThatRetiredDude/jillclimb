@@ -152,18 +152,23 @@ pub async fn parse_funded<H>(
 where
     H: Storage,
 {
-    if host
-        .limits()
-        .is_some_and(|limit| bytes.len() > limit.module_bytes)
-    {
-        return Err(Error::Disallowed);
-    }
-    if !layout.fits(bytes.len()) {
-        return Err(Error::Capacity);
-    }
+    parse_parts(host, &[bytes], remaining, layout, funding).await
+}
+
+/// Decode a segmented binary in the same owned storage as contiguous source.
+pub async fn parse_parts<H>(
+    host: &H,
+    parts: &[&[u8]],
+    remaining: &mut Limits,
+    layout: &Layout,
+    funding: &mut impl Funding,
+) -> Result<Module<H>, Error>
+where
+    H: Storage,
+{
     let mut meter = Meter::new(host, *remaining, funding);
     let result = async {
-        let mut image = Image::read(&mut meter, bytes, layout).await?;
+        let mut image = Image::read(&mut meter, parts, layout).await?;
         let sizes = willclimb_validation::validate(&mut meter, &mut image).await?;
         let module = Module {
             image,

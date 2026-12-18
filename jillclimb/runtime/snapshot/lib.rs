@@ -73,7 +73,7 @@ macro_rules! snapshot_field {
 }
 
 /// New snapshots always use the current realm format.
-pub const SNAPSHOT_VERSION: u32 = 36;
+pub const SNAPSHOT_VERSION: u32 = 37;
 /// First realm format with a migration path to the current writer.
 pub const OLDEST_SNAPSHOT_VERSION: u32 = 26;
 
@@ -91,6 +91,7 @@ const UPGRADES: Chain<Step> = jillclimb_migration::chain!(
         Step::ProtectedLocal,
         Step::SafeMigration,
         Step::OwnedRoots,
+        Step::HostBindings,
     ]
 );
 
@@ -500,6 +501,10 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
         self.upgrades.contains(&Step::OwnedRoots)
     }
 
+    pub fn supports_host_bindings(&self) -> bool {
+        !self.upgrades.contains(&Step::HostBindings)
+    }
+
     pub fn supports_compact_roots(&self) -> bool {
         !self.upgrades.contains(&Step::ProtectedLocal)
     }
@@ -764,6 +769,8 @@ enum Step {
     SafeMigration,
     // Older writers had stable heap slots and no table of owned host roots.
     OwnedRoots,
+    // Earlier writers have no stable function keys or native host methods.
+    HostBindings,
 }
 
 /// A single synchronous read borrows the framed stream and its cancellation state.

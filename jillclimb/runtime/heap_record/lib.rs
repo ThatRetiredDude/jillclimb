@@ -13,8 +13,8 @@ use jillclimb_heap_fields::{read_index, write_index};
 use jillclimb_intrinsic::Builtin;
 use jillclimb_length::Length;
 use jillclimb_object_kind::{
-    ActiveIterator, ArrayIteration, GeneratorState, JointIterator, JointKind, ObjectKind,
-    ProxyKind, ProxySlots, ZipMode,
+    ActiveIterator, ArrayIteration, GeneratorState, HostFunctionKey, JointIterator, JointKind,
+    ObjectKind, ProxyKind, ProxySlots, ZipMode,
 };
 use jillclimb_policy::{Fault, Host};
 use jillclimb_property::Descriptor;
@@ -27,6 +27,8 @@ use jillclimb_value::{
 pub use jillclimb_for_in::KeyRole;
 pub use jillclimb_private_element::Member as PrivateMember;
 
+const KEYED_HOST_FUNCTION: u8 = 85;
+const HOST_METHOD: u8 = 86;
 const STRING: u8 = 1;
 const STRING_APPEND: u8 = 106;
 const STRING_VIEW: u8 = 107;
@@ -773,6 +775,22 @@ where
         ObjectKind::Error => out.named_u8("kind", 1),
         // Function identity is guest state. The selector is host authority.
         ObjectKind::HostFunction(_) => out.named_u8("kind", 11),
+        ObjectKind::KeyedHostFunction { key, .. } => {
+            write_tagged(out, KEYED_HOST_FUNCTION, |out| {
+                out.named_u64("host_function_key", key.0)
+            })
+        }
+        ObjectKind::HostMethod {
+            binding,
+            context,
+            method,
+            constructor,
+        } => write_tagged(out, HOST_METHOD, |out| {
+            out.named_u32("host_binding_id", binding.index())?;
+            out.named_u32("host_context_id", context.index())?;
+            out.named_u32("host_method_id", method)?;
+            out.named_flag("host_constructor", constructor)
+        }),
         ObjectKind::HtmlDda(_) => out.named_u8("kind", 48),
         ObjectKind::Builtin(builtin) => write_words(out, 2, [("builtin_id", builtin.id())]),
         ObjectKind::Array { length, writable } => write_tagged(out, 3, |out| {
@@ -1025,6 +1043,15 @@ where
         0 => Ok(ObjectKind::Ordinary),
         1 => Ok(ObjectKind::Error),
         11 => Ok(ObjectKind::HostFunction(None)),
+        KEYED_HOST_FUNCTION if input.supports_host_bindings() => read_as(
+            input,
+            |input| input.named_u64("host_function_key"),
+            |key| ObjectKind::KeyedHostFunction {
+                key: HostFunctionKey(key),
+                service: None,
+            },
+        ),
+        HOST_METHOD if input.supports_host_bindings() => read_host_method(input),
         48 => Ok(ObjectKind::HtmlDda(None)),
         2 => read_builtin(input),
         3 => read_pair(
@@ -1286,6 +1313,21 @@ where
             .ok_or(SnapshotError::Invalid),
         _ => Err(SnapshotError::Invalid),
     }
+}
+
+fn read_host_method<H, R>(
+    input: &mut Decoder<'_, H, R>,
+) -> Result<ObjectKind, SnapshotError<H::Error, R::Error>>
+where
+    H: Host,
+    R: Reader,
+{
+    Ok(ObjectKind::HostMethod {
+        binding: ObjectId::new(input.named_u32("host_binding_id")?),
+        context: ObjectId::new(input.named_u32("host_context_id")?),
+        method: input.named_u32("host_method_id")?,
+        constructor: input.named_flag("host_constructor")?,
+    })
 }
 
 // Apply the constructor inside a single fallible decode. A separate

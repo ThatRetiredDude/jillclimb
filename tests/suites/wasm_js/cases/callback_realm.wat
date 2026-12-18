@@ -11,10 +11,8 @@
   (func (export "big")
     call $big
     drop)
-  (func (export "pair")
-    call $pair
-    drop
-    drop)
+  (func (export "pair") (result i32 i32)
+    call $pair)
   (func (export "ref")
     call $ref
     drop)

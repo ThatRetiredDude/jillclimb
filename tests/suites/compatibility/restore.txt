@@ -351,7 +351,7 @@ collection::read_snapshot@3 b68acf85cbba7065
   13 21 | Invalid capacity, duplicate/noncanonical key or cursor. Weak tables do not expose cursors; Set keys use the values mode (collection:392–485).
 collection::path
 
-constructors::is_constructor_with 723076417c7933ee
+constructors::is_constructor_with 2d6d53467a00aaaa
   14:0 15 15:0 15:1 16 17 18 | Restore calls constructor_target first. Every bound receiver caches its older target’s unbound base. Only live callers walk bound targets here.
 
 disposal::read@1 baa3441cf8ad15d1
@@ -535,10 +535,13 @@ heap::check_root 94718f539fce3a8b
   19:0 21 | A root cannot repeat an earlier ID, including the last entry of a compact root table.
 heap::check_root_value 369e8fc43b582787
   9:0 10 13:0 18 22:2 23 28:1 29 32:0 33 | Intrinsic kinds and realms, the null Object.prototype parent and well-known symbol descriptions must match the realm roots.
-heap::check_object 52f079dea8d2409c
-  41:0 41:2 42 49:0 49:2 50 58:0 63 76:0 76:2 76:4 77 106:0 107 118:0 119 152:0 153 194:0 195:2 197 204 | Immutable object links, iterator/segment state, locale, bound/proxy target or argument window failed validation.
-  62 | The operation is executed; this closing region maps to the error/early return of a fallible read or check, not another successful state.
-  129 131 133 | A string iterator cannot sit between the two code units of a surrogate pair. Only the invalid match arm is missing; the pair expression runs on the preceding line.
+heap::check_object 6ef11d271ad9607c
+  42:0 42:2 43 50:0 50:2 51 59:0 64 77:0 77:2 77:4 78 107:0 108 119:0 120 153:0 154 195:0 196:2 198 217 | Immutable object links, iterator/segment state, locale, bound/proxy target or argument window failed validation.
+  63 | The operation is executed; this closing region maps to the error/early return of a fallible read or check, not another successful state.
+  130 132 134 | A string iterator cannot sit between the two code units of a surrogate pair. Only the invalid match arm is missing; the pair expression runs on the preceding line.
+heap::host_method_links 717b6423f14b1446
+  6:0 6:2 7 | Both identities must exist before the method. See damaged_host_methods.
+  10 | LLVM maps this line to an early return. All three restored methods reach kind_compact on the next line, covering keyed and unkeyed grants.
 heap::proxy_links ef6bc89660950a88
   10:0 11:0 12:0 14 | Immutable object links, iterator/segment state, locale, bound/proxy target or argument window failed validation.
 heap::revoker_link 095241b00ba19ae7
@@ -601,8 +604,11 @@ heap_record::read@4
 heap_record::read_scope
 heap_record::read_collator 8c0064aad5e86e48
   15:0 16 | The writer uses the implicit default for English, never an explicit English locale.
-heap_record::read_kind a74769746ff6b98e
-  85:0 86 271 | English uses the implicit list locale. Unknown object tags fail decoding.
+heap_record::read_kind bb46ab74747a91ce
+  12:1 | A keyed function from a writer before v37 is invalid. See damaged_function_key_version.
+  20:1 | A host method from a writer before v37 is invalid. See damaged_host_methods.
+  94:0 95 280 | English uses the implicit list locale. Unknown object tags fail decoding.
+heap_record::read_host_method
 heap_record::read_as
 heap_record::read_pair
 heap_record::read_builtin
@@ -806,6 +812,7 @@ programs::check_root 97bd84a3738e0963
 programs::read
 
 snapshot::legacy_gc
+snapshot::supports_host_bindings
 snapshot::read_snapshot
 snapshot::new@2 0e4b07c38e8dca88
   9:0 10 | The standalone frame must match the requested version.
@@ -907,7 +914,10 @@ template::check_snapshot 486a3726d87c06bb
   14:0 15 21 26 | Tagged template PCs, lengths and raw/cooked UTF-16 contents must agree with retained code.
 
 vm::restore@1
-vm::restore@2 5ddd4a181d3b89b9
+vm::restore_with_functions d98076b319a0afec
+  22 | The closing ? propagates a failed write to a validated host function slot. No realm is published.
+vm::restored
+vm::restore@2 9ca6d24519f7189b
   18:0 19 | The secondary realm flag must agree with the restored heap before linking scopes and host roots.
 vm::finish_restore
 vm::validate_root
@@ -1017,7 +1027,7 @@ shared jobs claim phase dormant waiting@2 | Manage live resolver claims, reactio
 shared length new | Enforce the safe-integer bound on ECMAScript lengths.
 shared module_state lookup find visit promise | Look up module graph rows, maintain visit order and access evaluation promises during linking.
 shared object_receiver new | Reject null and undefined receivers before ordinary property access.
-shared policy memory needs status check_grant growth reserve_live host_call storage poll projected after_charge | Enforce resource grants and cancellation on all metered host calls and allocations.
+shared policy memory needs status check_grant growth reserve_live admit_fuel finish_request poll_request storage poll projected after_charge | Enforce resource grants and cancellation on all metered host calls and allocations.
 shared policy extend_storage reclaim_storage grow_live refund drop@2 | Grow and release live storage reservations, including rollback on drop.
 shared private_element check capture | Check private member links and follow the defining class during ordinary private access.
 shared programs module | Borrow a retained module and its load outcome during execution.

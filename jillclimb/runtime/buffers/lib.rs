@@ -180,6 +180,28 @@ impl<H: BufferHost> Buffers<H> {
         budget: &'a mut Budget,
         shape: Buffer,
     ) -> Result<Prepared<'a, H>, Fault<H::Error>> {
+        pin!(self.prepare_data(host, budget, shape, &[])).await
+    }
+
+    /// Copy directly into a fresh fixed-length block under the same credit
+    /// and cancellation checks as zero initialization.
+    pub async fn prepare_bytes<'a>(
+        &'a mut self,
+        host: &'a H,
+        budget: &'a mut Budget,
+        bytes: &[u8],
+    ) -> Result<Prepared<'a, H>, Fault<H::Error>> {
+        let shape = Buffer::new(bytes.len(), None).map_err(|_| Fault::Overflow)?;
+        pin!(self.prepare_data(host, budget, shape, bytes)).await
+    }
+
+    async fn prepare_data<'a>(
+        &'a mut self,
+        host: &'a H,
+        budget: &'a mut Budget,
+        shape: Buffer,
+        source: &[u8],
+    ) -> Result<Prepared<'a, H>, Fault<H::Error>> {
         if shape.is_protected() {
             return Err(Fault::InvalidState);
         }
@@ -207,7 +229,7 @@ impl<H: BufferHost> Buffers<H> {
         memory.charge_fuel(host, shape.byte_length()).await?;
         let mut entry = pin!(Self::allocate(host, &mut memory, shape)).await?;
         entry
-            .copy_from(host, &mut memory, &[])
+            .copy_from(host, &mut memory, source)
             .map_err(Fault::widen)?;
         Ok(Prepared {
             buffers: self,
@@ -563,14 +585,28 @@ impl<H: BufferHost> Buffers<H> {
         memory: MemoryId,
     ) -> Result<(), Fault<H::Error>> {
         let entry = self.entry_mut(id)?;
-        if !entry.shape.is_protected() || entry.mirror != Mirror::Clean(memory) {
-            return Err(Fault::InvalidState);
-        }
-        entry.shape = entry
-            .shape
-            .protect(false)
-            .map_err(|_| Fault::InvalidState)?;
+        entry.shape = entry.unprotected(memory)?;
         entry.mirror = Mirror::Unbound;
+        Ok(())
+    }
+
+    /// Check ownership and cancellation before removing detach protection.
+    /// No host callback can intervene before the old storage is invalidated.
+    pub fn detach_mirror(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        id: BufferId,
+        memory: MemoryId,
+    ) -> Result<(), Fault<H::Error>> {
+        budget.check(host)?;
+        let entry = self.entry_mut(id)?;
+        let shape = entry.unprotected(memory)?;
+        let detached = shape.detached().map_err(|_| Fault::InvalidState)?;
+        budget.release(Resource::MemoryBytes, shape.byte_length())?;
+        entry.shape = detached;
+        entry.mirror = Mirror::Unbound;
+        entry.data = None;
         Ok(())
     }
 
@@ -1469,6 +1505,13 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Entry<B> {
         }
         *vacant = BufferSlot(Slot::Local(self), serial);
         Ok(())
+    }
+
+    fn unprotected<E>(&self, memory: MemoryId) -> Result<Buffer, Fault<E>> {
+        if !self.shape.is_protected() || self.mirror != Mirror::Clean(memory) {
+            return Err(Fault::InvalidState);
+        }
+        self.shape.protect(false).map_err(|_| Fault::InvalidState)
     }
 
     fn detach<E>(&mut self, budget: &mut Budget, old_table_bytes: usize) -> Result<(), Fault<E>> {

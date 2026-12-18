@@ -61,6 +61,29 @@ fn javascript_limits() {
     assert_eq!(Javascript::MAX_RESULT_LIMBS, Local::MAX_RESULT_LIMBS);
 }
 
+/// A two-byte parameter count preserves the last argument's type. Sharing
+/// the signature must leave each tag with its own identity.
+#[test]
+fn long_tag() {
+    let policy = conformance_policy();
+    let wasm = Wasm::default();
+    let host = Javascript::new(&wasm, policy.clone(), Limits::default());
+    let realm = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+    let check = program(include_str!("cases/long_tag.js"));
+    assert_eq!(run(realm.execute(&check)).unwrap(), Value::Boolean(true));
+}
+
+/// Reentry preserves collected payload values and runs each coercion once.
+#[test]
+fn reentrant_payload() {
+    let policy = conformance_policy();
+    let wasm = Wasm::default();
+    let host = Javascript::new(&wasm, policy.clone(), Limits::default());
+    let realm = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+    let check = program(include_str!("cases/reentrant_payload.js"));
+    assert_eq!(run(realm.execute(&check)).unwrap(), Value::Boolean(true));
+}
+
 /// Enabling the Wasm API preserves the common JavaScript guest contract.
 #[test]
 fn shared_language_behavior() {
@@ -88,21 +111,67 @@ fn explicit_grant() {
     assert!(run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).is_err());
 }
 
-/// The private wire protocol distinguishes malformed binaries from invalid
-/// requests. Reserved selectors must not alias a command or poison the store.
+/// Packed character arrays preserve every UTF-16 unit. Failed copies leave
+/// the entire destination intact.
 #[test]
-fn bridge_selectors() {
+fn string_array_transfers() {
     let policy = conformance_policy();
     let wasm = Wasm::default();
     let host = Javascript::new(&wasm, policy.clone(), Limits::default());
-    let plain = Realm::new(&host, &policy);
-    let probe = jillclimb::HostBinding::Function {
-        arity: 1,
-        service: SERVICE,
-    };
-    run(plain.install(None, "probe", probe)).unwrap();
-    let check = program(include_str!("cases/bridge_selectors.js"));
-    assert_eq!(run(plain.execute(&check)).unwrap(), Value::Boolean(true));
+    let realm = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+    let bytes = wat(include_str!("cases/characters.wat"));
+    let source = format!(include_str!("cases/characters.js.in"), bytes = bytes);
+    assert_eq!(
+        run(realm.execute(&program(&source))).unwrap(),
+        Value::Boolean(true)
+    );
+}
+
+/// Installation needs no JavaScript parser, compiler, verifier or execution credit.
+#[test]
+fn native_installation() {
+    let mut policy = conformance_policy();
+    let work = [
+        Resource::ParseWork,
+        Resource::CompileWork,
+        Resource::VerifyWork,
+        Resource::Fuel,
+    ];
+    for resource in work {
+        policy.set(resource, Limit::Finite(0));
+    }
+    let wasm = Wasm::default();
+    let host = Javascript::new(&wasm, conformance_policy(), Limits::default());
+    let realm = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+    for resource in work {
+        assert_eq!(realm.used(resource).unwrap(), 0);
+    }
+}
+
+/// A second host function using the same service cannot impersonate the grant.
+#[test]
+fn private_binding() {
+    use jillclimb::{ExecutionError, Fault};
+    use jillclimb_wasm_js_host::Error;
+    let policy = conformance_policy();
+    let wasm = Wasm::default();
+    let host = Javascript::new(&wasm, policy.clone(), Limits::default());
+    let realm = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+    let second = run(realm.install(
+        None,
+        "other",
+        jillclimb::HostBinding::Function {
+            arity: 0,
+            service: SERVICE,
+        },
+    ))
+    .unwrap();
+    assert!(matches!(
+        run(realm.call_object(&second, Value::Undefined, &[])),
+        Err(ExecutionError::Fault(Fault::Host(Error::Wasm(
+            willclimb::Error::InvalidState
+        ))))
+    ));
 }
 
 fn construct_in_realms(source: &str) -> Value {
@@ -124,6 +193,18 @@ fn construct_in_realms(source: &str) -> Value {
 fn interface_prototype() {
     let result = with_legacy_callable(include_str!("cases/interface_prototype.js"));
     assert_eq!(result.unwrap(), Value::Boolean(true));
+}
+
+/// Dictionary conversion closes the iterator on abrupt coercion and checks
+/// for duplicate names after normalization, using the original intrinsics.
+#[test]
+fn compile_options_order() {
+    let policy = conformance_policy();
+    let wasm = Wasm::default();
+    let host = Javascript::new(&wasm, policy.clone(), Limits::default());
+    let realm = run(jillclimb_extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+    let check = program(include_str!("cases/compile_options_order.js"));
+    assert_eq!(run(realm.execute(&check)).unwrap(), Value::Boolean(true));
 }
 
 /// A host object with `[[IsHTMLDDA]]` is still an options dictionary, not a
@@ -900,4 +981,14 @@ fn callback_function_realm() {
         bytes = bytes
     ));
     assert_eq!(result, Value::Number(0.0));
+}
+
+/// Reflection compares exact UTF-16 names and copies each matching payload
+/// into fresh storage without consulting guest prototypes.
+#[test]
+fn custom_section_identity() {
+    assert_eq!(
+        construct_in_realms(include_str!("cases/custom_section_identity.js")),
+        Value::Boolean(true)
+    );
 }

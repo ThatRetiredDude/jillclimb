@@ -1005,3 +1005,46 @@ fn default_constructor_prototype_realm() {
     let inspect = include_str!("cases/default_constructor_prototype_realm_inspect.js");
     compare_restored_jobs(setup, 0, inspect);
 }
+
+/// A resolver can revoke secondary realms after EOF. The final grant
+/// check must still prevent publication.
+#[test]
+fn recheck_grant_after_function_resolution() {
+    let policy = Policy::default();
+    let host = Services::default();
+    let live = host.start(&policy);
+    let key = jillclimb::HostFunctionKey(11);
+    run(live.install(
+        None,
+        "notify",
+        HostBinding::KeyedFunction {
+            arity: 0,
+            service: SIGNAL,
+            key,
+        },
+    ))
+    .unwrap();
+    eval(
+        &live,
+        include_str!("cases/failed_eof_precedes_final_grant_check.js"),
+    )
+    .unwrap();
+    let mut out = Output::new(Encoding::Fixed);
+    let saved = live.snapshot(&mut out).unwrap();
+    assert!(matches!(
+        run(Realm::restore_with_functions(
+            &host,
+            &policy,
+            &saved,
+            &mut out.input(),
+            |requested| {
+                assert_eq!(requested, key);
+                host.grant.store(false, Relaxed);
+                Ok(Some(SIGNAL))
+            }
+        )),
+        Err(SnapshotError::Fault(Fault::MissingCapability(
+            Capability::SecondaryRealms
+        )))
+    ));
+}

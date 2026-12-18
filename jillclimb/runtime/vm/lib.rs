@@ -19,7 +19,9 @@ use jillclimb_call::{BuiltinStep, Call, ErrorKind};
 use jillclimb_collection::{CollectionAccess, Collections};
 use jillclimb_cursor::Cursor;
 use jillclimb_environment::{BindingKind, EnvironmentAccess, Environments, SnapshotLink};
-use jillclimb_extension::{ExtensionHost, ExtensionId, HostBinding, OrdinaryProperty, OwnValue};
+use jillclimb_extension::{
+    ExtensionHost, ExtensionId, HostBinding, HostFunctionKey, OrdinaryProperty, OwnValue,
+};
 use jillclimb_frames::{Arguments, RegisterHost, Stack, StackHost, View};
 use jillclimb_functions::Invocation;
 use jillclimb_gc::{Gc, Space};
@@ -297,9 +299,10 @@ impl<'h, H: Runtime> Realm<'h, H> {
     /// lost grants or undo past effects in an image an older reader already
     /// accepted and saved again. Use only images whose history you trust.
     ///
-    /// Host functions start unbound. Recover a trusted handle with
-    /// [`Self::trusted_restored_object`] and call [`Self::bind_function`]
-    /// only if every alias may use the service.
+    /// Host functions start unbound. Use [`Self::restore_with_functions`]
+    /// for functions registered with a stable key. Otherwise recover a
+    /// handle with [`Self::trusted_restored_object`] and call
+    /// [`Self::bind_function`] only if every alias may use the service.
     pub async fn restore<R>(
         host: &'h H,
         policy: &Policy,
@@ -312,6 +315,66 @@ impl<'h, H: Runtime> Realm<'h, H> {
         let mut state = State::new(policy);
         let roots = Roots::new(host);
         pin!(state.restore(host, policy, checkpoint, reader, &roots)).await?;
+        Self::restored(host, state, roots).map_err(Into::into)
+    }
+
+    /// Restore an authenticated snapshot and authorize keyed host functions.
+    /// Authenticate the stream and checkpoint together before calling this.
+    /// Scope the resolver to the tenant and capabilities allowed on this resume.
+    ///
+    /// After validation and EOF, the resolver looks up each keyed function
+    /// once, regardless of its aliases or current name. Return a local
+    /// service to grant all aliases access, `None` to leave them unbound,
+    /// or an error to reject the restore. Lookups must be bounded and
+    /// synchronous. Unkeyed functions remain unbound.
+    pub async fn restore_with_functions<R, F>(
+        host: &'h H,
+        policy: &Policy,
+        checkpoint: &Checkpoint,
+        reader: &mut R,
+        mut resolve: F,
+    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+        F: FnMut(HostFunctionKey) -> Result<Option<ExtensionId>, H::Error> + Send,
+    {
+        let mut state = State::new(policy);
+        let roots = Roots::new(host);
+        pin!(state.restore(host, policy, checkpoint, reader, &roots)).await?;
+        if let Some(heap) = &mut state.heap {
+            for index in 0..heap.slot_count()? {
+                state.budget.check(host)?;
+                if let Some(ObjectKind::KeyedHostFunction { key, .. }) = heap.object_at(index)? {
+                    let service = resolve(key).map_err(Fault::Host)?;
+                    heap.set_kind(
+                        ObjectId::new(index),
+                        ObjectKind::KeyedHostFunction { key, service },
+                    )?;
+                }
+            }
+        }
+        // Dropping the resolver's captures can change the host's policy too.
+        drop(resolve);
+        state.budget.check(host)?;
+        Self::restored(host, state, roots).map_err(Into::into)
+    }
+
+    fn restored(
+        host: &'h H,
+        mut state: State<H>,
+        roots: Roots<'h, H>,
+    ) -> Result<Self, Fault<H::Error>> {
+        // The reader and the function resolver can revoke earlier grants.
+        let secondary = state.heap.as_ref().is_some_and(Heap::has_secondary);
+        if secondary {
+            jillclimb_realm_permission::authorize(host, &mut state.budget).map_err(Fault::widen)?;
+        }
+        state.buffers.authorize_shared(host, &mut state.budget)?;
+        if secondary {
+            // A shared binding callback can withdraw permission to publish
+            // the child and its queued jobs.
+            jillclimb_realm_permission::authorize(host, &mut state.budget).map_err(Fault::widen)?;
+        }
         let mut realm = Self::with_state(host, state);
         realm.roots = roots;
         Ok(realm)
@@ -440,9 +503,50 @@ impl<'h, H: Runtime> Realm<'h, H> {
         ))
     }
 
+    /// Call a private host function with no arguments and install its fresh
+    /// result on the global. The returned handle controls all its methods.
+    /// Use during trusted setup before guest code can alter intrinsics.
+    /// Setup charges live storage and preserves guest fuel. If initialization
+    /// fails or is interrupted after the grant is created, discard this realm.
+    pub async fn install_extension(
+        &self,
+        name: &str,
+        binding: HostBinding,
+    ) -> Result<ObjectHandle<'_>, ExecutionError<H::Error>> {
+        let Some(mut lease) = WriteLease::new(&self.state, self) else {
+            return Err(ExecutionError::Busy);
+        };
+        let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
+        let heap = pin!(self.heap(&mut state.budget, &mut state.heap)).await?;
+        let mut setup = state.budget.host_setup();
+        let budget = setup.budget();
+        let (grant, key) = pin!(jillclimb_extension::initializer(
+            self.host, budget, heap, name, binding
+        ))
+        .await?;
+        changes.mark();
+        pin!(jillclimb_extension::initialize(
+            self.host,
+            budget,
+            heap,
+            jillclimb_extension::HostStores {
+                integers: &mut state.integers,
+                buffers: &mut state.buffers,
+                collections: &mut state.collections,
+                roots: Some(&self.roots),
+            },
+            grant,
+            key
+        ))
+        .await?;
+        changes.publish(self.host, budget)?;
+        Ok(ObjectHandle(self.own(budget, Value::Object(grant))?))
+    }
+
     /// Explicitly bind a host function or revoke all its aliases with
-    /// `None`. Use trusted object identities from this realm. Never take
-    /// the service or the identity to authorize from an untrusted snapshot.
+    /// `None`. Revocation applies to this instance. Snapshots retain the key
+    /// and require fresh authorization. Never take the service or the
+    /// identity to authorize from an untrusted snapshot.
     pub fn bind_function(
         &self,
         object: &ObjectHandle<'_>,
@@ -2386,15 +2490,13 @@ impl<H: Runtime> State<H> {
                 validate_root(self.heap.as_ref(), &self.integers, v)
             })?;
         }
-        self.finish_restore(host, input, secondary)
+        self.finish_restore(input)
     }
 
     /// Reconcile every charge before reading EOF and checking the last grant.
     fn finish_restore<R>(
         &mut self,
-        host: &H,
         input: Decoder<'_, H, R>,
-        secondary: bool,
     ) -> Result<(), SnapshotError<H::Error, R::Error>>
     where
         R: Reader,
@@ -2408,18 +2510,7 @@ impl<H: Runtime> State<H> {
         )
         .map_err(Fault::widen)?;
         input.reconcile(&self.budget)?;
-        input.finish()?;
-        if secondary {
-            // Host storage and the reader's EOF check may revoke a grant.
-            jillclimb_realm_permission::authorize(host, &mut self.budget).map_err(Fault::widen)?;
-        }
-        self.buffers.authorize_shared(host, &mut self.budget)?;
-        if secondary {
-            // A shared binding callback may withdraw permission to publish
-            // the child and its queued jobs after the EOF check.
-            jillclimb_realm_permission::authorize(host, &mut self.budget).map_err(Fault::widen)?;
-        }
-        Ok(())
+        input.finish()
     }
 
     /// Separate the polling frames so temporary results with large host

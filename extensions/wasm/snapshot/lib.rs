@@ -12,8 +12,9 @@ use willclimb::{
     SnapshotError, SnapshotReader, SnapshotWriter, Store, Value, module,
 };
 
-// Version 9 records the persistent host handle of the bridge binding.
-pub const SNAPSHOT_VERSION: u32 = 9;
+// Version 10 stores native methods and their private contexts in the paired JS heap.
+// Method IDs and the layout of these records are part of this format.
+pub const SNAPSHOT_VERSION: u32 = 10;
 
 /// Fallible, in-memory storage for immutable modules. References must
 /// remain stable until the store is dropped. No I/O.

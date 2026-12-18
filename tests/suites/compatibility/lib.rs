@@ -238,6 +238,18 @@ pub const HOST_CASES: &[HostCase] = &[
         record: record_roots,
         restore: restore_roots,
     },
+    HostCase {
+        name: "host_methods",
+        first: (37, 25),
+        record: jillclimb_shared::record_host_methods,
+        restore: jillclimb_shared::restore_host_methods,
+    },
+    HostCase {
+        name: "function_key",
+        first: (37, 25),
+        record: jillclimb_shared::record_function_key,
+        restore: jillclimb_shared::restore_function_key,
+    },
 ];
 
 pub struct HostCase {

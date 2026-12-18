@@ -4,6 +4,8 @@ interpreter_library(
     name = "binary",
     src = "lib.rs",
     visibility = [
+        "//extensions/wasm/strings:__pkg__",
+        "//extensions/wasm/values:__pkg__",
         "//jillclimb:__subpackages__",
         "//tests/suites:__subpackages__",
     ],

@@ -8,10 +8,10 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use jillclimb::bytecode::{Instruction, Target};
 use jillclimb::{
     CacheReader, CacheRecord, Checkpoint, CompileOptions, ExtensionHost, ExtensionId, Fault, Host,
-    HostBinding, HostCall, HostResult, Limit, MemoryId, MirrorTransfer, Policy, Program,
-    ProgramSlot, PumpError, Realm, RealmSetup, Request, Resource, SecondaryRealmHost, SharedId,
-    SharedMemory, SharedPrefix, SharedToken, SnapshotError, Timeout, Value, WaitQueue, compile,
-    export_cache, import_cache,
+    HostBinding, HostCall, HostFunctionKey, HostResult, Limit, MemoryId, MirrorTransfer, Policy,
+    Program, ProgramSlot, PumpError, Realm, RealmSetup, Request, Resource, SecondaryRealmHost,
+    SharedId, SharedMemory, SharedPrefix, SharedToken, SnapshotError, Timeout, Value, WaitQueue,
+    compile, export_cache, import_cache,
 };
 use jillclimb_fixture_text::{Input, Text};
 use jillclimb_host::{ChildGrant, Local, ManualClock, run};
@@ -49,8 +49,14 @@ macro_rules! storage {
 const ALIAS: ExtensionId = ExtensionId::new(1);
 const CHILD: ExtensionId = ExtensionId::new(2);
 const PROTECT: ExtensionId = ExtensionId::new(3);
+const PROTECT_KEY: HostFunctionKey = HostFunctionKey(u64::MAX);
 const INITIALIZE: ExtensionId = ExtensionId::new(4);
 const PUBLISH: ExtensionId = ExtensionId::new(5);
+const FACTORY_KEY: HostFunctionKey = HostFunctionKey(20);
+const FACTORY: ExtensionId = ExtensionId::new(6);
+const RESUMED: ExtensionId = ExtensionId::new(7);
+const GET_CONTEXT: u32 = u32::MAX;
+const GET_TARGET: u32 = 0;
 const OWNERS: [MemoryId; 2] = [MemoryId(7), MemoryId(11)];
 static SETUP: RealmSetup = RealmSetup::new(None, &[]);
 const KEY: SharedId = SharedId::new(0);
@@ -115,6 +121,30 @@ impl ExtensionHost for Services<'_> {
         service: ExtensionId,
         mut call: HostCall<'_, Self>,
     ) -> Result<Option<HostResult>, Self::Error> {
+        if service == FACTORY {
+            assert_eq!(call.method_id(), None);
+            let [Value::Object(context), Value::Boolean(constructor)] = *call.arguments() else {
+                panic!("expected a context and constructor flag")
+            };
+            let method = if constructor { GET_TARGET } else { GET_CONTEXT };
+            let id = call
+                .method("native", 0, context, method, constructor)
+                .await
+                .unwrap();
+            return Ok(Some(HostResult::Return(Value::Object(id))));
+        }
+        if service == RESUMED {
+            let context = call.context().unwrap();
+            let id = match call.method_id().unwrap() {
+                GET_CONTEXT => {
+                    assert_eq!(call.new_target(), None);
+                    context
+                }
+                GET_TARGET => call.new_target().unwrap_or(context),
+                _ => panic!("unexpected method"),
+            };
+            return Ok(Some(HostResult::Return(Value::Object(id))));
+        }
         if service == CHILD {
             return Ok(Some(HostResult::CreateRealm(&SETUP)));
         }
@@ -190,6 +220,107 @@ fn script(source: &str) -> Program<Vec<u8>> {
         &Policy::permissive(),
     ))
     .unwrap()
+}
+
+/// # Panics
+/// The guest must keep a reference after deleting the original property.
+pub fn record_function_key() -> (Checkpoint, Text) {
+    let host = Services::default();
+    let realm = Realm::new(&host, &Policy::permissive());
+    run(realm.install(
+        None,
+        "protect",
+        HostBinding::KeyedFunction {
+            arity: 1,
+            service: PROTECT,
+            key: PROTECT_KEY,
+        },
+    ))
+    .unwrap();
+    let setup = script(include_str!("cases/function_key.js"));
+    assert_eq!(run(realm.execute(&setup)).unwrap(), Value::Boolean(true));
+    let mut out = Text::default();
+    let checkpoint = realm.snapshot(&mut out).unwrap();
+    (checkpoint, out)
+}
+
+/// # Panics
+/// An authorized key must grant the saved alias access to the service.
+pub fn restore_function_key(checkpoint: &Checkpoint, data: &[u8]) {
+    let host = Services::default();
+    let realm = run(Realm::restore_with_functions(
+        &host,
+        &Policy::permissive(),
+        checkpoint,
+        &mut Input::new(data),
+        |key| Ok((key == PROTECT_KEY).then_some(PROTECT)),
+    ))
+    .unwrap();
+    let probe = script(include_str!("cases/function_key_resume.js"));
+    assert_eq!(run(realm.execute(&probe)).unwrap(), Value::Boolean(true));
+}
+
+/// # Panics
+/// Method aliases must outlive the global property that created them.
+pub fn record_host_methods() -> (Checkpoint, Text) {
+    let host = Services::default();
+    let realm = Realm::new(&host, &Policy::permissive());
+    for (binding, setup) in [
+        (
+            HostBinding::Function {
+                arity: 2,
+                service: FACTORY,
+            },
+            include_str!("cases/unkeyed_method.js"),
+        ),
+        (
+            HostBinding::KeyedFunction {
+                arity: 2,
+                service: FACTORY,
+                key: FACTORY_KEY,
+            },
+            include_str!("cases/host_methods.js"),
+        ),
+    ] {
+        run(realm.install(None, "factory", binding)).unwrap();
+        assert_eq!(
+            run(realm.execute(&script(setup))).unwrap(),
+            Value::Boolean(true)
+        );
+    }
+    let mut out = Text::default();
+    let checkpoint = realm.snapshot(&mut out).unwrap();
+    (checkpoint, out)
+}
+
+/// # Panics
+/// A single grant must authorize the original aliases and leave methods
+/// created through an unkeyed function unbound.
+pub fn restore_host_methods(checkpoint: &Checkpoint, data: &[u8]) {
+    let host = Services::default();
+    let mut grants = 0;
+    let realm = run(Realm::restore_with_functions(
+        &host,
+        &Policy::permissive(),
+        checkpoint,
+        &mut Input::new(data),
+        |key| {
+            assert_eq!(key, FACTORY_KEY);
+            grants += 1;
+            Ok(Some(RESUMED))
+        },
+    ))
+    .unwrap();
+    assert_eq!(grants, 1);
+    let probe = script(include_str!("cases/host_methods_resume.js"));
+    assert_eq!(run(realm.execute(&probe)).unwrap(), Value::Boolean(true));
+    let unkeyed = script(include_str!("cases/unkeyed_method_resume.js"));
+    assert!(matches!(
+        run(realm.execute(&unkeyed)),
+        Err(jillclimb::ExecutionError::Fault(Fault::MissingCapability(
+            jillclimb::Capability::Extension
+        )))
+    ));
 }
 
 /// Freeze a protected local buffer and a shared wait beyond the clock's range.
@@ -626,12 +757,19 @@ pub fn restore_only(name: &str, checkpoint: &Checkpoint, data: &[u8]) {
         block,
         ..Services::default()
     };
-    let realm = run(Realm::restore(
-        &host,
-        &Policy::permissive(),
-        checkpoint,
-        &mut Input::new(data),
-    ))
+    let policy = Policy::permissive();
+    let mut input = Input::new(data);
+    let realm = if matches!(name, "" | "function_key") {
+        run(Realm::restore_with_functions(
+            &host,
+            &policy,
+            checkpoint,
+            &mut input,
+            |key| Ok((key == PROTECT_KEY).then_some(PROTECT)),
+        ))
+    } else {
+        run(Realm::restore(&host, &policy, checkpoint, &mut input))
+    }
     .unwrap();
     assert_eq!(
         realm.used(Resource::Fuel).unwrap(),

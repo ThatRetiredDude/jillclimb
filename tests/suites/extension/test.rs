@@ -13,9 +13,10 @@ use jillclimb_bigint_store::{BigIntHost, BigInts};
 use jillclimb_bootstrap::{additional_capacity, initialize, populate};
 use jillclimb_buffers::{BufferHost, Buffers};
 use jillclimb_call::{Call, ErrorKind};
+use jillclimb_collection::{CollectionAccess, Collections};
 use jillclimb_extension::{
-    ExtensionHost, ExtensionId, HostBinding, HostCall, HostResult, OwnValue, RealmSetup, bind,
-    inspect_ordinary, install, invoke,
+    ExtensionHost, ExtensionId, HostBinding, HostCall, HostResult, HostStores, OwnValue,
+    RealmSetup, Target, bind, inspect_ordinary, install, invoke,
 };
 use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind};
 use jillclimb_heap_test_host::{Local, ready};
@@ -36,6 +37,15 @@ impl Host for Services {
 
     fn cancelled(&self) -> bool {
         self.cancel.load(Relaxed)
+    }
+}
+
+impl CollectionAccess for Services {
+    type CollectionError = TryReserveError;
+    type Tables = Local;
+
+    fn collection_provider(&self) -> &Local {
+        &Local
     }
 }
 
@@ -257,12 +267,26 @@ fn installation_and_binding() {
     assert_eq!(host.calls.load(Relaxed), 0);
 }
 
+fn stores<'a>(
+    integers: &'a mut BigInts<Services>,
+    buffers: &'a mut Buffers<Services>,
+    collections: &'a mut Collections<Services>,
+) -> HostStores<'a, Services> {
+    HostStores {
+        integers,
+        buffers,
+        collections,
+        roots: None,
+    }
+}
+
 /// Only valid guest values can return or throw. Refusal, forged handles and
 /// capability denial bypass guest exception handling.
 #[test]
 fn explicit_completions() {
+    let mut collections = Collections::<Services>::new();
     let mut buffers = Buffers::new();
-    let integers = BigInts::new();
+    let mut integers = BigInts::new();
     let host = Services::default();
     let mut budget = Budget::new(&Policy::permissive());
     let mut heap = ready(initialize(&host, &mut budget)).unwrap();
@@ -274,6 +298,19 @@ fn explicit_completions() {
         args: &[text],
         new_target: None,
     };
+    let binding = HostBinding::Function {
+        arity: 1,
+        service: ExtensionId::new(1),
+    };
+    let callee = ready(install(
+        &host,
+        &mut budget,
+        &mut heap,
+        None,
+        "demo",
+        binding,
+    ))
+    .unwrap();
     let construct = Call {
         new_target: Some(id),
         ..call
@@ -282,45 +319,42 @@ fn explicit_completions() {
         ready(invoke(
             &host,
             &mut budget,
-            &heap,
-            &integers,
-            &mut buffers,
-            jillclimb_extension::Service {
-                id: Some(ExtensionId::new(1)),
-                roots: None
-            },
+            &mut heap,
+            stores(&mut integers, &mut buffers, &mut collections),
+            Target::Start(callee),
             construct
         ))
         .unwrap(),
         HostResult::Error(ErrorKind::Type)
     );
+    bind(&host, &mut budget, &mut heap, callee, None).unwrap();
     assert!(matches!(
         ready(invoke(
             &host,
             &mut budget,
-            &heap,
-            &integers,
-            &mut buffers,
-            jillclimb_extension::Service {
-                id: None,
-                roots: None
-            },
+            &mut heap,
+            stores(&mut integers, &mut buffers, &mut collections),
+            Target::Start(callee),
             call
         )),
         Err(Fault::MissingCapability(Capability::Extension))
     ));
     assert_eq!(host.calls.load(Relaxed), 0);
     let mut method = |i| {
+        bind(
+            &host,
+            &mut budget,
+            &mut heap,
+            callee,
+            Some(ExtensionId::new(i)),
+        )
+        .unwrap();
         ready(invoke(
             &host,
             &mut budget,
-            &heap,
-            &integers,
-            &mut buffers,
-            jillclimb_extension::Service {
-                id: Some(ExtensionId::new(i)),
-                roots: None,
-            },
+            &mut heap,
+            stores(&mut integers, &mut buffers, &mut collections),
+            Target::Start(callee),
             call,
         ))
     };
@@ -340,30 +374,39 @@ fn explicit_completions() {
 /// Cancellation stops a pending extension call under both policies.
 #[test]
 fn suspended_call() {
+    let mut collections = Collections::<Services>::new();
     let mut buffers = Buffers::new();
-    let integers = BigInts::new();
+    let mut integers = BigInts::new();
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Services::default();
         let mut budget = Budget::new(&policy);
-        let heap = ready(initialize(&host, &mut budget)).unwrap();
+        let mut heap = ready(initialize(&host, &mut budget)).unwrap();
         let call = Call {
             receiver: Value::Undefined,
             args: &[],
             new_target: None,
         };
-        let service = Some(ExtensionId::new(6));
+        let binding = HostBinding::Function {
+            arity: 0,
+            service: ExtensionId::new(6),
+        };
+        let callee = ready(install(
+            &host,
+            &mut budget,
+            &mut heap,
+            None,
+            "demo",
+            binding,
+        ))
+        .unwrap();
         {
             let mut cx = Context::from_waker(Waker::noop());
             let mut future = pin!(invoke(
                 &host,
                 &mut budget,
-                &heap,
-                &integers,
-                &mut buffers,
-                jillclimb_extension::Service {
-                    id: service,
-                    roots: None
-                },
+                &mut heap,
+                stores(&mut integers, &mut buffers, &mut collections),
+                Target::Start(callee),
                 call
             ));
             assert!(future.as_mut().poll(&mut cx).is_pending());
@@ -380,11 +423,25 @@ fn suspended_call() {
 /// Invalid arguments and receivers cannot reach a host callback.
 #[test]
 fn validate_before_effects() {
+    let mut collections = Collections::<Services>::new();
     let mut buffers = Buffers::new();
-    let integers = BigInts::new();
+    let mut integers = BigInts::new();
     let host = Services::default();
     let mut budget = Budget::new(&Policy::permissive());
-    let heap = ready(initialize(&host, &mut budget)).unwrap();
+    let mut heap = ready(initialize(&host, &mut budget)).unwrap();
+    let binding = HostBinding::Function {
+        arity: 1,
+        service: ExtensionId::new(2),
+    };
+    let callee = ready(install(
+        &host,
+        &mut budget,
+        &mut heap,
+        None,
+        "demo",
+        binding,
+    ))
+    .unwrap();
     let invalid = Value::Object(ObjectId::new(u32::MAX));
     let missing = Value::BigInt(BigIntId::new(1));
     for (receiver, arg) in [
@@ -401,13 +458,9 @@ fn validate_before_effects() {
         let error = ready(invoke(
             &host,
             &mut budget,
-            &heap,
-            &integers,
-            &mut buffers,
-            jillclimb_extension::Service {
-                id: Some(ExtensionId::new(2)),
-                roots: None,
-            },
+            &mut heap,
+            stores(&mut integers, &mut buffers, &mut collections),
+            Target::Start(callee),
             call,
         ))
         .unwrap_err();
@@ -420,8 +473,9 @@ fn validate_before_effects() {
 /// Each restored identity needs an explicit grant from the new host.
 #[test]
 fn snapshot_omits_authority() {
+    let mut collections = Collections::<Services>::new();
     let mut buffers = Buffers::new();
-    let integers = BigInts::new();
+    let mut integers = BigInts::new();
     let old = Services::default();
     let limits = Policy::default();
     let mut budget = Budget::new(&limits);
@@ -493,13 +547,9 @@ fn snapshot_omits_authority() {
         ready(invoke(
             &host,
             &mut resumed,
-            &restored,
-            &integers,
-            &mut buffers,
-            jillclimb_extension::Service {
-                id: unbound,
-                roots: None
-            },
+            &mut restored,
+            stores(&mut integers, &mut buffers, &mut collections),
+            Target::Start(saved),
             call
         )),
         Err(Fault::MissingCapability(Capability::Extension))
@@ -513,20 +563,17 @@ fn snapshot_omits_authority() {
         Some(ExtensionId::new(2)),
     )
     .unwrap();
-    let ObjectKind::HostFunction(grant) = restored.kind(saved).unwrap() else {
-        panic!("lost alias")
-    };
+    assert_eq!(
+        restored.kind(saved).unwrap(),
+        ObjectKind::HostFunction(Some(ExtensionId::new(2)))
+    );
     assert_eq!(
         ready(invoke(
             &host,
             &mut resumed,
-            &restored,
-            &integers,
-            &mut buffers,
-            jillclimb_extension::Service {
-                id: grant,
-                roots: None
-            },
+            &mut restored,
+            stores(&mut integers, &mut buffers, &mut collections),
+            Target::Start(saved),
             call
         ))
         .unwrap(),
@@ -592,6 +639,14 @@ fn explicit_child_bindings() {
                 service: SERVICE,
             },
         ),
+        (
+            "keyed",
+            HostBinding::KeyedFunction {
+                service: SERVICE,
+                arity: 0,
+                key: jillclimb_extension::HostFunctionKey(1),
+            },
+        ),
         ("legacy", HostBinding::HtmlDda { service: SERVICE }),
         ("\u{1f310}", HostBinding::Object),
         ("source", HostBinding::AbstractModuleSource),
@@ -649,6 +704,12 @@ fn explicit_child_bindings() {
                     HostBinding::Function { service, .. } => {
                         ObjectKind::HostFunction(Some(service))
                     }
+                    HostBinding::KeyedFunction { service, key, .. } => {
+                        ObjectKind::KeyedHostFunction {
+                            key,
+                            service: Some(service),
+                        }
+                    }
                     HostBinding::HtmlDda { service } => ObjectKind::HtmlDda(Some(service)),
                     HostBinding::Object => ObjectKind::Ordinary,
                     HostBinding::Global => {
@@ -661,7 +722,10 @@ fn explicit_child_bindings() {
                         continue;
                     }
                 };
-                let proto = if matches!(binding, HostBinding::Function { .. }) {
+                let proto = if matches!(
+                    binding,
+                    HostBinding::Function { .. } | HostBinding::KeyedFunction { .. }
+                ) {
                     Intrinsic::FunctionPrototype
                 } else {
                     Intrinsic::ObjectPrototype

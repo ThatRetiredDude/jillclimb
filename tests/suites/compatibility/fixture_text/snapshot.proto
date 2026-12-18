@@ -357,6 +357,11 @@ message Object {
   optional uint64 index = 149;
   optional Object_IterationKind iteration_kind = 150;
   optional uint32 duration_fractional_digits = 151 [(atom_bits) = 8];
+  optional uint64 host_function_key = 152;
+  optional uint32 host_binding_id = 153;
+  optional uint32 host_context_id = 154;
+  optional uint32 host_method_id = 155;
+  optional bool host_constructor = 156;
 }
 
 message Span {
@@ -778,6 +783,8 @@ enum Object_Kind {
   OBJECT_PROXY = 82;
   OBJECT_PROXY_REVOKER = 83;
   OBJECT_INTL = 84;
+  OBJECT_KEYED_HOST_FUNCTION = 85;
+  OBJECT_HOST_METHOD = 86;
   OBJECT_REGEXP = 104;
 }
 

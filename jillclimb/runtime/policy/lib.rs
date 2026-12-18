@@ -446,22 +446,24 @@ impl Budget {
         E: Error + Send + 'static,
         F: Future<Output = Result<T, E>> + Send,
     {
-        if self.needs(Resource::Fuel, 0) {
-            pin!(self.wait(host, Resource::Fuel, 0))
-                .await
-                .map_err(Stop::fault)?;
+        pin!(self.admit_fuel(host, 0)).await.map_err(Stop::fault)?;
+        let result = pin!(poll_request(host, start)).await;
+        self.finish_request(host, result)
+    }
+
+    /// The request may borrow this budget to allocate interpreter results.
+    /// Complete both ordinary and metered calls after dropping the request.
+    pub fn finish_request<H, T, E>(
+        &mut self,
+        host: &H,
+        result: Result<T, Fault<E>>,
+    ) -> Result<T, Fault<E>>
+    where
+        H: Cancellation,
+    {
+        if matches!(result, Err(Fault::Cancelled)) {
+            return Err(self.stop(Stop::Cancelled));
         }
-        self.poll(host).map_err(Stop::fault)?;
-        let result = {
-            let mut request = pin!(start());
-            poll_fn(|cx| {
-                checked_poll(
-                    || self.poll(host).map_err(Stop::fault),
-                    || request.as_mut().poll(cx).map_err(Fault::Host),
-                )
-            })
-            .await
-        };
         // Latch cancellation from the request's destructor even after a
         // refusal. An error accepted before cleanup remains the first cause.
         let cleanup = self.poll(host);
@@ -853,4 +855,29 @@ fn storage_bytes<T>(slots: usize) -> Result<usize, Stop> {
     let bytes = slots.checked_mul(size_of::<T>()).ok_or(Stop::Overflow)?;
     isize::try_from(bytes).map_err(|_| Stop::Overflow)?;
     Ok(bytes)
+}
+
+/// Keep checking cancellation while the host has exclusive access to a meter.
+pub async fn poll_request<H, F, T, E>(
+    host: &H,
+    start: impl FnOnce() -> F + Send,
+) -> Result<T, Fault<E>>
+where
+    H: Cancellation,
+    F: Future<Output = Result<T, E>> + Send,
+{
+    let mut request = pin!(start());
+    poll_fn(|cx| {
+        checked_poll(
+            || {
+                if host.is_cancelled() {
+                    Err(Fault::Cancelled)
+                } else {
+                    Ok(())
+                }
+            },
+            || request.as_mut().poll(cx).map_err(Fault::Host),
+        )
+    })
+    .await
 }

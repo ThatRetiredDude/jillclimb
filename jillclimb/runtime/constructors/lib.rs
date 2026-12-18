@@ -73,6 +73,8 @@ where
             id = target;
         } else if let ObjectKind::Proxy { kind, .. } = kind {
             return Ok(kind == ProxyKind::Constructor);
+        } else if let ObjectKind::HostMethod { constructor, .. } = kind {
+            return Ok(constructor);
         } else if let ObjectKind::Function {
             program, function, ..
         } = kind

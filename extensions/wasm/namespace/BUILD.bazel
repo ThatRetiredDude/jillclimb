@@ -1,0 +1,11 @@
+load("//extensions:rust.bzl", "extension_library")
+
+extension_library(
+    name = "namespace",
+    src = "lib.rs",
+    visibility = ["//extensions/wasm:__subpackages__"],
+    deps = [
+        "//extensions/wasm/operands",
+        "//jillclimb",
+    ],
+)

@@ -11,9 +11,9 @@ use std::task::{Context, Poll, Waker};
 
 use jillclimb::{
     BigIntId, Capability, CompileOptions, ErrorKind, ExecutionError, ExtensionHost, ExtensionId,
-    Fault, Host, HostBinding, HostCall, HostResult, Limit, ObjectId, ObjectPreview, OwnValue,
-    Policy, Pristine, Realm, Resource, StringId, SymbolId, Value, compile, export_cache,
-    import_cache,
+    Fault, Host, HostArguments, HostAttributes, HostBinding, HostCall, HostResult, HostResume,
+    Limit, ObjectId, ObjectPreview, OwnValue, Policy, Pristine, Realm, Resource, StringId,
+    SymbolId, Value, compile, export_cache, import_cache,
 };
 use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
@@ -60,7 +60,7 @@ impl ExtensionHost for Services {
     async fn extension(
         &self,
         service: ExtensionId,
-        call: HostCall<'_, Self>,
+        mut call: HostCall<'_, Self>,
     ) -> Result<Option<HostResult>, Self::Error> {
         self.requests.fetch_add(1, Relaxed);
         *self.receiver.lock().unwrap() = Some(call.receiver());
@@ -103,6 +103,162 @@ impl ExtensionHost for Services {
             (7, Value::String(id)) => Some(HostResult::EvaluateScript(id)),
             (7, _) => Some(HostResult::Error(ErrorKind::Type)),
             (8, _) => Some(HostResult::EvaluateScript(StringId::new(1_000_000))),
+            (9, Value::Object(object)) => {
+                assert!(call.owns_index(object, 0).await.unwrap());
+                assert!(!call.owns_index(object, 1).await.unwrap());
+                assert_eq!(call.own_data(object, 0u32).await.unwrap(), Value::Undefined);
+                assert_eq!(call.own_data(object, 1u32).await.unwrap(), Value::Undefined);
+                let array = call.array().await.unwrap();
+                let text = call.intern_str("a\0🪁").await.unwrap();
+                // Identity tables bypass replaced constructors and methods.
+                for weak in [false, true] {
+                    let map = call.private_map(weak).await.unwrap();
+                    assert_eq!(call.map_get(map, value).unwrap(), Value::Undefined);
+                    call.map_set(map, value, Value::String(text)).await.unwrap();
+                    assert_eq!(call.map_get(map, value).unwrap(), Value::String(text));
+                }
+                let buffer = call.array_buffer(&[0, 128, 255]).await.unwrap();
+                let fields = [
+                    ("__proto__", value),
+                    ("text", Value::String(text)),
+                    ("bytes", Value::Object(buffer)),
+                ];
+                let record = call.record(&fields).await.unwrap();
+                let child = call.object(None).await.unwrap();
+                call.set_prototype(child, object).await.unwrap();
+                call.define_data(child, 0u32, value, HostAttributes::DATA)
+                    .await
+                    .unwrap();
+                assert_eq!(call.own_data(child, "0").await.unwrap(), value);
+                call.define_data(record, "child", Value::Object(child), HostAttributes::FIXED)
+                    .await
+                    .unwrap();
+                call.push(array, Value::Object(record)).await.unwrap();
+                Some(HostResult::Return(Value::Object(array)))
+            }
+            (10, Value::Object(array)) => {
+                assert_eq!(
+                    call.push(array, Value::Null).await,
+                    Err(jillclimb::OutputError)
+                );
+                assert_eq!(call.array().await, Err(jillclimb::OutputError));
+                return Err(Vec::<u8>::new().try_reserve(usize::MAX).unwrap_err());
+            }
+            (11, _) => {
+                const BYTES: &[u8] = &[1; 65_536];
+                call.array_buffer(BYTES)
+                    .await
+                    .ok()
+                    .map(|id| HostResult::Return(Value::Object(id)))
+            }
+            (12, _) => {
+                let invalid = Value::BigInt(BigIntId::new(u32::MAX));
+                assert_eq!(
+                    call.record(&[("bad", invalid)]).await,
+                    Err(jillclimb::OutputError)
+                );
+                Some(HostResult::Return(value))
+            }
+            (13, _) if call.method_id().is_none() => {
+                let context = call.record(&[]).await.unwrap();
+                let callback = call.method("invoke", 2, context, 1, true).await.unwrap();
+                Some(HostResult::Return(Value::Object(callback)))
+            }
+            (13, Value::Object(callee)) => {
+                assert_eq!(call.method_id(), Some(1));
+                let context = call.context().unwrap();
+                let state = HostResume {
+                    step: u32::from(call.new_target().is_some()),
+                    state: Value::Object(context),
+                };
+                if let Some((saved, result)) = call.resumed() {
+                    assert_eq!(state, saved);
+                    Some(match result {
+                        Ok(value) => HostResult::Return(value),
+                        Err(value) => HostResult::Throw(value),
+                    })
+                } else {
+                    let args = match call.arguments().get(1) {
+                        Some(&Value::Object(id)) => HostArguments::ArrayLike(id),
+                        Some(&arg) => HostArguments::One(arg),
+                        None => HostArguments::None,
+                    };
+                    Some(HostResult::Call {
+                        callee,
+                        receiver: call.receiver(),
+                        new_target: match call.arguments().get(2) {
+                            Some(&Value::Object(id)) => Some(id),
+                            _ => None,
+                        },
+                        args,
+                        resume: state,
+                    })
+                }
+            }
+            (14, Value::Object(callee)) => Some(HostResult::Call {
+                callee,
+                receiver: Value::Undefined,
+                new_target: None,
+                args: HostArguments::None,
+                resume: HostResume {
+                    step: 0,
+                    state: Value::BigInt(BigIntId::new(u32::MAX)),
+                },
+            }),
+            (15 | 16, Value::Object(old)) => {
+                let fresh = call.object(None).await.unwrap();
+                let result = if service.index() == 15 {
+                    call.set_prototype(old, fresh).await
+                } else {
+                    call.define_data(old, "key", Value::Null, HostAttributes::DATA)
+                        .await
+                };
+                assert_eq!(result, Err(jillclimb::OutputError));
+                assert_eq!(
+                    call.set_prototype(fresh, old).await,
+                    Err(jillclimb::OutputError)
+                );
+                None
+            }
+            // Persistent writes accept only writable data on ordinary
+            // null-prototype records. The first rejection blocks new output.
+            (17..=20, Value::Object(old)) => {
+                let state = call.state(&[("entry", Value::Null)]).await.unwrap();
+                let result = match service.index() {
+                    17 => call.put(old, "entry", value).await,
+                    18 => {
+                        call.freeze(state).await.unwrap();
+                        call.put(state, "entry", value).await
+                    }
+                    19 => {
+                        let get = call.method("get", 0, state, 0, false).await.unwrap();
+                        call.define_accessor(state, "entry", get, None)
+                            .await
+                            .unwrap();
+                        call.put(state, "entry", value).await
+                    }
+                    _ => call.freeze(old).await,
+                };
+                assert_eq!(result, Err(jillclimb::OutputError));
+                assert_eq!(
+                    call.put(state, "later", value).await,
+                    Err(jillclimb::OutputError)
+                );
+                Some(HostResult::Return(value))
+            }
+            // Reject ordinary objects as maps and primitives as weak keys.
+            (21, Value::Object(array)) => {
+                assert_eq!(call.map_get(array, value), Err(jillclimb::OutputError));
+                None
+            }
+            (22, _) => {
+                let map = call.private_map(true).await.unwrap();
+                assert_eq!(
+                    call.map_set(map, Value::Null, value).await,
+                    Err(jillclimb::OutputError)
+                );
+                None
+            }
             _ => None,
         })
     }
@@ -163,6 +319,112 @@ fn realm_local_bindings() {
         run(other.execute(&program)),
         Err(ExecutionError::Exception(_))
     ));
+}
+
+/// Guest callbacks preserve independent, private native continuations and
+/// propagate exceptions from both argument collection and the callee.
+#[test]
+fn guest_callback() {
+    let host = Services::default();
+    let policy = Policy::default();
+    let realm = Realm::new(&host, &policy);
+    let binding = HostBinding::Function {
+        arity: 0,
+        service: ExtensionId::new(13),
+    };
+    run(realm.install(None, "method", binding)).unwrap();
+    let program = run(compile(
+        &Local,
+        include_str!("cases/guest_callback.js"),
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+}
+
+/// Results use the realm's intrinsics and own data properties even when
+/// guest code replaces global constructors and adds inherited setters.
+#[test]
+fn host_output() {
+    let host = Services::default();
+    let policy = Policy::default();
+    let realm = Realm::new(&host, &policy);
+    let binding = HostBinding::Function {
+        arity: 1,
+        service: ExtensionId::new(9),
+    };
+    run(realm.install(None, "emit", binding)).unwrap();
+    let program = run(compile(
+        &Local,
+        include_str!("cases/host_output.js"),
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    assert_eq!(host.requests.load(Relaxed), 1);
+}
+
+/// Invalid output retains the interpreter fault even if the host returns
+/// its own error or claims success. The guest cannot catch that fault.
+#[test]
+fn invalid_output() {
+    let policy = Policy::default();
+    let program = run(compile(
+        &Local,
+        include_str!("cases/emit_array.js"),
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    for service in [10, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22] {
+        let host = Services::default();
+        let realm = Realm::new(&host, &policy);
+        let binding = HostBinding::Function {
+            arity: 1,
+            service: ExtensionId::new(service),
+        };
+        run(realm.install(None, "emit", binding)).unwrap();
+        assert!(matches!(
+            run(realm.execute(&program)),
+            Err(ExecutionError::Fault(Fault::InvalidState))
+        ));
+        assert_eq!(host.requests.load(Relaxed), 1);
+    }
+}
+
+/// Exhaustion while building a host result parks the original call and
+/// cancellation ends the wait without issuing a second request.
+#[test]
+fn suspended_output() {
+    let host = Services::default();
+    let mut policy = Policy::permissive();
+    let program = run(compile(
+        &Local,
+        include_str!("cases/emit_array.js"),
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    policy.set(Resource::Fuel, Limit::Finite(32_768));
+    let realm = Realm::new(&host, &policy);
+    let binding = HostBinding::Function {
+        arity: 1,
+        service: ExtensionId::new(11),
+    };
+    run(realm.install(None, "emit", binding)).unwrap();
+    let mut request = pin!(realm.execute(&program));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(request.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(host.requests.load(Relaxed), 1);
+    assert!(request.as_mut().poll(&mut cx).is_pending());
+    host.cancelled.store(true, Relaxed);
+    assert!(matches!(
+        request.as_mut().poll(&mut cx),
+        Poll::Ready(Err(ExecutionError::Fault(Fault::Cancelled)))
+    ));
+    assert_eq!(host.requests.load(Relaxed), 1);
 }
 
 /// Fresh and copied primary heaps admit host setup with zero guest CPU.

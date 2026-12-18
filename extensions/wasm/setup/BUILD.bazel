@@ -1,0 +1,20 @@
+load("//extensions:rust.bzl", "extension_library")
+
+extension_library(
+    name = "setup",
+    src = "lib.rs",
+    visibility = ["//extensions/wasm:__subpackages__"],
+    deps = [
+        "//extensions/wasm/execution",
+        "//extensions/wasm/interface",
+        "//extensions/wasm/items",
+        "//extensions/wasm/module",
+        "//extensions/wasm/namespace",
+        "//extensions/wasm/operands",
+        "//extensions/wasm/options",
+        "//extensions/wasm/resources",
+        "//extensions/wasm/strings",
+        "//extensions/wasm/values",
+        "//jillclimb",
+    ],
+)

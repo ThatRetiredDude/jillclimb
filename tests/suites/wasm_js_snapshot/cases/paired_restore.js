@@ -1,3 +1,5 @@
+if (W.Module.imports(mod)[0].name !== "effect") throw 7;
+if (W.Module.exports(mod)[0].name !== "mem") throw 8;
 if (glob.value !== obj || calls !== 1) throw 1;
 new W.Instance(unused);
 if (inst.exports.mem.buffer !== array.buffer) throw 2;

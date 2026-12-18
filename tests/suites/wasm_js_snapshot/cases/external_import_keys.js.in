@@ -8,6 +8,11 @@
             inside = make({{x, y:x}});
             return y;
         }} }});
-        inside.x.value === x && inside.y.value === x &&
-            outside.x.value === x && outside.y.value === y
-        
+        if (inside.x.value !== x || inside.y.value !== x ||
+            outside.x.value !== x || outside.y.value !== y) throw 1;
+        // Leave dead entries before each kind of movable externref.
+        var discarded = [Symbol(), String(7654321), BigInt(7654321)];
+        discarded = null;
+        var text = String(1234567), symbol = Symbol(), big = BigInt(1234567);
+        make({{x:text, y:symbol}});
+        make({{x:big, y:x}});

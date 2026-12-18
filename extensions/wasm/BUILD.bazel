@@ -4,7 +4,6 @@ load("//extensions:rust.bzl", "extension_library")
 extension_library(
     name = "wasm",
     src = "lib.rs",
-    compile_data = ["api.js"],
     validations = panic_validation(
         "//build/panic_check/bridge_probe",
         [
@@ -15,10 +14,22 @@ extension_library(
     ),
     visibility = ["//visibility:public"],
     deps = [
+        "//extensions/wasm/definitions",
+        "//extensions/wasm/execution",
+        "//extensions/wasm/interface",
+        "//extensions/wasm/items",
         "//extensions/wasm/metadata",
+        "//extensions/wasm/module",
+        "//extensions/wasm/namespace",
         "//extensions/wasm/operands",
+        "//extensions/wasm/options",
+        "//extensions/wasm/resources",
+        "//extensions/wasm/setup",
         "//extensions/wasm/snapshot",
+        "//extensions/wasm/strings",
+        "//extensions/wasm/values",
         "//jillclimb",
+        "//lib/runtime/float",
         "//willclimb",
     ],
 )

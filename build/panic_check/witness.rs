@@ -458,8 +458,13 @@ pub fn snapshot_root(
     policy: &js::Policy,
     checkpoint: &js::Checkpoint,
     codec: &mut Codec,
+    resolve: fn(js::HostFunctionKey) -> Result<Option<js::ExtensionId>, Error>,
 ) -> Result<js::Checkpoint, js::SnapshotError<Error, Error>> {
     expose(drive, js::Realm::restore(host, policy, checkpoint, codec));
+    expose(
+        drive,
+        js::Realm::restore_with_functions(host, policy, checkpoint, codec, resolve),
+    );
     expose(drive, realm.wait_snapshot(codec));
     realm.wake_snapshot();
     realm.snapshot(codec)

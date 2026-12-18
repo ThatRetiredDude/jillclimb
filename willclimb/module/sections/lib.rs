@@ -248,11 +248,28 @@ where
 {
     pub async fn read(
         m: &mut Meter<'_, H, impl Funding>,
-        bytes: &[u8],
+        parts: &[&[u8]],
         layout: &Layout,
     ) -> Result<Self, Error> {
-        m.charge(bytes.len()).await?;
         let host = m.host;
+        let len = if let [bytes] = parts {
+            bytes.len()
+        } else {
+            let mut total = 0usize;
+            for part in parts {
+                // Empty pieces still cost work to traverse.
+                m.charge(1).await?;
+                total = total.checked_add(part.len()).ok_or(Error::Capacity)?;
+            }
+            total
+        };
+        if host.limits().is_some_and(|limit| len > limit.module_bytes) {
+            return Err(Error::Disallowed);
+        }
+        if !layout.fits(len) {
+            return Err(Error::Capacity);
+        }
+        m.charge(len).await?;
         let mut image = Self {
             bytes: Array::new(host),
             funcs: Array::new(host),
@@ -279,14 +296,25 @@ where
             max_fixed_array: 0,
             max_body_bytes: 0,
         };
-        let mut r = Reader::new(bytes, 0);
-        if r.fixed()? != MODULE_HEADER {
+        if !parts
+            .iter()
+            .flat_map(|part| part.iter())
+            .take(MODULE_HEADER.len())
+            .eq(MODULE_HEADER.iter())
+        {
             return Err(Error::Malformed);
         }
-        image.bytes.reserve(m, bytes.len()).await?;
+        let mut source = Array::new(host);
+        source.reserve(m, len).await?;
         layout.reserve(&mut image, m).await?;
-        for &b in bytes {
-            image.bytes.push(m, b).await?
+        for &part in parts {
+            for &b in part {
+                source.push(m, b).await?;
+            }
+        }
+        let mut r = Reader::new(source.slice(), 0);
+        if r.fixed()? != MODULE_HEADER {
+            return Err(Error::Malformed);
         }
         let mut last = Section::Custom;
         while !r.done() {
@@ -330,6 +358,7 @@ where
         {
             return Err(Error::Malformed);
         }
+        image.bytes = source;
         Ok(image)
     }
 

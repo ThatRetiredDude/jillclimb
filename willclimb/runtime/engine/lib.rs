@@ -266,15 +266,25 @@ impl<'a, H: Host> Store<'a, H> {
         bytes: &[u8],
         remaining: &mut Limits,
     ) -> Result<Result<Module<H>, ParseError>, Error> {
+        self.parse_parts(&[bytes], remaining).await
+    }
+
+    /// Parse a binary from borrowed pieces under the same limits as `parse`.
+    /// A generated module can frame a large payload without staging a copy.
+    pub async fn parse_parts(
+        &mut self,
+        parts: &[&[u8]],
+        remaining: &mut Limits,
+    ) -> Result<Result<Module<H>, ParseError>, Error> {
         self.check()?;
         let host = self.task.host;
         let mut credit = ParseCredit {
             task: &mut self.task,
             failure: None,
         };
-        let result = pin!(module::parse_funded(
+        let result = pin!(module::parse_parts(
             host,
-            bytes,
+            parts,
             remaining,
             &Layout::default(),
             &mut credit
@@ -834,6 +844,63 @@ impl<'a, H: Host> Store<'a, H> {
             }
         }
         Ok(())
+    }
+
+    /// Borrow packed UTF-16 units from a store-local (array (mut i16)).
+    /// The caller meters consumption. Values retain lone surrogates.
+    pub fn array16(
+        &self,
+        object: usize,
+        start: usize,
+        len: usize,
+    ) -> Result<impl Iterator<Item = u16> + Send + '_, Error> {
+        let indices = self.array16_range(object, start, len)?;
+        let cells = self
+            .heap
+            .cells
+            .read()
+            .get(indices)
+            .ok_or(Error::InvalidState)?;
+        Ok(cells
+            .iter()
+            .map_while(|value| u16::try_from(value.i32().ok()?).ok()))
+    }
+
+    /// Validate the complete destination and fund the copy before writing.
+    pub async fn write_array16(
+        &mut self,
+        object: usize,
+        start: usize,
+        units: &[u16],
+    ) -> Result<(), Error> {
+        let indices = self.array16_range(object, start, units.len())?;
+        self.task.charge(units.len()).await?;
+        let cells = self
+            .heap
+            .cells
+            .write()
+            .get_mut(indices)
+            .ok_or(Error::InvalidState)?;
+        for (cell, &unit) in cells.iter_mut().zip(units) {
+            *cell = Value::I32(i32::from(unit));
+        }
+        Ok(())
+    }
+
+    fn array16_range(
+        &self,
+        object: usize,
+        start: usize,
+        len: usize,
+    ) -> Result<core::ops::Range<usize>, Error> {
+        self.check()?;
+        let obj = self.heap.objects.get(object)?;
+        let ty = get(self.view(obj.owner)?.types, obj.ty)?;
+        if !matches!(ty.kind, Composite::Array(field) if field.mutable && field.ty == Packed::I16) {
+            return Err(Trap::TypeMismatch.into());
+        }
+        let window = range(start, len, obj.fields.len, Trap::ArrayBounds)?;
+        Ok(add(obj.fields.start, window.start)?..add(obj.fields.start, window.end)?)
     }
 
     fn view(&self, owner: usize) -> Result<View<'a>, Error> {
