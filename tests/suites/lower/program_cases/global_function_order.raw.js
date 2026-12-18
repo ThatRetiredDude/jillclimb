@@ -1,0 +1,1 @@
+'use strict'; var unused; function* \u0061(){yield 1} function b(){} function a(){} var a;

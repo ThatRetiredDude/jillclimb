@@ -13,7 +13,9 @@ use jillclimb_host::{Local, run};
 #[test]
 fn compile_once_intern_per_realm() {
     let policy = Policy::default();
-    let source = String::from("0x1_ffff_ffff_0000_0000_abcd_1234n");
+    let source = String::from(include_str!(
+        "bigint_cases/compile_once_intern_per_realm.js"
+    ));
     let options = CompileOptions::default();
     let program = run(compile(&Local, &source, options, &policy)).unwrap();
     drop(source);
@@ -27,7 +29,13 @@ fn compile_once_intern_per_realm() {
         second.with_bigint(id, |_, _| ()),
         Err(ExecutionError::Fault(Fault::InvalidState))
     ));
-    let other = run(compile(&Local, "42n", options, &policy)).unwrap();
+    let other = run(compile(
+        &Local,
+        include_str!("bigint_cases/compile_once_intern_per_realm_2.js"),
+        options,
+        &policy,
+    ))
+    .unwrap();
     let previous = run(second.execute(&other)).unwrap();
     for realm in [&first, &second] {
         let Value::BigInt(value) = run(realm.execute(&program)).unwrap() else {
@@ -56,15 +64,15 @@ fn canonical_literals_drive_branches() {
     let policy = Policy::default();
     let realm = Realm::new(&Local, &policy);
     for source in [
-        "0x10000000000000001n === 18446744073709551617n",
-        "0b00n === 0o0n",
-        "0O1_7n === BigInt('0o17') && Number('0B11') === 0b1_1",
-        "0x10n === BigInt('0X10') && Number.isNaN(Number('0x1_0')) && parseInt('0x1_0') === 1",
-        "Number.isNaN(Number('-0x10')) && -0X10n === BigInt('-16') && parseInt('-0X10') === -16",
-        "BigInt('017') === 17n && Number('017') === 17 && parseInt('0b11') === 0",
-        "0x00n ? false : true",
-        "0x100000000n ? true : false",
-        "typeof 0n === 'bigint'",
+        include_str!("bigint_cases/canonical_literals_drive_branches.js"),
+        include_str!("bigint_cases/canonical_literals_drive_branches_2.js"),
+        include_str!("bigint_cases/canonical_literals_drive_branches_3.js"),
+        include_str!("bigint_cases/canonical_literals_drive_branches_4.js"),
+        include_str!("bigint_cases/canonical_literals_drive_branches_5.js"),
+        include_str!("bigint_cases/canonical_literals_drive_branches_6.js"),
+        include_str!("bigint_cases/canonical_literals_drive_branches_7.js"),
+        include_str!("bigint_cases/canonical_literals_drive_branches_8.js"),
+        include_str!("bigint_cases/canonical_literals_drive_branches_9.js"),
     ] {
         let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
         assert_eq!(
@@ -118,7 +126,9 @@ fn cache_integer_ranges_and_provenance() {
         }
     }
 
-    let source = String::from("0x1_0000_0000_00ff_00aan");
+    let source = String::from(include_str!(
+        "bigint_cases/cache_integer_ranges_and_provenance.js"
+    ));
     let options = CompileOptions::default();
     let default = Policy::default();
     let trusted = Policy::permissive();
@@ -179,7 +189,7 @@ fn host_call_checks_integer_handles() {
     let realm = Realm::new(&Local, &policy);
     let program = run(compile(
         &Local,
-        "BigInt",
+        include_str!("bigint_cases/read_bigint.js"),
         CompileOptions::default(),
         &policy,
     ))
@@ -218,19 +228,14 @@ fn builtin_calls_and_conversion_hooks() {
     let policy = Policy::default();
     let realm = Realm::new(&Local, &policy);
     for source in [
-        "BigInt('18446744073709551615') === 0xffff_ffff_ffff_ffffn",
-        "BigInt.asUintN(64, '-1') === 0xffff_ffff_ffff_ffffn",
-        "const view = new DataView(new ArrayBuffer(8)), wide = '0X100000000000000000000000000000001'; \
-         view.setBigUint64(0, wide); \
-         try { view.setBigInt64(0, wide + '0!'); false } \
-         catch (e) { e instanceof SyntaxError && view.getBigUint64(0) === 1n }",
-        "(0xffffn).toString(16) === 'ffff'",
-        "(12345678901234567890n).toLocaleString() === '12,345,678,901,234,567,890'",
-        "BigInt({valueOf: function () { return 7; }}) === 7n",
-        "let n = 0; let a = {valueOf: function () { n = 1; return 4; }}; \
-         let b = {valueOf: function () { n += 2; return '17'; }}; \
-         BigInt.asUintN(a, b) === 1n && n === 3",
-        "try { BigInt({valueOf: function () { throw 12n; }}) } catch (e) { e === 12n }",
+        include_str!("bigint_cases/builtin_calls_and_conversion_hooks.js"),
+        include_str!("bigint_cases/builtin_calls_and_conversion_hooks_2.js"),
+        include_str!("bigint_cases/builtin_calls_and_conversion_hooks_3.js"),
+        include_str!("bigint_cases/builtin_calls_and_conversion_hooks_4.js"),
+        include_str!("bigint_cases/builtin_calls_and_conversion_hooks_5.js"),
+        include_str!("bigint_cases/builtin_calls_and_conversion_hooks_6.js"),
+        include_str!("bigint_cases/builtin_calls_and_conversion_hooks_7.js"),
+        include_str!("bigint_cases/builtin_calls_and_conversion_hooks_8.js"),
     ] {
         let program = run(compile(&Local, source, CompileOptions::default(), &policy))
             .unwrap_or_else(|err| panic!("{source} failed compilation: {err}"));
@@ -239,19 +244,28 @@ fn builtin_calls_and_conversion_hooks() {
         assert_eq!(result, Value::Boolean(true), "{source}");
     }
     for (source, kind) in [
-        ("BigInt('1.0')", ErrorKind::Syntax),
-        ("BigInt.asIntN(0, 2)", ErrorKind::Type),
-        ("new BigInt(1)", ErrorKind::Type),
         (
-            "new Temporal.Instant('0X100000000000000000000000000000001')",
-            ErrorKind::Range,
-        ),
-        (
-            "new Temporal.Instant('0X100000000000000000000000000000001!')",
+            include_str!("bigint_cases/builtin_calls_and_conversion_hooks_9.js"),
             ErrorKind::Syntax,
         ),
         (
-            "(42n).toString({valueOf: function () { return undefined; }})",
+            include_str!("bigint_cases/builtin_calls_and_conversion_hooks_10.js"),
+            ErrorKind::Type,
+        ),
+        (
+            include_str!("bigint_cases/builtin_calls_and_conversion_hooks_11.js"),
+            ErrorKind::Type,
+        ),
+        (
+            include_str!("bigint_cases/builtin_calls_and_conversion_hooks_12.js"),
+            ErrorKind::Range,
+        ),
+        (
+            include_str!("bigint_cases/builtin_calls_and_conversion_hooks_13.js"),
+            ErrorKind::Syntax,
+        ),
+        (
+            include_str!("bigint_cases/builtin_calls_and_conversion_hooks_14.js"),
             ErrorKind::Range,
         ),
     ] {
@@ -270,26 +284,20 @@ fn integer_operators() {
     let policy = Policy::default();
     let realm = Realm::new(&Local, &policy);
     for source in [
-        "(-3n)**5n === -243n",
-        "(1n << 128n) - 1n === 0xffffffffffffffffffffffffffffffffn",
-        "const carry = 0xffffffffffffffffn + 1n; \
-         (carry ^ -1n) === -0x10000000000000001n && (carry ^ -carry) === -0x20000000000000000n",
-        "-11n / 3n === -3n && -11n % 3n === -2n",
-        "-1n < -0.5 && 9007199254740993n > 9007199254740992",
-        "-2147483647n > -2147483648",
-        "const tie = 1n - (1n << 54n), rounded = Number(tie); \
-         rounded === -18014398509481984 && tie > rounded && rounded < tie && tie != rounded",
-        "const overflow = (1n << 1024n) - (1n << 970n); \
-         Number(overflow - 1n) === Number.MAX_VALUE && Number(overflow) === Infinity && \
-         overflow < Infinity && -overflow > -Infinity",
-        "0x41n == '065' && 1n != '1.0' && !(1n < '1.0')",
-        "'x' + -5n === 'x-5' && -5n + 'y' === '-5y'",
-        "let x = 2n; x++ === 2n && --x === 2n && ~x === -3n",
-        "let trace = ''; let l = {valueOf: function () { trace += 'L'; return 7n; }}; \
-         let r = {valueOf: function () { trace += 'R'; return l - 3n; }}; \
-         l * r === 28n && trace === 'LRL'",
-        "try { 2n + {valueOf: function () { throw 42n; }}; } catch (e) { e === 42n }",
-        "0n < {valueOf: function () { return 0.5; }}",
+        include_str!("bigint_cases/integer_operators.js"),
+        include_str!("bigint_cases/integer_operators_2.js"),
+        include_str!("bigint_cases/integer_operators_3.js"),
+        include_str!("bigint_cases/integer_operators_4.js"),
+        include_str!("bigint_cases/integer_operators_5.js"),
+        include_str!("bigint_cases/integer_operators_6.js"),
+        include_str!("bigint_cases/integer_operators_7.js"),
+        include_str!("bigint_cases/integer_operators_8.js"),
+        include_str!("bigint_cases/integer_operators_9.js"),
+        include_str!("bigint_cases/integer_operators_10.js"),
+        include_str!("bigint_cases/integer_operators_11.js"),
+        include_str!("bigint_cases/integer_operators_12.js"),
+        include_str!("bigint_cases/integer_operators_13.js"),
+        include_str!("bigint_cases/integer_operators_14.js"),
     ] {
         let program = run(compile(&Local, source, CompileOptions::default(), &policy))
             .unwrap_or_else(|err| panic!("cannot compile {source} ({err})"));
@@ -298,11 +306,26 @@ fn integer_operators() {
         assert_eq!(result, Value::Boolean(true), "{source}");
     }
     for (source, kind) in [
-        ("1n + 1", ErrorKind::Type),
-        ("1n >>> 0n", ErrorKind::Type),
-        ("+1n", ErrorKind::Type),
-        ("1n / 0n", ErrorKind::Range),
-        ("1n ** -1n", ErrorKind::Range),
+        (
+            include_str!("bigint_cases/integer_operators_15.js"),
+            ErrorKind::Type,
+        ),
+        (
+            include_str!("bigint_cases/integer_operators_16.js"),
+            ErrorKind::Type,
+        ),
+        (
+            include_str!("bigint_cases/integer_operators_17.js"),
+            ErrorKind::Type,
+        ),
+        (
+            include_str!("bigint_cases/integer_operators_18.js"),
+            ErrorKind::Range,
+        ),
+        (
+            include_str!("bigint_cases/integer_operators_19.js"),
+            ErrorKind::Range,
+        ),
     ] {
         let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
         let Err(ExecutionError::Exception(reason)) = run(realm.execute(&program)) else {
@@ -319,8 +342,7 @@ fn nested_operand_frames() {
     std::thread::Builder::new()
         .stack_size(128 * 1024)
         .spawn(|| {
-            let source = "let n = 520; let x = {valueOf: function () { return --n ? -x : 1n; }}; \
-                      try { -x === 1n } catch (e) { false }";
+            let source = include_str!("bigint_cases/nested_operand_frames.js");
             let options = CompileOptions::default();
             let program = run(compile(&Local, source, options, &Policy::default())).unwrap();
             let mut limited = Policy::permissive();
@@ -352,25 +374,21 @@ fn template_coercion() {
     let policy = Policy::default();
     let realm = Realm::new(&Local, &policy);
     let options = CompileOptions::default();
-    let source = r"
-        let trace = 0;
-        let input = {
-            valueOf: function () { trace = 2; return 1n; },
-            toString: function () { trace = 1; return -9007199254740993n; }
-        };
-        `x${input}:${trace}` === 'x-9007199254740993:1'
-    ";
+    let source = include_str!("bigint_cases/template_coercion.js");
     let program = run(compile(&Local, source, options, &policy)).unwrap();
     assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
-    let source = r"
-        input.toString = function () { return Symbol(); };
-        `${input}${trace++}`
-    ";
+    let source = include_str!("bigint_cases/template_coercion_2.js");
     let program = run(compile(&Local, source, options, &policy)).unwrap();
     let Err(ExecutionError::Exception(reason)) = run(realm.execute(&program)) else {
         panic!("expected a conversion error");
     };
     assert_eq!(realm.error_kind(reason).unwrap(), Some(ErrorKind::Type));
-    let program = run(compile(&Local, "trace", options, &policy)).unwrap();
+    let program = run(compile(
+        &Local,
+        include_str!("bigint_cases/read_trace.js"),
+        options,
+        &policy,
+    ))
+    .unwrap();
     assert_eq!(run(realm.execute(&program)).unwrap(), Value::Number(1.0));
 }

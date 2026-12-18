@@ -3,6 +3,7 @@ load("//build:rust.bzl", "host_test")
 host_test(
     name = "verification_test",
     src = "verification_test.rs",
+    compile_data = glob(["verification_cases/*.js"]),
     deps = [
         "//jillclimb/runtime/bytecode",
         "//jillclimb/runtime/policy",

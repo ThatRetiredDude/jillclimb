@@ -24,18 +24,19 @@ fn execute(realm: &Realm<'_, Local>, source: &str) -> Value {
 fn returned_promise() {
     let realm = Realm::new(&Local, &Policy::default());
     assert_eq!(
-        execute(
-            &realm,
-            "var n=0;
-       async function f(x) { n=1; var v=await x; n=2; return v*2; }
-       var p=f(21); p.then(v=>n=v); n"
-        ),
+        execute(&realm, include_str!("cases/returned_promise.js")),
         Value::Number(1.0)
     );
     assert!(run(realm.run_next_job()).unwrap());
-    assert_eq!(execute(&realm, "n"), Value::Number(2.0));
+    assert_eq!(
+        execute(&realm, include_str!("cases/read_n.js")),
+        Value::Number(2.0)
+    );
     assert!(run(realm.run_next_job()).unwrap());
-    assert_eq!(execute(&realm, "n"), Value::Number(42.0));
+    assert_eq!(
+        execute(&realm, include_str!("cases/read_n.js")),
+        Value::Number(42.0)
+    );
     assert!(!run(realm.run_next_job()).unwrap());
 }
 
@@ -45,19 +46,15 @@ fn returned_promise() {
 fn rejected_calls() {
     let realm = Realm::new(&Local, &Policy::default());
     assert_eq!(
-        execute(
-            &realm,
-            "var result=0, token={};
-        function fail(){throw token}
-        async function f(x=fail()){throw x}
-        f().then(null,e=>{if(e===token)result=1});
-        f(2).then(null,e=>result=result*10+e); result"
-        ),
+        execute(&realm, include_str!("cases/rejected_calls.js")),
         Value::Number(0.0)
     );
     for expected in [1.0, 12.0] {
         assert!(run(realm.run_next_job()).unwrap());
-        assert_eq!(execute(&realm, "result"), Value::Number(expected));
+        assert_eq!(
+            execute(&realm, include_str!("cases/read_result.js")),
+            Value::Number(expected)
+        );
     }
     assert!(!run(realm.run_next_job()).unwrap());
 }
@@ -67,19 +64,13 @@ fn rejected_calls() {
 #[test]
 fn awaited_finalizer() {
     let realm = Realm::new(&Local, &Policy::default());
-    execute(
-        &realm,
-        "var n=0, token={};
-        async function f() {
-            try { await Promise.reject(token) }
-            catch(e){ if (e===token) n=1; return 3 }
-            finally { n=n*10 + await 2 }
-        }
-        f().then(v=>n=n*10+v)",
-    );
+    execute(&realm, include_str!("cases/awaited_finalizer.js"));
     for expected in [1.0, 12.0, 123.0] {
         assert!(run(realm.run_next_job()).unwrap());
-        assert_eq!(execute(&realm, "n"), Value::Number(expected));
+        assert_eq!(
+            execute(&realm, include_str!("cases/read_n.js")),
+            Value::Number(expected)
+        );
     }
     assert!(!run(realm.run_next_job()).unwrap());
 }
@@ -89,16 +80,13 @@ fn awaited_finalizer() {
 #[test]
 fn intrinsic_reactions() {
     let realm = Realm::new(&Local, &Policy::default());
-    execute(
-        &realm,
-        "var v=0, p=Promise.resolve(19);
-        function fail(){throw 0}
-        p.then=fail; Promise.resolve=fail;
-        (async ()=>{ v=await p; v+=await 23 })()",
-    );
+    execute(&realm, include_str!("cases/intrinsic_reactions.js"));
     for expected in [19.0, 42.0] {
         assert!(run(realm.run_next_job()).unwrap());
-        assert_eq!(execute(&realm, "v"), Value::Number(expected));
+        assert_eq!(
+            execute(&realm, include_str!("cases/read_v.js")),
+            Value::Number(expected)
+        );
     }
     assert!(!run(realm.run_next_job()).unwrap());
 }
@@ -109,17 +97,15 @@ fn intrinsic_reactions() {
 fn thenable_assimilation() {
     let realm = Realm::new(&Local, &Policy::default());
     assert_eq!(
-        execute(
-            &realm,
-            "var v=0, obj={get then(){ v++;
-        return function(resolve,reject){ v++; resolve(40); reject(9); }}};
-        async function f(){ var n=await obj; v+=n } f(); v"
-        ),
+        execute(&realm, include_str!("cases/thenable_assimilation.js")),
         Value::Number(1.0)
     );
     for expected in [2.0, 42.0] {
         assert!(run(realm.run_next_job()).unwrap());
-        assert_eq!(execute(&realm, "v"), Value::Number(expected));
+        assert_eq!(
+            execute(&realm, include_str!("cases/read_v.js")),
+            Value::Number(expected)
+        );
     }
     assert!(!run(realm.run_next_job()).unwrap());
 }
@@ -129,25 +115,22 @@ fn thenable_assimilation() {
 #[test]
 fn async_lexical_receiver() {
     let realm = Realm::new(&Local, &Policy::default());
-    execute(
-        &realm,
-        "var v=0, obj={n:2, async add(x) {
-        var f = async y => this.n + (await y) + x;
-        return await f(3);
-    }}; obj.add(37).then(result=>v=result)",
-    );
+    execute(&realm, include_str!("cases/async_lexical_receiver.js"));
     for _ in 0..3 {
         assert!(run(realm.run_next_job()).unwrap());
     }
     assert!(!run(realm.run_next_job()).unwrap());
-    assert_eq!(execute(&realm, "v"), Value::Number(42.0));
+    assert_eq!(
+        execute(&realm, include_str!("cases/read_v.js")),
+        Value::Number(42.0)
+    );
 }
 
 /// A ready operand requires a queued job even if the returned promise
 /// is ignored. The guest cannot catch exhaustion in either preset.
 #[test]
 fn job_quota() {
-    let source = "var n=0; async function f(){try{n=await 7}catch(e){n=-1}} f()";
+    let source = include_str!("cases/job_quota.js");
     for mut policy in [Policy::default(), Policy::permissive()] {
         let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
         policy.set(Resource::Jobs, Limit::Finite(0));
@@ -160,7 +143,10 @@ fn job_quota() {
         let realm = Realm::new(&Local, &policy);
         run(realm.execute(&program)).unwrap();
         assert!(run(realm.run_next_job()).unwrap());
-        assert_eq!(execute(&realm, "n"), Value::Number(7.0));
+        assert_eq!(
+            execute(&realm, include_str!("cases/read_n.js")),
+            Value::Number(7.0)
+        );
     }
 }
 
@@ -172,16 +158,15 @@ fn deep_async_calls() {
         .stack_size(256 * 1024)
         .spawn(|| {
             let realm = Realm::new(&Local, &Policy::permissive());
-            execute(
-                &realm,
-                "var n; async function f(x){ return x ? 1+await f(x-1) : 0 }
-            f(256).then(y=>n=y)",
-            );
+            execute(&realm, include_str!("cases/deep_async_calls.js"));
             for _ in 0..257 {
                 assert!(run(realm.run_next_job()).unwrap());
             }
             assert!(!run(realm.run_next_job()).unwrap());
-            assert_eq!(execute(&realm, "n"), Value::Number(256.0));
+            assert_eq!(
+                execute(&realm, include_str!("cases/read_n.js")),
+                Value::Number(256.0)
+            );
         })
         .unwrap()
         .join()
@@ -194,19 +179,15 @@ fn deep_async_calls() {
 fn abrupt_promise_resolve() {
     let realm = Realm::new(&Local, &Policy::default());
     assert_eq!(
-        execute(
-            &realm,
-            "var p=Promise.resolve(0), token={}, seen=0;
-        Object.defineProperty(p,'constructor',{get(){ throw token }});
-        async function f() { try{await p} catch(e){ if(e===token) seen=40 }
-            return 2 }
-        f().then(n=>seen+=n); seen"
-        ),
+        execute(&realm, include_str!("cases/abrupt_promise_resolve.js")),
         Value::Number(40.0)
     );
     assert!(run(realm.run_next_job()).unwrap());
     assert!(!run(realm.run_next_job()).unwrap());
-    assert_eq!(execute(&realm, "seen"), Value::Number(42.0));
+    assert_eq!(
+        execute(&realm, include_str!("cases/read_seen.js")),
+        Value::Number(42.0)
+    );
 }
 
 /// Independent callers await one initially dormant promise. Settlement
@@ -214,13 +195,7 @@ fn abrupt_promise_resolve() {
 #[test]
 fn dormant_reactions() {
     let realm = Realm::new(&Local, &Policy::default());
-    let Value::Object(f) = execute(
-        &realm,
-        "var ready, seen=0;
-        var p=new Promise(resolve=>ready=resolve);
-        async function f(x){seen = (await p) + seen*10+x}
-        f",
-    ) else {
+    let Value::Object(f) = execute(&realm, include_str!("cases/dormant_reactions.js")) else {
         panic!("missing async function")
     };
     for n in [3.0, 1.0] {
@@ -230,10 +205,13 @@ fn dormant_reactions() {
         ));
     }
     assert!(!run(realm.run_next_job()).unwrap());
-    execute(&realm, "ready(1)");
+    execute(&realm, include_str!("cases/dormant_reactions_2.js"));
     for n in [4.0, 42.0] {
         assert!(run(realm.run_next_job()).unwrap());
-        assert_eq!(execute(&realm, "seen"), Value::Number(n));
+        assert_eq!(
+            execute(&realm, include_str!("cases/read_seen.js")),
+            Value::Number(n)
+        );
     }
     assert!(!run(realm.run_next_job()).unwrap());
 }

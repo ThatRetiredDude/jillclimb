@@ -1,0 +1,4 @@
+let x = 11, object = {{ x: 7 }}, assign;
+             with (object) assign = function() {{ 'use strict'; ({pattern}); }};
+             try {{ assign(); false }}
+             catch (e) {{ e instanceof ReferenceError && x === 11 && !('x' in object) }}

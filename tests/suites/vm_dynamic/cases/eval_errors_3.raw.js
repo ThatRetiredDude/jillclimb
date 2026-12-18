@@ -1,0 +1,1 @@
+(0,eval)('var y; for (x + 1 in {}) {}')

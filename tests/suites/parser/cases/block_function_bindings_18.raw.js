@@ -1,0 +1,1 @@
+if(x) function f(){} else function f(){}

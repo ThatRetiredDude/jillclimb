@@ -1,0 +1,1 @@
+typeof ((absent)) === 'undefined' ? 1 : 0

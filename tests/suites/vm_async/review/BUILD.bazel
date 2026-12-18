@@ -3,6 +3,7 @@ load("//build:rust.bzl", "host_test")
 host_test(
     name = "await_test",
     src = "test.rs",
+    compile_data = glob(["cases/*.js"]),
     deps = [
         "//jillclimb",
         "//tests/conformance/host",

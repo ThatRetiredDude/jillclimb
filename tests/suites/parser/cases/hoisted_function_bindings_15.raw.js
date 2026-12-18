@@ -1,0 +1,1 @@
+function o(f){function f(){} function f(){} let f}

@@ -18,18 +18,10 @@ use jillclimb_snapshot_examples::{Encoding, Output};
 fn synchronous_calls_reuse_only_unescaped_scopes() {
     let policy = Policy::permissive();
     let realm = Realm::new(&Local, &policy);
-    let setup = "
-        function add(a, b) { const r = a + b; return r; }
-        function invoke(n) { if (n) { let x = add(n, 1); return x + n; } }
-        function capture(a) { return () => ++a; }
-        function mapped(a) { return arguments; }
-        const f = capture(11), args = mapped(7);
-        invoke(6);";
+    let setup = include_str!("cases/synchronous_calls_reuse_only_unescaped_scopes_setup.js");
     let setup = run(compile(&Local, setup, CompileOptions::default(), &policy)).unwrap();
     assert_eq!(run(realm.execute(&setup)).unwrap(), Value::Number(13.0));
-    let work = "
-        for (var i = 0; i < 2000; ++i) if (invoke(6) !== 13) throw 1;
-        f() + args[0];";
+    let work = include_str!("cases/synchronous_calls_reuse_only_unescaped_scopes.js");
     let p = run(compile(&Local, work, CompileOptions::default(), &policy)).unwrap();
     assert_eq!(run(realm.execute(&p)).unwrap(), Value::Number(19.0));
     let used = realm.used(Resource::MemoryBytes).unwrap();
@@ -43,21 +35,7 @@ fn synchronous_calls_reuse_only_unescaped_scopes() {
 fn nested_calls_can_retain_or_suspend_their_bindings() {
     let policy = Policy::permissive();
     let realm = Realm::new(&Local, &policy);
-    let source = "
-        function held(x) { return () => ++x; }
-        function* sequence(x) { yield ++x; return ++x; }
-        async function after(x) { await 0; return ++x; }
-        function start(x) {
-            const f = held(x), g = sequence(x), p = after(x);
-            return {f, g, p};
-        }
-        function local(x) { return x * x; }
-        const a = start(3), b = start(7);
-        local(900);
-        Promise.all([a.p, b.p]).then(v =>
-            v[0] === 4 && v[1] === 8 && a.f() === 4 && b.f() === 8 &&
-            a.g.next().value === 4 && b.g.next().value === 8 &&
-            a.g.next().value === 5 && b.g.next().value === 9);";
+    let source = include_str!("cases/nested_calls_can_retain_or_suspend_their_bindings.js");
     let p = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     let Value::Object(promise) = run(realm.execute(&p)).unwrap() else {
         panic!("expected a promise");
@@ -74,18 +52,13 @@ fn nested_calls_can_retain_or_suspend_their_bindings() {
 #[test]
 fn strict_returns() {
     for source in [
-        "'use strict'; function f(n) { return n ? f(n-1) : 7 } f(128)",
-        "'use strict'; let f = n => n ? (null ?? f?.(n-1)) : 7; f(128)",
-        "'use strict'; let o = {a(n, x) {return n ? this.b(x, n-1) : x},
-            b(x, n) {return (0, this.a(n, x))}}; o.a(128, 7)",
-        "'use strict'; function f(n) { if (!n) return 7;
-            try { throw n } catch (x) { return f(x-1) } } f(128)",
-        "'use strict'; function f(n) { if (!n) return 7;
-            try { return 8 } finally { return f(n-1) } } f(128)",
-        "function f(n) { 'use strict'; return n ? eval(n-1) : 7 }
-            globalThis.eval = f; f(128)",
-        "'use strict'; function f(n) { if (n) return f(n-1); throw 7 }
-            try { f(128) } catch (x) { x }",
+        include_str!("cases/strict_returns.js"),
+        include_str!("cases/strict_returns_2.js"),
+        include_str!("cases/strict_returns_3.js"),
+        include_str!("cases/strict_returns_4.js"),
+        include_str!("cases/strict_returns_5.js"),
+        include_str!("cases/strict_returns_6.js"),
+        include_str!("cases/strict_returns_7.js"),
     ] {
         let p = run(compile(
             &Local,
@@ -107,13 +80,7 @@ fn strict_returns() {
 /// growing the guest stack. The final value and effect arrive exactly once.
 #[test]
 fn lexical_loop_tail_return() {
-    let source = "'use strict';
-        let exits = 0;
-        const last = (function f(n) {
-            if (n < 0) { ++exits; return n }
-            for (let k = 3; ;) return f(n - k)
-        })(299998);
-        last === -2 && exits === 1";
+    let source = include_str!("cases/lexical_loop_tail_return.js");
     let mut policy = Policy::default();
     policy.set(Resource::Frames, Limit::Finite(2));
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
@@ -126,11 +93,11 @@ fn lexical_loop_tail_return() {
 #[test]
 fn protected_calls() {
     for source in [
-        "function f(n) { return n && f(n-1) } f(128)",
-        "'use strict'; function f(n) { return n && 1 + f(n-1) } f(128)",
-        "'use strict'; function f(n) { try { return n && f(n-1) } catch {} } f(128)",
-        "'use strict'; function f(n) { try { return n && f(n-1) } finally {} } f(128)",
-        "'use strict'; async function f(n) { return n && f(n-1) } f(128)",
+        include_str!("cases/protected_calls.js"),
+        include_str!("cases/protected_calls_2.js"),
+        include_str!("cases/protected_calls_3.js"),
+        include_str!("cases/protected_calls_4.js"),
+        include_str!("cases/protected_calls_5.js"),
     ] {
         let mut policy = Policy::permissive();
         policy.set(Resource::Frames, Limit::Finite(8));
@@ -150,17 +117,7 @@ fn protected_calls() {
 /// or a generator's completion record.
 #[test]
 fn pending_completion() {
-    let source = "'use strict';
-        function answer() { return 7 }
-        function empty() {}
-        function Base() { this.n = 13; return answer() }
-        class Derived extends Base { constructor() { super(); return empty() } }
-        class Invalid extends Base { constructor() { super(); return answer() } }
-        function* g() { return answer() }
-        let rejected = false;
-        try { new Invalid() } catch (e) { rejected = e instanceof TypeError }
-        let result = g().next();
-        rejected && result.done && result.value === 7 && (new Derived()).n === 13";
+    let source = include_str!("cases/pending_completion.js");
     let policy = Policy::default();
     let p = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     assert_eq!(
@@ -174,24 +131,14 @@ fn pending_completion() {
 #[test]
 fn forwarded_calls() {
     for (call, effects) in [
-        ("f.call(o, n-1)", 0),
-        ("f.apply(o, {length: 1, get 0(){effects++;return n-1}})", 64),
-        ("Reflect.apply(f, o, [n-1])", 0),
-        ("b(...[n-1])", 0),
-        ("p(n-1)", 64),
-        ("q(n-1)", 64),
+        (include_str!("cases/forwarded_calls.js"), 0),
+        (include_str!("cases/forwarded_calls_2.js"), 64),
+        (include_str!("cases/forwarded_calls_3.js"), 0),
+        (include_str!("cases/forwarded_calls_4.js"), 0),
+        (include_str!("cases/forwarded_calls_5.js"), 64),
+        (include_str!("cases/forwarded_calls_6.js"), 64),
     ] {
-        let source = format!(
-            "'use strict'; let o = {{}}, effects = 0;
-             function f(n) {{
-                 if (this !== o) throw -1;
-                 if (!n) return effects;
-                 return {call};
-             }}
-             let b = f.bind(o), p = new Proxy(b, {{get apply(){{effects++}}}});
-             let q = new Proxy(b, {{apply(t, x, args) {{effects++; return t(args[0])}}}});
-             b(64)"
-        );
+        let source = format!(include_str!("cases/forwarded_calls.js.in"), call = call);
         let mut policy = Policy::default();
         policy.set(Resource::Frames, Limit::Finite(5));
         let p = run(compile(&Local, &source, CompileOptions::default(), &policy)).unwrap();
@@ -285,7 +232,7 @@ fn caller(end: Target, later: bool) -> Program<Vec<u8>> {
 #[test]
 fn handler_bound_survives_import_and_restore() {
     let policy = Policy::default();
-    let source = "(() => { throw 17 })";
+    let source = include_str!("cases/handler_bound_survives_import_and_restore.js");
     let thrower = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     for end in [3, 4, 5] {
         for later in [false, true] {
@@ -321,16 +268,7 @@ fn handler_bound_survives_import_and_restore() {
 /// memory ceiling. Local writes and updates to older bindings stay distinct.
 #[test]
 fn private_parameters_take_bounded_space() {
-    let source = "'use strict';
-        let calls = 0;
-        function f(n, v) {
-            var next = n - 1;
-            if (!n) return v + calls;
-            calls = calls + 1;
-            return g(next, v+1)
-        }
-        const g = (n, v) => n ? f(n-1, v+1) : v + calls;
-        f";
+    let source = include_str!("cases/private_parameters_take_bounded_space.js");
     let mut policy = Policy::default();
     policy.set(Resource::Frames, Limit::Finite(2));
     policy.set(Resource::MemoryBytes, Limit::Finite(2 * 1024 * 1024));
@@ -360,14 +298,14 @@ fn private_lexicals_take_bounded_space() {
     policy.set(Resource::Frames, Limit::Finite(2));
     policy.set(Resource::MemoryBytes, Limit::Finite(2 * 1024 * 1024));
     for body in [
-        "let k = n - 1; return f(k)",
-        "{ const k = n; { let i = k - 1; return f(i) } }",
-        "for (let k = n; ;) return f(k - 1)",
-        "try { throw n - 1 } catch (e) { return f(e) }",
+        include_str!("cases/private_lexicals_take_bounded_space.js"),
+        include_str!("cases/private_lexicals_take_bounded_space_2.js"),
+        include_str!("cases/private_lexicals_take_bounded_space_3.js"),
+        include_str!("cases/private_lexicals_take_bounded_space_4.js"),
     ] {
         let source = format!(
-            "'use strict'; let calls = 0;
-             function f(n) {{ if (!n) return calls; calls += 1; {body} }} f"
+            include_str!("cases/private_lexicals_take_bounded_space.js.in"),
+            body = body
         );
         let program = run(compile(&Local, &source, CompileOptions::default(), &policy)).unwrap();
         let measure = |n: u32| {
@@ -396,18 +334,7 @@ fn private_lexicals_take_bounded_space() {
 /// Retiring later activations leaves both captures intact across restore.
 #[test]
 fn retained_lexicals_survive_private_tail_calls() {
-    let source = "'use strict';
-        let read, inc, caught;
-        function f(n) {
-            if (!n) return;
-            { let k = n;
-              if (n === 21) { read = () => k; inc = () => ++k }
-              try { throw k - 1 }
-              catch (e) { if (e === 7) caught = () => e; return f(e) }
-            }
-        }
-        f(256);
-        (() => read() === 21 && inc() === 22 && read() === 22 && caught() === 7)";
+    let source = include_str!("cases/retained_lexicals_survive_private_tail_calls.js");
     let mut policy = Policy::permissive();
     policy.set(Resource::Frames, Limit::Finite(3));
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
@@ -432,28 +359,7 @@ fn retained_lexicals_survive_private_tail_calls() {
 /// generator retain the same identities in both snapshot encodings.
 #[test]
 fn exposed_parameters_survive_later_calls() {
-    let source = "'use strict';
-        let box = {}, alias, other, gen;
-        Object.defineProperty(globalThis, 'capture', { set(x) { box.setter = () => x } });
-        function* delayed(f) { yield 1; return f() }
-        function keep(callback) { other = callback }
-        function plain(n) { if (n) return plain(n-1); return 0 }
-        function f(n) {
-            if (n === 7) { box.f = () => ++n; alias = () => n }
-            if (n === 6) keep(() => n);
-            if (n === 5) { gen = delayed(() => n); gen.next() }
-            if (n === 3) capture = n;
-            if (n) return f(n-1);
-            return plain(128);
-        }
-        const dynamic = n => {
-            if (n === 4) eval('box.g = () => n');
-            if (n) return dynamic(n-1);
-            return f(12);
-        };
-        dynamic(12);
-        (() => box.f() === 8 && alias() === 8 && other() === 6 &&
-            gen.next().value === 5 && box.g() === 4 && box.setter() === 3)";
+    let source = include_str!("cases/exposed_parameters_survive_later_calls.js");
     let mut policy = Policy::permissive();
     policy.set(Resource::Frames, Limit::Finite(8));
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
@@ -478,17 +384,7 @@ fn exposed_parameters_survive_later_calls() {
 /// protected caller's frame and reuse only the callee's strict tail frame.
 #[test]
 fn nested_handler_protects_return() {
-    let source = "'use strict';
-        function tail(n) {
-            if (n) return tail(n - 1);
-            throw 31;
-        }
-        function caller() {
-            try {
-                try { throw 1 } catch { return tail(16) }
-            } catch (e) { return e + 1 }
-        }
-        caller()";
+    let source = include_str!("cases/nested_handler_protects_return.js");
     let program = run(compile(
         &Local,
         source,

@@ -1,0 +1,1 @@
+let n=0;let k={toString:function(){n=1;return 'p'}};try { null[k]+=(n=2);false } catch(e) {n===0}

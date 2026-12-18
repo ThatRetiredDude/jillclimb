@@ -213,12 +213,8 @@ where
 fn language_call_limit() {
     let policy = Policy::default();
     let script = |src| run(compile(&Local, src, CompileOptions::default(), &policy)).unwrap();
-    let nested = script(
-        "function add(n) {return n ? 1 + add(n - 1) : 0;}\
-                         try { add(8) } catch (e) { e instanceof RangeError && e.message === 'call depth limit reached' }",
-    );
-    let tail =
-        script("'use strict'; function tail(n) {if (n) return tail(n - 1); return 42} tail(30)");
+    let nested = script(include_str!("providers_cases/language_call_limit.js"));
+    let tail = script(include_str!("providers_cases/language_call_limit_2.js"));
     for max_depth in [Some(0), Some(2), Some(usize::MAX), None] {
         let host = Services {
             max_depth,
@@ -296,8 +292,7 @@ fn isolated_requests() {
 /// Reusing a compiled program does not mask or bypass provider refusals.
 #[test]
 fn composed_runtime() {
-    let source = "function double(n){return n * 2} function* g(){yield double(20);return 2}
-                  try { let it=g(); it.next().value + it.next().value } catch(e) { -1 }";
+    let source = include_str!("providers_cases/composed_runtime.js");
     let program = run(compile(
         &Local,
         source,
@@ -451,13 +446,12 @@ fn restore_parked_generators_with_new_providers() {
     let policy = Policy::default();
     let script =
         |text: &str| run(compile(&Local, text, CompileOptions::default(), &policy)).unwrap();
-    let setup = script(
-        "let obj = { n: 0 };
-         function* g(x){ let digit=yield x; x.n=x.n*10+digit; return x }
-         let a=g(obj), b=g(obj);
-         a.next().value===obj && b.next().value===obj",
-    );
-    let finish = script("b.next(4).value===obj && a.next(2).value===obj && obj.n===42");
+    let setup = script(include_str!(
+        "providers_cases/restore_parked_generators_with_new_providers.js"
+    ));
+    let finish = script(include_str!(
+        "providers_cases/restore_parked_generators_with_new_providers_2.js"
+    ));
     for policy in [Policy::default(), Policy::permissive()] {
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let original = Realm::new(&Local, &policy);
@@ -518,12 +512,8 @@ fn restore_parked_generators_with_new_providers() {
 fn forwarded_arguments_peak_and_release() {
     const WIDTH: usize = 128;
     let source = format!(
-        "var points = [], i, text;
-         for (i = 0; i < {WIDTH}; i++) points[i] = 0x1f680;
-         try {{
-             for (i = 0; i < 5; i++) text = String.fromCodePoint.apply(null, points);
-         }} catch (error) {{ text = false; }}
-         text;"
+        include_str!("providers_cases/forwarded_arguments_peak_and_release.js.in"),
+        WIDTH = WIDTH
     );
     let program = run(compile(
         &Local,

@@ -1,0 +1,1 @@
+let x=3; function f(){{let x=7; let alias=eval; return {expression}}} f()

@@ -17,9 +17,11 @@ fn tagged_sites() {
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         let setup = run(compile(
             &Local,
-            r"let id = s => s; let read = () => id`\uD800${42}\xZ`; let a = read(); let raw = a.raw;",
-            CompileOptions::default(), &policy,
-        )).unwrap();
+            include_str!("restore_cases/tagged_sites.js"),
+            CompileOptions::default(),
+            &policy,
+        ))
+        .unwrap();
         let original = Realm::new(&Local, &policy);
         run(original.execute(&setup)).unwrap();
         drop(setup);
@@ -34,9 +36,11 @@ fn tagged_sites() {
         .unwrap();
         let check = run(compile(
             &Local,
-            r"read() === a && read().raw === raw && a[0] === '\uD800' && a[1] === undefined && raw[1] === '\\xZ' && Object.isFrozen(raw) && (id`\uD800${42}\xZ` !== a)",
-            CompileOptions::default(), &policy,
-        )).unwrap();
+            include_str!("restore_cases/tagged_sites_2.js"),
+            CompileOptions::default(),
+            &policy,
+        ))
+        .unwrap();
         for realm in [&original, &restored] {
             assert_eq!(run(realm.execute(&check)).unwrap(), Value::Boolean(true));
         }
@@ -59,7 +63,7 @@ fn invalid_template_records() {
     let realm = Realm::new(&Local, &policy);
     let code = run(compile(
         &Local,
-        r"let id = s => s; id`\uD800\uD801`; id`second`",
+        include_str!("restore_cases/invalid_template_records.js"),
         CompileOptions::default(),
         &policy,
     ))

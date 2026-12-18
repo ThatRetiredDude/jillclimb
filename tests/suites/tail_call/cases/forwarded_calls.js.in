@@ -1,0 +1,9 @@
+'use strict'; let o = {{}}, effects = 0;
+             function f(n) {{
+                 if (this !== o) throw -1;
+                 if (!n) return effects;
+                 return {call};
+             }}
+             let b = f.bind(o), p = new Proxy(b, {{get apply(){{effects++}}}});
+             let q = new Proxy(b, {{apply(t, x, args) {{effects++; return t(args[0])}}}});
+             b(64)

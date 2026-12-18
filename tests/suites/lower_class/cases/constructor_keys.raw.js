@@ -1,0 +1,1 @@
+class C { ["constructor"](){} static constructor(){} "cons\u0074ructor"(x){} }

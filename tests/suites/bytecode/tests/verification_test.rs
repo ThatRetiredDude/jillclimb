@@ -1091,7 +1091,7 @@ fn private_declaration_edges() {
 /// of an image with a changed extent, even if the requested slot fits.
 #[test]
 fn changed_image_extent() {
-    let source = "42";
+    let source = include_str!("verification_cases/changed_image_extent_source.raw.js");
     let layout = layout(1, 1, 2);
     let size = layout.byte_len(source.len(), Sections::default()).unwrap();
     for policy in [Policy::default(), Policy::permissive()] {
@@ -1168,7 +1168,7 @@ fn limb_callback_failure_and_retry() {
             let (mut code, mut memory) = ready(Builder::with_text(
                 &host,
                 &mut budget,
-                "4294967303n",
+                include_str!("verification_cases/limb_callback_failure_and_retry_source.raw.js"),
                 CompileOptions::default(),
                 layout(1, 1, 2),
                 1 + 2 * CAPACITY,

@@ -33,8 +33,7 @@ fn execute(source: &str) -> Value {
 /// value retrieval precede the region which closes on a binding/body throw.
 #[test]
 fn iterator_regions() {
-    let code =
-        instructions("outer: for (const v of values) { if (v) continue outer; break outer; }");
+    let code = instructions(include_str!("iteration_cases/iterator_regions.js"));
     let mut handlers = Vec::new();
     let mut calls = Vec::new();
     let mut checks = Vec::new();
@@ -79,9 +78,7 @@ fn iterator_regions() {
 /// each step and close, including the close preceding a pending throw.
 #[test]
 fn asynchronous_regions() {
-    let code = instructions(
-        "async function f(xs) { for await (const x of xs) { if (x) break; return x; } }",
-    );
+    let code = instructions(include_str!("iteration_cases/asynchronous_regions.js"));
     let mut calls = Vec::new();
     let mut awaits = Vec::new();
     let mut handlers = Vec::new();
@@ -135,7 +132,7 @@ fn asynchronous_regions() {
 /// protocol as an asynchronous function.
 #[test]
 fn top_level_async_iteration() {
-    let source = "for await (const x of data) {}";
+    let source = include_str!("iteration_cases/top_level_async_iteration.js");
     let policy = Policy::default();
     let options = CompileOptions::default();
     assert!(matches!(
@@ -163,7 +160,7 @@ fn top_level_async_iteration() {
 /// no iterator return method and skips nullish sources without touching LHS.
 #[test]
 fn enumeration() {
-    let code = instructions("for (var k=1 in obj) break;");
+    let code = instructions(include_str!("iteration_cases/enumeration.js"));
     let at = |predicate: fn(&Instruction) -> bool| code.iter().position(predicate).unwrap();
     assert!(
         at(|op| matches!(op, Instruction::PutResolved { .. }))
@@ -178,14 +175,19 @@ fn enumeration() {
             .iter()
             .any(|op| matches!(op, Instruction::Call { .. } | Instruction::Handler { .. }))
     );
-    assert_eq!(execute("1;for (x in null) throw 1;"), Value::Undefined);
+    assert_eq!(
+        execute(include_str!("iteration_cases/enumeration_2.js")),
+        Value::Undefined
+    );
 }
 
 /// The assignment target of a for-of loop is evaluated and written inside
 /// the region protected by iterator cleanup.
 #[test]
 fn repeated_property_reference() {
-    let code = instructions("for (target[key] of source) break;");
+    let code = instructions(include_str!(
+        "iteration_cases/repeated_property_reference.js"
+    ));
     let start = code
         .iter()
         .position(|op| matches!(op, Instruction::Handler { .. }))
@@ -204,21 +206,7 @@ fn repeated_property_reference() {
 /// enumeration, and returns from a separately compiled function.
 #[test]
 fn nested_transfers() {
-    let code = instructions(
-        "function f(xs) {
-             a: for (const x of xs) {
-                 try {
-                     for (let y in x) {
-                         if (y) continue a;
-                         if (x) break a;
-                         return y;
-                     }
-                     return x;
-                 } finally { if (!x) break a; }
-             }
-             return 0;
-         }",
-    );
+    let code = instructions(include_str!("iteration_cases/nested_transfers.js"));
     assert_eq!(
         code.iter()
             .filter(|op| matches!(op, Instruction::Call { .. }))
@@ -239,13 +227,19 @@ fn nested_transfers() {
 #[test]
 fn binding_head_effects() {
     for (source, expected) in [
+        (include_str!("iteration_cases/binding_head_effects.js"), 3.0),
         (
-            "let x=null,n=1;try{for(const { a: x } in x);}catch{n+=2;}n",
-            3.0,
+            include_str!("iteration_cases/binding_head_effects_2.js"),
+            2.0,
         ),
-        ("let n=0;for(var k=++n in null)throw 1;k+n", 2.0),
-        ("let n=1,o;for(o[n++] in null)throw 2;n", 1.0),
-        ("let x=1;try{for({ a: x } of null);}catch{x=4;}x", 4.0),
+        (
+            include_str!("iteration_cases/binding_head_effects_3.js"),
+            1.0,
+        ),
+        (
+            include_str!("iteration_cases/binding_head_effects_4.js"),
+            4.0,
+        ),
     ] {
         assert_eq!(execute(source), Value::Number(expected), "{source}");
     }
@@ -255,51 +249,50 @@ fn binding_head_effects() {
 /// or iterator close. Exhaustion and a local continue do not call return.
 #[test]
 fn iteration_resources() {
-    let setup = "
-        let log=0, step=0, it={}, item={ tag: 2 };
-        item[Symbol.dispose]=function(){ log=log*10+this.tag; };
-        it[Symbol.iterator]=()=>it;
-        it.next=()=> ++step>2 ? {done:true} : {value:item};
-        it.return=()=>{log=log*10+3;return {}};
-    ";
+    let setup = include_str!("iteration_cases/iteration_resources.js");
     for (body, expected) in [
         (
-            "a:for(using x of it){log=log*10+1;if(step===1)continue a;break a;}log",
+            include_str!("iteration_cases/iteration_resources_2.js"),
             12123.0,
         ),
-        ("for(using x of it){x.tag=step;}log", 12.0),
         (
-            "function f(){for(using x of it){try{return 4}finally{log=1}}}
-             let result=f(); log*10+result",
+            include_str!("iteration_cases/iteration_resources_3.js"),
+            12.0,
+        ),
+        (
+            include_str!("iteration_cases/iteration_resources_4.js"),
             1234.0,
         ),
         (
-            "try{for(using x of it){x=null}}catch(e){e.name==='TypeError'?log:0}",
+            include_str!("iteration_cases/iteration_resources_5.js"),
             23.0,
         ),
-        ("for(using x of it){if(step===1)item=null;}log", 2.0),
         (
-            "try{for(using it of it);}catch(e){e.name==='ReferenceError' && !step ? 1:0}",
+            include_str!("iteration_cases/iteration_resources_6.js"),
+            2.0,
+        ),
+        (
+            include_str!("iteration_cases/iteration_resources_7.js"),
             1.0,
         ),
         (
-            "item[Symbol.dispose]=0;
-             try{for(using x of it)log=1;}catch(e){e.name==='TypeError'?log:0}",
+            include_str!("iteration_cases/iteration_resources_8.js"),
             3.0,
         ),
         (
-            "item[Symbol.dispose]=()=>{log=2;throw 6};
-             it.return=()=>{log=log*10+3;throw 1};
-             try{for(using x of it)throw 7;}catch(e){log*100+e.error*10+e.suppressed}",
+            include_str!("iteration_cases/iteration_resources_9.js"),
             2367.0,
         ),
         (
-            "item[Symbol.dispose]=()=>{throw 4};
-             try{for(using x of it)continue;}catch(e){log*10+e}",
+            include_str!("iteration_cases/iteration_resources_10.js"),
             34.0,
         ),
     ] {
-        let source = format!("{setup}{body}");
+        let source = format!(
+            include_str!("iteration_cases/iteration_resources.js.in"),
+            setup = setup,
+            body = body
+        );
         assert_eq!(execute(&source), Value::Number(expected), "{body}");
     }
 }
@@ -315,23 +308,32 @@ fn minimal_resource_loops() {
             .unwrap_or_else(|error| panic!("{source}: {error}"));
         run(realm.execute(&code)).unwrap()
     };
-    eval("let n=0, values=[{ [Symbol.dispose](){n++;} }];");
-    for body in [";", "{}", "break;", "continue;"] {
-        eval(&format!("for(using x of values){body}"));
+    eval(include_str!(
+        "iteration_cases/minimal_resource_loops.raw.js"
+    ));
+    for body in [
+        include_str!("iteration_cases/minimal_resource_loops_2.raw.js"),
+        include_str!("iteration_cases/minimal_resource_loops_3.raw.js"),
+        include_str!("iteration_cases/minimal_resource_loops_4.raw.js"),
+        include_str!("iteration_cases/minimal_resource_loops_5.raw.js"),
+    ] {
+        eval(&format!(
+            include_str!("iteration_cases/minimal_resource_loops.js.in"),
+            body = body
+        ));
     }
-    assert_eq!(eval("n"), Value::Number(4.0));
+    assert_eq!(
+        eval(include_str!(
+            "iteration_cases/minimal_resource_loops_6.raw.js"
+        )),
+        Value::Number(4.0)
+    );
 }
 
 /// A native guest iterator supplies each lexical pattern with its own value.
 #[test]
 fn segment_iterator() {
-    let source = "
-        let x = 4, s = 0;
-        for (const { index: i, segment: x } of new Intl.Segmenter().segment('abc')) {
-            s = 10 * s + (i + 1);
-        }
-        s + x;
-    ";
+    let source = include_str!("iteration_cases/segment_iterator.js");
     assert_eq!(execute(source), Value::Number(127.0));
 }
 
@@ -339,25 +341,7 @@ fn segment_iterator() {
 /// finalizers. A pending function return keeps its original value.
 #[test]
 fn guest_return_order() {
-    let script = "
-        let log=0;
-        function sequence(value, mark) {
-            let it={};
-            it[Symbol.iterator]=function(){ return this; };
-            it.next=()=>({ value, done:false });
-            it.return=()=>{ log=10*log+mark; return {}; };
-            return it;
-        }
-        let a=sequence(1,3), b=sequence(2,2);
-        function f() {
-            for(let i of a) for(let j of b) {
-                try { return i+j; }
-                finally { log=10*log+1; }
-            }
-        }
-        let v=f();
-        log*10+v;
-    ";
+    let script = include_str!("iteration_cases/guest_return_order.js");
     assert_eq!(execute(script), Value::Number(1233.0));
 }
 
@@ -365,16 +349,7 @@ fn guest_return_order() {
 /// per iteration. Mutating one does not affect the others or the RHS scope.
 #[test]
 fn lexical_iteration_captures() {
-    let script = "
-        let a,b,x=3,i=0,it={};
-        it[Symbol.iterator]=()=>it;
-        it.next=()=>({ done:i===2, value:++i });
-        for(let x of it) {
-            if(x===1)a=()=>x;else b=()=>x;
-            x*=10;
-        }
-        x+a()+b();
-    ";
+    let script = include_str!("iteration_cases/lexical_iteration_captures.js");
     assert_eq!(execute(script), Value::Number(33.0));
 }
 
@@ -382,17 +357,7 @@ fn lexical_iteration_captures() {
 /// A failing step never calls the close method.
 #[test]
 fn guest_throw_precedence() {
-    let script = "
-        let it={}, closed=0, seen=0;
-        it[Symbol.iterator]=()=>it;
-        it.next=()=>({ value:1 });
-        it.return=()=>{ closed++; throw 2; };
-        try { for(const x of it) throw x; } catch(e) { seen=e; }
-        try { for(const x of it) break; } catch(e) { seen=seen*10+e; }
-        it.next=()=>{ throw 3; };
-        try { for(const x of it) break; } catch(e) { seen=seen*10+e; }
-        10*seen+closed;
-    ";
+    let script = include_str!("iteration_cases/guest_throw_precedence.js");
     assert_eq!(execute(script), Value::Number(1232.0));
 }
 
@@ -400,42 +365,22 @@ fn guest_throw_precedence() {
 /// Breaking must advance it exactly once. Continuing locally must not.
 #[test]
 fn closing_effects() {
-    let setup = "let it = new Intl.Segmenter().segment('abcd')[Symbol.iterator]();";
+    let setup = include_str!("iteration_cases/closing_effects.js");
     for (source, expected) in [
-        (
-            "it.return=it.next;for(let x of it)break;it.next().value.index",
-            2.0,
-        ),
-        (
-            "A:for(const x of it){it.return=it.next;if(x.index===0)continue A;break A;}it.next().value.index",
-            3.0,
-        ),
-        (
-            "let n=0;it.return=1;for(const x of it){it.next=null;n++;}n",
-            4.0,
-        ),
-        (
-            "let n=0;it.return=1;try{for(const x of it)break;}catch{n=1;}n",
-            1.0,
-        ),
-        (
-            "it.return=1;try{for(const x of it)throw 73;}catch(e){e;}",
-            73.0,
-        ),
-        (
-            "it.return=it.next;try{for(const { absent: { x } } of it);}catch{}it.next().value.index",
-            2.0,
-        ),
-        (
-            "it.return=it.next;it.next=1;try{for(const x of it);}catch{}it.return().value.index",
-            0.0,
-        ),
-        (
-            "it.return=it.next;let n=0;A:for(let i=0;i<2;++i) for(const x of it){try{n+=x.index;continue A;}finally{n++;}}n",
-            4.0,
-        ),
+        (include_str!("iteration_cases/closing_effects_2.js"), 2.0),
+        (include_str!("iteration_cases/closing_effects_3.js"), 3.0),
+        (include_str!("iteration_cases/closing_effects_4.js"), 4.0),
+        (include_str!("iteration_cases/closing_effects_5.js"), 1.0),
+        (include_str!("iteration_cases/closing_effects_6.js"), 73.0),
+        (include_str!("iteration_cases/closing_effects_7.js"), 2.0),
+        (include_str!("iteration_cases/closing_effects_8.js"), 0.0),
+        (include_str!("iteration_cases/closing_effects_9.js"), 4.0),
     ] {
-        let source = format!("{setup}{source}");
+        let source = format!(
+            include_str!("iteration_cases/closing_effects.js.in"),
+            setup = setup,
+            source = source
+        );
         assert_eq!(execute(&source), Value::Number(expected), "{source}");
     }
 }
@@ -444,11 +389,7 @@ fn closing_effects() {
 /// loops and independent function bodies can reuse the first slot.
 #[test]
 fn private_enumerators() {
-    let source = "
-        for (x in a) for (y in b) f(x, y);
-        for (z in c);
-        function f() { for (w in d); }
-    ";
+    let source = include_str!("iteration_cases/private_enumerators.js");
     let mut starts = Vec::new();
     let mut steps = Vec::new();
     let mut references = Vec::new();
@@ -468,7 +409,7 @@ fn private_enumerators() {
     assert_eq!(references, [1, 2, 1, 1]);
     let program = run(compile(
         &Local,
-        "for(x in a)for(y in b);for(z in c);",
+        include_str!("iteration_cases/private_enumerators_2.js"),
         CompileOptions::default(),
         &Policy::default(),
     ))
@@ -482,16 +423,10 @@ fn private_enumerators() {
 #[test]
 fn enumerable_keys() {
     for (source, expected) in [
-        (
-            "let n=0; for(let k in { 3:0, 1:0, 2:0 }) n=n*10+(+k); n",
-            123.0,
-        ),
-        (
-            "let n=0,o={__proto__:{a:7,c:2},b:3,a:4}; for(const k in o)n=n*10+o[k]; n",
-            342.0,
-        ),
-        ("let n=0; for(var k in 'a\\u{1f4a1}')n+=1; n", 3.0),
-        ("let n=0; for(let k in [1,,2])n+=1+(+k); n", 4.0),
+        (include_str!("iteration_cases/enumerable_keys.js"), 123.0),
+        (include_str!("iteration_cases/enumerable_keys_2.js"), 342.0),
+        (include_str!("iteration_cases/enumerable_keys_3.js"), 3.0),
+        (include_str!("iteration_cases/enumerable_keys_4.js"), 4.0),
     ] {
         assert_eq!(execute(source), Value::Number(expected), "{source}");
     }
@@ -501,22 +436,7 @@ fn enumerable_keys() {
 /// frame widths. Continuing an outer enumeration skips the inner tail.
 #[test]
 fn nested_enumeration() {
-    let source = "
-        function sum(o) {
-            let n=0;
-            for (const k in o) n+=o[k];
-            return n;
-        }
-        let n=0, a={one:1,two:2};
-        outer: for (let i in a) {
-            for (let j in a) {
-                n+=sum(a)*a[i]+a[j];
-                continue outer;
-            }
-            n+=100;
-        }
-        n;
-    ";
+    let source = include_str!("iteration_cases/nested_enumeration.js");
     assert_eq!(execute(source), Value::Number(11.0));
 }
 
@@ -525,17 +445,10 @@ fn nested_enumeration() {
 #[test]
 fn call_target() {
     for source in [
-        "let n=0; function f(){n++} for(f() in null); for(f() of []); n===0",
-        "let n=0; function f(){n++; throw 17}
-         try{for((f()) in [1]) n++}catch(e){n===1 && e instanceof ReferenceError}",
-        "let n=0; function f(){n=10*n+3; throw 17}
-         let xs={ [Symbol.iterator](){return this},
-             next(){n=1; return {get value(){n=10*n+2}}},
-             return(){n=9; return {}} };
-         try{for(f() of xs){n=0}}catch(e){n===123 && e instanceof ReferenceError}",
-        "let xs={ [Symbol.iterator](){ return this },
-             next(){return {get value(){throw 19}}} };
-         try{for(f() of xs);}catch(e){e===19}",
+        include_str!("iteration_cases/call_target.raw.js"),
+        include_str!("iteration_cases/call_target_2.raw.js"),
+        include_str!("iteration_cases/call_target_3.raw.js"),
+        include_str!("iteration_cases/call_target_4.raw.js"),
     ] {
         assert_eq!(execute(source), Value::Boolean(true), "{source}");
     }
@@ -547,11 +460,8 @@ fn call_target() {
 fn suspended_call_target() {
     for kind in ["in", "of"] {
         let source = format!(
-            "let n=0;
-             function f(){{ ++n }}
-             function* g(){{ try {{ for(f(yield 1) {kind} [1]); }} finally {{ n+=2 }} }}
-             let it=g(), first=it.next().value;
-             try {{ it.return(7) }} catch(e) {{ e instanceof ReferenceError && n===2 && first===1 }}"
+            include_str!("iteration_cases/suspended_call_target.js.in"),
+            kind = kind
         );
         assert_eq!(execute(&source), Value::Boolean(true), "{source}");
     }
@@ -562,7 +472,7 @@ fn suspended_call_target() {
 fn call_target_denial() {
     let program = run(compile(
         &Local,
-        "try{for(Date.now() of [1]);}catch(e){0}",
+        include_str!("iteration_cases/call_target_denial.raw.js"),
         CompileOptions::default(),
         &Policy::default(),
     ))
@@ -585,19 +495,18 @@ fn awaited_call_target() {
     let options = CompileOptions::default();
     let setup = run(compile(
         &Local,
-        "var n=0;
-         let it={ [Symbol.asyncIterator](){return this},
-             next(){return {value:1}}, return(){n+=2;return {}} };
-         function f(){n+=4}
-         async function go(){
-             try {for await (f(await Promise.reject(3)) of it) n+=8}
-             catch(e){if(e instanceof ReferenceError) n++}
-         } go()",
+        include_str!("iteration_cases/awaited_call_target.raw.js"),
         options,
         &policy,
     ))
     .unwrap();
-    let read = run(compile(&Local, "n", options, &policy)).unwrap();
+    let read = run(compile(
+        &Local,
+        include_str!("iteration_cases/minimal_resource_loops_6.raw.js"),
+        options,
+        &policy,
+    ))
+    .unwrap();
     let realm = Realm::new(&Local, &policy);
     run(realm.execute(&setup)).unwrap();
     while run(realm.run_next_job()).unwrap() {}

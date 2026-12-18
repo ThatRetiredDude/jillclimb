@@ -22,15 +22,13 @@ fn invalid_links() {
         let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
         run(realm.execute(&code)).unwrap()
     };
-    let Value::Object(owner) =
-        execute("class A { #x = 42; read(){return this.#x} } let a=new A; a")
-    else {
+    let Value::Object(owner) = execute(include_str!("snapshot_cases/invalid_links.js")) else {
         panic!("expected receiver");
     };
-    let Value::String(name) = execute("'#x'") else {
+    let Value::String(name) = execute(include_str!("snapshot_cases/invalid_links_2.js")) else {
         panic!("expected private spelling")
     };
-    let Value::String(fake) = execute("'other'") else {
+    let Value::String(fake) = execute(include_str!("snapshot_cases/invalid_links_3.js")) else {
         panic!("expected ordinary spelling")
     };
     let mut out = Output::new(Encoding::Fixed);
@@ -113,7 +111,7 @@ fn invalid_links() {
     .unwrap();
     let read = run(compile(
         &Local,
-        "a.read()",
+        include_str!("snapshot_cases/invalid_links_4.js"),
         CompileOptions::default(),
         &policy,
     ))
@@ -126,23 +124,8 @@ fn invalid_links() {
 #[test]
 fn captured_brands() {
     continued(
-        "let make = seed => class {
-             static #count = seed;
-             #n = seed;
-             #value;
-             set(x) { this.#value = x }
-             capture() { return () => this.#value }
-             count() { return ++this.#n }
-             static has(x) { this.#count++; return #value in x }
-             static count() { return this.#count }
-         }
-         let A = make(2), B = make(3), a = new A, b = new B;
-         let x = {self: a}, get = a.capture();
-         a.set(x); b.set(123456789012345678901n);",
-        "let c = new A;
-         get() === x && get().self === a && b.capture()() === 123456789012345678901n &&
-         A.has(a) && A.has(c) && !A.has(b) && A.count() === 5 && B.count() === 3 &&
-         a.count() === 3 && b.count() === 4 && c.count() === 3",
+        include_str!("snapshot_cases/captured_brands_setup.js"),
+        include_str!("snapshot_cases/captured_brands_check.js"),
         0,
     );
 }
@@ -151,19 +134,21 @@ fn captured_brands() {
 /// spelling remains distinct, including after both snapshot encodings.
 #[test]
 fn large_private_class() {
-    let mut source = String::from("let spelling = '#middle'; class C { static #first = 11;");
+    let mut source = String::from(include_str!("snapshot_cases/large_private_class.raw.js"));
     for i in 0..1500 {
         write!(source, "#field{i};").unwrap();
     }
-    source.push_str(
-        "static #middle = 13; static #last = 17;
-                     static sum() { return this.#first + this.#middle + this.#last }
-                     } C.sum()",
-    );
+    source.push_str(include_str!("snapshot_cases/large_private_class_2.raw.js"));
     let options = CompileOptions::default();
     let policy = Policy::default();
     let setup = run(pin!(compile(&Local, &source, options, &policy))).unwrap();
-    let read = run(pin!(compile(&Local, "C.sum()", options, &policy))).unwrap();
+    let read = run(pin!(compile(
+        &Local,
+        include_str!("snapshot_cases/large_private_class_3.js"),
+        options,
+        &policy
+    )))
+    .unwrap();
     for mut limits in [policy, Policy::permissive()] {
         limits.set(Resource::Fuel, Limit::Finite(1_000_000));
         let realm = Realm::new(&Local, &limits);
@@ -191,34 +176,8 @@ fn large_private_class() {
 #[test]
 fn shared_methods() {
     continued(
-        "class Base { get base(){return 2} static get base(){return 5} }
-         let make = seed => class extends Base {
-             static #n=seed;
-             static get #x(){return this.#n}
-             static set #x(v){this.#n=v}
-             static #inc(){return super.base + ++this.#x}
-             static next(){return this.#inc()}
-             #v=seed;
-             set #a(v){this.#v=v}
-             #m(){return super.base + this.#a}
-             get #a(){return this.#v}
-             capture(){return this.#m}
-             bump(){this.#a++}
-             has(o){return #m in o}
-         }
-         let A=make(3), B=make(4), a=new A, b=new B, m=a.capture();
-         class Substitute { constructor(o){return o} }
-         class Stamp extends Substitute {
-             #self(){return this}
-             static ok(o){return o.#self()===o}
-         }
-         new Stamp(Stamp);
-         Promise.resolve().then(()=>a.bump())",
-        "let c=new A, duplicate=false;
-         try {new Stamp(Stamp)} catch(e){duplicate=e.name==='TypeError'}
-         Stamp.ok(Stamp) && duplicate && a.has(c) && !b.has(c) &&
-         m===a.capture() && m===c.capture() && m!==b.capture() &&
-         m.call(a)===6 && m.call(c)===5 && A.next()===9 && B.next()===10",
+        include_str!("snapshot_cases/shared_methods_setup.js"),
+        include_str!("snapshot_cases/shared_methods_check.js"),
         1,
     );
 }
@@ -228,30 +187,8 @@ fn shared_methods() {
 #[test]
 fn partial_stamp_on_revoked_proxy() {
     continued(
-        "let target = {}, pair = Proxy.revocable(target, {}), proxy = pair.proxy;
-         let calls = 0, token = {}, thrown;
-         class Substitute { constructor(o) { return o } }
-         class Stamp extends Substitute {
-             #seed = ++calls;
-             #missing = this.#stop();
-             #stop() { throw token }
-             get #read() { return this.#seed }
-             set #write(n) { this.#seed = n }
-             static test(o) {
-                 let failures = 0;
-                 try { o.#write } catch(e) { if (e instanceof TypeError) failures++ }
-                 try { o.#read = 0 } catch(e) { if (e instanceof TypeError) failures++ }
-                 o.#write = o.#read + 9;
-                 return failures === 2 && o.#read === 10 &&
-                        (#stop in o) && !(#missing in o) && !(#seed in target);
-             }
-         }
-         try { new Stamp(proxy) } catch(e) { thrown = e }
-         pair.revoke()",
-        "let duplicate = false, revoked = false;
-         try { new Stamp(proxy) } catch(e) { duplicate = e instanceof TypeError }
-         try { proxy.x } catch(e) { revoked = e instanceof TypeError }
-         thrown === token && calls === 1 && duplicate && revoked && Stamp.test(proxy)",
+        include_str!("snapshot_cases/partial_stamp_on_revoked_proxy_setup.js"),
+        include_str!("snapshot_cases/partial_stamp_on_revoked_proxy_check.js"),
         0,
     );
 }
@@ -311,21 +248,20 @@ fn continued(setup: &str, check: &str, jobs: usize) {
 #[test]
 fn wrong_method_roles() {
     let options = CompileOptions::default();
-    let source = "class A {
-        static #m(a,b){return a+b}
-        static get #x(){return this.#m}
-        static set #x(v){this.k=v}
-        static test(){this.#x=1; return this.#x(this.k,2)}
-    }
-    class B { static #m(){} }
-    A";
+    let source = include_str!("snapshot_cases/wrong_method_roles.js");
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);
         let code = run(compile(&Local, source, options, &policy)).unwrap();
         let Value::Object(a) = run(realm.execute(&code)).unwrap() else {
             panic!()
         };
-        let code = run(compile(&Local, "B", options, &policy)).unwrap();
+        let code = run(compile(
+            &Local,
+            include_str!("snapshot_cases/read_b.js"),
+            options,
+            &policy,
+        ))
+        .unwrap();
         let Value::Object(b) = run(realm.execute(&code)).unwrap() else {
             panic!()
         };
@@ -377,7 +313,13 @@ fn wrong_method_roles() {
             &mut out.input(),
         ))
         .unwrap();
-        let code = run(compile(&Local, "A.test()", options, &policy)).unwrap();
+        let code = run(compile(
+            &Local,
+            include_str!("snapshot_cases/wrong_method_roles_2.js"),
+            options,
+            &policy,
+        ))
+        .unwrap();
         assert_eq!(run(copy.execute(&code)).unwrap(), Value::Number(3.0));
     }
 }

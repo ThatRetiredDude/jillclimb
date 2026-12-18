@@ -1,0 +1,1 @@
+delete (name); delete (obj[prop]);

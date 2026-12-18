@@ -11,25 +11,28 @@ use jillclimb_host::{Local, run};
 fn completions() {
     let policy = Policy::default();
     for (source, expected) in [
-        ("9; try {} finally { 1 }", Value::Undefined),
         (
-            "try { throw 1 } catch { 2 } finally { 3 }",
+            include_str!("completion_cases/completions.js"),
+            Value::Undefined,
+        ),
+        (
+            include_str!("completion_cases/completions_2.js"),
             Value::Number(2.0),
         ),
         (
-            "A: { try { 7; break A; } finally { 1 } 9 }",
+            include_str!("completion_cases/completions_3.js"),
             Value::Number(7.0),
         ),
         (
-            "A: do { try { throw 1 } finally { 8; continue A; } } while (false)",
+            include_str!("completion_cases/completions_4.js"),
             Value::Number(8.0),
         ),
         (
-            "A: { try { 7; break A } finally { try { 8; break A } finally { 9 } } }",
+            include_str!("completion_cases/completions_5.js"),
             Value::Number(8.0),
         ),
         (
-            "try { try { throw 1 } catch { throw 2 } finally { 3 } } catch { 4 }",
+            include_str!("completion_cases/completions_6.js"),
             Value::Number(4.0),
         ),
     ] {
@@ -47,30 +50,28 @@ fn completions() {
 #[test]
 fn required_try_completions() {
     for (source, expected) in [
-        ("42; try { throw 7 } catch {}", Value::Undefined),
-        ("42; try { throw 7 } catch (x) {}", Value::Undefined),
         (
-            "function f() { return eval('42; try { throw 7 } catch (x) {}') } f()",
+            include_str!("completion_cases/required_try_completions.js"),
             Value::Undefined,
         ),
         (
-            "let n = 0; function f() {
-                try { throw {} } catch ({x = ++n}) { x } finally { n *= 3 }
-             }
-             f() === undefined && n === 3",
+            include_str!("completion_cases/required_try_completions_2.js"),
+            Value::Undefined,
+        ),
+        (
+            include_str!("completion_cases/required_try_completions_3.js"),
+            Value::Undefined,
+        ),
+        (
+            include_str!("completion_cases/required_try_completions_4.js"),
             Value::Boolean(true),
         ),
         (
-            "function f() { try { return 9 } finally { try { throw 7 } catch { return } } }
-             f()",
+            include_str!("completion_cases/required_try_completions_5.js"),
             Value::Undefined,
         ),
         (
-            "let n = 0; function f() {
-                try { throw { get x() { throw 11 } } } catch ({x}) { return -1 }
-                finally { ++n }
-             }
-             try { f() } catch (e) { e + n }",
+            include_str!("completion_cases/required_try_completions_6.js"),
             Value::Number(12.0),
         ),
     ] {
@@ -88,13 +89,7 @@ fn required_try_completions() {
 /// tail transfer. Its return carries the terminal mutation through the chain.
 #[test]
 fn deep_catch_tail_return() {
-    let source = "'use strict';
-        let exits = 0;
-        const result = (function f(n) {
-            if (n === 2) return n + ++exits;
-            try { throw 7 } catch (err) { return f(n - 3) }
-        })(300002);
-        result === 3 && exits === 1";
+    let source = include_str!("completion_cases/deep_catch_tail_return.js");
     let mut policy = Policy::default();
     policy.set(Resource::Frames, Limit::Finite(2));
     policy.set(Resource::MemoryBytes, Limit::Finite(2 * 1024 * 1024));
@@ -109,8 +104,14 @@ fn deep_catch_tail_return() {
 fn rethrow() {
     let policy = Policy::default();
     for (source, expected) in [
-        ("try { throw 1 } finally { 2 }", Value::Number(1.0)),
-        ("try { throw 1 } finally { throw 2 }", Value::Number(2.0)),
+        (
+            include_str!("completion_cases/rethrow.js"),
+            Value::Number(1.0),
+        ),
+        (
+            include_str!("completion_cases/rethrow_2.js"),
+            Value::Number(2.0),
+        ),
     ] {
         let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
         let Err(ExecutionError::Exception(value)) =
@@ -127,8 +128,8 @@ fn rethrow() {
 fn fuel_suspension_does_not_unwind() {
     let mut policy = Policy::permissive();
     let source = format!(
-        "try {{ {} }} catch {{ 2 }} finally {{ throw 3 }}",
-        "1;".repeat(64)
+        include_str!("completion_cases/fuel_suspension_does_not_unwind.js.in"),
+        include_str!("completion_cases/fuel_suspension_does_not_unwind.js").repeat(64)
     );
     let program = run(compile(&Local, &source, CompileOptions::default(), &policy)).unwrap();
     let result = run(Realm::new(&Local, &policy).execute(&program));

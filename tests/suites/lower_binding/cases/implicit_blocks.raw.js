@@ -1,0 +1,1 @@
+let f; if (true) function f() {} else function f() {}

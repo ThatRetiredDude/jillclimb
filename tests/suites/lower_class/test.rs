@@ -25,10 +25,10 @@ fn program(source: &str) -> Program<Vec<u8>> {
 #[test]
 fn default_constructor() {
     for (source, expected) in [
-        ("class C {}", "C"),
-        ("{class C {}}", "C"),
-        ("const name = (class {});", "name"),
-        ("const name = class Inner {};", "Inner"),
+        (include_str!("cases/default_constructor.js"), "C"),
+        (include_str!("cases/default_constructor_2.js"), "C"),
+        (include_str!("cases/default_constructor_3.raw.js"), "name"),
+        (include_str!("cases/default_constructor_4.js"), "Inner"),
     ] {
         let program = program(source);
         let meta = program.function(FunctionId(0)).unwrap();
@@ -46,7 +46,7 @@ fn default_constructor() {
 /// source excluding static. Computed names precede class binding initialization.
 #[test]
 fn class_regions() {
-    let source = "class C { [k](){} static get p(){} constructor(x){} static set p(v = 1){} }";
+    let source = include_str!("cases/class_regions.raw.js");
     let program = program(source);
     let mut code = Vec::new();
     let bounds = program.bounds(None).unwrap();
@@ -106,8 +106,7 @@ fn class_regions() {
 /// static occurrences of the same key still define ordinary methods.
 #[test]
 fn constructor_keys() {
-    let source =
-        r#"class C { ["constructor"](){} static constructor(){} "cons\u0074ructor"(x){} }"#;
+    let source = include_str!("cases/constructor_keys.raw.js");
     let program = program(source);
     assert_eq!(program.sections().functions, 3);
     let constructor = program.function(FunctionId(0)).unwrap();
@@ -128,7 +127,11 @@ fn nested_computed_class_keys() {
     std::thread::Builder::new()
         .stack_size(128 * 1024)
         .spawn(|| {
-            let source = format!("{}0{}", "class C { [".repeat(512), "](){} }".repeat(512));
+            let source = format!(
+                include_str!("cases/nested_computed_class_keys.js.in"),
+                include_str!("cases/nested_computed_class_keys.raw.js").repeat(512),
+                include_str!("cases/nested_computed_class_keys_2.raw.js").repeat(512)
+            );
             let program = run(compile(
                 &Local,
                 &source,
@@ -146,7 +149,7 @@ fn nested_computed_class_keys() {
 /// Every lower compilation budget exits with the same typed fault.
 #[test]
 fn compilation_cutoffs() {
-    let source = "class C { [k](){} get p(){} constructor(x){} static set p(v){} }";
+    let source = include_str!("cases/compilation_cutoffs.js");
     for fuel in 0..2000 {
         let mut policy = Policy::permissive();
         policy.set(Resource::CompileWork, Limit::Finite(fuel));
@@ -168,7 +171,7 @@ fn compilation_cutoffs() {
 /// add private elements even when the field has no expression.
 #[test]
 fn private_definitions() {
-    let program = program(r"(class { [0] = 1; #\u0078; static #\u{1d49c}; })");
+    let program = program(include_str!("cases/private_definitions.raw.js"));
     let mut declared = Vec::new();
     let mut added = Vec::new();
     let mut closure = false;
@@ -209,10 +212,10 @@ fn private_definitions() {
 #[test]
 fn minimal_private_classes() {
     for source in [
-        "(class {#x})",
-        "(class {static #x})",
-        "class C {#x=0}",
-        "class C{static #x}",
+        include_str!("cases/minimal_private_classes.js"),
+        include_str!("cases/minimal_private_classes_2.js"),
+        include_str!("cases/minimal_private_classes_3.js"),
+        include_str!("cases/minimal_private_classes_4.js"),
     ] {
         let program = program(source);
         assert_eq!(program.sections().functions, 2);
@@ -227,11 +230,8 @@ fn minimal_private_classes() {
 #[test]
 fn derived_regions() {
     for (source, explicit) in [
-        ("class C extends Base { x; y; static z }", false),
-        (
-            "class C extends Base { x; y; constructor(a){super(a)} }",
-            true,
-        ),
+        (include_str!("cases/derived_regions.raw.js"), false),
+        (include_str!("cases/derived_regions_2.raw.js"), true),
     ] {
         let p = program(source);
         let c = p.function(FunctionId(0)).unwrap();
@@ -276,14 +276,7 @@ fn derived_regions() {
 fn private_method_definitions() {
     use jillclimb_bytecode::{Declaration, PrivateMethodKind};
 
-    let p = program(
-        r"class C {
-            static first = this.#m();
-            #n(){} get #x(){} static set #\u0079(v){}
-            static #m(){} set #\u{78}(v){} static get #y(){}
-            [1](){}
-        }",
-    );
+    let p = program(include_str!("cases/private_method_definitions.raw.js"));
     let bounds = p.bounds(None).unwrap();
     let mut declarations = 0;
     let mut roles = Vec::new();
@@ -329,13 +322,13 @@ fn private_method_definitions() {
 #[test]
 fn minimal_private_methods() {
     for source in [
-        "(class {#m(){}})",
-        "(class {get #m(){}})",
-        "(class {set #m(x){}})",
-        "(class {static get #m(){}})",
-        "(class {static *#m(){}})",
-        "(class {async #m(){}})",
-        "(class {async *#m(){}})",
+        include_str!("cases/minimal_private_methods.js"),
+        include_str!("cases/minimal_private_methods_2.js"),
+        include_str!("cases/minimal_private_methods_3.js"),
+        include_str!("cases/minimal_private_methods_4.js"),
+        include_str!("cases/minimal_private_methods_5.js"),
+        include_str!("cases/minimal_private_methods_6.js"),
+        include_str!("cases/minimal_private_methods_7.js"),
     ] {
         let p = program(source);
         assert!(p.function(FunctionId(2)).is_none());
@@ -348,11 +341,7 @@ fn minimal_private_methods() {
 /// code the initializer reads the ordinary binding later, at construction.
 #[test]
 fn await_in_key_and_initializer() {
-    let source = "
-        var await = 1, received = 0;
-        async function make() { return class { [await 'key'] = await; }; }
-        make().then(C => { await = 7; received = new C().key; });
-        received";
+    let source = include_str!("cases/await_in_key_and_initializer.js");
     let policy = Policy::default();
     for strict in [false, true] {
         let options = CompileOptions {
@@ -360,7 +349,7 @@ fn await_in_key_and_initializer() {
             strict,
         };
         let code = run(compile(&Local, source, options, &policy)).unwrap();
-        let read = program("received");
+        let read = program(include_str!("cases/await_in_key_and_initializer_2.js"));
         let realm = Realm::new(&Local, &policy);
         assert_eq!(run(realm.execute(&code)).unwrap(), Value::Number(0.0));
         for expected in [0.0, 7.0] {
@@ -374,13 +363,7 @@ fn await_in_key_and_initializer() {
 /// A computed key can also suspend a generator before a field is defined.
 #[test]
 fn yield_in_field_key() {
-    let code = program(
-        "
-        function* make() { return class { [yield 3] = 5; }; }
-        var g = make(), key = g.next(), finish = g.next('x');
-        key.value === 3 && !key.done && finish.done && new finish.value().x === 5
-    ",
-    );
+    let code = program(include_str!("cases/yield_in_field_key.js"));
     let realm = Realm::new(&Local, &Policy::default());
     assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
 }
@@ -390,7 +373,7 @@ fn yield_in_field_key() {
 #[test]
 fn field_initializer_syntax() {
     let policy = Policy::default();
-    let bare = "async function f() { class C { field = await; } }";
+    let bare = include_str!("cases/field_initializer_syntax.raw.js");
     let _ = program(bare);
     let module = CompileOptions {
         goal: Goal::Module,
@@ -402,10 +385,10 @@ fn field_initializer_syntax() {
     ));
     for options in [CompileOptions::default(), module] {
         for source in [
-            "async () => class { [await] = 1; }",
-            "async () => class { field = await 1; }",
-            "function* f() { class C { field = yield; } }",
-            "function* f() { class C { field = yield 1; } }",
+            include_str!("cases/field_initializer_syntax_2.raw.js"),
+            include_str!("cases/field_initializer_syntax_3.raw.js"),
+            include_str!("cases/field_initializer_syntax_4.raw.js"),
+            include_str!("cases/field_initializer_syntax_5.raw.js"),
         ] {
             assert!(
                 matches!(

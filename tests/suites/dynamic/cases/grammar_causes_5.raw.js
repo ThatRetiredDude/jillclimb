@@ -1,0 +1,1 @@
+function* g(){ [yield* [{secret = 1}]] = []; }

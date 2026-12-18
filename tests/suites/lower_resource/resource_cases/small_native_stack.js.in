@@ -1,0 +1,2 @@
+try {{using r={{ [Symbol.dispose](){{throw 8;}} }}; {}throw 7;{} }}
+                 catch(e){{e.error+e.suppressed}}

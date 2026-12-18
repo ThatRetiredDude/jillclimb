@@ -218,9 +218,9 @@ fn full_scratch_table() {
 #[test]
 fn private_membership_scope() {
     let host = CancelAfter(AtomicUsize::new(usize::MAX));
-    let free = "(class { #x = #y in o })";
-    let local = "(class { #x = #x in o })";
-    let wrong = "(class { #x = #y == o })";
+    let free = include_str!("cases/private_membership_scope.raw.js");
+    let local = include_str!("cases/private_membership_scope_2.raw.js");
+    let wrong = include_str!("cases/private_membership_scope_3.raw.js");
     let mut tree = [Node::default(); 8];
     // Project the field key and its binary initializer in postorder.
     tree[7].kind = Kind::Script;

@@ -1,0 +1,3 @@
+(class {
+  static get #m() {}
+});

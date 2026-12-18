@@ -1,0 +1,1 @@
+import {'\ud83d\udc08' as x} from '\ud800' with {'\ud800': '\udfff'}

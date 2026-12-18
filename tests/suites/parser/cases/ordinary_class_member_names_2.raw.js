@@ -1,0 +1,1 @@
+class C { acc\u0065ssor = 5; }

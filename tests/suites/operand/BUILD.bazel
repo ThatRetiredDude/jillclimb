@@ -21,6 +21,7 @@ host_test(
 host_test(
     name = "hooks_test",
     src = "hooks_test.rs",
+    compile_data = glob(["hooks_cases/*.js"]),
     deps = [
         "//jillclimb",
         "//tests/conformance/host",

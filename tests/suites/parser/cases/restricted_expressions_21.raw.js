@@ -1,0 +1,1 @@
+async () => new await x

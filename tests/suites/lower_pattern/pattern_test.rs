@@ -5,10 +5,7 @@ use jillclimb::{CompileOptions, Policy, Realm, Value, compile};
 use jillclimb_bytecode::{Condition, Constant, Instruction, Target};
 use jillclimb_host::{Local, run};
 
-const ITERATOR: &str = "
-    let it = new Intl.Segmenter().segment('abcde')[Symbol.iterator]();
-    it.return = it.next;
-";
+const ITERATOR: &str = include_str!("pattern_cases/iterator.js");
 
 fn expect(source: &str, expected: f64) {
     let policy = Policy::default();
@@ -24,19 +21,26 @@ fn expect(source: &str, expected: f64) {
 #[test]
 fn object_assignment_order() {
     for (source, result) in [
-        ("let o={ x: 1 }, dst={}; ({x: dst[o.x=7]}=o); dst[7]", 7.0),
         (
-            "let n=0, dst={}, o={};
-             let r = ({[++n]: dst[++n] = ++n} = o);
-             r===o ? dst[2] : 0",
+            include_str!("pattern_cases/object_assignment_order.js"),
+            7.0,
+        ),
+        (
+            include_str!("pattern_cases/object_assignment_order_2.js"),
             3.0,
         ),
         (
-            "let n=0; const {x=++n, y=++n}={x:null}; x===null ? y : 0",
+            include_str!("pattern_cases/object_assignment_order_3.js"),
             1.0,
         ),
-        ("let n=0; try{let {[++n]: x}=null;}catch{} n", 0.0),
-        ("let x=7; try{let {x=x}={};}catch{x++;} x", 8.0),
+        (
+            include_str!("pattern_cases/object_assignment_order_4.js"),
+            0.0,
+        ),
+        (
+            include_str!("pattern_cases/object_assignment_order_5.js"),
+            8.0,
+        ),
     ] {
         expect(source, result);
     }
@@ -46,16 +50,9 @@ fn object_assignment_order() {
 /// initializing the binding propagates through the enclosing finally.
 #[test]
 fn catch_bindings() {
-    expect("let x=2; try{throw { x: 7 }}catch({x}){x++;} x", 2.0);
-    expect("try{throw {}}catch({a:{x}={ x: 7 }}){x;}", 7.0);
-    expect(
-        "let n=0;
-         try {
-             try{throw null}catch({x}){n=10;}finally{n++;}
-         } catch{n+=2;}
-         n",
-        3.0,
-    );
+    expect(include_str!("pattern_cases/catch_bindings.js"), 2.0);
+    expect(include_str!("pattern_cases/catch_bindings_2.js"), 7.0);
+    expect(include_str!("pattern_cases/catch_bindings_3.js"), 3.0);
 }
 
 /// Advancing in `return()` exposes the number of closes. A live iterator
@@ -63,37 +60,24 @@ fn catch_bindings() {
 #[test]
 fn iterator_lifetime() {
     for (source, result) in [
-        ("let []=it; it.next().value.index", 1.0),
-        ("let [,,{index}]=it; index*10+it.next().value.index", 24.0),
-        (
-            "let x; let r=([x]=it); r===it ? it.next().value.index : 0",
-            2.0,
-        ),
-        (
-            "let dst={}; [dst[it.next().value.index]]=it; dst[0].index",
-            1.0,
-        ),
-        (
-            "try{let [{absent:{x}}]=it;}catch{} it.next().value.index",
-            2.0,
-        ),
-        (
-            "it.next=1; try{let [x]=it;}catch{} it.return().value.index",
-            0.0,
-        ),
-        ("it.return=1; try{let []=it;}catch{73;}", 73.0),
-        (
-            "it.return=1;
-             try{let [{x=missing}]=it;}catch(e){e.name==='ReferenceError' ? 1 : 0}",
-            1.0,
-        ),
-        (
-            "let [{[(it.next=1,'index')]:a},{index:b}]=it;
-             a+b+it.return().value.index",
-            4.0,
-        ),
+        (include_str!("pattern_cases/iterator_lifetime.js"), 1.0),
+        (include_str!("pattern_cases/iterator_lifetime_2.js"), 24.0),
+        (include_str!("pattern_cases/iterator_lifetime_3.js"), 2.0),
+        (include_str!("pattern_cases/iterator_lifetime_4.js"), 1.0),
+        (include_str!("pattern_cases/iterator_lifetime_5.js"), 2.0),
+        (include_str!("pattern_cases/iterator_lifetime_6.js"), 0.0),
+        (include_str!("pattern_cases/iterator_lifetime_7.js"), 73.0),
+        (include_str!("pattern_cases/iterator_lifetime_8.js"), 1.0),
+        (include_str!("pattern_cases/iterator_lifetime_9.js"), 4.0),
     ] {
-        expect(&format!("{ITERATOR}{source}"), result);
+        expect(
+            &format!(
+                include_str!("pattern_cases/iterator_lifetime.js.in"),
+                ITERATOR = ITERATOR,
+                source = source
+            ),
+            result,
+        );
     }
 }
 
@@ -102,21 +86,19 @@ fn iterator_lifetime() {
 #[test]
 fn array_rest() {
     for (source, result) in [
-        (
-            "it.return=1; var [{ index: i }, ...xs]=it; i+xs.length+xs[3].index",
-            8.0,
-        ),
-        (
-            "it.return=1; let [,,,,,,x=7,...tail]=it; x+tail.length",
-            7.0,
-        ),
-        ("let [,...{ length: n }]=it; n", 4.0),
-        (
-            "let dst={}; [...dst[it.next().value.index]]=it; dst[0].length",
-            4.0,
-        ),
+        (include_str!("pattern_cases/array_rest.js"), 8.0),
+        (include_str!("pattern_cases/array_rest_2.js"), 7.0),
+        (include_str!("pattern_cases/array_rest_3.js"), 4.0),
+        (include_str!("pattern_cases/array_rest_4.js"), 4.0),
     ] {
-        expect(&format!("{ITERATOR}{source}"), result);
+        expect(
+            &format!(
+                include_str!("pattern_cases/iterator_lifetime.js.in"),
+                ITERATOR = ITERATOR,
+                source = source
+            ),
+            result,
+        );
     }
 }
 
@@ -124,7 +106,7 @@ fn array_rest() {
 /// inside out. A failing close must supersede the return exactly once.
 #[test]
 fn generator_return_in_nested_pattern() {
-    let source = "function* f(it) { try { const [[x = yield 3]] = it; } finally { yield 7; } }";
+    let source = include_str!("pattern_cases/generator_return_in_nested_pattern.js");
     let program = run(compile(
         &Local,
         source,
@@ -191,19 +173,7 @@ fn generator_return_in_nested_pattern() {
 #[test]
 fn nullish_pattern_diagnostics() {
     expect(
-        r#"let n = 0, x;
-        try { ({ "\ud800": x = ++n } = null); throw 1 }
-        catch(e) {
-            if (!(e instanceof TypeError) ||
-                e.message !== "cannot extract '\ud800' from null or undefined")
-                throw e;
-        }
-        try { ({ [++n]: x = ++n } = undefined); throw 2 }
-        catch(e) {
-            if (!(e instanceof TypeError) ||
-                e.message !== "object pattern received null or undefined") throw e;
-        }
-        n"#,
+        include_str!("pattern_cases/nullish_pattern_diagnostics.js"),
         0.0,
     );
 }
@@ -212,19 +182,7 @@ fn nullish_pattern_diagnostics() {
 /// source span of the nonempty pattern and cannot trigger a second close.
 #[test]
 fn missing_pattern_next() {
-    expect(
-        r#"let closes = 0, reads = 0, a, π;
-        const it = { [Symbol.iterator]() { return this; },
-            get next() { ++reads; }, return() { ++closes; return {}; } };
-        [] = it;
-        try { [a, π] = it; throw 1 }
-        catch(e) {
-            if (!(e instanceof TypeError) ||
-                e.message !== "iterator.next is undefined (near '...[a, π]...')") throw e;
-        }
-        10 * reads + closes"#,
-        21.0,
-    );
+    expect(include_str!("pattern_cases/missing_pattern_next.js"), 21.0);
 }
 
 /// A primitive next result marks the iterator done. A primitive return
@@ -232,29 +190,7 @@ fn missing_pattern_next() {
 #[test]
 fn invalid_pattern_results() {
     expect(
-        r#"let closes = 0, x = 0;
-        const it = { [Symbol.iterator]() { return this; },
-            next() { return 1n }, return() { ++closes; return null } };
-        try { [x] = it; throw 1 }
-        catch(e) {
-            if (!(e instanceof TypeError) || closes !== 0 || x !== 0 ||
-                e.message !== "destructuring: iterator and its results must be objects") throw e;
-        }
-        it.next = () => ({value: 7});
-        try { [x] = it; throw 2 }
-        catch(e) {
-            if (!(e instanceof TypeError) || closes !== 1 || x !== 7 ||
-                e.message !== "destructuring: iterator and its results must be objects") throw e;
-        }
-        const marker = {}, obj = {set p(_) { throw marker }};
-        try { [obj.p] = it; throw 3 }
-        catch(e) { if (e !== marker) throw e }
-        try { for (x of it) break; throw 4 }
-        catch(e) {
-            if (!(e instanceof TypeError) ||
-                e.message !== "iterator.return(): expected an object") throw e;
-        }
-        closes"#,
+        include_str!("pattern_cases/invalid_pattern_results.raw.js"),
         3.0,
     );
 }

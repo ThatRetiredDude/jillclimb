@@ -13,33 +13,22 @@ use jillclimb_host::{Local, run};
 fn ordering() {
     let policy = Policy::default();
     for source in [
-        "let n=0;let obj={};let k={toString:function(){n=n*10+1;return 'p'}};\
-         obj[k]=(n=2); n===21 && obj.p===2",
-        "let n=0;let obj={ p: 3 };let k={toString:function(){n=n*10+1;return 'p'}};\
-         obj[k]+=(n=n*10+2);n===12 && obj.p===15",
-        "let n=0;let k={toString:function(){n=1;return 'p'}}; \
-         let obj={[k]:n};obj.p===1",
-        "let n=0;let k={toString:function(){n=1;return 'p'}};\
-         try { null[k]+=(n=2);false } catch(e) {n===0}",
-        "let obj={};let key={toString:function(){throw obj}};\
-         try {obj[key];false} catch(e) {e===obj}",
-        "let obj={};obj[18446744073709551617n]=7;\
-         obj['18446744073709551617']===7 && obj[0x10000000000000001n]===7",
-        "let calls=0, obj={}, key={toString(){ ++calls; return 97*103; }};\
-         obj[key]=1; obj[9991n]+=2; let value=obj[key];\
-         delete obj[key] && value===3 && calls===3 && obj[9991]===undefined",
-        "let obj=Object.create({get 23(){return this}}); obj[23]===obj && obj[23n]===obj",
-        "let n=0;let a=[];let v={valueOf:function(){return ++n===1 ? 4294967298 : 2}};\
-         let result=(a.length=v); result===v && n===2 && a.length===2",
-        "Array[Symbol.species]===Array",
-        "let v=0;let o={get p(){return v},set p(n){v=n}};o.p=2;o.p+=3;v===5",
-        "let a={};let o={get p(){throw a}};try{o.p;false}catch(e){e===a}",
-        "let a={};let o={set p(v){throw v}};try{o.p=a;false}catch(e){e===a}",
-        "let v=0;Object.defineProperty(globalThis,'tmp',{get:function(){return v},\
-         set:function(n){v=this===globalThis?n:-1}});tmp=7;typeof tmp==='number' && tmp===7",
-        "let a={};Object.defineProperty(globalThis,'tmp',{get:function(){throw a}});\
-         try{typeof tmp;false}catch(e){e===a}",
-        "let obj={[null]:1,[undefined]:2};obj.null===1 && obj.undefined===2",
+        include_str!("cases/ordering.raw.js"),
+        include_str!("cases/ordering_2.raw.js"),
+        include_str!("cases/ordering_3.js"),
+        include_str!("cases/ordering_4.raw.js"),
+        include_str!("cases/ordering_5.js"),
+        include_str!("cases/ordering_6.js"),
+        include_str!("cases/ordering_7.js"),
+        include_str!("cases/ordering_8.js"),
+        include_str!("cases/ordering_9.js"),
+        include_str!("cases/ordering_10.js"),
+        include_str!("cases/ordering_11.js"),
+        include_str!("cases/ordering_12.js"),
+        include_str!("cases/ordering_13.js"),
+        include_str!("cases/ordering_14.js"),
+        include_str!("cases/ordering_15.js"),
+        include_str!("cases/ordering_16.js"),
     ] {
         let program = run(compile(&Local, source, CompileOptions::default(), &policy))
             .unwrap_or_else(|e| panic!("{source} failed compilation with {e}"));
@@ -57,9 +46,7 @@ fn property_frames() {
     std::thread::Builder::new()
         .stack_size(128 * 1024)
         .spawn(|| {
-            let source = "let n=520; let obj={p:'p'}; \
-            let k={toString:function(){return --n ? obj[k] : 'p'}};\
-            try {obj[k]==='p'} catch(e) {false}";
+            let source = include_str!("cases/property_frames.js");
             let program = run(compile(
                 &Local,
                 source,
@@ -92,8 +79,8 @@ fn block_function_setter() {
     let policy = Policy::default();
     let realm = Realm::new(&Local, &policy);
     for source in [
-        "let result=0;Object.defineProperty(globalThis,'alias',{set:function(f){result=f()}});true",
-        "if (true) { function alias(){return 7} } result===7",
+        include_str!("cases/block_function_setter.js"),
+        include_str!("cases/block_function_setter_2.js"),
     ] {
         let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
         assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
@@ -107,18 +94,8 @@ fn block_function_proxy() {
     let policy = Policy::default();
     let realm = Realm::new(&Local, &policy);
     for source in [
-        "globalThis.alias = 0; true",
-        "if (!delete globalThis.alias) throw 1;
-         let log = '';
-         Object.setPrototypeOf(globalThis, new Proxy({}, {
-             has(t, key) { if (key === 'alias') log += 'h'; return false; },
-             set(t, key, value, receiver) {
-                 if (receiver === globalThis && key === 'alias') log += 's' + value();
-                 return false;
-             }
-         }));
-         { function alias() { return 7; } }
-         log === 'hs7' && !Object.hasOwn(globalThis, 'alias')",
+        include_str!("cases/block_function_proxy.js"),
+        include_str!("cases/block_function_proxy_2.js"),
     ] {
         let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
         assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
@@ -131,19 +108,14 @@ fn block_function_proxy() {
 fn deletion() {
     let policy = Policy::default();
     for source in [
-        "let o={get x(){throw 1}}; let n=0;let key={toString:function(){++n;return 'x'}};\
-         delete o[key] && n===1 && o.x===undefined",
-        "let ran=false;let k={toString:function(){ran=true;return 'x'}};\
-         try{delete null[k];false}catch(e){!ran && e instanceof TypeError}",
-        "let o={}; let k={toString:function(){throw o}};\
-         try{delete o[k];false}catch(e){e===o}",
-        "let a=[1,2];delete a[0] && a.length===2 && !(0 in a) && !(delete a.length)",
-        "'use strict';try{delete 'ab'[0];false}catch(e){e instanceof TypeError}",
-        "let o={};o[9007199254740993n]=1;delete o[9007199254740993n] && o['9007199254740993']===undefined",
-        "let k=Symbol();let p={};p[k]=1;let o=Object.create(p);o[k]=2;\
-         delete o[k] && delete o[k] && o[k]===1",
-        "let o={};let k={toString:function(){Object.defineProperty(o,'x',{value: 2});return 'x'}};\
-         !(delete o[k]) && o.x===2",
+        include_str!("cases/deletion.js"),
+        include_str!("cases/deletion_2.js"),
+        include_str!("cases/deletion_3.js"),
+        include_str!("cases/deletion_4.js"),
+        include_str!("cases/deletion_5.js"),
+        include_str!("cases/deletion_6.js"),
+        include_str!("cases/deletion_7.js"),
+        include_str!("cases/deletion_8.js"),
     ] {
         let program = run(compile(&Local, source, CompileOptions::default(), &policy))
             .unwrap_or_else(|e| panic!("{source} failed compilation with {e}"));
@@ -158,37 +130,12 @@ fn deletion() {
 #[test]
 fn proxy_references() {
     for source in [
-        "var key=Symbol(), trace=0, value={}, handler={
-            get(t,k,r){if(k===key&&r===child&&this===handler){trace=1;return value}},
-            set(t,k,v,r){if(k==='9'&&r===child&&v===value)trace=10*trace+2;return true},
-            deleteProperty(t,k){if(k===key)trace=10*trace+3;return true}
-         };
-         var p=new Proxy({},handler), child=Object.create(p);
-         Reflect.get=Reflect.set=Reflect.deleteProperty=function(){throw 8};
-         child[key]===value && (child[9n]=value)===value &&
-             delete child[key] && delete p[key] && trace===123",
-        "var trace=0, p=new Proxy({},{
-             get(t,k,r){if(r===5&&k==='17'){trace=1;return 4}},
-             set(t,k,v,r){if(r===5&&k==='17'&&v===7){trace=trace*10+2} return true},
-             deleteProperty(){throw 3}
-         });
-         Object.setPrototypeOf(Number.prototype,p);
-         var n=5; (n[17]+=3)===7 && delete n[17] && trace===12",
-        "var trace=0, p=Proxy.revocable({},{});
-         var key={toString(){trace=trace*10+2;p.revoke();return 'x'}};
-         try{p.proxy[key]=(trace=1); false}catch(e){trace===12&&e instanceof TypeError}",
-        "var p=new Proxy({}, {set(){return false},deleteProperty(){return false}});
-         (p.x=5)===5 && (delete p.x)===false",
-        "'use strict';var n=0;
-         var p=new Proxy({}, {set(){return false},deleteProperty(){return false}});
-         try{p.x=5}catch(e){if(e instanceof TypeError)n++}
-         try{delete p.x}catch(e){if(e instanceof TypeError)n++} n===2",
-        "var n=0,t={};Object.defineProperty(t,'x',{ value: 4 });
-         var p=new Proxy(t,{get(){return 3},set(){return true},deleteProperty(){return true}});
-         try{p.x}catch(e){if(e instanceof TypeError)n++}
-         try{p.x=9}catch(e){if(e instanceof TypeError)n++}
-         try{delete p.x}catch(e){if(e instanceof TypeError)n++}
-         n===3 && t.x===4",
+        include_str!("cases/proxy_references.js"),
+        include_str!("cases/proxy_references_2.js"),
+        include_str!("cases/proxy_references_3.raw.js"),
+        include_str!("cases/proxy_references_4.js"),
+        include_str!("cases/proxy_references_5.js"),
+        include_str!("cases/proxy_references_6.js"),
     ] {
         let program = run(compile(
             &Local,
@@ -213,8 +160,7 @@ fn proxy_frames() {
     std::thread::Builder::new()
         .stack_size(128 * 1024)
         .spawn(|| {
-            let source = "var p={ v: 7 }, h={}; for(var i=0;i<240;i++)p=new Proxy(p,h);
-            try{p.v===7}catch(e){false}";
+            let source = include_str!("cases/proxy_frames.js");
             let program = run(compile(
                 &Local,
                 source,

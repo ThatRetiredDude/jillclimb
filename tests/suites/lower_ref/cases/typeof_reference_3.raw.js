@@ -1,0 +1,1 @@
+try { typeof ((x)); let x; } catch { 3; }

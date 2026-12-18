@@ -1,0 +1,1 @@
+export * from 'm' with {a:'x', '\u0061':'y'}

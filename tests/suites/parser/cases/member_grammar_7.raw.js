@@ -1,0 +1,1 @@
+import(spec, options,).then(f)

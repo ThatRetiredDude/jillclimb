@@ -1,0 +1,1 @@
+{ value: x = (delete object.x, 5) } = {}

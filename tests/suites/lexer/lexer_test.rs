@@ -6,7 +6,7 @@ use jillclimb_lexer::{Error, Goal, Kind, Lexer, identifier_chars, numeric_parts}
 /// Tokens preserve the original byte offsets and newlines hidden inside trivia.
 #[test]
 fn script() {
-    let input = "#!jill\nlet answer = 20/*\u{2028} */+22;";
+    let input = include_str!("lexer_cases/script.raw.js");
     let mut lexer = Lexer::new(input, false);
     for (kind, raw, newline) in [
         (Kind::Identifier, "let", true),
@@ -60,7 +60,7 @@ fn identifiers() {
 /// the same text in a division goal does not inspect a putative pattern.
 #[test]
 fn slash() {
-    let mut input = Lexer::new(r"/=[/]\//gu;", false);
+    let mut input = Lexer::new(include_str!("lexer_cases/slash.raw.js"), false);
     let mut division = input;
     assert_eq!(division.scan(Goal::Div).unwrap().raw, "/=");
     let pattern = input.scan(Goal::RegExp).unwrap();
@@ -78,7 +78,7 @@ fn slash() {
 /// preserves context-sensitive restrictions on escapes.
 #[test]
 fn literals() {
-    let mut input = Lexer::new(r"`\8${'a\1'}\x`", false);
+    let mut input = Lexer::new(include_str!("lexer_cases/literals.raw.js"), false);
     let head = input.scan(Goal::Div).unwrap();
     assert_eq!(head.kind, Kind::TemplateHead);
     assert!(head.invalid_template());
@@ -135,7 +135,7 @@ fn malformed_numbers() {
 /// explicit radix integers leave a single property access dot unconsumed.
 #[test]
 fn dots() {
-    let mut input = Lexer::new("a?.3:07.b; 42..x; 0x2.z; a?.[0]", false);
+    let mut input = Lexer::new(include_str!("lexer_cases/dots.raw.js"), false);
     for expected in [
         "a", "?", ".3", ":", "07", ".", "b", ";", "42.", ".", "x", ";", "0x2", ".", "z", ";", "a",
         "?.", "[", "0", "]", "",
@@ -148,7 +148,7 @@ fn dots() {
 /// be preceded only by trivia on their line. A hashbang starts at offset zero.
 #[test]
 fn comment_context() {
-    let text = "/*a*/ --> ignored\n a --> b <!-- ignored\u{2029}/*x\n*/ --> ignored\nc";
+    let text = include_str!("lexer_cases/comment_context.raw.js");
     let mut input = Lexer::new(text, false);
     for expected in ["a", "--", ">", "b", "c", ""] {
         assert_eq!(input.scan(Goal::Div).unwrap().raw, expected);

@@ -13,26 +13,21 @@ fn captured_buffer_aliases() {
     let policy = Policy::default();
     let setup = run(compile(
         &Local,
-        "var b = new ArrayBuffer(12, {maxByteLength: 16}); \
-         var t = new Uint32Array(b); var d = new DataView(b, 4, 4); \
-         d.setUint32(0, 0x11223344, true); b.resize(6); \
-         var other = new ArrayBuffer(4); var old = new DataView(other); \
-         var moved = other.transfer(); \
-         Promise.resolve(0).then(function () { b.resize(16); d.setUint16(2, 0xabcd, true); });",
+        include_str!("buffer_snapshot_cases/captured_buffer_aliases.js"),
         CompileOptions::default(),
         &policy,
     ))
     .unwrap();
     let read = run(compile(
         &Local,
-        "t.at(1) === 0xabcd3344 && t.at(3) === 0 && new Uint8Array(moved).at(0) === 0",
+        include_str!("buffer_snapshot_cases/captured_buffer_aliases_2.js"),
         CompileOptions::default(),
         &policy,
     ))
     .unwrap();
     let detached = run(compile(
         &Local,
-        "old.getUint8(0)",
+        include_str!("buffer_snapshot_cases/captured_buffer_aliases_3.js"),
         CompileOptions::default(),
         &policy,
     ))
@@ -84,29 +79,12 @@ fn queued_integer_view_updates() {
     let limits = Policy::default();
     let compile_script =
         |text: &str| run(compile(&Local, text, CompileOptions::default(), &limits)).unwrap();
-    let setup = compile_script(
-        "
-        const buffer = new ArrayBuffer(16);
-        const signed = new BigInt64Array(buffer), alias = signed;
-        const unsigned = new BigUint64Array(buffer), bytes = new DataView(buffer);
-        const wide = 0x1_8000_0000_0000_0001n;
-        signed[0] = -1n;
-        const before = signed[0];
-        Promise.resolve(wide).then(function (x) {
-            bytes.setBigUint64(0, x, true);
-            alias[1] = before;
-        });
-    ",
-    );
-    let check = compile_script(
-        "
-        alias === signed && signed[0] === -9223372036854775807n &&
-        unsigned[0] === 9223372036854775809n && before === -1n &&
-        unsigned.at(-1) === 18446744073709551615n &&
-        bytes.getBigInt64(8, true) === before &&
-        wide === 27670116110564327425n
-    ",
-    );
+    let setup = compile_script(include_str!(
+        "buffer_snapshot_cases/queued_integer_view_updates.js"
+    ));
+    let check = compile_script(include_str!(
+        "buffer_snapshot_cases/queued_integer_view_updates_2.js"
+    ));
     for limits in [Policy::default(), Policy::permissive()] {
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let live = Realm::new(&Local, &limits);
@@ -156,28 +134,8 @@ fn queued_integer_view_updates() {
 /// iterator, byte storage and protected integer formatter.
 #[test]
 fn captured_replacement_effects() {
-    let setup = r#"
-        let matches = "012".matchAll(/(?<n>[0-9])/g);
-        matches.next();
-        let bytes = new ArrayBuffer(16);
-        let writer = new DataView(bytes);
-        let reader = new BigUint64Array(bytes);
-        let text;
-        BigInt.prototype.toString = function() { throw 7; };
-        Promise.resolve(18446744073709551616n).then(function(base) {
-            text = "xx".replaceAll("x", function(part, offset) {
-                let digit = matches.next().value.groups.n;
-                let value = base + BigInt(digit);
-                writer.setBigUint64(8 * offset, value, true);
-                return value;
-            });
-        });
-    "#;
-    let check = r#"
-        text === "1844674407370955161718446744073709551618"
-            && matches.next().done
-            && reader.at(0) === 1n && reader.at(1) === 2n
-    "#;
+    let setup = include_str!("buffer_snapshot_cases/captured_replacement_effects_setup.js");
+    let check = include_str!("buffer_snapshot_cases/captured_replacement_effects_check.js");
     let limits = Policy::default();
     let options = CompileOptions::default();
     let setup = run(compile(&Local, setup, options, &limits)).unwrap();

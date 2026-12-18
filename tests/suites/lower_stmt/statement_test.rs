@@ -24,24 +24,66 @@ fn check(cases: &[(&str, Value)]) {
 #[test]
 fn statement_values() {
     check(&[
-        ("7; L:{break L;0}", Value::Number(7.0)),
-        ("L:{5;if(false);break L;throw 0}", Value::Undefined),
         (
-            "do{5;if(false);continue;throw 0}while(false)",
+            include_str!("statement_cases/statement_values.js"),
+            Value::Number(7.0),
+        ),
+        (
+            include_str!("statement_cases/statement_values_2.js"),
             Value::Undefined,
         ),
-        ("1; {}; ;", Value::Number(1.0)),
-        ("1; if (true) {};", Value::Undefined),
-        ("1; if(false) 2;", Value::Undefined),
-        ("1; if(false) 2; else {3; ;}", Value::Number(3.0)),
-        ("1; while(false) 2;", Value::Undefined),
-        ("1; while(true){ 2; break; }", Value::Number(2.0)),
-        ("1; while(true){ 2; if(true) break;}", Value::Undefined),
-        ("1; do {2;continue;} while(false);", Value::Number(2.0)),
-        ("1; for(42;;73){ break; }", Value::Undefined),
-        ("1; X: break X;", Value::Number(1.0)),
-        ("1; Y: {42; while(true) {break Y; }}", Value::Undefined),
-        ("1; X:{2; break X; 3;}", Value::Number(2.0)),
+        (
+            include_str!("statement_cases/statement_values_3.js"),
+            Value::Undefined,
+        ),
+        (
+            include_str!("statement_cases/statement_values_4.raw.js"),
+            Value::Number(1.0),
+        ),
+        (
+            include_str!("statement_cases/statement_values_5.raw.js"),
+            Value::Undefined,
+        ),
+        (
+            include_str!("statement_cases/statement_values_6.js"),
+            Value::Undefined,
+        ),
+        (
+            include_str!("statement_cases/statement_values_7.raw.js"),
+            Value::Number(3.0),
+        ),
+        (
+            include_str!("statement_cases/statement_values_8.js"),
+            Value::Undefined,
+        ),
+        (
+            include_str!("statement_cases/statement_values_9.js"),
+            Value::Number(2.0),
+        ),
+        (
+            include_str!("statement_cases/statement_values_10.js"),
+            Value::Undefined,
+        ),
+        (
+            include_str!("statement_cases/statement_values_11.js"),
+            Value::Number(2.0),
+        ),
+        (
+            include_str!("statement_cases/statement_values_12.js"),
+            Value::Undefined,
+        ),
+        (
+            include_str!("statement_cases/statement_values_13.js"),
+            Value::Number(1.0),
+        ),
+        (
+            include_str!("statement_cases/statement_values_14.js"),
+            Value::Undefined,
+        ),
+        (
+            include_str!("statement_cases/statement_values_15.js"),
+            Value::Number(2.0),
+        ),
     ]);
 }
 
@@ -50,28 +92,28 @@ fn statement_values() {
 #[test]
 fn classic_loop_resources() {
     check(&[
-        ("1; for(using x=null;false;) throw 0", Value::Undefined),
-        ("for(using x=null;;){7;break;}", Value::Number(7.0)),
         (
-            "let log=0, i=0, a={}, b={};
-             a[Symbol.dispose]=()=>log=log*10+1;
-             b[Symbol.dispose]=()=>log=log*10+2;
-             L:for(using x=a,y=b;i<2;i++){log=log*10+3;continue L;} log",
+            include_str!("statement_cases/classic_loop_resources.js"),
+            Value::Undefined,
+        ),
+        (
+            include_str!("statement_cases/classic_loop_resources_2.js"),
+            Value::Number(7.0),
+        ),
+        (
+            include_str!("statement_cases/classic_loop_resources_3.js"),
             Value::Number(3321.0),
         ),
         (
-            "let n=0, r={}; r[Symbol.dispose]=()=>n++;
-             try{for(using x=r,y=missing;;)break;}catch(e){e.name==='ReferenceError'?n:0}",
+            include_str!("statement_cases/classic_loop_resources_4.js"),
             Value::Number(1.0),
         ),
         (
-            "let n=0, r={}; r[Symbol.dispose]=()=>n++;
-             try{for(using x=r;n<2;x=null){n++}}catch(e){e.name==='TypeError'?n:0}",
+            include_str!("statement_cases/classic_loop_resources_5.js"),
             Value::Number(2.0),
         ),
         (
-            "let n=0, r={}; r[Symbol.dispose]=()=>n++;
-             function f(){for(using x=r;;)return n;} let result=f(); n-result",
+            include_str!("statement_cases/classic_loop_resources_6.js"),
             Value::Number(1.0),
         ),
     ]);
@@ -83,23 +125,29 @@ fn classic_loop_resources() {
 fn labeled_iteration() {
     check(&[
         (
-            "1; \\u0061: do { 2; continue a; } while(false);",
+            include_str!("statement_cases/labeled_iteration.raw.js"),
             Value::Number(2.0),
         ),
         (
-            "1;a:b:do{ switch(1){case 1: 3; continue a; }}while(false)",
+            include_str!("statement_cases/labeled_iteration_2.js"),
             Value::Number(3.0),
         ),
         (
-            "X: while(true) {switch(1){case 1: 3; break X; }}",
+            include_str!("statement_cases/labeled_iteration_3.js"),
             Value::Number(3.0),
         ),
         (
-            "X: do {while (true) {4; continue X;}} while(false);",
+            include_str!("statement_cases/labeled_iteration_4.js"),
             Value::Number(4.0),
         ),
-        ("a:b:do{continue a}while(false)", Value::Undefined),
-        ("a:b:do{continue b}while(false)", Value::Undefined),
+        (
+            include_str!("statement_cases/labeled_iteration_5.js"),
+            Value::Undefined,
+        ),
+        (
+            include_str!("statement_cases/labeled_iteration_6.js"),
+            Value::Undefined,
+        ),
     ]);
 }
 
@@ -109,30 +157,39 @@ fn labeled_iteration() {
 fn switch_dispatch() {
     check(&[
         (
-            "switch(1){ default:2; break; case 1:3; break;}",
+            include_str!("statement_cases/switch_dispatch.js"),
             Value::Number(3.0),
         ),
         (
-            "switch(9){ case 1:2; break; default:3; case 2:4;}",
+            include_str!("statement_cases/switch_dispatch_2.js"),
             Value::Number(4.0),
         ),
         (
-            "switch(false){case 0:1;break; default:2;}",
-            Value::Number(2.0),
-        ),
-        ("switch(-0){case 0:7;break;default:2;}", Value::Number(7.0)),
-        (
-            "switch(0/0){case 0/0:1;break;default:2;}",
+            include_str!("statement_cases/switch_dispatch_3.js"),
             Value::Number(2.0),
         ),
         (
-            "switch(2){case 1:2;default:3;case 2:4;}",
+            include_str!("statement_cases/switch_dispatch_4.js"),
+            Value::Number(7.0),
+        ),
+        (
+            include_str!("statement_cases/switch_dispatch_5.js"),
+            Value::Number(2.0),
+        ),
+        (
+            include_str!("statement_cases/switch_dispatch_6.js"),
             Value::Number(4.0),
         ),
-        ("42; switch(0){}", Value::Undefined),
-        ("42; switch(0){case 1:42;}", Value::Undefined),
         (
-            "switch(1){case 1:3; case 2:; default:;}",
+            include_str!("statement_cases/switch_dispatch_7.js"),
+            Value::Undefined,
+        ),
+        (
+            include_str!("statement_cases/switch_dispatch_8.js"),
+            Value::Undefined,
+        ),
+        (
+            include_str!("statement_cases/switch_dispatch_9.raw.js"),
             Value::Number(3.0),
         ),
     ]);
@@ -144,7 +201,11 @@ fn switch_dispatch() {
 fn empty_loop_spends_fuel() {
     let mut policy = Policy::permissive();
     policy.set(Resource::Fuel, Limit::Finite(128));
-    for source in ["for(;;);", "while(true) continue;", "do;while(true);"] {
+    for source in [
+        include_str!("statement_cases/empty_loop_spends_fuel.js"),
+        include_str!("statement_cases/empty_loop_spends_fuel_2.js"),
+        include_str!("statement_cases/empty_loop_spends_fuel_3.js"),
+    ] {
         let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
         let realm = Realm::new(&Local, &policy);
         for _ in 0..2 {
@@ -159,15 +220,15 @@ fn empty_loop_spends_fuel() {
 fn switch_scope_and_effects() {
     check(&[
         (
-            "let x=1;switch(x){case 1:let x=2;x;break;}",
+            include_str!("statement_cases/switch_scope_and_effects.js"),
             Value::Number(2.0),
         ),
         (
-            "let x=1;try{switch(x){case x:2;break;default:let x;}}catch{3;}",
+            include_str!("statement_cases/switch_scope_and_effects_2.js"),
             Value::Number(3.0),
         ),
         (
-            "let n=0;switch(2){case ++n:break;default:n+=100;case ++n:n*=10;case ++n:n+=3;}n",
+            include_str!("statement_cases/switch_scope_and_effects_3.js"),
             Value::Number(23.0),
         ),
     ]);
@@ -179,16 +240,19 @@ fn switch_scope_and_effects() {
 fn loop_scopes() {
     check(&[
         (
-            "let n=0;A:for(let i=0;i<4;++i) for(let k=0;k<3;++k) { switch(k) {case 1: continue A;default:n++;} } n",
+            include_str!("statement_cases/loop_scopes.js"),
             Value::Number(4.0),
         ),
         (
-            "let n=0;A:for(let i=0;i<4;++i) { try {switch(i) {case 1: continue A;case 2: break A;}n+=10;} finally{n+=i;} } n",
+            include_str!("statement_cases/loop_scopes_2.js"),
             Value::Number(13.0),
         ),
-        ("let i=5;for(const i=2;i;){break;}i", Value::Number(5.0)),
         (
-            "let i=5;try{for(let i=i;false;);}catch{i+=2;}i",
+            include_str!("statement_cases/loop_scopes_3.js"),
+            Value::Number(5.0),
+        ),
+        (
+            include_str!("statement_cases/loop_scopes_4.js"),
             Value::Number(7.0),
         ),
     ]);
@@ -200,19 +264,11 @@ fn loop_scopes() {
 fn captured_loop_cells() {
     check(&[
         (
-            "let init,body,update;
-             for(let i=(init=()=>i,1);i<2;update=()=>i,++i){
-                 body=()=>i;
-                 i=9;
-             }
-             100*init()+10*body()+update();",
+            include_str!("statement_cases/captured_loop_cells.js"),
             Value::Number(200.0),
         ),
         (
-            "let a,b;for(let i=0;i<2;++i){
-                 if(i===0)a=()=>i;else b=()=>i;
-             }
-             a()*10+b();",
+            include_str!("statement_cases/captured_loop_cells_2.js"),
             Value::Number(1.0),
         ),
     ]);
@@ -222,16 +278,7 @@ fn captured_loop_cells() {
 /// private loop binding. Break and continue preserve the original scope.
 #[test]
 fn private_iteration_bindings() {
-    let source = r#"
-        var count=0, n=1, observed=0;
-        function visit(step) { n=20; observed+=step }
-        for (let n=0, step=7; n<9; n++, --step) {
-            if (n===2) continue;
-            if (n===5) break;
-            visit(step);
-            count+=n;
-        }
-        n*1000 + count*100 + observed"#;
+    let source = include_str!("statement_cases/private_iteration_bindings.js");
     for policy in [Policy::default(), Policy::permissive()] {
         let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
         for pc in 0..program.layout().instructions {
@@ -252,13 +299,20 @@ fn private_iteration_bindings() {
 /// the loop environment even when the source contains no explicit function.
 #[test]
 fn implicit_iteration_captures() {
-    for body in [r#"(ev\u0061l)("() => i")"#, "class { value = i }"] {
+    for body in [
+        include_str!("statement_cases/implicit_iteration_captures.raw.js"),
+        include_str!("statement_cases/implicit_iteration_captures_2.raw.js"),
+    ] {
         let read = if body.starts_with("class") {
-            "new a[0]().value * 10 + new a[1]().value"
+            include_str!("statement_cases/implicit_iteration_captures_3.raw.js")
         } else {
-            "a[0]() * 10 + a[1]()"
+            include_str!("statement_cases/implicit_iteration_captures_4.raw.js")
         };
-        let source = format!("let a=[]; for(let i=3;i<5;++i) a[i-3]={body}; {read}");
+        let source = format!(
+            include_str!("statement_cases/implicit_iteration_captures.js.in"),
+            body = body,
+            read = read
+        );
         check(&[(&source, Value::Number(34.0))]);
     }
 }

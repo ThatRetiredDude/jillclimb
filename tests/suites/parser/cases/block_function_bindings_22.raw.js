@@ -1,0 +1,1 @@
+function outer({f}){{function \u0066(){}}}

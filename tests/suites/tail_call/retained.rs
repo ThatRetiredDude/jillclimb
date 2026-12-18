@@ -100,9 +100,12 @@ impl<T> AsMut<[T]> for Buffer<T> {
 fn every_retained_read_checks_the_complete_extent() {
     for mut policy in [Policy::default(), Policy::permissive()] {
         policy.set(Resource::Frames, Limit::Finite(1));
-        let code = ["'use strict'; f => f(7)", "'use strict'; x => x", "() => 4"].map(|source| {
-            run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap()
-        });
+        let code = [
+            include_str!("retained_cases/every_retained_read_checks_the_complete_extent.js"),
+            include_str!("retained_cases/every_retained_read_checks_the_complete_extent_2.js"),
+            include_str!("retained_cases/every_retained_read_checks_the_complete_extent_3.js"),
+        ]
+        .map(|source| run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap());
         let host = Probe::default();
         let pristine = run(Pristine::new(&host, &policy)).unwrap();
         let baseline = Arc::strong_count(&host.reads);

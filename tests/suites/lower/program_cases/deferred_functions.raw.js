@@ -1,0 +1,1 @@
+function make(x = 4) {var x; return () => x}

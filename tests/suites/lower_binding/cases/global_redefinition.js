@@ -1,0 +1,1 @@
+globalThis.f = 4;

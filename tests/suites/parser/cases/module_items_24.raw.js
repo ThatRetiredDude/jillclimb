@@ -1,0 +1,1 @@
+export * as 42 from 'm'

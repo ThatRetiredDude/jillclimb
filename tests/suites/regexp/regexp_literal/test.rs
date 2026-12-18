@@ -14,7 +14,7 @@ use jillclimb_host::{Local, run};
 /// offset and grammar cause without retaining or displaying guest text.
 #[test]
 fn literal_syntax_causes() {
-    let prefix = "/*🔒*/ /ok/; if (false) ";
+    let prefix = include_str!("cases/literal_syntax_causes.raw.js");
     for policy in [Policy::default(), Policy::permissive()] {
         for goal in [Goal::Script, Goal::Module] {
             let options = CompileOptions {
@@ -22,20 +22,60 @@ fn literal_syntax_causes() {
                 strict: false,
             };
             for (literal, expected) in [
-                (r"/]secret/u", RegExpSyntax::AtomCharacter),
-                (r"/a|{1}/v", RegExpSyntax::AtomCharacter),
-                (r"/x+{/u", RegExpSyntax::AtomCharacter),
-                (r"/a{7,3}/", RegExpSyntax::Quantifier),
-                (r"/(xy){1,/v", RegExpSyntax::Quantifier),
-                (r"/^{/u", RegExpSyntax::Quantifier),
-                (r"/\2(.)/u", RegExpSyntax::Backreference),
-                (r"/\k<secret>(?<other>x)/", RegExpSyntax::Backreference),
-                (r"/{7,3}/", RegExpSyntax::Pattern),
-                (r"/^{7,3}/u", RegExpSyntax::Pattern),
-                (r"/(?<=a)+/u", RegExpSyntax::Pattern),
-                (r"/x/uv", RegExpSyntax::Pattern),
+                (
+                    include_str!("cases/literal_syntax_causes_2.raw.js"),
+                    RegExpSyntax::AtomCharacter,
+                ),
+                (
+                    include_str!("cases/literal_syntax_causes_3.raw.js"),
+                    RegExpSyntax::AtomCharacter,
+                ),
+                (
+                    include_str!("cases/literal_syntax_causes_4.raw.js"),
+                    RegExpSyntax::AtomCharacter,
+                ),
+                (
+                    include_str!("cases/literal_syntax_causes_5.raw.js"),
+                    RegExpSyntax::Quantifier,
+                ),
+                (
+                    include_str!("cases/literal_syntax_causes_6.raw.js"),
+                    RegExpSyntax::Quantifier,
+                ),
+                (
+                    include_str!("cases/literal_syntax_causes_7.raw.js"),
+                    RegExpSyntax::Quantifier,
+                ),
+                (
+                    include_str!("cases/literal_syntax_causes_8.raw.js"),
+                    RegExpSyntax::Backreference,
+                ),
+                (
+                    include_str!("cases/literal_syntax_causes_9.raw.js"),
+                    RegExpSyntax::Backreference,
+                ),
+                (
+                    include_str!("cases/literal_syntax_causes_10.raw.js"),
+                    RegExpSyntax::Pattern,
+                ),
+                (
+                    include_str!("cases/literal_syntax_causes_11.raw.js"),
+                    RegExpSyntax::Pattern,
+                ),
+                (
+                    include_str!("cases/literal_syntax_causes_12.raw.js"),
+                    RegExpSyntax::Pattern,
+                ),
+                (
+                    include_str!("cases/literal_syntax_causes_13.raw.js"),
+                    RegExpSyntax::Pattern,
+                ),
             ] {
-                let source = format!("{prefix}{literal}; /(/;");
+                let source = format!(
+                    include_str!("cases/literal_syntax_causes.js.in"),
+                    prefix = prefix,
+                    literal = literal
+                );
                 let parsed = run(parse(&Local, &source, options, &policy)).err().unwrap();
                 let compiled = run(compile(&Local, &source, options, &policy))
                     .err()
@@ -65,14 +105,18 @@ fn literal_syntax_causes() {
 fn outside_pattern_errors() {
     let policy = Policy::default();
     let options = CompileOptions::default();
-    for source in ["let x; let x;", "/[", "/missing"] {
+    for source in [
+        include_str!("cases/outside_pattern_errors.raw.js"),
+        include_str!("cases/outside_pattern_errors_2.raw.js"),
+        include_str!("cases/outside_pattern_errors_3.raw.js"),
+    ] {
         let issue = run(compile(&Local, source, options, &policy))
             .err()
             .unwrap();
         assert!(matches!(issue, CompileError::Syntax { cause: None, .. }));
         assert!(issue.source().is_none());
     }
-    let source = r"/a{/.test('a{') && /\]/v.test(']') && /x\{/u.test('x{')";
+    let source = include_str!("cases/outside_pattern_errors_4.js");
     let program = run(compile(&Local, source, options, &policy)).unwrap();
     assert_eq!(
         run(Realm::new(&Local, &policy).execute(&program)).unwrap(),
@@ -85,17 +129,7 @@ fn outside_pattern_errors() {
 #[test]
 fn literals_in_isolated_realms() {
     let policy = Policy::default();
-    let source = String::from(
-        r#"
-        function make(RegExp) { return /(?<bug>🐛+)/dugy; }
-        const first = make(null);
-        const second = make(false);
-        const m = first.exec("🐛🐛!");
-        first !== second && first.lastIndex === 4 && second.lastIndex === 0 &&
-          m.groups.bug === "🐛🐛" && m.indices.groups.bug === m.indices[1] &&
-          m.indices[0][1] === 4 && second.test("🐛") && second.lastIndex === 2
-    "#,
-    );
+    let source = String::from(include_str!("cases/literals_in_isolated_realms.js"));
     let program = run(compile(&Local, &source, CompileOptions::default(), &policy)).unwrap();
     drop(source);
     let cached = run(import_cache(
@@ -122,7 +156,11 @@ fn literals_in_isolated_realms() {
 #[test]
 fn invalid_literals_are_early_errors() {
     for policy in [Policy::default(), Policy::permissive()] {
-        for source in [r"if (false) /(/", r"try { /a/uv; } catch (e) {}", r"/x/gg"] {
+        for source in [
+            include_str!("cases/invalid_literals_are_early_errors.raw.js"),
+            include_str!("cases/invalid_literals_are_early_errors_2.raw.js"),
+            include_str!("cases/invalid_literals_are_early_errors_3.raw.js"),
+        ] {
             assert!(matches!(
                 run(compile(&Local, source, CompileOptions::default(), &policy)),
                 Err(CompileError::Syntax { .. })

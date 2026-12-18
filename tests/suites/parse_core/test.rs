@@ -29,7 +29,7 @@ fn byte_offsets() {
 /// Lookahead does not commit text or discard line terminators used for ASI.
 #[test]
 fn lookahead() -> Result<(), Error> {
-    let mut cursor = Cursor::new("one/*\n*/two three;", false);
+    let mut cursor = Cursor::new(include_str!("cases/lookahead.raw.js"), false);
     let mut reader = Reader::new(Context::default(), &mut cursor, &mut []);
     assert_eq!(reader.lookahead2()?.raw, "three");
     assert!(reader.lookahead()?.newline);
@@ -48,7 +48,7 @@ fn lookahead() -> Result<(), Error> {
 /// The next grammar step must see the actual end of the literal.
 #[test]
 fn change_of_lexical_goal() -> Result<(), Error> {
-    let mut cursor = Cursor::new("x + /y/u;", false);
+    let mut cursor = Cursor::new(include_str!("cases/change_of_lexical_goal.raw.js"), false);
     let mut reader = Reader::new(Context::default(), &mut cursor, &mut []);
     let slash = reader.lookahead2()?;
     assert_eq!(slash.raw, "/");
@@ -67,7 +67,7 @@ fn change_of_lexical_goal() -> Result<(), Error> {
 /// Retrying does not consume either cached token or expose the source in diagnostics.
 #[test]
 fn failed_lookahead_preserves_cursor_and_syntax_cause() -> Result<(), Error> {
-    let source = "λ + #";
+    let source = include_str!("cases/failed_lookahead_preserves_cursor_and_syntax_cause.raw.js");
     let mut lexer = Lexer::new(source, false);
     lexer.scan(Goal::Div)?;
     lexer.scan(Goal::Div)?;
@@ -143,7 +143,7 @@ fn widening_preserves_typed_causes() {
 /// separate operator and expression spans.
 #[test]
 fn links() -> Result<(), Error> {
-    let source = "3 - 4";
+    let source = include_str!("cases/links.raw.js");
     let mut cursor = Cursor::new(source, false);
     let mut nodes = Vec::new();
     let mut reader = Reader::new(Context::default(), &mut cursor, &mut nodes);
@@ -259,7 +259,7 @@ fn keywords() {
 /// preserves the original typed cause at every parser boundary.
 #[test]
 fn literal_lookahead() -> Result<(), Error> {
-    let source = r"λ + '\xG1'";
+    let source = include_str!("cases/literal_lookahead.raw.js");
     let mut lexer = Lexer::new(source, false);
     lexer.scan(Goal::Div)?;
     lexer.scan(Goal::Div)?;

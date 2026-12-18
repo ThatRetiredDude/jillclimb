@@ -148,44 +148,100 @@ where
 fn identifier_contexts() {
     let host = Storage::default();
     for (source, module, valid) in [
-        ("function* yield() { yield; }", false, true),
-        ("async function await() { await 0; }", false, true),
-        ("(function* yield() {})", false, false),
-        ("(async function await() {})", false, false),
+        (include_str!("cases/identifier_contexts.js"), false, true),
+        (include_str!("cases/identifier_contexts_2.js"), false, true),
         (
-            "function* g() { (function yield() {}); () => yield; }",
+            include_str!("cases/identifier_contexts_3.raw.js"),
+            false,
+            false,
+        ),
+        (
+            include_str!("cases/identifier_contexts_4.raw.js"),
+            false,
+            false,
+        ),
+        (
+            include_str!("cases/identifier_contexts_5.raw.js"),
             false,
             true,
         ),
         (
-            "async function f() { (function await() {}); () => await; }",
+            include_str!("cases/identifier_contexts_6.raw.js"),
             false,
             true,
         ),
-        ("async function f() { function await() {} }", false, false),
-        ("function* g() { function yield() {} }", false, false),
-        ("async function f(x = await 0) {}", false, false),
-        ("function* g(x = yield) {}", false, false),
-        ("(async (x = await) => x)", false, false),
-        (r"function* g() { (yi\u0065ld) => 0; }", false, false),
-        ("function f(x = async () => await 0) {}", false, true),
         (
-            "async function f() { class C { [await x] = 0 } }",
+            include_str!("cases/identifier_contexts_7.raw.js"),
+            false,
+            false,
+        ),
+        (
+            include_str!("cases/identifier_contexts_8.raw.js"),
+            false,
+            false,
+        ),
+        (
+            include_str!("cases/identifier_contexts_9.raw.js"),
+            false,
+            false,
+        ),
+        (
+            include_str!("cases/identifier_contexts_10.raw.js"),
+            false,
+            false,
+        ),
+        (
+            include_str!("cases/identifier_contexts_11.raw.js"),
+            false,
+            false,
+        ),
+        (
+            include_str!("cases/identifier_contexts_12.raw.js"),
+            false,
+            false,
+        ),
+        (include_str!("cases/identifier_contexts_13.js"), false, true),
+        (include_str!("cases/identifier_contexts_14.js"), false, true),
+        (
+            include_str!("cases/identifier_contexts_15.raw.js"),
+            false,
+            false,
+        ),
+        (
+            include_str!("cases/identifier_contexts_16.raw.js"),
             false,
             true,
         ),
-        ("class C { static { await: ; } }", false, false),
-        ("function f() { var await; }", false, true),
-        ("function f() { var await; }", true, false),
-        (r"function f() { var aw\u0061it; }", true, false),
-        (r"obj.\u0069nstanceof;", false, true),
         (
-            r"function impl\u0065ments() { 'use strict'; }",
+            include_str!("cases/identifier_contexts_16.raw.js"),
+            true,
+            false,
+        ),
+        (
+            include_str!("cases/identifier_contexts_17.raw.js"),
+            true,
+            false,
+        ),
+        (
+            include_str!("cases/identifier_contexts_18.raw.js"),
+            false,
+            true,
+        ),
+        (
+            include_str!("cases/identifier_contexts_19.raw.js"),
             false,
             false,
         ),
-        ("function eval() { 'use strict'; }", false, false),
-        ("function f(arguments) { 'use strict'; }", false, false),
+        (
+            include_str!("cases/identifier_contexts_20.raw.js"),
+            false,
+            false,
+        ),
+        (
+            include_str!("cases/identifier_contexts_21.raw.js"),
+            false,
+            false,
+        ),
     ] {
         let mut budget = Budget::new(&Policy::default());
         let result = run(parse(&host, &mut budget, source, module, false));
@@ -204,31 +260,31 @@ fn identifier_contexts() {
 fn lexical_contexts() {
     let host = Storage::default();
     for source in [
-        "function f() { () => new.target; }",
-        "class C extends B { constructor() { () => super(); } }",
-        "({ m(x = super.x) { () => super.y; } })",
-        "class C { x = () => super.x; static { new.target; super.x; } }",
-        "class C { [arguments] = function() { arguments; }; }",
-        "class C { static { arguments: ; } }",
-        "'use strict'; delete (0, x);",
-        "class C { #x; m() { delete this.#x.y; } }",
+        include_str!("cases/lexical_contexts.raw.js"),
+        include_str!("cases/lexical_contexts_2.raw.js"),
+        include_str!("cases/lexical_contexts_3.raw.js"),
+        include_str!("cases/lexical_contexts_4.js"),
+        include_str!("cases/lexical_contexts_5.js"),
+        include_str!("cases/lexical_contexts_6.js"),
+        include_str!("cases/lexical_contexts_7.js"),
+        include_str!("cases/lexical_contexts_8.js"),
     ] {
         let mut budget = Budget::new(&Policy::default());
         run(parse(&host, &mut budget, source, false, false))
             .unwrap_or_else(|e| panic!("{source}: {e}"));
     }
     for source in [
-        "() => new.target",
-        "function f() { super.x; }",
-        "({ m() { super(); } })",
-        "class C { constructor() { () => super(); } }",
-        "class C extends B { constructor() { (function() { super.x; }); } }",
-        "class C { [new.target]() {} }",
-        "class C { [super.x] = 0; }",
-        r"class C { x = () => arg\u0075ments; }",
-        "class C { static { ({arguments}); } }",
-        "'use strict'; delete (((x)));",
-        "class C { #x; m() { delete (this?.#x); } }",
+        include_str!("cases/lexical_contexts_9.raw.js"),
+        include_str!("cases/lexical_contexts_10.raw.js"),
+        include_str!("cases/lexical_contexts_11.raw.js"),
+        include_str!("cases/lexical_contexts_12.raw.js"),
+        include_str!("cases/lexical_contexts_13.raw.js"),
+        include_str!("cases/lexical_contexts_14.raw.js"),
+        include_str!("cases/lexical_contexts_15.raw.js"),
+        include_str!("cases/lexical_contexts_16.raw.js"),
+        include_str!("cases/lexical_contexts_17.raw.js"),
+        include_str!("cases/lexical_contexts_18.raw.js"),
+        include_str!("cases/lexical_contexts_19.raw.js"),
     ] {
         let mut budget = Budget::new(&Policy::default());
         let result = run(parse(&host, &mut budget, source, false, false));
@@ -243,31 +299,96 @@ fn lexical_contexts() {
 fn eval_lexical_context() {
     let host = Storage::default();
     for (source, scope, strict, valid) in [
-        ("new.target", EvalScope::Global, false, false),
-        ("()=>new.target", EvalScope::Function, true, true),
-        ("super.x", EvalScope::Function, false, false),
-        ("()=>super.x", EvalScope::Method, false, true),
-        ("super()", EvalScope::Method, true, false),
-        ("()=>super()", EvalScope::DerivedConstructor, true, true),
         (
-            "(function(){super()})",
+            include_str!("cases/eval_lexical_context.raw.js"),
+            EvalScope::Global,
+            false,
+            false,
+        ),
+        (
+            include_str!("cases/eval_lexical_context_2.raw.js"),
+            EvalScope::Function,
+            true,
+            true,
+        ),
+        (
+            include_str!("cases/eval_lexical_context_3.raw.js"),
+            EvalScope::Function,
+            false,
+            false,
+        ),
+        (
+            include_str!("cases/eval_lexical_context_4.raw.js"),
+            EvalScope::Method,
+            false,
+            true,
+        ),
+        (
+            include_str!("cases/eval_lexical_context_5.raw.js"),
+            EvalScope::Method,
+            true,
+            false,
+        ),
+        (
+            include_str!("cases/eval_lexical_context_6.raw.js"),
+            EvalScope::DerivedConstructor,
+            true,
+            true,
+        ),
+        (
+            include_str!("cases/eval_lexical_context_7.raw.js"),
             EvalScope::DerivedConstructor,
             true,
             false,
         ),
-        ("super.x", EvalScope::Initializer, true, true),
-        ("()=>arguments", EvalScope::Initializer, true, false),
         (
-            "function f(){arguments}",
+            include_str!("cases/eval_lexical_context_3.raw.js"),
             EvalScope::Initializer,
             true,
             true,
         ),
-        ("return 3", EvalScope::Function, false, false),
-        ("await 3", EvalScope::Method, false, false),
-        ("export {}", EvalScope::Function, true, false),
-        ("delete x", EvalScope::Function, false, true),
-        ("delete x", EvalScope::Function, true, false),
+        (
+            include_str!("cases/eval_lexical_context_8.raw.js"),
+            EvalScope::Initializer,
+            true,
+            false,
+        ),
+        (
+            include_str!("cases/eval_lexical_context_9.js"),
+            EvalScope::Initializer,
+            true,
+            true,
+        ),
+        (
+            include_str!("cases/eval_lexical_context_10.raw.js"),
+            EvalScope::Function,
+            false,
+            false,
+        ),
+        (
+            include_str!("cases/eval_lexical_context_11.raw.js"),
+            EvalScope::Method,
+            false,
+            false,
+        ),
+        (
+            include_str!("cases/eval_lexical_context_12.raw.js"),
+            EvalScope::Function,
+            true,
+            false,
+        ),
+        (
+            include_str!("cases/eval_lexical_context_13.raw.js"),
+            EvalScope::Function,
+            false,
+            true,
+        ),
+        (
+            include_str!("cases/eval_lexical_context_13.raw.js"),
+            EvalScope::Function,
+            true,
+            false,
+        ),
     ] {
         let mut budget = Budget::new(&Policy::default());
         let result = run(parse_eval(
@@ -293,7 +414,7 @@ fn eval_lexical_context() {
 #[test]
 fn captured_private_lookup() {
     let host = Storage::default();
-    let source = "class D { #inner; read(o){return this.#inner + o.#outer} }";
+    let source = include_str!("cases/captured_private_lookup.js");
     for policy in [Policy::default(), Policy::permissive()] {
         let mut budget = Budget::new(&policy);
         let failure = run(parse_eval(
@@ -327,7 +448,7 @@ fn captured_private_lookup() {
 #[test]
 fn private_lookup_and_regexp_share_the_grammar_budget() {
     let host = Storage::default();
-    let source = "this.#p && /(?<x>a+)b/u";
+    let source = include_str!("cases/private_lookup_and_regexp_share_the_grammar_budget.js");
     for mut policy in [Policy::default(), Policy::permissive()] {
         let read = |budget: &mut Budget| {
             run(parse_eval(
@@ -386,7 +507,7 @@ fn private_lookup_and_regexp_share_the_grammar_budget() {
 /// Binary precedence, source ranges and child order survive stack unwinding.
 #[test]
 fn arithmetic() {
-    let source = "1 + 2 * 3;";
+    let source = include_str!("cases/arithmetic.raw.js");
     let host = Storage::default();
     let mut budget = Budget::new(&Policy::default());
     let tree = run(parse(&host, &mut budget, source, false, false)).unwrap();
@@ -413,7 +534,7 @@ fn arithmetic() {
 /// their position without manufacturing an expression or a guest binding.
 #[test]
 fn statement_children() {
-    let source = "for (;true;) if (x) if (y) break; else continue;";
+    let source = include_str!("cases/statement_children.raw.js");
     let tree = run(parse(
         &Storage::default(),
         &mut Budget::new(&Policy::default()),
@@ -453,73 +574,73 @@ fn statement_children() {
 fn statement_contexts() {
     let host = Storage::default();
     for source in [
-        "a: b: do { if (c) continue a; break b; } while (false) debugger",
-        r"a: while (false) continue \u0061",
-        "L: { break L; } L: ;",
-        r"a: b: for (;;) { continue \u{000061}; break b; }",
-        "L: { function f() { L: { break L; } } break L; }",
-        "L: { class C { static { L: { break L; } } } break L; }",
-        "a: { aa: { aaa: { break a; } break aa; } }",
-        "switch(x) { case 0: default: break; case 1: throw x; }",
-        "try {} catch ({a}) {} finally {} try {} catch {}",
-        "if (x) function f() {} else function g() {}",
-        "a: b: function f() {}",
-        "if (true) let\nx; let\nfunction f() {}",
-        "{ 'use strict'; with(x); }",
-        "('use strict'); with(x);",
-        "function f() { return /*\n*/ 1 }",
-        "for (var name = 1 in obj) ;",
-        "for (let in obj); for (let of of list);",
-        "for (const {a} of list); for (var [x] in obj);",
-        "for (using of list); for (using of = null;;);",
-        "{ using a = null; }",
-        "async function f() { for await (async of list); for (await using x of list); }",
+        include_str!("cases/statement_contexts.raw.js"),
+        include_str!("cases/statement_contexts_2.raw.js"),
+        include_str!("cases/statement_contexts_3.js"),
+        include_str!("cases/statement_contexts_4.raw.js"),
+        include_str!("cases/statement_contexts_5.js"),
+        include_str!("cases/statement_contexts_6.js"),
+        include_str!("cases/statement_contexts_7.js"),
+        include_str!("cases/statement_contexts_8.js"),
+        include_str!("cases/statement_contexts_9.js"),
+        include_str!("cases/statement_contexts_10.raw.js"),
+        include_str!("cases/statement_contexts_11.js"),
+        include_str!("cases/statement_contexts_12.raw.js"),
+        include_str!("cases/statement_contexts_13.js"),
+        include_str!("cases/statement_contexts_14.raw.js"),
+        include_str!("cases/statement_contexts_15.raw.js"),
+        include_str!("cases/statement_contexts_16.js"),
+        include_str!("cases/statement_contexts_17.js"),
+        include_str!("cases/statement_contexts_18.js"),
+        include_str!("cases/statement_contexts_19.js"),
+        include_str!("cases/statement_contexts_20.js"),
+        include_str!("cases/statement_contexts_21.js"),
     ] {
         let mut budget = Budget::new(&Policy::default());
         run(parse(&host, &mut budget, source, false, false))
             .unwrap_or_else(|error| panic!("{source:?}: {error}"));
     }
     for source in [
-        "return",
-        "throw\n1",
-        "throw;",
-        "if (x)",
-        "try {}",
-        "try {} catch () {}",
-        "switch(x){default:default:}",
-        "break;",
-        "continue;",
-        "switch(x){default:continue;}",
-        "a: { while (true) continue a; }",
-        "a: b: { while (true) continue a; }",
-        "a: ; if (true) break a;",
-        "a: { class C { static { break a; } } }",
-        "while (true) { function f() { continue; } }",
-        r"foo: { f\u{000000000000006f}o: ; }",
-        "a: { break\na; }",
-        "a: while (true) { function f() { break a; } }",
-        r"a: { \u0061: ; }",
-        "if (x) a: b: function f() {}",
-        "'use strict'; if (x) function f() {}",
-        "if (x) let\n[a];",
-        "if (x) const y=0;",
-        "'a'; 'use strict'; with(x);",
-        "function f() { 'use strict'; with(x); }",
-        "for (a\nb\nc);",
-        "for (a of x,y);",
-        "for (let.x of list);",
-        "for (let x=1 in obj);",
-        "for (var [x]=a in obj);",
-        "for (var x=1 of list);",
-        "'use strict'; for (var x=1 in obj);",
-        "for (var a,b in obj);",
-        "for (const x;;);",
-        "for await (x of list);",
-        "async function f(){for await(x in obj);}",
-        "using x=null;",
-        "switch(x){case 0: using y=null;}",
-        "for (using x in obj);",
-        "for (using of of list);",
+        include_str!("cases/statement_contexts_22.raw.js"),
+        include_str!("cases/statement_contexts_23.raw.js"),
+        include_str!("cases/statement_contexts_24.raw.js"),
+        include_str!("cases/statement_contexts_25.raw.js"),
+        include_str!("cases/statement_contexts_26.raw.js"),
+        include_str!("cases/statement_contexts_27.raw.js"),
+        include_str!("cases/statement_contexts_28.raw.js"),
+        include_str!("cases/statement_contexts_29.raw.js"),
+        include_str!("cases/statement_contexts_30.raw.js"),
+        include_str!("cases/statement_contexts_31.raw.js"),
+        include_str!("cases/statement_contexts_32.raw.js"),
+        include_str!("cases/statement_contexts_33.raw.js"),
+        include_str!("cases/statement_contexts_34.raw.js"),
+        include_str!("cases/statement_contexts_35.raw.js"),
+        include_str!("cases/statement_contexts_36.raw.js"),
+        include_str!("cases/statement_contexts_37.raw.js"),
+        include_str!("cases/statement_contexts_38.raw.js"),
+        include_str!("cases/statement_contexts_39.raw.js"),
+        include_str!("cases/statement_contexts_40.raw.js"),
+        include_str!("cases/statement_contexts_41.raw.js"),
+        include_str!("cases/statement_contexts_42.raw.js"),
+        include_str!("cases/statement_contexts_43.raw.js"),
+        include_str!("cases/statement_contexts_44.raw.js"),
+        include_str!("cases/statement_contexts_45.raw.js"),
+        include_str!("cases/statement_contexts_46.raw.js"),
+        include_str!("cases/statement_contexts_47.raw.js"),
+        include_str!("cases/statement_contexts_48.raw.js"),
+        include_str!("cases/statement_contexts_49.raw.js"),
+        include_str!("cases/statement_contexts_50.raw.js"),
+        include_str!("cases/statement_contexts_51.raw.js"),
+        include_str!("cases/statement_contexts_52.raw.js"),
+        include_str!("cases/statement_contexts_53.raw.js"),
+        include_str!("cases/statement_contexts_54.raw.js"),
+        include_str!("cases/statement_contexts_55.raw.js"),
+        include_str!("cases/statement_contexts_56.raw.js"),
+        include_str!("cases/statement_contexts_57.raw.js"),
+        include_str!("cases/statement_contexts_58.raw.js"),
+        include_str!("cases/statement_contexts_59.raw.js"),
+        include_str!("cases/statement_contexts_60.raw.js"),
+        include_str!("cases/statement_contexts_61.raw.js"),
     ] {
         let mut budget = Budget::new(&Policy::default());
         let result = run(parse(&host, &mut budget, source, false, false));
@@ -532,7 +653,11 @@ fn statement_contexts() {
 #[test]
 fn nesting() {
     let n = 10_000;
-    let source = format!("{}1{}", "(".repeat(n), ")".repeat(n));
+    let source = format!(
+        include_str!("cases/nesting.js.in"),
+        "(".repeat(n),
+        ")".repeat(n)
+    );
     let host = Storage::default();
     let mut budget = Budget::new(&Policy::permissive());
     let tree = run(parse(&host, &mut budget, &source, false, false)).unwrap();
@@ -544,12 +669,12 @@ fn nesting() {
 fn operators() {
     let host = Storage::default();
     for (source, expected) in [
-        ("a = b += c || d", "a b c d || += ="),
-        ("++a ** b-- ** -c", "a ++ b -- c - ** **"),
-        ("a ? b=c : d ? e : f", "a b c = d e f ? ?"),
-        ("(a ?? b) || c && d", "a b ?? c d && ||"),
-        ("a - b - c << d / e", "a b - c - d e / <<"),
-        ("(-a) ** -b", "a - b - **"),
+        (include_str!("cases/operators.js"), "a b c d || += ="),
+        (include_str!("cases/operators_2.js"), "a ++ b -- c - ** **"),
+        (include_str!("cases/operators_3.js"), "a b c = d e f ? ?"),
+        (include_str!("cases/operators_4.js"), "a b ?? c d && ||"),
+        (include_str!("cases/operators_5.js"), "a b - c - d e / <<"),
+        (include_str!("cases/operators_6.js"), "a - b - **"),
     ] {
         let mut budget = Budget::new(&Policy::default());
         let tree = run(parse(&host, &mut budget, source, false, false)).unwrap();
@@ -570,11 +695,11 @@ fn operators() {
 fn yield_in_loop_head() {
     let host = Storage::default();
     for (head, bare) in [
-        ("yield", true),
-        ("a ? b in c : yield", true),
-        ("yield (b in c)", false),
+        (include_str!("cases/yield_in_loop_head.raw.js"), true),
+        (include_str!("cases/yield_in_loop_head_2.raw.js"), true),
+        (include_str!("cases/yield_in_loop_head_3.raw.js"), false),
     ] {
-        let source = format!("function* f() {{ for (var x = {head} in obj) ; }}");
+        let source = format!(include_str!("cases/yield_in_loop_head.js.in"), head = head);
         let mut budget = Budget::new(&Policy::default());
         let tree = run(parse(&host, &mut budget, &source, false, false)).unwrap();
         let nodes = tree.nodes().unwrap();
@@ -600,19 +725,19 @@ fn arrow_cover() {
     let host = Storage::default();
     for (source, root, first, rest) in [
         (
-            "async(x = y, ...z)",
+            include_str!("cases/arrow_cover.js"),
             Kind::Call,
             Kind::Assignment,
             Kind::Spread,
         ),
         (
-            "async(x = y, ...z) => await x",
+            include_str!("cases/arrow_cover_2.raw.js"),
             Kind::AsyncArrow,
             Kind::DefaultValue,
             Kind::Rest,
         ),
         (
-            "(x = y, ...z) => x",
+            include_str!("cases/arrow_cover_3.raw.js"),
             Kind::Arrow,
             Kind::DefaultValue,
             Kind::Rest,
@@ -642,32 +767,32 @@ fn arrow_cover() {
 fn restricted_expressions() {
     let host = Storage::default();
     for source in [
-        "a || b ?? c",
-        "a && b ?? c",
-        "a ?? b || c",
-        "a ?? b && c",
-        "a ** -b ** c",
-        "+a ** b",
-        "typeof a ** b",
-        "async () => await a ** b",
-        "()",
-        "(a,)",
-        "(...a)",
-        "a + (b) => c",
-        "(...a,) => a",
-        "async(...a,b) => b",
-        "async a\n=> c",
-        "x\n=> x",
-        "(a,b)\n=> x",
-        "x ? y,z : w",
-        "new -x",
-        "new ++x",
-        "async () => new await x",
-        "function* f(){ yield in x; }",
-        "function* f(){ for (var x = yield* in obj); }",
-        "'use strict'; a() = b",
-        "new (a)?.b",
-        "![x] = y",
+        include_str!("cases/restricted_expressions.raw.js"),
+        include_str!("cases/restricted_expressions_2.raw.js"),
+        include_str!("cases/restricted_expressions_3.raw.js"),
+        include_str!("cases/restricted_expressions_4.raw.js"),
+        include_str!("cases/restricted_expressions_5.raw.js"),
+        include_str!("cases/restricted_expressions_6.raw.js"),
+        include_str!("cases/restricted_expressions_7.raw.js"),
+        include_str!("cases/restricted_expressions_8.raw.js"),
+        include_str!("cases/restricted_expressions_9.raw.js"),
+        include_str!("cases/restricted_expressions_10.raw.js"),
+        include_str!("cases/restricted_expressions_11.raw.js"),
+        include_str!("cases/restricted_expressions_12.raw.js"),
+        include_str!("cases/restricted_expressions_13.raw.js"),
+        include_str!("cases/restricted_expressions_14.raw.js"),
+        include_str!("cases/restricted_expressions_15.raw.js"),
+        include_str!("cases/restricted_expressions_16.raw.js"),
+        include_str!("cases/restricted_expressions_17.raw.js"),
+        include_str!("cases/restricted_expressions_18.raw.js"),
+        include_str!("cases/restricted_expressions_19.raw.js"),
+        include_str!("cases/restricted_expressions_20.raw.js"),
+        include_str!("cases/restricted_expressions_21.raw.js"),
+        include_str!("cases/restricted_expressions_22.raw.js"),
+        include_str!("cases/restricted_expressions_23.raw.js"),
+        include_str!("cases/restricted_expressions_24.raw.js"),
+        include_str!("cases/restricted_expressions_25.raw.js"),
+        include_str!("cases/restricted_expressions_26.raw.js"),
     ] {
         let mut budget = Budget::new(&Policy::default());
         let result = run(parse(&host, &mut budget, source, false, false));
@@ -680,7 +805,7 @@ fn restricted_expressions() {
 /// is enough. The old buffer remains charged until its contents are copied.
 #[test]
 fn exact_growth() {
-    let source = "1;2;3;4;";
+    let source = include_str!("cases/exact_growth.raw.js");
     let peak = (8 + 9) * size_of::<Node>() + 8 * size_of::<ParseFrame>();
     let host = Storage::default();
     let mut policy = Policy::default();
@@ -703,7 +828,7 @@ fn exact_growth() {
 /// dropped without leaking reservations or exposing a partial tree.
 #[test]
 fn storage_failures() {
-    let source = "(((((((((/3/)))))))))";
+    let source = include_str!("cases/storage_failures.raw.js");
     for policy in [Policy::default(), Policy::permissive()] {
         let count = Storage::default();
         run(parse(
@@ -777,7 +902,7 @@ fn storage_failures() {
 /// Refusal releases every slot and permits retry on the same budget.
 #[test]
 fn changed_views() {
-    let source = "(((((((((1)))))))));2;3;4;";
+    let source = include_str!("cases/changed_views.raw.js");
     for policy in [Policy::default(), Policy::permissive()] {
         let count = Storage::default();
         run(parse(
@@ -810,7 +935,7 @@ fn changed_views() {
 /// must recheck the entire reservation, even when all used nodes still fit.
 #[test]
 fn changed_nodes_during_private_resolution() {
-    let source = "this.#p;";
+    let source = include_str!("cases/changed_nodes_during_private_resolution.raw.js");
     for policy in [Policy::default(), Policy::permissive()] {
         for delta in [-1, 1] {
             let change = Arc::new(AtomicIsize::new(0));
@@ -863,7 +988,14 @@ fn tree_charge() {
             ..Storage::default()
         };
         let mut budget = Budget::new(&policy);
-        let tree = run(parse(&host, &mut budget, "42;     ", false, false)).unwrap();
+        let tree = run(parse(
+            &host,
+            &mut budget,
+            include_str!("cases/tree_charge.raw.js"),
+            false,
+            false,
+        ))
+        .unwrap();
         let charged = budget.used(Resource::MemoryBytes);
         assert_eq!(charged, 8 * size_of::<Node>());
         assert_eq!(tree.nodes().unwrap().len(), 3);
@@ -905,42 +1037,42 @@ fn script_declarations() {
     scope_cases(
         false,
         &[
-            (false, "let x; if (true) { var x; }"),
-            (false, "{ var x; } let x;"),
-            (true, "{ let x; } var x;"),
-            (false, "const {a: [x], b: \\u0078} = o;"),
-            (true, "var {a: [x], b: x} = o;"),
-            (false, "let [\\u006cet] = [];"),
-            (false, "switch (n) {case 1: let x; default: let x;}"),
-            (false, "for (let {x} of a) { var x; }"),
-            (true, "for (const x of a) { let x; }"),
-            (true, "try {} catch (x) { var x; }"),
-            (true, "'use strict'; try {} catch (x) { var x; }"),
-            (false, "try {} catch ([x]) { { var x; } }"),
-            (false, "try {} catch ([x, x]) {}"),
-            (false, "try {} catch (x) { function x() {} }"),
-            (true, "'use strict'; function f() {} function* f() {}"),
-            (true, "{ function f() {} function f() { 'use strict'; } }"),
-            (false, "{ function f() {} function* f() {} }"),
-            (false, "'use strict'; { function f() {} function f() {} }"),
-            (true, "let f; if (true) function f() {}"),
-            (true, "let x; function f() { var x; }"),
-            (true, "let x; class C { static { var x; } }"),
-            (false, "class C { static { let x; { var x; } } }"),
-            (true, "function f(x, x) { var x; }"),
-            (true, "function* f(x, x) {}"),
-            (true, "async function f(x, x) {}"),
-            (true, "async function* f(x, x) {}"),
-            (false, "function f(x, x) { 'use strict'; }"),
-            (false, "function f(x, x, y=0) {}"),
-            (false, "function f(x, ...x) {}"),
-            (false, "(x, x) => x;"),
-            (false, "({ f(x, x) {} });"),
-            (true, "function f({x}) { { let x; } }"),
-            (false, "function f({x}) { let x; }"),
-            (true, "let f = function f(f) { var f; };"),
-            (false, "let C; class C {}"),
-            (true, "let C = class C {};"),
+            (false, include_str!("cases/script_declarations.raw.js")),
+            (false, include_str!("cases/script_declarations_2.raw.js")),
+            (true, include_str!("cases/script_declarations_3.js")),
+            (false, include_str!("cases/script_declarations_4.raw.js")),
+            (true, include_str!("cases/script_declarations_5.js")),
+            (false, include_str!("cases/script_declarations_6.raw.js")),
+            (false, include_str!("cases/script_declarations_7.raw.js")),
+            (false, include_str!("cases/script_declarations_8.raw.js")),
+            (true, include_str!("cases/script_declarations_9.js")),
+            (true, include_str!("cases/script_declarations_10.js")),
+            (true, include_str!("cases/script_declarations_11.js")),
+            (false, include_str!("cases/script_declarations_12.raw.js")),
+            (false, include_str!("cases/script_declarations_13.raw.js")),
+            (false, include_str!("cases/script_declarations_14.raw.js")),
+            (true, include_str!("cases/script_declarations_15.js")),
+            (true, include_str!("cases/script_declarations_16.js")),
+            (false, include_str!("cases/script_declarations_17.raw.js")),
+            (false, include_str!("cases/script_declarations_18.raw.js")),
+            (true, include_str!("cases/script_declarations_19.raw.js")),
+            (true, include_str!("cases/script_declarations_20.js")),
+            (true, include_str!("cases/script_declarations_21.js")),
+            (false, include_str!("cases/script_declarations_22.raw.js")),
+            (true, include_str!("cases/script_declarations_23.js")),
+            (true, include_str!("cases/script_declarations_24.js")),
+            (true, include_str!("cases/script_declarations_25.js")),
+            (true, include_str!("cases/script_declarations_26.js")),
+            (false, include_str!("cases/script_declarations_27.raw.js")),
+            (false, include_str!("cases/script_declarations_28.raw.js")),
+            (false, include_str!("cases/script_declarations_29.raw.js")),
+            (false, include_str!("cases/script_declarations_30.raw.js")),
+            (false, include_str!("cases/script_declarations_31.raw.js")),
+            (true, include_str!("cases/script_declarations_32.js")),
+            (false, include_str!("cases/script_declarations_33.raw.js")),
+            (true, include_str!("cases/script_declarations_34.js")),
+            (false, include_str!("cases/script_declarations_35.raw.js")),
+            (true, include_str!("cases/script_declarations_36.js")),
         ],
     );
 }
@@ -955,47 +1087,83 @@ fn block_function_bindings() {
 
     let host = Storage::default();
     for (source, expected) in [
-        ("function f() {}", &[None][..]),
-        ("{function f() {'use strict'}}", &[GlobalVar]),
-        ("{function f() {}} let f", &[None]),
-        (r"{function f() {}} if (false) {var \u0066}", &[ExistingVar]),
-        ("var f; if (true) function f() {}", &[ExistingVar]),
         (
-            "{function f() {}} function g(){ var f }",
+            include_str!("cases/block_function_bindings.js"),
+            &[None][..],
+        ),
+        (
+            include_str!("cases/block_function_bindings_2.js"),
+            &[GlobalVar],
+        ),
+        (include_str!("cases/block_function_bindings_3.js"), &[None]),
+        (
+            include_str!("cases/block_function_bindings_4.raw.js"),
+            &[ExistingVar],
+        ),
+        (
+            include_str!("cases/block_function_bindings_5.raw.js"),
+            &[ExistingVar],
+        ),
+        (
+            include_str!("cases/block_function_bindings_6.js"),
             &[GlobalVar, None],
         ),
-        ("'use strict'; {function f() {}}", &[None]),
-        ("{let f; {function f() {}}}", &[None]),
-        ("{let f;} {function f() {}}", &[GlobalVar]),
-        ("{function f() {} {function f() {}}}", &[GlobalVar, None]),
+        (include_str!("cases/block_function_bindings_7.js"), &[None]),
+        (include_str!("cases/block_function_bindings_8.js"), &[None]),
         (
-            "{function f() {} function f() {}}",
+            include_str!("cases/block_function_bindings_9.js"),
+            &[GlobalVar],
+        ),
+        (
+            include_str!("cases/block_function_bindings_10.js"),
+            &[GlobalVar, None],
+        ),
+        (
+            include_str!("cases/block_function_bindings_11.js"),
             &[GlobalVar, RepeatedVar],
         ),
         (
-            "let f; {function f() {} function f() {}}",
+            include_str!("cases/block_function_bindings_12.js"),
             &[None, RepeatedFunction],
         ),
-        ("{label: function f() {}}", &[GlobalVar]),
-        ("try {} catch(f) {{function f() {}}}", &[GlobalVar]),
-        ("try {} catch({f}) {{function f() {}}}", &[None]),
-        ("for(let f of xs) {function f() {}}", &[None]),
         (
-            "switch(x){case 0: function f(){} default: function g(){}}",
+            include_str!("cases/block_function_bindings_13.js"),
+            &[GlobalVar],
+        ),
+        (
+            include_str!("cases/block_function_bindings_14.js"),
+            &[GlobalVar],
+        ),
+        (include_str!("cases/block_function_bindings_15.js"), &[None]),
+        (include_str!("cases/block_function_bindings_16.js"), &[None]),
+        (
+            include_str!("cases/block_function_bindings_17.js"),
             &[GlobalVar, GlobalVar],
         ),
         (
-            "if(x) function f(){} else function f(){}",
+            include_str!("cases/block_function_bindings_18.raw.js"),
             &[GlobalVar, GlobalVar],
         ),
-        ("function outer(){if(x) function f(){}}", &[BodyVar, None]),
-        ("function outer(){function f(){}}", &[None, None]),
         (
-            "function outer(){var f; {function f(){}}}",
+            include_str!("cases/block_function_bindings_19.raw.js"),
             &[BodyVar, None],
         ),
-        (r"function outer({f}){{function \u0066(){}}}", &[None, None]),
-        ("let f; () => {{function f(){}}}", &[BodyVar]),
+        (
+            include_str!("cases/block_function_bindings_20.js"),
+            &[None, None],
+        ),
+        (
+            include_str!("cases/block_function_bindings_21.js"),
+            &[BodyVar, None],
+        ),
+        (
+            include_str!("cases/block_function_bindings_22.raw.js"),
+            &[None, None],
+        ),
+        (
+            include_str!("cases/block_function_bindings_23.raw.js"),
+            &[BodyVar],
+        ),
     ] {
         let tree = run(parse(
             &host,
@@ -1025,35 +1193,35 @@ fn hoisted_function_bindings() {
     let host = Storage::default();
     for (source, expected) in [
         (
-            r"function f(){} var f; function g(){} a:b:function \u0066(){}",
+            include_str!("cases/hoisted_function_bindings.raw.js"),
             &[Overridden, None, None][..],
         ),
         (
-            "'use strict'; async function f(){} function* f(){} async function* f(){} function f(){}",
+            include_str!("cases/hoisted_function_bindings_2.js"),
             &[Overridden, Overridden, Overridden, None],
         ),
         (
-            "function f(){} { function f(){} } function f(){}",
+            include_str!("cases/hoisted_function_bindings_3.js"),
             &[Overridden, ExistingVar, None],
         ),
         (
-            "function f() { function f() {} } var x = function f(){}",
+            include_str!("cases/hoisted_function_bindings_4.js"),
             &[None, None, None],
         ),
         (
-            r"function outer(f, f) { function f(){} { function f(){} } function \u0066(){} }",
+            include_str!("cases/hoisted_function_bindings_5.raw.js"),
             &[Overridden, None, None, None],
         ),
         (
-            "function outer() { function f(){} { function f(){} } function f(){} }",
+            include_str!("cases/hoisted_function_bindings_6.js"),
             &[Overridden, BodyVar, None, None],
         ),
         (
-            "'use strict'; ({f}) => { async function* f(){} var f; function f(){} }",
+            include_str!("cases/hoisted_function_bindings_7.raw.js"),
             &[Overridden, None, None],
         ),
         (
-            "class C { static { function f(){} var f; function f(){} } }",
+            include_str!("cases/hoisted_function_bindings_8.js"),
             &[Overridden, None],
         ),
     ] {
@@ -1077,20 +1245,47 @@ fn hoisted_function_bindings() {
     scope_cases(
         false,
         &[
-            (false, "function f(){} function f(){} let f"),
-            (false, "let f; function f(){} function f(){}"),
-            (false, "function f(){ let a; let a } function f(){}"),
-            (false, "function o(){function f(){let a, a} function f(){}}"),
-            (false, "function o(){let f; function f(){} function f(){}}"),
-            (false, "function o(){function f(){} function f(){} let f}"),
-            (false, "function o(f){function f(){} function f(){} let f}"),
             (
                 false,
-                "function o(){'use strict'; {function f(){} function f(){}}}",
+                include_str!("cases/hoisted_function_bindings_9.raw.js"),
+            ),
+            (
+                false,
+                include_str!("cases/hoisted_function_bindings_10.raw.js"),
+            ),
+            (
+                false,
+                include_str!("cases/hoisted_function_bindings_11.raw.js"),
+            ),
+            (
+                false,
+                include_str!("cases/hoisted_function_bindings_12.raw.js"),
+            ),
+            (
+                false,
+                include_str!("cases/hoisted_function_bindings_13.raw.js"),
+            ),
+            (
+                false,
+                include_str!("cases/hoisted_function_bindings_14.raw.js"),
+            ),
+            (
+                false,
+                include_str!("cases/hoisted_function_bindings_15.raw.js"),
+            ),
+            (
+                false,
+                include_str!("cases/hoisted_function_bindings_16.raw.js"),
             ),
         ],
     );
-    scope_cases(true, &[(false, "function f(){} function f(){}")]);
+    scope_cases(
+        true,
+        &[(
+            false,
+            include_str!("cases/hoisted_function_bindings_17.raw.js"),
+        )],
+    );
 }
 
 /// Local exports may refer to hoisted vars or imports. Re-exports do
@@ -1100,26 +1295,23 @@ fn module_declarations() {
     scope_cases(
         true,
         &[
-            (true, "export {x}; { var x; }"),
-            (true, "import {x as y} from 'm'; export {y};"),
-            (true, "export {x} from 'm';"),
-            (true, "export default function f() {} export {f};"),
-            (false, "export {x}; { let x; }"),
-            (false, "export {x}; function f() { var x; }"),
-            (false, "import * as x from 'm'; var x;"),
-            (false, "import x, {y as x} from 'm';"),
-            (false, "function f() {} var f;"),
-            (false, "function f() {} function f() {}"),
-            (
-                true,
-                "export const {a: [x, ...y]} = obj; export {x as z, y as w};",
-            ),
-            (true, "export default class C {} export {C as D};"),
-            (false, "export default function () {} export {f};"),
-            (false, "export default (function f() {}); export {f};"),
-            (false, "export const {a: [x]} = obj; export {a};"),
-            (false, "export function f() {} export {f};"),
-            (false, "export const [x] = a; export {y as x} from 'm';"),
+            (true, include_str!("cases/module_declarations.js")),
+            (true, include_str!("cases/module_declarations_2.js")),
+            (true, include_str!("cases/module_declarations_3.js")),
+            (true, include_str!("cases/module_declarations_4.js")),
+            (false, include_str!("cases/module_declarations_5.raw.js")),
+            (false, include_str!("cases/module_declarations_6.raw.js")),
+            (false, include_str!("cases/module_declarations_7.raw.js")),
+            (false, include_str!("cases/module_declarations_8.raw.js")),
+            (false, include_str!("cases/module_declarations_9.raw.js")),
+            (false, include_str!("cases/module_declarations_10.raw.js")),
+            (true, include_str!("cases/module_declarations_11.js")),
+            (true, include_str!("cases/module_declarations_12.js")),
+            (false, include_str!("cases/module_declarations_13.raw.js")),
+            (false, include_str!("cases/module_declarations_14.raw.js")),
+            (false, include_str!("cases/module_declarations_15.raw.js")),
+            (false, include_str!("cases/module_declarations_16.raw.js")),
+            (false, include_str!("cases/module_declarations_17.raw.js")),
         ],
     );
 }
@@ -1128,7 +1320,7 @@ fn module_declarations() {
 /// distinct source spans, even for shorthand specifiers.
 #[test]
 fn import_entries() {
-    let source = r#"import a, {"x y" as b, c,} from "local" with { type: "json", };"#;
+    let source = include_str!("cases/import_entries.raw.js");
     let host = Storage::default();
     let mut budget = Budget::new(&Policy::default());
     let tree = run(parse(&host, &mut budget, source, true, false)).unwrap();
@@ -1161,19 +1353,28 @@ fn import_entries() {
 fn import_phases() {
     let host = Storage::default();
     for (source, kind) in [
-        ("import source from 'm'", Kind::Import),
-        ("import source, { x } from 'm'", Kind::Import),
-        ("import defer, * as ns from 'm'", Kind::Import),
-        ("import source from from 'm'", Kind::SourceImport),
-        ("import source x from 'm'; export {x}", Kind::SourceImport),
+        (include_str!("cases/import_phases.js"), Kind::Import),
+        (include_str!("cases/import_phases_2.js"), Kind::Import),
+        (include_str!("cases/import_phases_3.js"), Kind::Import),
+        (include_str!("cases/import_phases_4.js"), Kind::SourceImport),
+        (include_str!("cases/import_phases_5.js"), Kind::SourceImport),
         (
-            "import defer * as x from 'm'; export {x}",
+            include_str!("cases/import_phases_6.js"),
             Kind::DeferredImport,
         ),
-        ("import('m')", Kind::ImportCall),
-        ("import /*phase*/ . source ('m')", Kind::SourceImportCall),
-        ("import.defer('m', {},)", Kind::DeferredImportCall),
-        ("import.meta", Kind::ImportMeta),
+        (include_str!("cases/import_phases_7.js"), Kind::ImportCall),
+        (
+            include_str!("cases/import_phases_8.raw.js"),
+            Kind::SourceImportCall,
+        ),
+        (
+            include_str!("cases/import_phases_9.raw.js"),
+            Kind::DeferredImportCall,
+        ),
+        (
+            include_str!("cases/import_phases_10.raw.js"),
+            Kind::ImportMeta,
+        ),
     ] {
         let mut budget = Budget::new(&Policy::default());
         let tree = run(parse(&host, &mut budget, source, true, false)).unwrap();
@@ -1185,37 +1386,28 @@ fn import_phases() {
     scope_cases(
         true,
         &[
-            (true, "import source source from 'm'"),
-            (
-                true,
-                "import defer * as defer from 'm' with { type: 'json' }",
-            ),
-            (true, "import source from 'a' with { type: 'json' }"),
-            (false, "import defer {x} from 'm'"),
-            (false, "import defer x from 'm'"),
-            (false, "import source * as x from 'm'"),
-            (false, "import source x, {y} from 'm'"),
-            (false, "import source x from 'm' with {}"),
-            (false, "import source await from 'm'"),
-            (false, "import defer * as eval from 'm'"),
-            (false, "import source x from 'm'; let x"),
-            (
-                false,
-                "import defer * as x from 'm'; import source x from 'n'",
-            ),
-            (
-                false,
-                "import defer * as x from 'm' with { a: '1', 'a': '2' }",
-            ),
-            (false, "{ import defer * as x from 'm' }"),
+            (true, include_str!("cases/import_phases_11.js")),
+            (true, include_str!("cases/import_phases_12.js")),
+            (true, include_str!("cases/import_phases_13.js")),
+            (false, include_str!("cases/import_phases_14.raw.js")),
+            (false, include_str!("cases/import_phases_15.raw.js")),
+            (false, include_str!("cases/import_phases_16.raw.js")),
+            (false, include_str!("cases/import_phases_17.raw.js")),
+            (false, include_str!("cases/import_phases_18.raw.js")),
+            (false, include_str!("cases/import_phases_19.raw.js")),
+            (false, include_str!("cases/import_phases_20.raw.js")),
+            (false, include_str!("cases/import_phases_21.raw.js")),
+            (false, include_str!("cases/import_phases_22.raw.js")),
+            (false, include_str!("cases/import_phases_23.raw.js")),
+            (false, include_str!("cases/import_phases_24.raw.js")),
         ],
     );
     scope_cases(
         false,
         &[
-            (false, "import source x from 'm'"),
-            (false, "import defer * as x from 'm'"),
-            (false, "import.meta"),
+            (false, include_str!("cases/import_phases_25.raw.js")),
+            (false, include_str!("cases/import_phases_26.raw.js")),
+            (false, include_str!("cases/import_phases_10.raw.js")),
         ],
     );
 }
@@ -1228,27 +1420,81 @@ fn phase_import_expressions() {
         scope_cases(
             module,
             &[
-                (true, "async () => await import.source('m')"),
-                (true, "(() => import.defer('m',).then(f))()"),
-                (true, "import.source('m').p++"),
-                (true, "import.defer('m').p = 1"),
-                (true, "new (import.source('m'))"),
-                (true, "import.defer(('a', 'b'), {with:{type:'json'}},)"),
-                (false, "import.source('m',)"),
-                (false, "import.source('m', {})"),
-                (false, "import.source(...a)"),
-                (false, "import.defer('m', ...a)"),
-                (false, "import.defer('m', {}, {})"),
-                (false, "import.defer()"),
-                (false, "import.source()"),
-                (false, "typeof import.defer"),
-                (false, "import.source?.('m')"),
-                (false, "import.unknown('m')"),
-                (false, r"import.s\u006furce('m')"),
-                (false, "new import.defer('m').p"),
-                (false, "new import.source('m')"),
-                (false, "import.defer('m')++"),
-                (false, "import.source('m') = 1"),
+                (true, include_str!("cases/phase_import_expressions.raw.js")),
+                (
+                    true,
+                    include_str!("cases/phase_import_expressions_2.raw.js"),
+                ),
+                (true, include_str!("cases/phase_import_expressions_3.js")),
+                (true, include_str!("cases/phase_import_expressions_4.js")),
+                (
+                    true,
+                    include_str!("cases/phase_import_expressions_5.raw.js"),
+                ),
+                (
+                    true,
+                    include_str!("cases/phase_import_expressions_6.raw.js"),
+                ),
+                (
+                    false,
+                    include_str!("cases/phase_import_expressions_7.raw.js"),
+                ),
+                (
+                    false,
+                    include_str!("cases/phase_import_expressions_8.raw.js"),
+                ),
+                (
+                    false,
+                    include_str!("cases/phase_import_expressions_9.raw.js"),
+                ),
+                (
+                    false,
+                    include_str!("cases/phase_import_expressions_10.raw.js"),
+                ),
+                (
+                    false,
+                    include_str!("cases/phase_import_expressions_11.raw.js"),
+                ),
+                (
+                    false,
+                    include_str!("cases/phase_import_expressions_12.raw.js"),
+                ),
+                (
+                    false,
+                    include_str!("cases/phase_import_expressions_13.raw.js"),
+                ),
+                (
+                    false,
+                    include_str!("cases/phase_import_expressions_14.raw.js"),
+                ),
+                (
+                    false,
+                    include_str!("cases/phase_import_expressions_15.raw.js"),
+                ),
+                (
+                    false,
+                    include_str!("cases/phase_import_expressions_16.raw.js"),
+                ),
+                (
+                    false,
+                    include_str!("cases/phase_import_expressions_17.raw.js"),
+                ),
+                (
+                    false,
+                    include_str!("cases/phase_import_expressions_18.raw.js"),
+                ),
+                (
+                    false,
+                    include_str!("cases/phase_import_expressions_19.raw.js"),
+                ),
+                (
+                    false,
+                    include_str!("cases/phase_import_expressions_20.raw.js"),
+                ),
+                (
+                    false,
+                    include_str!("cases/phase_import_expressions_21.raw.js"),
+                ),
             ],
         );
     }
@@ -1261,38 +1507,41 @@ fn module_items() {
     scope_cases(
         true,
         &[
-            (
-                true,
-                "import 'a'\nimport b, * as ns from 'b'\nexport {}\nexport {default as d}\nfrom 'c'\nwith {}\nexport * as '' from 'd'",
-            ),
-            (true, "export default function () {}"),
-            (true, "export default async function* () {}"),
-            (true, "export default class {}"),
-            (true, "export default async\nfunction f() {}"),
-            (true, "export var a = 1;"),
-            (false, "{import 'm'}"),
-            (false, "function f() { export {} }"),
-            (false, "import { 'name' } from 'm'"),
-            (false, "import a, b from 'm'"),
-            (false, "import *, {x} from 'm'"),
-            (false, "import x from m"),
-            (false, "import {}"),
-            (false, "import {x y} from 'm'"),
-            (false, "import 'm' with {a: true}"),
-            (false, "const x = 1; export {'x'};"),
-            (false, "const x = 1; export {'x' as y};"),
-            (false, "const a = 1; export {a} with {type: 'json'}"),
-            (false, "export *;"),
-            (false, "export using x = resource;"),
-            (false, "export await using x = resource;"),
-            (false, "export async\nfunction f() {}"),
-            (false, "export {x,,} from 'm'"),
-            (false, "export * as 42 from 'm'"),
-            (false, r"export {x as '\01'} from 'm'"),
-            (false, r"import x fr\u006fm 'm'"),
+            (true, include_str!("cases/module_items.raw.js")),
+            (true, include_str!("cases/module_items_2.js")),
+            (true, include_str!("cases/module_items_3.js")),
+            (true, include_str!("cases/module_items_4.js")),
+            (true, include_str!("cases/module_items_5.raw.js")),
+            (true, include_str!("cases/module_items_6.js")),
+            (false, include_str!("cases/module_items_7.raw.js")),
+            (false, include_str!("cases/module_items_8.raw.js")),
+            (false, include_str!("cases/module_items_9.raw.js")),
+            (false, include_str!("cases/module_items_10.raw.js")),
+            (false, include_str!("cases/module_items_11.raw.js")),
+            (false, include_str!("cases/module_items_12.raw.js")),
+            (false, include_str!("cases/module_items_13.raw.js")),
+            (false, include_str!("cases/module_items_14.raw.js")),
+            (false, include_str!("cases/module_items_15.raw.js")),
+            (false, include_str!("cases/module_items_16.raw.js")),
+            (false, include_str!("cases/module_items_17.raw.js")),
+            (false, include_str!("cases/module_items_18.raw.js")),
+            (false, include_str!("cases/module_items_19.raw.js")),
+            (false, include_str!("cases/module_items_20.raw.js")),
+            (false, include_str!("cases/module_items_21.raw.js")),
+            (false, include_str!("cases/module_items_22.raw.js")),
+            (false, include_str!("cases/module_items_23.raw.js")),
+            (false, include_str!("cases/module_items_24.raw.js")),
+            (false, include_str!("cases/module_items_25.raw.js")),
+            (false, include_str!("cases/module_items_26.raw.js")),
         ],
     );
-    scope_cases(false, &[(false, "export {};"), (false, "import 'm';")]);
+    scope_cases(
+        false,
+        &[
+            (false, include_str!("cases/module_items_27.raw.js")),
+            (false, include_str!("cases/module_items_28.raw.js")),
+        ],
+    );
 }
 
 /// Export names compare after decoding and must be well-formed Unicode.
@@ -1302,32 +1551,20 @@ fn module_names() {
     scope_cases(
         true,
         &[
-            (
-                true,
-                r"import {'\ud83d\udc08' as x} from '\ud800' with {'\ud800': '\udfff'}",
-            ),
-            (
-                true,
-                "import 'm' with {type:'json'}; export {x as type} from 'm' with {type:'json'}",
-            ),
-            (true, "export {x as Aa, x as BB, y as x} from 'm'"),
-            (false, r"import {'\ud800' as x} from 'm'"),
-            (false, r"export {'\udccc' as x} from 'm'"),
-            (false, r"export * as '\ud800\ud800' from 'm'"),
-            (false, r"export {x as '\ud801'} from 'm'"),
-            (false, r"export {x as '\u{d800}'} from 'm'"),
-            (false, r"export * as '\x78' from 'm'; export {x} from 'n'"),
-            (
-                false,
-                r"export {a as '\u{1f408}', b as '\ud83d\udc08'} from 'm'",
-            ),
-            (false, r"export {x as '', y as ''} from 'm'"),
-            (false, r"import 'm' with {ty\u0070e: 'x', 'type': 'y'}"),
-            (false, r"export * from 'm' with {a:'x', '\u0061':'y'}"),
-            (
-                false,
-                r"export default 0; export {a as 'def\u0061ult'} from 'm'",
-            ),
+            (true, include_str!("cases/module_names.raw.js")),
+            (true, include_str!("cases/module_names_2.js")),
+            (true, include_str!("cases/module_names_3.js")),
+            (false, include_str!("cases/module_names_4.raw.js")),
+            (false, include_str!("cases/module_names_5.raw.js")),
+            (false, include_str!("cases/module_names_6.raw.js")),
+            (false, include_str!("cases/module_names_7.raw.js")),
+            (false, include_str!("cases/module_names_8.raw.js")),
+            (false, include_str!("cases/module_names_9.raw.js")),
+            (false, include_str!("cases/module_names_10.raw.js")),
+            (false, include_str!("cases/module_names_11.raw.js")),
+            (false, include_str!("cases/module_names_12.raw.js")),
+            (false, include_str!("cases/module_names_13.raw.js")),
+            (false, include_str!("cases/module_names_14.raw.js")),
         ],
     );
 }
@@ -1337,12 +1574,16 @@ fn module_names() {
 #[test]
 fn module_name_probe_wraps() {
     // With 31 nodes every name ending in 'z' starts in the same bucket.
-    let prefix = "export {z,az,bz,cz,dz,ez,fz,gz,hz,iz} from 'm' \
-                  with {z:'0',az:'1',bz:'2',cz:'3'};\
-                  import 'n' with {z:'4',az:'5',bz:'6',";
-    let valid = format!(r"{prefix}'\x63z':'7'}}");
+    let prefix = include_str!("cases/module_name_probe_wraps.raw.js");
+    let valid = format!(
+        include_str!("cases/module_name_probe_wraps.js.in"),
+        prefix = prefix
+    );
     check_module_work(&valid);
-    let duplicate = format!(r"{prefix}'\x62z':'7'}}");
+    let duplicate = format!(
+        include_str!("cases/module_name_probe_wraps_2.js.in"),
+        prefix = prefix
+    );
     let host = Storage::default();
     let mut budget = Budget::new(&Policy::default());
     assert!(matches!(
@@ -1363,8 +1604,8 @@ fn module_name_probe_wraps() {
 /// entries for colliding export names and replaced function definitions.
 #[test]
 fn module_work() {
-    check_module_work("export {Aa, BB} from 'm'");
-    check_module_work(r"export function f(a){ function a(){} function \u0061(){} }");
+    check_module_work(include_str!("cases/module_work.js"));
+    check_module_work(include_str!("cases/module_work_2.raw.js"));
 }
 
 fn check_module_work(source: &str) {
@@ -1402,7 +1643,7 @@ fn check_module_work(source: &str) {
 #[test]
 fn boundaries() {
     let host = Storage::default();
-    let source = "1 + 2 * 3;";
+    let source = include_str!("cases/arithmetic.raw.js");
     let mut baseline = Budget::new(&Policy::permissive());
     run(parse(&host, &mut baseline, source, false, false)).unwrap();
     for (resource, bound) in [
@@ -1433,7 +1674,7 @@ fn boundaries() {
 /// optional chain starts. A chain includes all following calls and selectors.
 #[test]
 fn member_precedence() {
-    let source = r"new root.\u0063tor(x,...y,).member?.[k]?.(f).e()";
+    let source = include_str!("cases/member_precedence.raw.js");
     let host = Storage::default();
     let mut budget = Budget::new(&Policy::default());
     let tree = run(parse(&host, &mut budget, source, false, false)).unwrap();
@@ -1469,7 +1710,7 @@ fn member_precedence() {
 /// lookahead. A tag permits malformed escapes in every component.
 #[test]
 fn nested_templates() {
-    let source = r"tag`\u${n++, inner`λ${({v:1}).v}`}\x${s?.t}\8`";
+    let source = include_str!("cases/nested_templates.raw.js");
     let host = Storage::default();
     let mut budget = Budget::new(&Policy::default());
     let tree = run(parse(&host, &mut budget, source, false, true)).unwrap();
@@ -1489,42 +1730,49 @@ fn nested_templates() {
 fn member_grammar() {
     let host = Storage::default();
     for src in [
-        "new new F()()",
-        "new (f?.ctor)()",
-        "new f()?.m()",
-        "(f?.m)`x`",
-        "f[obj.x, f()].while",
-        "import(spec,)",
-        "import(spec, options,).then(f)",
-        "new (import(spec))()",
-        "(function(){ new.target; })",
+        include_str!("cases/member_grammar.js"),
+        include_str!("cases/member_grammar_2.js"),
+        include_str!("cases/member_grammar_3.js"),
+        include_str!("cases/member_grammar_4.js"),
+        include_str!("cases/member_grammar_5.js"),
+        include_str!("cases/member_grammar_6.raw.js"),
+        include_str!("cases/member_grammar_7.raw.js"),
+        include_str!("cases/member_grammar_8.js"),
+        include_str!("cases/member_grammar_9.js"),
     ] {
         let mut budget = Budget::new(&Policy::default());
         run(parse(&host, &mut budget, src, false, false)).unwrap_or_else(|e| panic!("{src}: {e}"));
     }
     let mut budget = Budget::new(&Policy::default());
-    run(parse(&host, &mut budget, "import.meta.url", true, false)).unwrap();
+    run(parse(
+        &host,
+        &mut budget,
+        include_str!("cases/member_grammar_10.js"),
+        true,
+        false,
+    ))
+    .unwrap();
     for src in [
-        "new import(x)",
-        "new f?.ctor()",
-        "new +f()",
-        "new ++f",
-        r"new.\u0074arget",
-        "import.meta",
-        "import()",
-        "import(x,y,z)",
-        "import(...x)",
-        "import(x,...y)",
-        "super",
-        "super?.x",
-        "super.#x",
-        "new super()",
-        "x?.`broken`",
-        "x?.y\n`broken`",
-        r"`\u`",
-        r"`${x}\x${y}`",
-        r"`${x}\8`",
-        "`${}`",
+        include_str!("cases/member_grammar_11.raw.js"),
+        include_str!("cases/member_grammar_12.raw.js"),
+        include_str!("cases/member_grammar_13.raw.js"),
+        include_str!("cases/member_grammar_14.raw.js"),
+        include_str!("cases/member_grammar_15.raw.js"),
+        include_str!("cases/import_phases_10.raw.js"),
+        include_str!("cases/member_grammar_16.raw.js"),
+        include_str!("cases/member_grammar_17.raw.js"),
+        include_str!("cases/member_grammar_18.raw.js"),
+        include_str!("cases/member_grammar_19.raw.js"),
+        include_str!("cases/member_grammar_20.raw.js"),
+        include_str!("cases/member_grammar_21.raw.js"),
+        include_str!("cases/member_grammar_22.raw.js"),
+        include_str!("cases/member_grammar_23.raw.js"),
+        include_str!("cases/member_grammar_24.raw.js"),
+        include_str!("cases/member_grammar_25.raw.js"),
+        include_str!("cases/member_grammar_26.raw.js"),
+        include_str!("cases/member_grammar_27.raw.js"),
+        include_str!("cases/member_grammar_28.raw.js"),
+        include_str!("cases/member_grammar_29.raw.js"),
     ] {
         let mut budget = Budget::new(&Policy::default());
         assert!(
@@ -1541,7 +1789,7 @@ fn member_grammar() {
 /// Only a non-computed colon property of a literal can set the prototype.
 #[test]
 fn prototype_setter() {
-    let source = r"({'\x5f_proto__': x, ['__proto__']: y, __proto__}); ({__proto__: x} = o)";
+    let source = include_str!("cases/prototype_setter.raw.js");
     let host = Storage::default();
     let mut budget = Budget::new(&Policy::default());
     let tree = run(parse(&host, &mut budget, source, false, false)).unwrap();
@@ -1564,13 +1812,13 @@ fn nested_patterns() {
     let host = Storage::default();
     for (source, object, array, identifier) in [
         (
-            "({[k]: [, {x = [0]}, ...[y]], ...z}) => 0",
+            include_str!("cases/nested_patterns.raw.js"),
             Kind::ObjectBinding,
             Kind::ArrayBinding,
             Kind::BindingIdentifier,
         ),
         (
-            "({[k]: [, {x = [0]}, ...[y]], ...z} = input)",
+            include_str!("cases/nested_patterns_2.js"),
             Kind::ObjectPattern,
             Kind::ArrayPattern,
             Kind::Identifier,
@@ -1610,12 +1858,12 @@ fn nested_patterns() {
 fn cover_grammar_errors() {
     let host = Storage::default();
     for source in [
-        r"({__proto__: x, '\x5f_proto__': y} = o)",
-        "({['__proto__']: x, __proto__: y, __proto__, get __proto__(){}, async *[k](){}})",
-        "[, ...xs, , y,]",
-        "({x: ((y)) = 0, ...o.z} = rhs)",
-        "(a?.b).c = 1",
-        "({get, async: x, set(){}})",
+        include_str!("cases/cover_grammar_errors.raw.js"),
+        include_str!("cases/cover_grammar_errors_2.raw.js"),
+        include_str!("cases/cover_grammar_errors_3.raw.js"),
+        include_str!("cases/cover_grammar_errors_4.raw.js"),
+        include_str!("cases/cover_grammar_errors_5.js"),
+        include_str!("cases/cover_grammar_errors_6.js"),
     ] {
         let mut budget = Budget::new(&Policy::default());
         assert!(
@@ -1624,15 +1872,15 @@ fn cover_grammar_errors() {
         );
     }
     for source in [
-        r"({__proto__: x, '\x5f_proto__': y})",
-        r"({\u005f_proto__: x, __proto__: y})",
-        "({m(){}} = o)",
-        "({...{x}} = o)",
-        "({...o.x}) => 0",
-        "([(x)]) => 0",
-        "([x]) = a",
-        "[x] += a",
-        "a?.b.c = 1",
+        include_str!("cases/cover_grammar_errors_7.raw.js"),
+        include_str!("cases/cover_grammar_errors_8.raw.js"),
+        include_str!("cases/cover_grammar_errors_9.raw.js"),
+        include_str!("cases/cover_grammar_errors_10.raw.js"),
+        include_str!("cases/cover_grammar_errors_11.raw.js"),
+        include_str!("cases/cover_grammar_errors_12.raw.js"),
+        include_str!("cases/cover_grammar_errors_13.raw.js"),
+        include_str!("cases/cover_grammar_errors_14.raw.js"),
+        include_str!("cases/cover_grammar_errors_15.raw.js"),
     ] {
         let mut budget = Budget::new(&Policy::default());
         assert!(
@@ -1652,15 +1900,23 @@ fn cover_grammar_errors() {
 fn typed_early_errors() {
     let host = Storage::default();
     for (source, offset, cause) in [
-        ("for (async of list);", 11, GrammarSyntax::AsyncForOf),
-        ("({x = 1})", 2, GrammarSyntax::ShorthandInitializer),
         (
-            "({x = {y = 1}} = o)",
+            include_str!("cases/typed_early_errors.raw.js"),
+            11,
+            GrammarSyntax::AsyncForOf,
+        ),
+        (
+            include_str!("cases/typed_early_errors_2.raw.js"),
+            2,
+            GrammarSyntax::ShorthandInitializer,
+        ),
+        (
+            include_str!("cases/typed_early_errors_3.raw.js"),
             7,
             GrammarSyntax::ShorthandInitializer,
         ),
         (
-            "({[{x = 1}]: y} = o)",
+            include_str!("cases/typed_early_errors_4.raw.js"),
             4,
             GrammarSyntax::ShorthandInitializer,
         ),
@@ -1686,26 +1942,42 @@ fn typed_early_errors() {
 fn pattern_errors() {
     let host = Storage::default();
     for (source, offset, cause) in [
-        ("[...x,] = a", 1, GrammarSyntax::ArrayRestComma),
-        ("[...x, y] = a", 1, GrammarSyntax::ArrayRestComma),
-        ("[...x = y] = a", 4, GrammarSyntax::ArrayRestInitializer),
-        ("[x()] = a", 1, GrammarSyntax::InvalidPatternTarget),
         (
-            "(arguments)++",
+            include_str!("cases/pattern_errors.raw.js"),
+            1,
+            GrammarSyntax::ArrayRestComma,
+        ),
+        (
+            include_str!("cases/pattern_errors_2.raw.js"),
+            1,
+            GrammarSyntax::ArrayRestComma,
+        ),
+        (
+            include_str!("cases/pattern_errors_3.raw.js"),
+            4,
+            GrammarSyntax::ArrayRestInitializer,
+        ),
+        (
+            include_str!("cases/pattern_errors_4.raw.js"),
+            1,
+            GrammarSyntax::InvalidPatternTarget,
+        ),
+        (
+            include_str!("cases/pattern_errors_5.raw.js"),
             1,
             GrammarSyntax::StrictArguments {
                 shorthand_initializer: false,
             },
         ),
         (
-            r"({x: \u0065val} = o)",
+            include_str!("cases/pattern_errors_6.raw.js"),
             5,
             GrammarSyntax::StrictEval {
                 shorthand_initializer: false,
             },
         ),
         (
-            r"var \u{00000000000069}nstanceof;",
+            include_str!("cases/pattern_errors_7.raw.js"),
             4,
             GrammarSyntax::EscapedKeyword { bytes: 27 },
         ),
@@ -1728,11 +2000,11 @@ fn pattern_errors() {
 #[test]
 fn yield_is_not_a_target() {
     for source in [
-        "function* f() { [yield] = [] }",
-        "function* f() { [yield {ok}] = [] }",
-        "function* f() { [yield* [ok]] = [] }",
-        "function* f() { [yield ({ok = 1} = {})] = [] }",
-        "function* f() { [[yield [1]]] = [] }",
+        include_str!("cases/yield_is_not_a_target.raw.js"),
+        include_str!("cases/yield_is_not_a_target_2.raw.js"),
+        include_str!("cases/yield_is_not_a_target_3.raw.js"),
+        include_str!("cases/yield_is_not_a_target_4.raw.js"),
+        include_str!("cases/yield_is_not_a_target_5.raw.js"),
     ] {
         for policy in [Policy::default(), Policy::permissive()] {
             let host = Storage::default();
@@ -1752,8 +2024,7 @@ fn yield_is_not_a_target() {
 /// Class syntax retains the order, kind and source of each element for lowering.
 #[test]
 fn class_elements() {
-    let source = "(class C extends base() { constructor() {} static f = () => #x in this; \
-                  #x; async *[key]() {} static {} })";
+    let source = include_str!("cases/class_elements.raw.js");
     let host = Storage::default();
     let mut budget = Budget::new(&Policy::default());
     let tree = run(parse(&host, &mut budget, source, false, false)).unwrap();
@@ -1788,23 +2059,56 @@ fn ordinary_class_member_names() {
         scope_cases(
             module,
             &[
-                (true, "class C { accessor; static accessor() {} }"),
-                (true, r"class C { acc\u0065ssor = 5; }"),
-                (true, "class C { accessor\r\nx = 5; }"),
-                (true, "class C { static accessor/*\n*/#x }"),
-                (false, "class C { accessor x; }"),
-                (false, "class C { static accessor #x = 5; }"),
-                (false, "@d class C {}"),
-                (false, "class C { @d f() {} }"),
-                (false, "const C = @d class {}"),
+                (true, include_str!("cases/ordinary_class_member_names.js")),
+                (
+                    true,
+                    include_str!("cases/ordinary_class_member_names_2.raw.js"),
+                ),
+                (
+                    true,
+                    &format!(
+                        include_str!("cases/ordinary_class_member_names_3.js.in"),
+                        cr = '\r'
+                    ),
+                ),
+                (
+                    true,
+                    include_str!("cases/ordinary_class_member_names_4.raw.js"),
+                ),
+                (
+                    false,
+                    include_str!("cases/ordinary_class_member_names_5.raw.js"),
+                ),
+                (
+                    false,
+                    include_str!("cases/ordinary_class_member_names_6.raw.js"),
+                ),
+                (
+                    false,
+                    include_str!("cases/ordinary_class_member_names_7.raw.js"),
+                ),
+                (
+                    false,
+                    include_str!("cases/ordinary_class_member_names_8.raw.js"),
+                ),
+                (
+                    false,
+                    include_str!("cases/ordinary_class_member_names_9.raw.js"),
+                ),
             ],
         );
     }
     scope_cases(
         true,
         &[
-            (false, "@d export class C {}"),
-            (false, "export default @d class {}"),
+            (
+                false,
+                include_str!("cases/ordinary_class_member_names_10.raw.js"),
+            ),
+            (
+                false,
+                include_str!("cases/ordinary_class_member_names_11.raw.js"),
+            ),
         ],
     );
 }
@@ -1815,24 +2119,24 @@ fn ordinary_class_member_names() {
 fn class_private_names() {
     let host = Storage::default();
     for source in [
-        r"(class { m(o) { o?.#x; #\u0078 in o; } #x; })",
-        "(class { get #x() {} set #x(v) {} })",
-        "(class { static set #p(v) {} static get #p() {} })",
-        "(class { #x; C = class extends this.#x { #x; y = this.#x } })",
-        "(class { #x; C = class { [obj.#x]() {} } })",
+        include_str!("cases/class_private_names.raw.js"),
+        include_str!("cases/class_private_names_2.js"),
+        include_str!("cases/class_private_names_3.js"),
+        include_str!("cases/class_private_names_4.js"),
+        include_str!("cases/class_private_names_5.js"),
     ] {
         let mut budget = Budget::new(&Policy::default());
         run(parse(&host, &mut budget, source, false, false))
             .unwrap_or_else(|e| panic!("{source}: {e}"));
     }
     for source in [
-        "(class { get #x() {} static set #x(v) {} })",
-        "(class { get #x() {} set #x(v) {} get #x() {} })",
-        "(class { get #x() {} set #x(v) {} set #x(v) {} })",
-        "(class { #x; set #x(v) {} })",
-        "(class extends obj.#x { #x })",
-        "(class { C = class { #x }; f(o) { #x in o } })",
-        "(class { #x }); obj.#x;",
+        include_str!("cases/class_private_names_6.raw.js"),
+        include_str!("cases/class_private_names_7.raw.js"),
+        include_str!("cases/class_private_names_8.raw.js"),
+        include_str!("cases/class_private_names_9.raw.js"),
+        include_str!("cases/class_private_names_10.raw.js"),
+        include_str!("cases/class_private_names_11.raw.js"),
+        include_str!("cases/class_private_names_12.raw.js"),
     ] {
         let mut budget = Budget::new(&Policy::default());
         assert!(
@@ -1852,9 +2156,21 @@ fn class_private_names() {
 fn class_declaration_forms() {
     let host = Storage::default();
     for (source, module, kind) in [
-        ("class C {;static #x\n #y}", false, Kind::ClassDeclaration),
-        ("export default class {}", true, Kind::ClassDeclaration),
-        ("(class {})", false, Kind::ClassExpression),
+        (
+            include_str!("cases/class_declaration_forms.raw.js"),
+            false,
+            Kind::ClassDeclaration,
+        ),
+        (
+            include_str!("cases/module_items_4.js"),
+            true,
+            Kind::ClassDeclaration,
+        ),
+        (
+            include_str!("cases/class_declaration_forms_2.js"),
+            false,
+            Kind::ClassExpression,
+        ),
     ] {
         let mut budget = Budget::new(&Policy::default());
         let tree = run(parse(&host, &mut budget, source, module, false)).unwrap();
@@ -1862,7 +2178,10 @@ fn class_declaration_forms() {
         let class = nodes.iter().position(|node| node.kind == kind).unwrap();
         assert!(nodes[..=class].iter().all(|node| node.strict));
     }
-    for (source, offset) in [("class {}", 6), (r"class C {#\u0063onstructor}", 9)] {
+    for (source, offset) in [
+        (include_str!("cases/class_declaration_forms_3.raw.js"), 6),
+        (include_str!("cases/class_declaration_forms_4.raw.js"), 9),
+    ] {
         let mut budget = Budget::new(&Policy::default());
         assert!(matches!(
             run(parse(&host, &mut budget, source, false, false)),
@@ -1876,9 +2195,14 @@ fn class_declaration_forms() {
 #[test]
 fn many_private_names() {
     let host = Storage::default();
-    let mut source = String::from("class C { m(x) { return #φ8191 in x; }");
+    let mut source = String::from(include_str!("cases/many_private_names.raw.js"));
     for index in 0..8192 {
-        write!(source, "#φ{index};").unwrap();
+        write!(
+            source,
+            include_str!("cases/many_private_names.js.in"),
+            index = index
+        )
+        .unwrap();
     }
     source.push('}');
     let mut budget = Budget::new(&Policy::default());
@@ -1908,7 +2232,7 @@ fn many_private_names() {
     ));
     assert_eq!(limited.used(Resource::MemoryBytes), 0);
     source.pop();
-    source.push_str(r"static #\u03c68191; }");
+    source.push_str(include_str!("cases/many_private_names_2.raw.js"));
     let mut budget = Budget::new(&Policy::default());
     assert!(matches!(
         run(parse(&host, &mut budget, &source, false, false)),
@@ -1923,26 +2247,26 @@ fn many_private_names() {
 fn class_names_and_initializers() {
     let host = Storage::default();
     for source in [
-        "(class {a})",
-        "(class {a=0})",
-        "(class { static\nx\nasync\nm() {} })",
-        "(class { constructor(){} ['constructor'](){} static ['prototype'] })",
-        "(class { static constructor(){} static constructor(){} })",
-        "(class extends (a + b) {})",
+        include_str!("cases/class_names_and_initializers.js"),
+        include_str!("cases/class_names_and_initializers_2.js"),
+        include_str!("cases/class_names_and_initializers_3.raw.js"),
+        include_str!("cases/class_names_and_initializers_4.js"),
+        include_str!("cases/class_names_and_initializers_5.js"),
+        include_str!("cases/class_names_and_initializers_6.js"),
     ] {
         let mut budget = Budget::new(&Policy::default());
         run(parse(&host, &mut budget, source, false, false))
             .unwrap_or_else(|e| panic!("{source}: {e}"));
     }
     for source in [
-        "(class { get\nx; })",
-        "(class { a b })",
-        "(class extends a + b {})",
-        "(class { *constructor(){} })",
-        r"(class { 'construc\x74or'(){} constructor(){} })",
-        r"(class { static \u0070rototype(){} })",
-        "(class { static constructor = 0 })",
-        "(class { [a, b] = 0 })",
+        include_str!("cases/class_names_and_initializers_7.raw.js"),
+        include_str!("cases/class_names_and_initializers_8.raw.js"),
+        include_str!("cases/class_names_and_initializers_9.raw.js"),
+        include_str!("cases/class_names_and_initializers_10.raw.js"),
+        include_str!("cases/class_names_and_initializers_11.raw.js"),
+        include_str!("cases/class_names_and_initializers_12.raw.js"),
+        include_str!("cases/class_names_and_initializers_13.raw.js"),
+        include_str!("cases/class_names_and_initializers_14.raw.js"),
     ] {
         let mut budget = Budget::new(&Policy::default());
         assert!(
@@ -1960,7 +2284,7 @@ fn class_names_and_initializers() {
 #[test]
 fn strictness() {
     let host = Storage::default();
-    let source = r#"function f(x) { "other"; "use strict"; } function g(y) { "\8"; }"#;
+    let source = include_str!("cases/strictness.raw.js");
     let tree = run(parse(
         &host,
         &mut Budget::new(&Policy::default()),
@@ -1977,10 +2301,10 @@ fn strictness() {
         );
     }
     for source in [
-        r#""\1"; "use strict";"#,
-        r#"function f() { "\8"; "use strict"; }"#,
-        r#"() => { "\9"; "use strict"; }"#,
-        r#"class C { [010]() {} }"#,
+        include_str!("cases/strictness_2.raw.js"),
+        include_str!("cases/strictness_3.raw.js"),
+        include_str!("cases/strictness_4.raw.js"),
+        include_str!("cases/strictness_5.raw.js"),
     ] {
         let mut budget = Budget::new(&Policy::permissive());
         assert!(
@@ -1992,7 +2316,10 @@ fn strictness() {
         );
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
     }
-    for source in [r#"("use strict"); "\8";"#, r#""use\x20strict"; "\9";"#] {
+    for source in [
+        include_str!("cases/strictness_6.raw.js"),
+        include_str!("cases/strictness_7.raw.js"),
+    ] {
         run(parse(
             &host,
             &mut Budget::new(&Policy::default()),
@@ -2009,9 +2336,18 @@ fn strictness() {
 fn regexp_early_errors() {
     let host = Storage::default();
     for (source, expected) in [
-        ("if (false) /(/;", RegExpSyntax::Pattern),
-        ("function unused(){ /a/gg; }", RegExpSyntax::Pattern),
-        ("0 && /?/;", RegExpSyntax::AtomCharacter),
+        (
+            include_str!("cases/regexp_early_errors.raw.js"),
+            RegExpSyntax::Pattern,
+        ),
+        (
+            include_str!("cases/regexp_early_errors_2.raw.js"),
+            RegExpSyntax::Pattern,
+        ),
+        (
+            include_str!("cases/regexp_early_errors_3.raw.js"),
+            RegExpSyntax::AtomCharacter,
+        ),
     ] {
         let mut budget = Budget::new(&Policy::default());
         let result = run(parse(&host, &mut budget, source, false, false));
@@ -2022,7 +2358,7 @@ fn regexp_early_errors() {
         );
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
     }
-    let source = "const f = x => x / 2; if (f) /a/g; /b/u;";
+    let source = include_str!("cases/regexp_early_errors_4.raw.js");
     let tree = run(parse(
         &host,
         &mut Budget::new(&Policy::default()),
@@ -2050,24 +2386,24 @@ fn parameter_directives() {
     scope_cases(
         false,
         &[
-            (true, "'use strict'; function f(x = 42) {}"),
-            (true, "function f(x, y,) { 'first'; 'use strict'; }"),
-            (true, "function f(x = 1) { ('use strict'); 'use strict'; }"),
-            (true, r"function f(x = 1) { 'use\x20strict' }"),
-            (true, "async function* f({x}, ...[y]) {}"),
-            (true, "({set p(value = 1) {}, get p() {}, m(x,) {}})"),
-            (true, "class C { m([x]) {} }"),
-            (false, "function f(a, b = 1) { 'first'; 'use strict' }"),
-            (false, "function* f(...x) { 'use strict' }"),
-            (false, "(async function ([x]) { 'use strict'; })"),
-            (false, "(x = 0) => { 'use strict' }"),
-            (false, "class C { set x({y}) { 'use strict' } }"),
-            (false, "({set x(a,) {}})"),
-            (false, "({set x() {}})"),
-            (false, "({set x(...a) {}})"),
-            (false, "({get x(a) {}})"),
-            (false, "function f(...a,) {}"),
-            (false, "function f(...a = 1) {}"),
+            (true, include_str!("cases/parameter_directives.js")),
+            (true, include_str!("cases/parameter_directives_2.raw.js")),
+            (true, include_str!("cases/parameter_directives_3.raw.js")),
+            (true, include_str!("cases/parameter_directives_4.raw.js")),
+            (true, include_str!("cases/parameter_directives_5.js")),
+            (true, include_str!("cases/parameter_directives_6.raw.js")),
+            (true, include_str!("cases/parameter_directives_7.js")),
+            (false, include_str!("cases/parameter_directives_8.raw.js")),
+            (false, include_str!("cases/parameter_directives_9.raw.js")),
+            (false, include_str!("cases/parameter_directives_10.raw.js")),
+            (false, include_str!("cases/parameter_directives_11.raw.js")),
+            (false, include_str!("cases/parameter_directives_12.raw.js")),
+            (false, include_str!("cases/parameter_directives_13.raw.js")),
+            (false, include_str!("cases/parameter_directives_14.raw.js")),
+            (false, include_str!("cases/parameter_directives_15.raw.js")),
+            (false, include_str!("cases/parameter_directives_16.raw.js")),
+            (false, include_str!("cases/parameter_directives_17.raw.js")),
+            (false, include_str!("cases/parameter_directives_18.raw.js")),
         ],
     );
 }

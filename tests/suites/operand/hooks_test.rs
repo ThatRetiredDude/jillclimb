@@ -43,13 +43,7 @@ fn check_modes(source: &str) {
 #[test]
 fn fractional_strings_are_unordered() {
     let realm = Realm::new(&Local, &Policy::default());
-    let source = "
-        function fraction() { return '1.5'; }
-        const a = {valueOf: fraction};
-        const b = {};
-        b[Symbol.toPrimitive] = fraction;
-        !(0n < a) && !(0n < b) && !(b > 0n) && !(a >= 0n) && !(0n <= b)
-    ";
+    let source = include_str!("hooks_cases/fractional_strings_are_unordered.js");
     assert_eq!(eval(&realm, source), Value::Boolean(true));
 }
 
@@ -58,15 +52,7 @@ fn fractional_strings_are_unordered() {
 #[test]
 fn conversion_throw_order() {
     let realm = Realm::new(&Local, &Policy::default());
-    let source = "
-        const sym = Symbol.toPrimitive;
-        const input = {};
-        let count = 0;
-        input[sym] = function() { ++count; throw input; };
-        let first = false;
-        try { sym * input; } catch (e) { first = count === 0 && e instanceof TypeError; }
-        try { sym < input; } catch (e) { first && count === 1 && e === input; }
-    ";
+    let source = include_str!("hooks_cases/conversion_throw_order.js");
     assert_eq!(eval(&realm, source), Value::Boolean(true));
 }
 
@@ -74,34 +60,9 @@ fn conversion_throw_order() {
 /// original objects again or consulting a replacement error constructor.
 #[test]
 fn mixed_arithmetic_after_conversion() {
-    check_modes(
-        "
-        let order = '';
-        const original = TypeError, marker = {};
-        TypeError = function() { throw marker; };
-        const a = { [Symbol.toPrimitive](hint) { order += 'a' + hint; return 6n; } };
-        const b = { [Symbol.toPrimitive](hint) { order += 'b' + hint; return 'private'; } };
-        const bad = { [Symbol.toPrimitive]() { throw marker; } };
-        function rejects(run, text) {
-            try { run(); return false; } catch (e) {
-                const desc = Object.getOwnPropertyDescriptor(e, 'message');
-                return e instanceof original && desc !== undefined && desc.value === text &&
-                    !desc.enumerable && desc.writable && desc.configurable;
-            }
-        }
-        let same = false;
-        try { a / bad; } catch (e) { same = e === marker; }
-        const nan = 'cannot mix BigInt with NaN';
-        same && a + b === '6private' &&
-            rejects(() => a - b, nan) && rejects(() => b - a, nan) &&
-            order === 'anumberadefaultbdefaultanumberbnumberbnumberanumber' &&
-            rejects(() => 4n + undefined, nan) &&
-            rejects(() => -Infinity * 1n, 'cannot mix BigInt with infinity') &&
-            rejects(() => 3n << '42', 'cannot mix BigInt and Number') &&
-            rejects(() => 0.5 ** 1n, 'cannot mix BigInt and Number') &&
-            6n == '6' && 6n < 7 && 2n + 3n === 5n
-    ",
-    );
+    check_modes(include_str!(
+        "hooks_cases/mixed_arithmetic_after_conversion.js"
+    ));
 }
 
 /// Operators observe exact hints and keep separate destinations even
@@ -109,20 +70,7 @@ fn mixed_arithmetic_after_conversion() {
 #[test]
 fn instance_handler_and_hints() {
     let realm = Realm::new(&Local, &Policy::default());
-    let source = "
-        let trace = '';
-        const key = {};
-        key[Symbol.toPrimitive] = function(hint) {
-            trace += hint;
-            return hint === 'string' ? 'x' : 7;
-        };
-        const target = {};
-        target[Symbol.hasInstance] = function(value) {
-            return this === target && value === key && (value in {x: true});
-        };
-        (key instanceof target) && key + 1 === 8 && -key === -7 &&
-            trace === 'stringdefaultnumber'
-    ";
+    let source = include_str!("hooks_cases/instance_handler_and_hints.js");
     assert_eq!(eval(&realm, source), Value::Boolean(true));
 }
 
@@ -133,15 +81,13 @@ fn cross_program_fallback() {
     let realm = Realm::new(&Local, &Policy::default());
     eval(
         &realm,
-        "let seen = 0;
-         const obj = {valueOf: function() {
-             seen = seen * 10 + 1;
-             this.toString = function() { seen = seen * 10 + 2; return '7'; };
-             return this;
-         }};",
+        include_str!("hooks_cases/cross_program_fallback.js"),
     );
     assert_eq!(
-        eval(&realm, "3 * obj + +obj === 28 && seen === 1212"),
+        eval(
+            &realm,
+            include_str!("hooks_cases/cross_program_fallback_2.js")
+        ),
         Value::Boolean(true)
     );
 }
@@ -150,21 +96,7 @@ fn cross_program_fallback() {
 /// Invalid or detached indices suppress matching prototype properties.
 #[test]
 fn typed_membership_after_key_conversion() {
-    let source = "
-        const buffer = new ArrayBuffer(0, {maxByteLength: 2});
-        const view = new Uint8Array(buffer);
-        const child = Object.create(view);
-        let steps = 0;
-        const grow = { toString() { ++steps; buffer.resize(2); return 1n; } };
-        const detach = { toString() { ++steps; buffer.transfer(); return -0; } };
-        Uint8Array.prototype[0] = 7;
-        Uint8Array.prototype['-0'] = 8;
-        Uint8Array.prototype['01'] = 9;
-        Reflect.has = function() { throw 17; };
-        !(0 in child) && (grow in child) && (-0 in view) && !('-0' in child)
-            && ('01' in child) && !(detach in view) && !(1n in child)
-            && ('01' in child) && steps === 2
-    ";
+    let source = include_str!("hooks_cases/typed_membership_after_key_conversion.js");
     check_modes(source);
 }
 
@@ -172,23 +104,7 @@ fn typed_membership_after_key_conversion() {
 /// successful write creates an unconverted property on the child.
 #[test]
 fn inherited_typed_references() {
-    let source = "
-        const buffer = new ArrayBuffer(2, {maxByteLength: 2});
-        const view = new Uint8Array(buffer);
-        const child = Object.create(view);
-        const item = { valueOf() { throw 21; } };
-        view[1] = 33;
-        Reflect.get = function() { throw 22; };
-        Reflect.set = function() { throw 23; };
-        const valid = child[1] === 33 && child[1n] === 33 && child['1'] === 33;
-        child[1n] = item;
-        const shadow = child[1] === item && view[1] === 33 && delete child[1n];
-        child['-0'] = item;
-        child[2n] = item;
-        const invalid = !('-0' in child) && !(2 in child) && child[1] === 33;
-        buffer.resize(1);
-        valid && shadow && invalid && child[1] === undefined && !(1 in child)
-    ";
+    let source = include_str!("hooks_cases/inherited_typed_references.js");
     check_modes(source);
 }
 
@@ -196,88 +112,23 @@ fn inherited_typed_references() {
 /// methods. A proxy sees the converted symbol or integer spelling once.
 #[test]
 fn intercepted_conversion_and_membership() {
-    check_modes(
-        "
-        const sym = Symbol();
-        let log = '';
-        const source = new Proxy({}, { get(t,k,r) {
-            if (r !== child || k !== Symbol.toPrimitive) throw 10;
-            return function(hint) {
-                if (this !== child) throw 11;
-                log += hint;
-                return hint === 'string' ? sym : 7;
-            }
-        }});
-        const child = Object.create(source);
-        const handler = { has(t,k) {
-            if (this !== handler) throw 12;
-            if (k === sym) { log += 's'; return {}; }
-            if (k === '9007199254740993') { log += 'b'; return 0; }
-            throw 13;
-        }};
-        const target = Object.create(new Proxy({}, handler));
-        Reflect.get = Reflect.has = function() { throw 14; };
-        BigInt.prototype.toString = function() { throw 15; };
-        -child === -7 && child+1 === 8 && (child in target)
-            && !(9007199254740993n in target) && log === 'numberdefaultstringsb'
-    ",
-    );
+    check_modes(include_str!(
+        "hooks_cases/intercepted_conversion_and_membership.js"
+    ));
 }
 
 /// The next conversion method is read after the prior method returns.
 /// An own property installed in between shadows the proxy ancestor.
 #[test]
 fn intercepted_fallback_is_live() {
-    check_modes(
-        "
-        let log = '';
-        const input = Object.create(new Proxy({}, { get(t,k,r) {
-            if (r !== input) throw 1;
-            if (k === Symbol.toPrimitive) { log += 'h'; return null; }
-            if (k !== 'valueOf') throw 2;
-            log += 'v';
-            return function() {
-                if (this !== input) throw 3;
-                log += '1';
-                Object.defineProperty(this, 'toString', {value:function() {
-                    if (this !== input) throw 4;
-                    log += '2';
-                    return '9';
-                }});
-                return this;
-            }
-        }}));
-        +input === 9 && log === 'hv12'
-    ",
-    );
+    check_modes(include_str!("hooks_cases/intercepted_fallback_is_live.js"));
 }
 
 /// The right operand check precedes key conversion. Once conversion
 /// starts, a guest throw takes precedence over a revoked proxy error.
 #[test]
 fn membership_abrupt_order() {
-    check_modes(
-        "
-        let effects = 0, checks = 0;
-        const reason = {};
-        const pair = Proxy.revocable({}, { has(){ throw 1; } });
-        const key = { toString(){ ++effects; pair.revoke(); return 'x'; } };
-        try { key in null; } catch(e) {
-            if (e instanceof TypeError && effects === 0) ++checks;
-        }
-        try { key in pair.proxy; } catch(e) {
-            if (e instanceof TypeError && effects === 1) ++checks;
-        }
-        const bad = { toString(){ ++effects; throw reason; } };
-        try { bad in pair.proxy; } catch(e) {
-            if (e === reason && effects === 2) ++checks;
-        }
-        const target = Object.defineProperty({}, 'x', {value:undefined});
-        const hidden = new Proxy(target, {has(){ return false; }});
-        try { 'x' in hidden; } catch(e) { if (e instanceof TypeError) ++checks; }
-        checks === 4
-    ",
-    );
+    check_modes(include_str!("hooks_cases/membership_abrupt_order.js"));
 }
 
 /// Recursive membership traps use guest frames. A restricted realm cannot
@@ -287,13 +138,7 @@ fn recursive_membership_trap() {
     thread::Builder::new()
         .stack_size(128 * 1024)
         .spawn(|| {
-            let source = "
-            let remaining = 240;
-            const p = new Proxy({}, {has(t, k) {
-                return --remaining === 0 || (k in p);
-            }});
-            try { ('key' in p) && remaining === 0; } catch (e) { false; }
-        ";
+            let source = include_str!("hooks_cases/recursive_membership_trap.js");
             let mut policy = Policy::permissive();
             let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
             let realm = Realm::new(&Local, &policy);
@@ -318,17 +163,50 @@ fn scalar_conversions_across_realms() {
         let fresh = Realm::new(&Local, &policy);
         let initialized = Realm::new(&Local, &policy);
         // A nonempty string is truthy even when its numeric value is zero.
-        assert_eq!(eval(&initialized, "'0' ? +'0' : false"), Value::Number(0.0));
+        assert_eq!(
+            eval(
+                &initialized,
+                include_str!("hooks_cases/scalar_conversions_across_realms.js")
+            ),
+            Value::Number(0.0)
+        );
         for (source, expected) in [
-            ("null ? false : +null", 0.0),
-            ("true ? +true : false", 1.0),
-            ("!false ? +false : false", 0.0),
-            ("!(void 0) ? +(void 0) : false", f64::NAN),
-            ("-0 ? false : +(-0)", -0.0),
-            ("!(-0) ? 1 / +(-0) : false", f64::NEG_INFINITY),
-            ("(0 / 0) ? false : -(0 / 0)", f64::NAN),
-            ("5e-324 ? +5e-324 : false", f64::from_bits(1)),
-            ("-1 / 0 ? -(-1 / 0) : false", f64::INFINITY),
+            (
+                include_str!("hooks_cases/scalar_conversions_across_realms_2.js"),
+                0.0,
+            ),
+            (
+                include_str!("hooks_cases/scalar_conversions_across_realms_3.js"),
+                1.0,
+            ),
+            (
+                include_str!("hooks_cases/scalar_conversions_across_realms_4.js"),
+                0.0,
+            ),
+            (
+                include_str!("hooks_cases/scalar_conversions_across_realms_5.js"),
+                f64::NAN,
+            ),
+            (
+                include_str!("hooks_cases/scalar_conversions_across_realms_6.js"),
+                -0.0,
+            ),
+            (
+                include_str!("hooks_cases/scalar_conversions_across_realms_7.js"),
+                f64::NEG_INFINITY,
+            ),
+            (
+                include_str!("hooks_cases/scalar_conversions_across_realms_8.js"),
+                f64::NAN,
+            ),
+            (
+                include_str!("hooks_cases/scalar_conversions_across_realms_9.js"),
+                f64::from_bits(1),
+            ),
+            (
+                include_str!("hooks_cases/scalar_conversions_across_realms_10.js"),
+                f64::INFINITY,
+            ),
         ] {
             let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
             for realm in [&fresh, &initialized] {

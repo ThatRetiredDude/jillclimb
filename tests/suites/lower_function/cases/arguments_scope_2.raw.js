@@ -1,0 +1,1 @@
+function f({x: argum\u0065nts}) { return arguments; }

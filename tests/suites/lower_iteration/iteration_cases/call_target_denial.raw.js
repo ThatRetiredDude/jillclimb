@@ -1,0 +1,1 @@
+try{for(Date.now() of [1]);}catch(e){0}

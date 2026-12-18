@@ -126,7 +126,7 @@ fn check_all_literals() {
         Ok(())
     );
     assert_eq!(host.requests.load(Relaxed), 0);
-    let source = "/./g; if (false) /(?<a>x)(?<a>y)/u";
+    let source = include_str!("cases/check_all_literals.raw.js");
     let nodes = [literal(0, 4), literal(17, 34)];
     assert_eq!(
         finish(check(&host, &mut budget, source, &nodes)),
@@ -163,7 +163,12 @@ fn refusal_and_retry() {
         ] {
             *host.mode.lock().unwrap() = mode;
             assert_eq!(
-                finish(check(&host, &mut budget, "/x/", &[literal(0, 3)])),
+                finish(check(
+                    &host,
+                    &mut budget,
+                    include_str!("cases/refusal_and_retry.raw.js"),
+                    &[literal(0, 3)]
+                )),
                 expected
             );
             released(&budget);
@@ -177,7 +182,13 @@ fn boundaries() {
     let host = Storage::default();
     let nodes = [literal(0, 3)];
     let mut budget = Budget::new(&Policy::permissive());
-    finish(check(&host, &mut budget, "/x/", &nodes)).unwrap();
+    finish(check(
+        &host,
+        &mut budget,
+        include_str!("cases/refusal_and_retry.raw.js"),
+        &nodes,
+    ))
+    .unwrap();
     for (resource, needed) in [
         (Resource::ParseWork, budget.used(Resource::ParseWork)),
         (Resource::MemoryBytes, 10 * size_of::<PatternSlot>()),
@@ -186,7 +197,12 @@ fn boundaries() {
             let mut policy = Policy::permissive();
             policy.set(resource, Limit::Finite(limit));
             let mut budget = Budget::new(&policy);
-            let observed = finish(check(&host, &mut budget, "/x/", &nodes));
+            let observed = finish(check(
+                &host,
+                &mut budget,
+                include_str!("cases/refusal_and_retry.raw.js"),
+                &nodes,
+            ));
             if limit == needed {
                 assert_eq!(observed, Ok(()));
             } else {
@@ -209,7 +225,12 @@ fn suspended_request() {
         let mut context = Context::from_waker(Waker::noop());
         for cancel in [false, true] {
             {
-                let mut future = pin!(check(&host, &mut budget, "/x/", &nodes));
+                let mut future = pin!(check(
+                    &host,
+                    &mut budget,
+                    include_str!("cases/refusal_and_retry.raw.js"),
+                    &nodes
+                ));
                 assert!(future.as_mut().poll(&mut context).is_pending());
                 if cancel {
                     host.cancelled.store(true, Relaxed);
@@ -230,7 +251,13 @@ fn suspended_request() {
 #[test]
 fn cancelled_on_release() {
     for policy in [Policy::default(), Policy::permissive()] {
-        for source in ["/./", "/(/", "/]/u", "/x{/v", r"/\1/u"] {
+        for source in [
+            include_str!("cases/cancelled_on_release.raw.js"),
+            include_str!("cases/cancelled_on_release_2.raw.js"),
+            include_str!("cases/cancelled_on_release_3.raw.js"),
+            include_str!("cases/cancelled_on_release_4.raw.js"),
+            include_str!("cases/cancelled_on_release_5.raw.js"),
+        ] {
             let host = Storage::default();
             *host.mode.lock().unwrap() = Mode::CancelOnDrop;
             let mut budget = Budget::new(&policy);
@@ -250,9 +277,12 @@ fn cancelled_on_release() {
 #[test]
 fn late_error_keeps_first_stop() {
     for (source, cause) in [
-        ("/a/; /(?=b)b/u; /(/", RegExpSyntax::Pattern),
         (
-            r"/a/; /(?=b)b/u; /(?<x>.)\k<y>/u",
+            include_str!("cases/late_error_keeps_first_stop.raw.js"),
+            RegExpSyntax::Pattern,
+        ),
+        (
+            include_str!("cases/late_error_keeps_first_stop_2.raw.js"),
             RegExpSyntax::Backreference,
         ),
     ] {
@@ -295,7 +325,7 @@ fn late_error_keeps_first_stop() {
 #[test]
 fn quantifier_error_requires_full_work() {
     let host = Storage::default();
-    let source = "/bc{2,/u";
+    let source = include_str!("cases/quantifier_error_requires_full_work.raw.js");
     let tokens = [literal(0, u32::try_from(source.len()).unwrap())];
     let mut budget = Budget::new(&Policy::permissive());
     let error = finish(check(&host, &mut budget, source, &tokens)).unwrap_err();
@@ -336,10 +366,20 @@ fn quantifier_error_requires_full_work() {
 /// token even if their relative lengths change after sizing.
 #[test]
 fn shared_scratch_for_unequal_spellings() {
-    let padded = format!(r"/\u{{{}41}}/u", "0".repeat(512));
-    let dense = format!("/{}/", "x".repeat(64));
+    let padded = format!(
+        include_str!("cases/shared_scratch_for_unequal_spellings.js.in"),
+        "0".repeat(512)
+    );
+    let dense = format!(
+        include_str!("cases/shared_scratch_for_unequal_spellings_2.js.in"),
+        "x".repeat(64)
+    );
     for (first, second) in [(&padded, &dense), (&dense, &padded)] {
-        let source = format!("{first};{second}");
+        let source = format!(
+            include_str!("cases/shared_scratch_for_unequal_spellings_3.js.in"),
+            first = first,
+            second = second
+        );
         let end = u32::try_from(first.len()).unwrap();
         let nodes = [
             literal(0, end),

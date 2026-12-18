@@ -38,32 +38,29 @@ fn suspended_generator() {
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);
         assert_eq!(
-            execute(
-                &realm,
-                "var n=0;
-            async function* g(){n=1; let sent=yield 2; return sent*2}
-            var it=g(); n===0 && Object.getPrototypeOf(it)===g.prototype &&
-                it[Symbol.asyncIterator]()===it"
-            ),
+            execute(&realm, include_str!("cases/suspended_generator.js")),
             Value::Boolean(true)
         );
         assert_eq!(
-            execute(&realm, "it.next(7).then(r=>{ if(!r.done) n=r.value }); n"),
+            execute(&realm, include_str!("cases/suspended_generator_2.js")),
             Value::Number(1.0)
         );
         jobs(&realm, 2);
         assert_eq!(
-            execute(&realm, "it.next(21).then(r=>{if(r.done) n=r.value}); n"),
+            execute(&realm, include_str!("cases/suspended_generator_3.js")),
             Value::Number(2.0)
         );
         jobs(&realm, 2);
-        assert_eq!(execute(&realm, "n"), Value::Number(42.0));
-        execute(
-            &realm,
-            "it.next(11).then(r=>n=r.done && r.value===undefined)",
+        assert_eq!(
+            execute(&realm, include_str!("cases/read_n.js")),
+            Value::Number(42.0)
         );
+        execute(&realm, include_str!("cases/suspended_generator_4.js"));
         jobs(&realm, 1);
-        assert_eq!(execute(&realm, "n"), Value::Boolean(true));
+        assert_eq!(
+            execute(&realm, include_str!("cases/read_n.js")),
+            Value::Boolean(true)
+        );
     }
 }
 
@@ -73,24 +70,16 @@ fn suspended_generator() {
 fn requests_while_awaiting() {
     let realm = Realm::new(&Local, &Policy::default());
     assert_eq!(
-        execute(
-            &realm,
-            "
-        let resume, gate=new Promise(resolve=>resume=resolve), log=0, stage=0;
-        async function* g(){stage=1; stage=yield gate; let last=yield 7; return last}
-        let it=g();
-        it.next().then(r=>{if(stage===2 && !r.done) log=r.value});
-        it.next(2).then(r=>{if(!r.done)log=log*10+r.value});
-        it.next(3).then(r=>{if(r.done)log=log*10+r.value});
-        it.next(4).then(r=>{if(r.done && r.value===undefined)log=log*10+4});
-        stage"
-        ),
+        execute(&realm, include_str!("cases/requests_while_awaiting.js")),
         Value::Number(1.0)
     );
     jobs(&realm, 0);
-    execute(&realm, "resume(5)");
+    execute(&realm, include_str!("cases/requests_while_awaiting_2.js"));
     jobs(&realm, 7);
-    assert_eq!(execute(&realm, "log"), Value::Number(5734.0));
+    assert_eq!(
+        execute(&realm, include_str!("cases/read_log.js")),
+        Value::Number(5734.0)
+    );
 }
 
 /// A return before first entry skips the entire body. Later requests
@@ -98,27 +87,26 @@ fn requests_while_awaiting() {
 #[test]
 fn unstarted_return_and_drain() {
     let realm = Realm::new(&Local, &Policy::default());
-    execute(
-        &realm,
-        "
-        let resume, gate=new Promise(r=>resume=r), n=0, token={};
-        async function* g(){n=-100; yield 0}
-        let it=g();
-        it.return(gate).then(r=>{if(r.done)n=n*10+r.value});
-        it.next().then(r=>{if(r.done && r.value===undefined)n=n*10+2});
-        it.throw(token).then(null,e=>{if(e===token)n=n*10+3});
-        it.return(Promise.resolve(4)).then(r=>{if(r.done)n=n*10+r.value})",
-    );
+    execute(&realm, include_str!("cases/unstarted_return_and_drain.js"));
     jobs(&realm, 0);
-    execute(&realm, "resume(1)");
-    jobs(&realm, 6);
-    assert_eq!(execute(&realm, "n"), Value::Number(1234.0));
     execute(
         &realm,
-        "it.return(Promise.reject(5)).then(null,e=>n=n*10+e)",
+        include_str!("cases/unstarted_return_and_drain_2.js"),
+    );
+    jobs(&realm, 6);
+    assert_eq!(
+        execute(&realm, include_str!("cases/read_n.js")),
+        Value::Number(1234.0)
+    );
+    execute(
+        &realm,
+        include_str!("cases/unstarted_return_and_drain_3.js"),
     );
     jobs(&realm, 2);
-    assert_eq!(execute(&realm, "n"), Value::Number(12345.0));
+    assert_eq!(
+        execute(&realm, include_str!("cases/read_n.js")),
+        Value::Number(12345.0)
+    );
 }
 
 /// A rejected return argument throws at the original yield. A later
@@ -126,27 +114,14 @@ fn unstarted_return_and_drain() {
 #[test]
 fn returned_rejection() {
     let realm = Realm::new(&Local, &Policy::default());
-    execute(
-        &realm,
-        "
-        let n=0;
-        async function* g(){
-            try { yield 1 }
-            catch(e){yield e}
-            finally{yield 3}
-        }
-        let it=g(); it.next()",
-    );
+    execute(&realm, include_str!("cases/returned_rejection.js"));
     jobs(&realm, 1);
-    execute(
-        &realm,
-        "
-        it.return(Promise.reject(2)).then(r=>{if(!r.done)n=r.value});
-        it.return(4).then(r=>{if(!r.done)n=n*10+r.value});
-        it.next().then(r=>{if(r.done)n=n*10+r.value})",
-    );
+    execute(&realm, include_str!("cases/returned_rejection_2.js"));
     jobs(&realm, 7);
-    assert_eq!(execute(&realm, "n"), Value::Number(234.0));
+    assert_eq!(
+        execute(&realm, include_str!("cases/read_n.js")),
+        Value::Number(234.0)
+    );
 }
 
 /// Parameters throw synchronously. Wrong-brand calls and an unstarted
@@ -155,26 +130,14 @@ fn returned_rejection() {
 fn rejection_boundaries() {
     let realm = Realm::new(&Local, &Policy::default());
     assert_eq!(
-        execute(
-            &realm,
-            "
-        let n=0, token={};
-        function fail(){throw token}
-        async function* g(a=fail()){n=-10}
-        try {g()} catch(e) {if(e===token) n=1}
-        const it=g(1), sync=(function*(){})();
-        function wrong(e){if(e.name==='TypeError') n++ }
-        it.next.call(1).then(null,wrong);
-        it.throw.call({}).then(null,wrong);
-        it.return.call(sync).then(null,wrong);
-        it.throw(token).then(null,e=>{if(e===token)n++});
-        it.next().then(r=>{if(r.done && r.value===undefined)n++});
-        n"
-        ),
+        execute(&realm, include_str!("cases/rejection_boundaries.js")),
         Value::Number(1.0)
     );
     jobs(&realm, 5);
-    assert_eq!(execute(&realm, "n"), Value::Number(6.0));
+    assert_eq!(
+        execute(&realm, include_str!("cases/read_n.js")),
+        Value::Number(6.0)
+    );
 }
 
 /// Resolving a result performs an observable then lookup. A getter
@@ -182,21 +145,12 @@ fn rejection_boundaries() {
 #[test]
 fn reentrant_result_getter() {
     let realm = Realm::new(&Local, &Policy::default());
-    execute(
-        &realm,
-        "
-        let n=0;
-        const it=(async function*(){return yield 2})();
-        Object.defineProperty(Object.prototype,'then',{get(){
-            if(this.done===false){
-                n=1;
-                it.next(3).then(r=>{if(r.done)n=n*10+r.value});
-            }
-        }});
-        it.next().then(r=>n=n*10+r.value)",
-    );
+    execute(&realm, include_str!("cases/reentrant_result_getter.js"));
     jobs(&realm, 4);
-    assert_eq!(execute(&realm, "n"), Value::Number(123.0));
+    assert_eq!(
+        execute(&realm, include_str!("cases/read_n.js")),
+        Value::Number(123.0)
+    );
 }
 
 /// An async delegate awaits method results, preserving the nested value.
@@ -204,27 +158,10 @@ fn reentrant_result_getter() {
 #[test]
 fn async_delegate() {
     let realm = Realm::new(&Local, &Policy::default());
-    execute(
-        &realm,
-        "
-        const value=Promise.resolve(8), token={}, seen={};
-        const inner={
-            [Symbol.asyncIterator](){return this},
-            next(){return Promise.resolve({done:false,value})},
-            throw(e){if(e===token) seen.thrown=true; return {value:4}},
-            return(n){seen.input=n; return {done:true,value:6}}
-        };
-        const it=(async function*(){yield* inner})();
-        it.next().then(r=>seen.first=r.value===value && !r.done);
-        it.return(Promise.reject(token)).then(r=>seen.second=r.value===4 && !r.done);
-        it.return(Promise.resolve(5)).then(r=>seen.last=r.value===6 && r.done)",
-    );
+    execute(&realm, include_str!("cases/async_delegate.js"));
     jobs(&realm, 8);
     assert_eq!(
-        execute(
-            &realm,
-            "seen.first&&seen.thrown&&seen.second&&seen.input===5&&seen.last"
-        ),
+        execute(&realm, include_str!("cases/async_delegate_2.js")),
         Value::Boolean(true)
     );
 }
@@ -234,27 +171,19 @@ fn async_delegate() {
 #[test]
 fn abrupt_drain() {
     let realm = Realm::new(&Local, &Policy::default());
-    execute(
-        &realm,
-        "
-        let n=0, token={}, it=(async function*(){throw 99})();
-        let p=Promise.resolve(1);
-        Object.defineProperty(p,'constructor',{get(){
-            it.next().then(r=>{if(r.done)n=n*10+4});
-            throw token;
-        }});
-        it.return(p).then(null,e=>{if(e===token)n=n*10+2})",
-    );
+    execute(&realm, include_str!("cases/abrupt_drain.js"));
     jobs(&realm, 2);
-    assert_eq!(execute(&realm, "n"), Value::Number(42.0));
+    assert_eq!(
+        execute(&realm, include_str!("cases/read_n.js")),
+        Value::Number(42.0)
+    );
 }
 
 /// The live request and its ready await job share one quota. Exhaustion
 /// bypasses guest handlers. Removing both permits another request.
 #[test]
 fn job_quota() {
-    let source = "let it=(async function*(){try{yield 1;yield 2} catch(e){return 3}})();
-        try{it.next()} catch(e){}";
+    let source = include_str!("cases/job_quota.js");
     let code = run(compile(
         &Local,
         source,
@@ -275,9 +204,12 @@ fn job_quota() {
         let realm = Realm::new(&Local, &policy);
         run(realm.execute(&code)).unwrap();
         jobs(&realm, 1);
-        execute(&realm, "var seen; it.next().then(r=>seen=r.value)");
+        execute(&realm, include_str!("cases/job_quota_2.js"));
         jobs(&realm, 2);
-        assert_eq!(execute(&realm, "seen"), Value::Number(2.0));
+        assert_eq!(
+            execute(&realm, include_str!("cases/read_seen.js")),
+            Value::Number(2.0)
+        );
     }
 }
 
@@ -289,16 +221,12 @@ fn nested_delegates() {
         .stack_size(128 * 1024)
         .spawn(|| {
             let realm = Realm::new(&Local, &Policy::permissive());
-            execute(
-                &realm,
-                "var n=0; async function* f(x){
-            if(x===0)yield 42;
-            else yield* f(x-1);
-        }
-        var it=f(256); it.next().then(r=>n=r.value)",
-            );
+            execute(&realm, include_str!("cases/nested_delegates.js"));
             jobs(&realm, 258);
-            assert_eq!(execute(&realm, "n"), Value::Number(42.0));
+            assert_eq!(
+                execute(&realm, include_str!("cases/read_n.js")),
+                Value::Number(42.0)
+            );
         })
         .unwrap()
         .join()
@@ -312,14 +240,13 @@ fn array_factory_with_delegation() {
     let realm = Realm::new(&Local, &Policy::default());
     execute(
         &realm,
-        "
-        async function* g(){yield* [Promise.resolve(3),4]}
-        let value=0;
-        Array.fromAsync(g(),async x=> x+await 1)
-            .then(a=>value=a.length===2 && a[0]*10+a[1])",
+        include_str!("cases/array_factory_with_delegation.js"),
     );
     drain(&realm);
-    assert_eq!(execute(&realm, "value"), Value::Number(45.0));
+    assert_eq!(
+        execute(&realm, include_str!("cases/read_value.js")),
+        Value::Number(45.0)
+    );
 }
 
 /// Early exit waits for the generator's finalizer before advancing the
@@ -327,23 +254,12 @@ fn array_factory_with_delegation() {
 #[test]
 fn for_await_close() {
     let realm = Realm::new(&Local, &Policy::default());
-    execute(
-        &realm,
-        "
-        let trace=0;
-        let constructor=(async function*(){}).constructor;
-        let g=constructor('try{yield 1}finally{trace=trace*10+await 2}');
-        async function consume(){
-          for await (let x of g()){
-            trace=x;
-            break;
-          }
-          trace=trace*10+3;
-        }
-        consume()",
-    );
+    execute(&realm, include_str!("cases/for_await_close.js"));
     drain(&realm);
-    assert_eq!(execute(&realm, "trace"), Value::Number(123.0));
+    assert_eq!(
+        execute(&realm, include_str!("cases/read_trace.js")),
+        Value::Number(123.0)
+    );
 }
 
 fn drain(realm: &Realm<'_, Local>) {
@@ -362,12 +278,13 @@ fn rejected_return_to_sync_delegate() {
     let realm = Realm::new(&Local, &Policy::default());
     execute(
         &realm,
-        "let seen=false, it=(async function*(){yield* [1,2]})();
-         it.next();
-         it.return(Promise.reject(3)).then(null,e=>{ seen=e instanceof TypeError; });",
+        include_str!("cases/rejected_return_to_sync_delegate.js"),
     );
     drain(&realm);
-    assert_eq!(execute(&realm, "seen"), Value::Boolean(true));
+    assert_eq!(
+        execute(&realm, include_str!("cases/read_seen.js")),
+        Value::Boolean(true)
+    );
 }
 
 /// With an async generator delegate the injected throw reaches its body
@@ -377,12 +294,11 @@ fn rejected_return_to_async_delegate() {
     let realm = Realm::new(&Local, &Policy::default());
     execute(
         &realm,
-        "let seen=false, token={};
-         async function* child(){yield 1; return 2}
-         let it=(async function*(){return yield* child()})();
-         it.next();
-         it.return(Promise.reject(token)).then(null,e=>{ seen=e===token; });",
+        include_str!("cases/rejected_return_to_async_delegate.js"),
     );
     drain(&realm);
-    assert_eq!(execute(&realm, "seen"), Value::Boolean(true));
+    assert_eq!(
+        execute(&realm, include_str!("cases/read_seen.js")),
+        Value::Boolean(true)
+    );
 }

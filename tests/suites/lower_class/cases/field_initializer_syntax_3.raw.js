@@ -1,0 +1,1 @@
+async () => class { field = await 1; }

@@ -54,71 +54,21 @@ fn check(script: &str) {
 /// quota. Reusing a truncated array cannot expose any previous value.
 #[test]
 fn code_point_blocks() {
-    check(
-        r#"
-        const a = [];
-        let i = 0;
-        while (i < 10000) { a[i] = i; ++i; }
-        const s = String.fromCodePoint.apply(null, a);
-        a.length = 0;
-        a[0] = 0x1F423;
-        a[1] = 0x41;
-        const t = Reflect.apply(String.fromCodePoint, null, a);
-        t === "🐣A" && s.length === 10000 && s.charCodeAt(0) === 0 &&
-            s.charCodeAt(9999) === 9999 && a[2] === undefined
-        "#,
-    );
+    check(include_str!("cases/code_point_blocks.js"));
 }
 
 /// The captured length survives a shrinking getter. Later Get operations see
 /// the changed prototype and inherited setters still receive the array.
 #[test]
 fn ordered_effects() {
-    check(
-        r#"
-        const a = [65, 66, 67];
-        let trace = "";
-        const p = {
-            get 1() { trace += "g"; return 88; },
-            set 1(n) { if (this === a && n === 70) trace += "s"; },
-            get 2() { if (this === a) trace += "e"; return 89; }
-        };
-        Object.defineProperty(a, "0", { get: function() {
-            trace += "a";
-            a.length = 1;
-            Object.setPrototypeOf(a, p);
-            a[1] = 70;
-            return 65;
-        }});
-        String.fromCodePoint.apply(null, a) === "AXY" &&
-            trace === "asge" && a.length === 1 &&
-            Object.getOwnPropertyDescriptor(a, "1") === undefined
-        "#,
-    );
+    check(include_str!("cases/ordered_effects.js"));
 }
 
 /// Partial shrink stops at the highest fixed index. Freezing length rejects
 /// new indices without hiding noncanonical names or symbols.
 #[test]
 fn fixed_indices() {
-    check(
-        r#"
-        const a = [10, 11, 12, 13];
-        Object.defineProperty(a, "1", { configurable: false });
-        const symbol = Symbol();
-        a[symbol] = 1;
-        a["-0"] = 2;
-        a["01"] = 3;
-        a["4294967295"] = 4;
-        const shrunk = Reflect.defineProperty(a, "length", { value: 0, writable: false });
-        const grew = Reflect.set(a, "2", 15);
-        function inspect(x, y) { return x === 10 && y === 11; }
-        !shrunk && !grew && a.length === 2 && inspect.apply(null, a) &&
-            a[2] === undefined && a[3] === undefined &&
-            a[symbol] === 1 && a["-0"] === 2 && a["01"] === 3 &&
-            a["4294967295"] === 4
-        "#,
-    );
+    check(include_str!("cases/fixed_indices.js"));
 }
 
 /// Validate and charge before copying. Every cancellation point leaves

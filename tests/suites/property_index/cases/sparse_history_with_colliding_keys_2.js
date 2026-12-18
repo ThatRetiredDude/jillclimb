@@ -1,0 +1,12 @@
+o[s] = nested;
+o[k] = 5;
+o.e = 15;
+o.f = 16;
+o.g = 17;
+delete o.a;
+delete o[s];
+o[s] = nested.x;
+delete o[k];
+o[k] = o;
+o.a = 18;
+o[s] === nested.x && o[k] === o;

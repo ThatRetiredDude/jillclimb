@@ -1,0 +1,1 @@
+export {x}; function f() { var x; }

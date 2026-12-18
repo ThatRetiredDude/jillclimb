@@ -1,0 +1,1 @@
+class C { [super.x] = 0; }

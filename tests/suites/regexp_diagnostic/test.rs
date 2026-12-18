@@ -14,19 +14,17 @@ fn early_errors() {
             goal,
             strict: false,
         };
-        for source in [r"if (false) /(?:x)\1/u", r"if (false) /\k<missing>/v"] {
+        for source in [
+            include_str!("cases/early_errors.raw.js"),
+            include_str!("cases/early_errors_2.raw.js"),
+        ] {
             assert!(matches!(
                 engine.compile(source, options),
                 Err(Error::Syntax(11))
             ));
         }
     }
-    let result = engine.script(
-        r"
-        /\1/.test('\x01') && /\k<x>/.test('k<x>') &&
-        /\1(a)/u.test('a') && /\k<same>(?<same>x)/v.test('x')
-    ",
-    );
+    let result = engine.script(include_str!("cases/early_errors_3.js"));
     assert!(matches!(result, Ok(Observed::Boolean(true))), "{result:?}");
 }
 
@@ -34,22 +32,7 @@ fn early_errors() {
 /// Both entry points define a redacted own message without invoking guest code.
 #[test]
 fn intrinsic_error_and_unchanged_matcher() {
-    let source = r"
-        const S = SyntaxError;
-        SyntaxError = function () { throw 1; };
-        Object.defineProperty(S.prototype, 'message', {set(n) { throw 2; }});
-        const re = /x/g;
-        re.lastIndex = 1;
-        let first, second;
-        try { re.compile('(?i:x)(a)\\2', 'u'); } catch (e) { first = e; }
-        try { new RegExp('\\k<privateName>', 'v'); } catch (e) { second = e; }
-        const d = Object.getOwnPropertyDescriptor(first, 'message');
-        first !== second && first instanceof S && second instanceof S &&
-            first.message === 'invalid backreference' && second.message === first.message &&
-            !d.enumerable && d.writable && d.configurable &&
-            re.source === 'x' && re.flags === 'g' && re.lastIndex === 1 &&
-            re.test('-x') && re.lastIndex === 2
-    ";
+    let source = include_str!("cases/intrinsic_error_and_unchanged_matcher.js");
     std::thread::Builder::new()
         .stack_size(128 * 1024)
         .spawn(move || {

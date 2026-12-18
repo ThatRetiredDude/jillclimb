@@ -1,0 +1,2 @@
+class C {{ accessor{cr}
+x = 5; }}

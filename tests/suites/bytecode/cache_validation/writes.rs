@@ -130,9 +130,8 @@ fn copy_records(p: &Program<Vec<u8>>, host: &Changing<'_>, b: &mut Builder<Chang
 /// retries the executable must match fresh compilation in each source goal.
 #[test]
 fn every_record_rechecks_the_image() {
-    let script = "function answer(n) { return n + '🪁'.length; } answer(40);";
-    let module = "export function answer(n) { return n + '🪁'.length; }
-                  export { answer as alias }; if (answer(40) !== 42) throw 7;";
+    let script = include_str!("writes_cases/every_record_rechecks_the_image.js");
+    let module = include_str!("writes_cases/every_record_rechecks_the_image_2.js");
     let host = Changing(&AtomicUsize::new(1));
     for policy in [Policy::default(), Policy::permissive()] {
         for (source, goal, want) in [
@@ -195,7 +194,7 @@ fn pending_writes_recheck_the_image() {
                 let (mut b, mut memory) = run(Builder::with_text(
                     &host,
                     &mut budget,
-                    "17n",
+                    include_str!("writes_cases/pending_writes_recheck_the_image_source.raw.js"),
                     CompileOptions::default(),
                     layout,
                     4,

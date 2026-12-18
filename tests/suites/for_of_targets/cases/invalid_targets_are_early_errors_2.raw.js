@@ -1,0 +1,1 @@
+function g(obj) { for (obj?.async of []) {} }

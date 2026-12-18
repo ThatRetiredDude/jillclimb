@@ -25,7 +25,10 @@ fn program(source: &str) -> Program<Vec<u8>> {
 /// Static phase requests require linker support and cannot become ordinary imports.
 #[test]
 fn static_import_phases_require_linker_support() {
-    for source in ["import source x from 'm'", "import defer * as x from 'm'"] {
+    for source in [
+        include_str!("program_cases/static_import_phases_require_linker_support.raw.js"),
+        include_str!("program_cases/static_import_phases_require_linker_support_2.raw.js"),
+    ] {
         let options = CompileOptions {
             goal: Goal::Module,
             ..CompileOptions::default()
@@ -44,7 +47,7 @@ fn static_import_phases_require_linker_support() {
 /// in order. Defaults and property reads stay in the executable body.
 #[test]
 fn object_binding_prologue() {
-    let source = "const {x: y=1, [key]: {z}, ...tail} = input";
+    let source = include_str!("program_cases/object_binding_prologue.js");
     let program = program(source);
     let mut events = Vec::new();
     for index in 0..program.layout().instructions {
@@ -98,7 +101,7 @@ fn object_binding_prologue() {
 /// next method, with separate protected regions for binding and cleanup.
 #[test]
 fn array_binding_protocol() {
-    let source = "let [, x=1, ...tail] = input";
+    let source = include_str!("program_cases/array_binding_protocol.js");
     let program = program(source);
     let mut properties = Vec::new();
     let mut handlers = Vec::new();
@@ -130,13 +133,31 @@ fn array_binding_protocol() {
 #[test]
 fn numeric_spellings() {
     for (source, expected) in [
-        ("0123", 83.0),
-        ("0128", 128.0),
-        ("0o1_3", 11.0),
-        ("0Xf_F", 255.0),
-        ("0b10", 2.0),
-        (".3e1", 3.0),
-        ("9007199254740993", 9_007_199_254_740_992.0),
+        (include_str!("program_cases/numeric_spellings.raw.js"), 83.0),
+        (
+            include_str!("program_cases/numeric_spellings_2.raw.js"),
+            128.0,
+        ),
+        (
+            include_str!("program_cases/numeric_spellings_3.raw.js"),
+            11.0,
+        ),
+        (
+            include_str!("program_cases/numeric_spellings_4.raw.js"),
+            255.0,
+        ),
+        (
+            include_str!("program_cases/numeric_spellings_5.raw.js"),
+            2.0,
+        ),
+        (
+            include_str!("program_cases/numeric_spellings_6.raw.js"),
+            3.0,
+        ),
+        (
+            include_str!("program_cases/numeric_spellings_7.raw.js"),
+            9_007_199_254_740_992.0,
+        ),
     ] {
         let program = program(source);
         assert_eq!(
@@ -150,7 +171,7 @@ fn numeric_spellings() {
 /// the conditional, leaving the selected value in the destination register.
 #[test]
 fn conditional_and_nullish() {
-    let source = "1 ? 2 : 3 ?? 4";
+    let source = include_str!("program_cases/conditional_and_nullish.js");
     let program = program(source);
     let test = Register(0);
     assert_eq!(
@@ -183,7 +204,7 @@ fn conditional_and_nullish() {
 /// switch, while either enclosing label can continue the do-while at its test.
 #[test]
 fn nested_statement_jumps() {
-    let source = r"a:b:do switch (0) {default: break; case 1: continue \u0061;} while(false);";
+    let source = include_str!("program_cases/nested_statement_jumps.raw.js");
     let program = program(source);
     for (at, target) in [(5, 9), (13, 16), (14, 12), (15, 19), (19, 7), (20, 7)] {
         assert_eq!(
@@ -207,7 +228,7 @@ fn nested_statement_jumps() {
 /// script entry. Literal constants preserve isolated UTF-16 surrogates.
 #[test]
 fn block_bindings() {
-    let source = r"{ let \u0061 = '\uD800'; var b; typeof (missing); }";
+    let source = include_str!("program_cases/block_bindings.raw.js");
     let program = program(source);
     let text = |name| {
         let Some(Constant::String(text)) = program.constant(name) else {
@@ -260,8 +281,7 @@ fn block_bindings() {
 /// the switch scope, and each for-let iteration starts with fresh bindings.
 #[test]
 fn scope_unwinding() {
-    let source =
-        "outer:for(let i=1;i;){switch(i){case 0:continue outer;default:const i=2;break outer;}}";
+    let source = include_str!("program_cases/scope_unwinding.js");
     let program = program(source);
     let code = |index| program.instruction(Target(index)).unwrap();
     let mut clones = Vec::new();
@@ -308,8 +328,7 @@ fn scope_unwinding() {
 /// single finalizer, preserving the statement completion in a lower register.
 #[test]
 fn try_with_two_exits() {
-    let source =
-        "do try { throw 1 } catch (e) { if (e) break; continue } finally { 2 } while(false)";
+    let source = include_str!("program_cases/try_with_two_exits.js");
     let program = program(source);
     let mut handlers = Vec::new();
     let mut finalizers = Vec::new();
@@ -339,7 +358,7 @@ fn try_with_two_exits() {
 /// length of the array without defining a property for the absent index.
 #[test]
 fn literal_property_order() {
-    let source = "[,{[x]: y, __proto__: null, ...z},,]";
+    let source = include_str!("program_cases/literal_property_order.js");
     let program = program(source);
     let code = |at| program.instruction(Target(at)).unwrap();
     let loaded = |at| {
@@ -416,7 +435,7 @@ fn literal_property_order() {
 /// both the right-hand side and store when short-circuiting.
 #[test]
 fn reference_assignment() {
-    let source = "o[k] ??= n++";
+    let source = include_str!("program_cases/reference_assignment.js");
     let program = program(source);
     let code = |at| program.instruction(Target(at)).unwrap();
     let object = Register(0);
@@ -488,7 +507,7 @@ fn reference_assignment() {
 /// The body gets a fresh copy of overlapping parameters with initializers.
 #[test]
 fn deferred_functions() {
-    let source = "function make(x = 4) {var x; return () => x}";
+    let source = include_str!("program_cases/deferred_functions.raw.js");
     let program = program(source);
     assert_eq!(program.sections().functions, 2);
     let outer = program.function(FunctionId(0)).unwrap();
@@ -530,8 +549,8 @@ fn deferred_functions() {
 #[test]
 fn global_function_order() {
     for source in [
-        r"'use strict'; var unused; function* \u0061(){yield 1} function b(){} function a(){} var a;",
-        r"var unused; x:y:function \u0061(){} function b(){} z:function a(){} var a;",
+        include_str!("program_cases/global_function_order.raw.js"),
+        include_str!("program_cases/global_function_order_2.raw.js"),
     ] {
         let program = program(source);
         assert_eq!(program.source(), Some(source));
@@ -568,7 +587,7 @@ fn global_function_order() {
 /// save distinct bindings. A later independent write reuses the first slot.
 #[test]
 fn nested_name_references() {
-    let program = program("'use strict'; var x = a ||= b = a++; z = 1");
+    let program = program(include_str!("program_cases/nested_name_references.js"));
     let mut events = Vec::new();
     for pc in 0..program.layout().instructions {
         match program.instruction(Target(pc)).unwrap() {
@@ -606,7 +625,7 @@ fn nested_name_references() {
 /// property getter or the default initializer.
 #[test]
 fn pattern_name_reference() {
-    let program = program("({x: target = (other = 7)} = obj)");
+    let program = program(include_str!("program_cases/pattern_name_reference.js"));
     let mut events = Vec::new();
     for pc in 0..program.layout().instructions {
         match program.instruction(Target(pc)).unwrap() {
@@ -637,24 +656,7 @@ fn pattern_name_reference() {
 /// targets. Optional calls save their receiver before reading the field.
 #[test]
 fn private_references() {
-    let program = program(
-        r"class C {
-             #x;
-             method(o, a, b) {
-                 if (!(#\u0078 in o)) return;
-                 o.#x = a;
-                 o.#x += a;
-                 o.#x ||= b;
-                 o.#x++;
-                 --o.#x;
-                 ([o.#x = a] = b);
-                 ({ value: o.#x } = b);
-                 for (o.#x of b) {}
-                 for (o.#x in b) {}
-                 return o?.#\u0078?.(a);
-             }
-         }",
-    );
+    let program = program(include_str!("program_cases/private_references.raw.js"));
     let mut events = Vec::new();
     let mut receiver = None;
     for pc in 0..program.layout().instructions {
@@ -706,44 +708,129 @@ fn mismatched_syntax_roles() {
 
     for policy in &[Policy::default(), Policy::permissive()] {
         for &(goal, source, original, changed) in &[
-            (Script, "-x", Kind::Unary, Kind::PrefixUpdate),
-            (Script, "a.b ||= x", Kind::Member, Kind::Call),
-            (Script, "new f()", Kind::Identifier, Kind::Super),
             (
                 Script,
-                "delete a.b",
+                include_str!("program_cases/mismatched_syntax_roles.raw.js"),
+                Kind::Unary,
+                Kind::PrefixUpdate,
+            ),
+            (
+                Script,
+                include_str!("program_cases/mismatched_syntax_roles_2.raw.js"),
+                Kind::Member,
+                Kind::Call,
+            ),
+            (
+                Script,
+                include_str!("program_cases/mismatched_syntax_roles_3.raw.js"),
+                Kind::Identifier,
+                Kind::Super,
+            ),
+            (
+                Script,
+                include_str!("program_cases/mismatched_syntax_roles_4.raw.js"),
                 Kind::PropertyName,
                 Kind::PrivateIdentifier,
             ),
-            (Script, "null", Kind::Null, Kind::Boolean),
-            (Script, "({ x: 1 })", Kind::Property, Kind::Hole),
-            (Script, "tag`a`", Kind::Template, Kind::String),
-            (Script, "tag`a`", Kind::TemplatePart, Kind::String),
-            (Script, "class C {}", Kind::ClassBody, Kind::Block),
-            (Script, "class C {x(){}}", Kind::Method, Kind::Property),
             (
                 Script,
-                "function f() {}",
+                include_str!("program_cases/mismatched_syntax_roles_5.raw.js"),
+                Kind::Null,
+                Kind::Boolean,
+            ),
+            (
+                Script,
+                include_str!("program_cases/mismatched_syntax_roles_6.raw.js"),
+                Kind::Property,
+                Kind::Hole,
+            ),
+            (
+                Script,
+                include_str!("program_cases/mismatched_syntax_roles_7.raw.js"),
+                Kind::Template,
+                Kind::String,
+            ),
+            (
+                Script,
+                include_str!("program_cases/mismatched_syntax_roles_7.raw.js"),
+                Kind::TemplatePart,
+                Kind::String,
+            ),
+            (
+                Script,
+                include_str!("program_cases/mismatched_syntax_roles_8.raw.js"),
+                Kind::ClassBody,
+                Kind::Block,
+            ),
+            (
+                Script,
+                include_str!("program_cases/mismatched_syntax_roles_9.raw.js"),
+                Kind::Method,
+                Kind::Property,
+            ),
+            (
+                Script,
+                include_str!("program_cases/mismatched_syntax_roles_10.raw.js"),
                 Kind::BindingIdentifier,
                 Kind::Identifier,
             ),
-            (Script, "switch(x){case 1:;}", Kind::Case, Kind::Block),
             (
                 Script,
-                "switch(x){case 1: const q = x;}",
+                include_str!("program_cases/mismatched_syntax_roles_11.raw.js"),
+                Kind::Case,
+                Kind::Block,
+            ),
+            (
+                Script,
+                include_str!("program_cases/mismatched_syntax_roles_12.raw.js"),
                 Kind::Const,
                 Kind::Using,
             ),
-            (Script, "for (let x of a);", Kind::Binding, Kind::Property),
-            (Script, "for (let [x] of a);", Kind::Let, Kind::Using),
-            (Script, "for (var k=0 in a);", Kind::ForIn, Kind::ForOf),
-            (Script, "({a,b} = o)", Kind::Shorthand, Kind::Rest),
-            (Script, "({a,b} = o)", Kind::Shorthand, Kind::Hole),
-            (Module, "delete a.b", Kind::Member, Kind::Identifier),
-            (Module, "import 'm'", Kind::String, Kind::PropertyName),
+            (
+                Script,
+                include_str!("program_cases/mismatched_syntax_roles_13.raw.js"),
+                Kind::Binding,
+                Kind::Property,
+            ),
+            (
+                Script,
+                include_str!("program_cases/mismatched_syntax_roles_14.raw.js"),
+                Kind::Let,
+                Kind::Using,
+            ),
+            (
+                Script,
+                include_str!("program_cases/mismatched_syntax_roles_15.raw.js"),
+                Kind::ForIn,
+                Kind::ForOf,
+            ),
+            (
+                Script,
+                include_str!("program_cases/mismatched_syntax_roles_16.raw.js"),
+                Kind::Shorthand,
+                Kind::Rest,
+            ),
+            (
+                Script,
+                include_str!("program_cases/mismatched_syntax_roles_16.raw.js"),
+                Kind::Shorthand,
+                Kind::Hole,
+            ),
             (
                 Module,
-                "import {f} from 'm'",
+                include_str!("program_cases/mismatched_syntax_roles_4.raw.js"),
+                Kind::Member,
+                Kind::Identifier,
+            ),
+            (
+                Module,
+                include_str!("program_cases/mismatched_syntax_roles_17.raw.js"),
+                Kind::String,
+                Kind::PropertyName,
+            ),
+            (
+                Module,
+                include_str!("program_cases/mismatched_syntax_roles_18.raw.js"),
                 Kind::NamedImport,
                 Kind::Property,
             ),
@@ -788,12 +875,7 @@ fn mismatched_syntax_roles() {
 /// short cannot publish code. Full funding preserves both `finally` effects.
 #[test]
 fn checked_emission_keeps_the_full_work_boundary() {
-    let source = "let calls = 0;
-        function pick(flag) {
-            try { return flag ? 0x1_0000_0001n : 2n; }
-            finally { ++calls; }
-        }
-        pick(true) === 4294967297n && pick(false) === 2n && calls === 2";
+    let source = include_str!("program_cases/checked_emission_keeps_the_full_work_boundary.js");
     let options = CompileOptions::default();
     for mut policy in [Policy::default(), Policy::permissive()] {
         let tree = run(parse(&Local, source, options, &policy)).unwrap();

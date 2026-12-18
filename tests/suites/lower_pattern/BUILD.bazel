@@ -4,6 +4,10 @@ host_test(
     name = "pattern_test",
     size = "small",
     src = "pattern_test.rs",
+    compile_data = glob([
+        "pattern_cases/*.js",
+        "pattern_cases/*.js.in",
+    ]),
     deps = [
         "//jillclimb",
         "//jillclimb/runtime/bytecode",

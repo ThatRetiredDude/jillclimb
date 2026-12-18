@@ -1,0 +1,1 @@
+if (take) function f(){}

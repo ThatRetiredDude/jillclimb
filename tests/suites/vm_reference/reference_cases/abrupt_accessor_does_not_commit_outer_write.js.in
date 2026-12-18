@@ -1,0 +1,8 @@
+{directive}
+            let saved=3, caught=false;
+            Object.defineProperty(globalThis, 'item', {{
+                get() {{ return this === globalThis; }},
+                set(value) {{ throw this === globalThis && value === 7; }}
+            }});
+            try {{ saved = (item = 7); }} catch (e) {{ caught = e; }}
+            caught && item && saved === 3

@@ -4,6 +4,10 @@ host_test(
     name = "lower_class_test",
     size = "small",
     src = "test.rs",
+    compile_data = glob([
+        "cases/*.js",
+        "cases/*.js.in",
+    ]),
     deps = [
         "//jillclimb",
         "//jillclimb/runtime/bytecode",

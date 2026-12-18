@@ -5,24 +5,18 @@
 use jillclimb::{CompileError, CompileOptions, Policy, Realm, Value, compile};
 use jillclimb_host::{Local, run};
 
-const LOOP: &str = r"
-    (function () {
-        let log=0;
-        function record(n) { log=log*10+n; }
-        const sink={ set async(n) { record(n); } };
-        function target() { record(2); return sink; }
-        function list() { record(1); return [4,5]; }
-        for (TARGET of list()) { record(3); }
-        return log;
-    })()
-";
+const LOOP: &str = include_str!("cases/loop.js.in");
 
 /// The `async of` lookahead inspects the first tokens of the target.
 /// Evaluate the iterable once, then each receiver, setter and loop body.
 #[test]
 fn property_named_async_preserves_order() {
     let policy = Policy::default();
-    for target in ["target().async", "(target().async)", "target()['async']"] {
+    for target in [
+        include_str!("cases/property_named_async_preserves_order.raw.js"),
+        include_str!("cases/property_named_async_preserves_order_2.raw.js"),
+        include_str!("cases/property_named_async_preserves_order_3.raw.js"),
+    ] {
         let source = LOOP.replace("TARGET", target);
         let code = run(compile(&Local, &source, CompileOptions::default(), &policy)).unwrap();
         let realm = Realm::new(&Local, &policy);
@@ -40,8 +34,8 @@ fn property_named_async_preserves_order() {
 fn invalid_targets_are_early_errors() {
     let policy = Policy::default();
     for source in [
-        "function f(async) { for (async of []) {} }",
-        "function g(obj) { for (obj?.async of []) {} }",
+        include_str!("cases/invalid_targets_are_early_errors.raw.js"),
+        include_str!("cases/invalid_targets_are_early_errors_2.raw.js"),
     ] {
         assert!(
             matches!(
@@ -65,7 +59,8 @@ fn lookahead_across_line_terminators() {
         };
         for separator in ["\n", "\r", "\u{2028}", "\u{2029}", "/*\n*/", "//\r\n"] {
             let bare = format!(
-                "(function(async) {{ for (async{separator}of [4,5]) {{}} return async; }})(0)"
+                include_str!("cases/lookahead_across_line_terminators.js.in"),
+                separator = separator
             );
             assert!(
                 matches!(

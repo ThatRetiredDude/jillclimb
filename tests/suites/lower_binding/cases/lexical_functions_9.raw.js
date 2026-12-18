@@ -1,0 +1,1 @@
+function outer([\u0066]) { {function f(){}} return f } outer([7])===7

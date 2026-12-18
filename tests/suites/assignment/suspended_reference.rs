@@ -8,50 +8,17 @@ use jillclimb::{
 use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
-const START: &str = "
-    let trace = '', name = 'x';
-    const key = { toString() { trace += 'K'; return name } };
-    const receiver = {
-        get x() { trace += 'G'; return null },
-        set x(v) { trace += 'S'; this.saved = v }
-    };
-    let base = receiver;
-    function* assign() {
-        try { return base[yield 'key'] ??= (yield 'value') }
-        finally { trace += 'F' }
-    }
-    const it = assign();
-    const first = it.next();
-    base = null;
-    first.value === 'key' && !first.done && trace === ''
-";
+const START: &str = include_str!("suspended_reference_cases/start.js");
 
-const SELECT: &str = "
-    const second = it.next(key);
-    name = 'y';
-    second.value === 'value' && !second.done && trace === 'KG'
-";
+const SELECT: &str = include_str!("suspended_reference_cases/select.js");
 
 // GetValue replaces the reference's name with the converted key. PutValue
 // must use that same name even if coercion would now yield a different key.
-const WRITE: &str = "
-    const result = it.next(17);
-    result.done && result.value === 17 && trace === 'KGSF' &&
-    receiver.saved === 17 && !('y' in receiver)
-";
+const WRITE: &str = include_str!("suspended_reference_cases/write.js");
 
-const RETURN: &str = "
-    const result = it.return(23);
-    result.done && result.value === 23 && trace === 'KGF' &&
-    !('saved' in receiver) && !('y' in receiver)
-";
+const RETURN: &str = include_str!("suspended_reference_cases/return.js");
 
-const THROW: &str = "
-    let caught;
-    try { it.throw(31) } catch (error) { caught = error }
-    caught === 31 && it.next().done && trace === 'KGF' &&
-    !('saved' in receiver) && !('y' in receiver)
-";
+const THROW: &str = include_str!("suspended_reference_cases/throw.js");
 
 fn cached(source: &str) -> Program<Vec<u8>> {
     let options = CompileOptions::default();

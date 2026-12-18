@@ -1,0 +1,1 @@
+function f() { var aw\u0061it; }

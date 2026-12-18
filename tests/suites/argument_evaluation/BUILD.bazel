@@ -3,6 +3,7 @@ load("//build:rust.bzl", "host_test")
 host_test(
     name = "argument_order",
     src = "argument_order.rs",
+    compile_data = glob(["argument_order_cases/*.js"]),
     deps = [
         "//jillclimb",
         "//tests/conformance/host",

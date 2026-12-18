@@ -1,0 +1,1 @@
+function f(){return {x:1}} (f().x) += 4

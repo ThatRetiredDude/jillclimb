@@ -1,0 +1,5 @@
+let events = '', calls = 0, result;
+             async function cleanup() {{ {body} }}
+             cleanup().then(value => {{ result = value; ++calls; }});
+             events += '|';
+             calls === 0 ? events : null

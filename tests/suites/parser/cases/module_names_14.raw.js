@@ -1,0 +1,1 @@
+export default 0; export {a as 'def\u0061ult'} from 'm'

@@ -1,0 +1,1 @@
+var runs = 0, rx = new RegExp((++runs, '{pattern}')); runs === 1

@@ -1,0 +1,1 @@
+let spelling = '#middle'; class C { static #first = 11;

@@ -1,0 +1,1 @@
+import.defer(spec, (yield 5, {}))

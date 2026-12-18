@@ -1,0 +1,1 @@
+({\u005f_proto__: x, __proto__: y})

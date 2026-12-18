@@ -1,0 +1,1 @@
+function outer(a) { async function* \u0061(){yield 1} function b(){} function a(){return b} }

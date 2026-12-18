@@ -1,0 +1,1 @@
+const f = x => x / 2; if (f) /a/g; /b/u;

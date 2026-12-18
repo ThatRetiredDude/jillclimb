@@ -1,0 +1,6 @@
+function assign() {{
+                var x = 11, object = {{ x: 7 }};
+                with (object) var {pattern};
+                return x === 11 && object.x === 5;
+             }}
+             assign()

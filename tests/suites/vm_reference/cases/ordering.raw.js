@@ -1,0 +1,1 @@
+let n=0;let obj={};let k={toString:function(){n=n*10+1;return 'p'}};obj[k]=(n=2); n===21 && obj.p===2

@@ -1,0 +1,1 @@
+'use strict'; for (var x=1 in obj);

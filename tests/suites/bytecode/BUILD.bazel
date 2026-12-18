@@ -3,6 +3,7 @@ load("//build:rust.bzl", "host_test")
 host_test(
     name = "bytecode_test",
     src = "bytecode_test.rs",
+    compile_data = glob(["bytecode_cases/*.js"]),
     deps = [
         "//jillclimb/runtime/bytecode",
         "//jillclimb/runtime/bytecode/records",

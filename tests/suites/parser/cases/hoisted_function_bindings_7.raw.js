@@ -1,0 +1,1 @@
+'use strict'; ({f}) => { async function* f(){} var f; function f(){} }

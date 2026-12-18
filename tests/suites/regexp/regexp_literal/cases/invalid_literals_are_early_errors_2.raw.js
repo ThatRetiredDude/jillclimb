@@ -1,0 +1,1 @@
+try { /a/uv; } catch (e) {}

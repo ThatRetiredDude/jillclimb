@@ -3,6 +3,7 @@ load("//build:rust.bzl", "host_test")
 host_test(
     name = "cache_validation_test",
     src = "test.rs",
+    compile_data = glob(["cases/*.js"]),
     deps = [
         "//jillclimb",
         "//tests/conformance/host",
@@ -12,6 +13,7 @@ host_test(
 host_test(
     name = "builder_views_test",
     src = "writes.rs",
+    compile_data = glob(["writes_cases/*.js"]),
     deps = [
         "//jillclimb",
         "//tests/conformance/host",

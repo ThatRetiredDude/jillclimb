@@ -1,0 +1,1 @@
+class C { f(){ for(f() in []); } }

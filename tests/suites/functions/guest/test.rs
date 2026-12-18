@@ -10,14 +10,7 @@ use jillclimb::{
 use jillclimb_host::{Local, run};
 
 const DEPTH: u16 = 4096;
-const COUNT: &str = "
-    function f(n) {
-        if (n === 0) return 0;
-        try { return f(n - 1) + 1; }
-        catch (e) { return -1; }
-    }
-    f;
-";
+const COUNT: &str = include_str!("cases/count.js");
 
 fn program(source: &str) -> Program<Vec<u8>> {
     run(compile(
@@ -90,20 +83,7 @@ fn deep_unwind() {
         .stack_size(128 * 1024)
         .spawn(|| {
             let realm = Realm::new(&Local, &Policy::permissive());
-            let source = "
-                let i=0;
-                const token={};
-                function g(n) {
-                    try {
-                        if (n===0) throw token;
-                        return g(n-1);
-                    } finally {
-                        if (n!==i) throw 1;
-                        i++;
-                    }
-                }
-                g;
-            ";
+            let source = include_str!("cases/deep_unwind.js");
             let Value::Object(target) = run(realm.execute(&program(source))).unwrap() else {
                 panic!("expected g")
             };
@@ -113,9 +93,12 @@ fn deep_unwind() {
             else {
                 panic!("expected throw")
             };
-            assert_eq!(thrown, run(realm.execute(&program("token;"))).unwrap());
             assert_eq!(
-                run(realm.execute(&program("i;"))).unwrap(),
+                thrown,
+                run(realm.execute(&program(include_str!("cases/deep_unwind_2.js")))).unwrap()
+            );
+            assert_eq!(
+                run(realm.execute(&program(include_str!("cases/deep_unwind_3.js")))).unwrap(),
                 Value::Number(f64::from(DEPTH) + 1.0)
             );
         })
@@ -128,23 +111,7 @@ fn deep_unwind() {
 /// Async generators also own a fresh instance prototype but cannot construct.
 #[test]
 fn async_function_objects() {
-    let source = "
-        async function f(a,b=0){}
-        async function* g(){}
-        const a=async()=>0, obj={async m(){}, async *s(){}};
-        const parent=Object.getPrototypeOf;
-        const fp=parent(f), gp=parent(g);
-        let thrown=0;
-        try { new f() } catch(e) { if(e.name==='TypeError') ++thrown }
-        try { new obj.s() } catch(e) { if(e.name==='TypeError') ++thrown }
-        thrown===2 && f.length===1 && f.name==='f' && obj.m.name==='m' &&
-        fp===parent(a) && fp===parent(obj.m) && parent(fp)===Function.prototype &&
-        !('prototype' in f) && !('prototype' in obj.m) && fp!==gp &&
-        gp===parent(obj.s) && gp.prototype===parent(g.prototype) &&
-        g.prototype!==obj.s.prototype && g.prototype.constructor===gp &&
-        fp.constructor.name==='AsyncFunction' &&
-        gp.constructor.name==='AsyncGeneratorFunction';
-    ";
+    let source = include_str!("cases/async_function_objects.js");
     let code = program(source);
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);

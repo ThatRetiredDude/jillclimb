@@ -1,0 +1,1 @@
+(class { 'construc\x74or'(){} constructor(){} })

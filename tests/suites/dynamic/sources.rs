@@ -30,7 +30,7 @@ macro_rules! buffers {
 
 const CHILD: ExtensionId = ExtensionId::new(1);
 static CHILD_SETUP: RealmSetup = RealmSetup::new(None, &[]);
-const FRESH: &str = "try { eval('42') } catch { -1 }";
+const FRESH: &str = include_str!("sources_cases/fresh.js");
 
 #[derive(Default)]
 struct Services {
@@ -195,14 +195,14 @@ fn restore_rebinds_sources() {
         let options = CompileOptions::default();
         let setup = run(compile(
             &host,
-            "let fn = Function('return 41'), alias = fn",
+            include_str!("sources_cases/restore_rebinds_sources.js"),
             options,
             &policy,
         ))
         .unwrap();
         let invoke = run(compile(
             &host,
-            "alias === fn && alias() + eval(1)",
+            include_str!("sources_cases/restore_rebinds_sources_2.js"),
             options,
             &policy,
         ))
@@ -257,20 +257,35 @@ fn retained_functions_cannot_grant_services() {
     let options = CompileOptions::default();
     let call = run(compile(
         &Local,
-        "try { if (f === alias) alias() } catch { 'caught' }",
+        include_str!("sources_cases/retained_functions_cannot_grant_services.js"),
         options,
         &Policy::default(),
     ))
     .unwrap();
     for (body, expected) in [
-        ("Date.now()", Capability::Clock),
-        ("Math.random()", Capability::Random),
-        ("import('dep')", Capability::ModuleLoader),
-        ("child()", Capability::SecondaryRealms),
+        (
+            include_str!("sources_cases/retained_functions_cannot_grant_services_2.raw.js"),
+            Capability::Clock,
+        ),
+        (
+            include_str!("sources_cases/retained_functions_cannot_grant_services_3.raw.js"),
+            Capability::Random,
+        ),
+        (
+            include_str!("sources_cases/retained_functions_cannot_grant_services_4.raw.js"),
+            Capability::ModuleLoader,
+        ),
+        (
+            include_str!("sources_cases/retained_functions_cannot_grant_services_5.raw.js"),
+            Capability::SecondaryRealms,
+        ),
     ] {
         let setup = run(compile(
             &Local,
-            &format!("const f = Function(\"return {body}\"), alias = f"),
+            &format!(
+                include_str!("sources_cases/retained_functions_cannot_grant_services.js.in"),
+                body = body
+            ),
             options,
             &Policy::default(),
         ))
@@ -419,9 +434,8 @@ fn cancellation_on_source_release() {
     for policy in [Policy::default(), Policy::permissive()] {
         for text in [
             FRESH,
-            "try { eval('let x=') } catch(e) { e instanceof SyntaxError && 42 }",
-            "try { Function('a) { return a; } function f(', 'return 13') } \
-             catch(e) { e instanceof SyntaxError && 42 }",
+            include_str!("sources_cases/cancellation_on_source_release.js"),
+            include_str!("sources_cases/cancellation_on_source_release_2.js"),
         ] {
             let code = run(compile(&Local, text, CompileOptions::default(), &policy)).unwrap();
             for (cancel_on_release, shorten) in [(false, false), (true, false), (true, true)] {
@@ -462,24 +476,8 @@ fn arbitrary_source_units() {
     let realm = Realm::new(&host, &policy);
     let compile =
         |text: &str| run(compile(&host, text, CompileOptions::default(), &policy)).unwrap();
-    let setup = compile(
-        r#"
-        let scalar = "\u{F0000}", high = "\uD800", low = "\uDFFF";
-        let text = "function f(){return '" + scalar + high + "\\u{F0000}' }";
-        let saved = eval("(" + text + ")");
-        let make = Function("return String.raw`" + low + "\\uD800`");
-        let re = eval("/[" + high + "-\\uDFFF]/u");
-        let escaped = eval("'\\" + low + "'");
-    "#,
-    );
-    let check = compile(
-        r#"
-        saved.toString() === text && saved() === scalar + high + scalar &&
-        make() === low + "\\uD800" && make.toString().includes(low) &&
-        re.test(high) && re.test(low) && !re.test(scalar) &&
-        re.source === "[" + high + "-\\uDFFF]" && escaped === low
-    "#,
-    );
+    let setup = compile(include_str!("sources_cases/arbitrary_source_units.js"));
+    let check = compile(include_str!("sources_cases/arbitrary_source_units_2.js"));
     run(realm.execute(&setup)).unwrap();
     assert_eq!(run(realm.execute(&check)).unwrap(), Value::Boolean(true));
     for encoding in [Encoding::Fixed, Encoding::Varint] {

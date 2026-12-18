@@ -1,0 +1,1 @@
+(class { C = class { #x }; f(o) { #x in o } })

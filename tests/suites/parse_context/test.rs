@@ -145,7 +145,7 @@ fn eval_super_position() {
         };
         let mut nodes = strict_path([Kind::Super, Kind::Call, Kind::Script]);
         nodes[0].token = Span { start: 5, end: 10 };
-        let source = "     super()";
+        let source = include_str!("cases/eval_super_position.raw.js");
         let syntax = Err(ParseError::Syntax(5));
         let invalid = Err(ParseError::Fault(Fault::InvalidState));
         assert_eq!(inspect(source, &nodes), Ok(()));
@@ -153,7 +153,10 @@ fn eval_super_position() {
         assert_eq!(inspect(source, &nodes), syntax);
         nodes[2].kind = Kind::Script;
         nodes[1].kind = Kind::Group;
-        assert_eq!(inspect("    (super)", &nodes), syntax);
+        assert_eq!(
+            inspect(include_str!("cases/eval_super_position_2.raw.js"), &nodes),
+            syntax
+        );
 
         let mut argument = strict_path([Kind::This, Kind::Super, Kind::Call, Kind::Script]);
         argument[0].parent = Id::new(2);
@@ -161,7 +164,13 @@ fn eval_super_position() {
         argument[1].first_child = None;
         argument[1].token = nodes[0].token;
         argument[2].first_child = Id::new(0);
-        assert_eq!(inspect("this(super)", &argument), syntax);
+        assert_eq!(
+            inspect(
+                include_str!("cases/eval_super_position_3.raw.js"),
+                &argument
+            ),
+            syntax
+        );
 
         nodes[1].kind = Kind::Call;
         nodes[1].parent = None;
@@ -176,7 +185,7 @@ fn eval_super_position() {
 /// Wrong ancestor kinds fail distinctly from a base class syntax error.
 #[test]
 fn constructor_ancestry() {
-    let derived = "(class extends null {constructor(){super()}})";
+    let derived = include_str!("cases/constructor_ancestry.raw.js");
     let mut nodes = strict_path([
         Kind::Extends,
         Kind::Super,
@@ -208,7 +217,7 @@ fn constructor_ancestry() {
         base[0].token = Span { start: 7, end: 8 };
         base[1].token = Span { start: 24, end: 29 };
         assert_eq!(
-            inspect("(class C {constructor(){super()}})", &base),
+            inspect(include_str!("cases/constructor_ancestry_2.raw.js"), &base),
             Err(ParseError::Syntax(24))
         );
         for index in [5, 6] {
@@ -229,7 +238,13 @@ fn grouped_delete_budget() {
     let mut nodes = strict_path([Kind::Number, Kind::Group, Kind::Unary, Kind::Script]);
     nodes[2].token = Span { start: 0, end: 6 };
     let inspect = |budget: &mut Budget, tree: &[Node]| {
-        check(&TestHost, budget, "delete (7)", tree, EvalScope::Global)
+        check(
+            &TestHost,
+            budget,
+            include_str!("cases/grouped_delete_budget.raw.js"),
+            tree,
+            EvalScope::Global,
+        )
     };
     for mut policy in [Policy::default(), Policy::permissive()] {
         for link in [None, Id::new(1), Id::new(2)] {

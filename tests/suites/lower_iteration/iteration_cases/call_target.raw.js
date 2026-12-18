@@ -1,0 +1,1 @@
+let n=0; function f(){n++} for(f() in null); for(f() of []); n===0

@@ -1,0 +1,1 @@
+export const {a: [x]} = obj; export {a};

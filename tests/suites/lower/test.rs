@@ -273,7 +273,7 @@ fn changed_frame_view() {
 /// token fails emission. Both release provisional storage before retry.
 #[test]
 fn malformed_postorder_tree() {
-    let source = "'é'; 'b'";
+    let source = include_str!("cases/malformed_postorder_tree.raw.js");
     let options = CompileOptions::default();
     let mut nodes = Vec::new();
     let a = append(&mut nodes, source, Kind::String, "'é'", &[]);
@@ -366,7 +366,7 @@ fn emission_exhaustion() {
 /// padding as digits. All compile-work cutoffs release the provisional image.
 #[test]
 fn bigint_pool() {
-    let source = "'a'; 0x0123_4567_89ab_cdefn; 0n; 'b'";
+    let source = include_str!("cases/bigint_pool.raw.js");
     let mut nodes = Vec::new();
     let mut statements = Vec::new();
     for (kind, token) in [

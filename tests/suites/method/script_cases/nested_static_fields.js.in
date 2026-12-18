@@ -1,0 +1,1 @@
+let c = {} null {}; let n=0; while (c) {{ n++; c=c.next; }} n===128

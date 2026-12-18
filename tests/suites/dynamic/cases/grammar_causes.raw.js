@@ -1,0 +1,1 @@
+/*Ω*/ for (async /*secret*/ of xs) {}

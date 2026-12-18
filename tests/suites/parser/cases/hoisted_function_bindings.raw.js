@@ -1,0 +1,1 @@
+function f(){} var f; function g(){} a:b:function \u0066(){}

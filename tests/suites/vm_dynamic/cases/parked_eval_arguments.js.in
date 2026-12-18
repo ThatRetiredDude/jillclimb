@@ -1,0 +1,16 @@
+
+            globalThis.x = 6;
+            let args = ['var v = 1; x + v'];
+            function* f() {{
+                {directive}
+                let x = 41;
+                try {{
+                    const n = {callee}(...args, yield 9);
+                    return typeof v === 'undefined' ? n + 100 : n;
+                }} catch (e) {{ return -1; }}
+            }}
+            let it = f(), start = it.next();
+            globalThis.eval = () => -2;
+            args[0] = '-3';
+            !start.done && start.value === 9
+            

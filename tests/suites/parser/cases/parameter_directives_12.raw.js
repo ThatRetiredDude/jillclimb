@@ -1,0 +1,1 @@
+class C { set x({y}) { 'use strict' } }

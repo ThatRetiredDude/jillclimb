@@ -1,0 +1,1 @@
+(class C extends base() { constructor() {} static f = () => #x in this; #x; async *[key]() {} static {} })

@@ -1,0 +1,1 @@
+{x:1,[Symbol.unscopables]:{get x(){throw marker}}}

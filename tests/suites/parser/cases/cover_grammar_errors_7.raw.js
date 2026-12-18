@@ -1,0 +1,1 @@
+({__proto__: x, '\x5f_proto__': y})

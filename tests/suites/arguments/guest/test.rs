@@ -12,49 +12,22 @@ fn parameter_environments() {
     let policy = Policy::default();
     let template = run(Pristine::new(&Local, &policy)).unwrap();
     for (source, expected) in [
-        (
-            "function f(a,b){a=8;arguments[1]=13;return arguments[0]+b} f(5,6)",
-            21,
-        ),
-        ("function f(a,a){a=9;return arguments[0]} f(1)", 1),
-        (
-            r"function f(x,\u0078){x=4;arguments[0]=3;return x+arguments[1]} f(1,2)",
-            8,
-        ),
-        (
-            "function f(x){'use strict';x=3;return arguments[0]} f(2)",
-            2,
-        ),
-        (
-            "function f(x,y=arguments[0]){x=3;arguments[0]=10;return x+y} f(7)",
-            10,
-        ),
-        ("function f(...r){arguments[0]=9;return r[0]} f(2)", 2),
-        ("function f(){return ()=>arguments[1]} f(8,3)()", 3),
-        ("function f(arguments){return arguments} f(9)", 9),
-        ("function f(){let arguments=7;return arguments} f(1)", 7),
-        (
-            "function f(){var arguments;return arguments.length} f(1,2,3)",
-            3,
-        ),
-        ("function f(x){var x;arguments[0]=2;return x} f(1)", 2),
-        (
-            "function f(x){function x(){} return arguments[0]===x ? 1 : 0} f(1)",
-            1,
-        ),
-        (
-            "function f(a=arguments){var arguments=6;return arguments+a.length} f(undefined,9)",
-            8,
-        ),
-        (
-            "function f({[arguments[1]]:x}){let arguments;return x} f({p:6},'p')",
-            6,
-        ),
-        (
-            "function f(a=()=>arguments.length){let arguments;return a()} f(undefined,9)",
-            2,
-        ),
-        ("function f({x}){arguments[0]=42;return x} f({x:6})", 6),
+        (include_str!("cases/parameter_environments.js"), 21),
+        (include_str!("cases/parameter_environments_2.js"), 1),
+        (include_str!("cases/parameter_environments_3.raw.js"), 8),
+        (include_str!("cases/parameter_environments_4.js"), 2),
+        (include_str!("cases/parameter_environments_5.js"), 10),
+        (include_str!("cases/parameter_environments_6.js"), 2),
+        (include_str!("cases/parameter_environments_7.js"), 3),
+        (include_str!("cases/parameter_environments_8.js"), 9),
+        (include_str!("cases/parameter_environments_9.js"), 7),
+        (include_str!("cases/parameter_environments_10.js"), 3),
+        (include_str!("cases/parameter_environments_11.js"), 2),
+        (include_str!("cases/parameter_environments_12.js"), 1),
+        (include_str!("cases/parameter_environments_13.js"), 8),
+        (include_str!("cases/parameter_environments_14.js"), 6),
+        (include_str!("cases/parameter_environments_15.js"), 2),
+        (include_str!("cases/parameter_environments_16.js"), 6),
     ] {
         let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
         let realm = Realm::from_template(&Local, &policy, &template);
@@ -72,8 +45,7 @@ fn parameter_environments() {
 #[test]
 fn captured_parameter_across_evaluations() {
     let policy = Policy::default();
-    let source =
-        "var args;function make(x){args=arguments;return ()=>x} var get=make(1);args.callee===make";
+    let source = include_str!("cases/captured_parameter_across_evaluations.js");
     let start = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     let left = Realm::new(&Local, &policy);
     let right = Realm::new(&Local, &policy);
@@ -83,13 +55,19 @@ fn captured_parameter_across_evaluations() {
     drop(start);
     let write = run(compile(
         &Local,
-        "args[0]=5",
+        include_str!("cases/captured_parameter_across_evaluations_2.js"),
         CompileOptions::default(),
         &policy,
     ))
     .unwrap();
     run(left.execute(&write)).unwrap();
-    let read = run(compile(&Local, "get()", CompileOptions::default(), &policy)).unwrap();
+    let read = run(compile(
+        &Local,
+        include_str!("cases/captured_parameter_across_evaluations_3.js"),
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
     assert_eq!(run(left.execute(&read)).unwrap(), Value::Number(5.0));
     assert_eq!(run(right.execute(&read)).unwrap(), Value::Number(1.0));
 }

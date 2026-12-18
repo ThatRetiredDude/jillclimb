@@ -13,9 +13,9 @@ use jillclimb_host::{Local, run};
 fn shared_program_independent_buffers() {
     let policy = Policy::default();
     let options = CompileOptions::default();
-    let source = String::from(
-        "var b = new ArrayBuffer(8); var d = new DataView(b); var t = new Uint32Array(b); t.at(0)",
-    );
+    let source = String::from(include_str!(
+        "view_cases/shared_program_independent_buffers.js"
+    ));
     let program = run(compile(&Local, &source, options, &policy)).unwrap();
     drop(source);
     let pristine = run(Pristine::new(&Local, &policy)).unwrap();
@@ -26,12 +26,18 @@ fn shared_program_independent_buffers() {
     }
     let write = run(compile(
         &Local,
-        "d.setUint32(0, 16909060); d.getUint8(2)",
+        include_str!("view_cases/shared_program_independent_buffers_2.js"),
         options,
         &policy,
     ))
     .unwrap();
-    let read = run(compile(&Local, "t.at(0)", options, &policy)).unwrap();
+    let read = run(compile(
+        &Local,
+        include_str!("view_cases/shared_program_independent_buffers_3.js"),
+        options,
+        &policy,
+    ))
+    .unwrap();
     assert_eq!(run(a.execute(&write)).unwrap(), Value::Number(3.0));
     assert_eq!(run(a.execute(&read)).unwrap(), Value::Number(67_305_985.0));
     assert_eq!(run(b.execute(&read)).unwrap(), Value::Number(0.0));
@@ -43,10 +49,10 @@ fn shared_program_independent_buffers() {
 fn script_values() {
     let policy = Policy::default();
     for source in [
-        "var b = new SharedArrayBuffer(8); var d = new DataView(b); d.setBigInt64(0, 18446744073709551618n, true); new BigUint64Array(b).at(0) === 2n",
-        "var t = Uint8ClampedArray.of(0, 2.5, 3.5); t.at(-1) === 4",
-        "var b = new ArrayBuffer(8); var d = new DataView(b); d.setInt8(4, -17); var n = b.transfer(7); new Int8Array(n).at(4) === -17",
-        "var t = new Float16Array([1.25, 2.5]); ArrayBuffer.isView(t) && t.at(0) === 1.25",
+        include_str!("view_cases/script_values.js"),
+        include_str!("view_cases/script_values_2.js"),
+        include_str!("view_cases/script_values_3.js"),
+        include_str!("view_cases/script_values_4.js"),
     ] {
         let program = run(compile(&Local, source, CompileOptions::default(), &policy))
             .unwrap_or_else(|e| panic!("{source} {e:?}"));
@@ -67,11 +73,17 @@ fn rejected_writes() {
     let realm = Realm::new(&Local, &policy);
     for (source, kind) in [
         (
-            "var b = new ArrayBuffer(4); var d = new DataView(b); d.setUint32(1, 99)",
+            include_str!("view_cases/rejected_writes.js"),
             ErrorKind::Range,
         ),
-        ("d.setBigUint64(4, 1)", ErrorKind::Type),
-        ("new Uint16Array(b, 1)", ErrorKind::Range),
+        (
+            include_str!("view_cases/rejected_writes_2.js"),
+            ErrorKind::Type,
+        ),
+        (
+            include_str!("view_cases/rejected_writes_3.js"),
+            ErrorKind::Range,
+        ),
     ] {
         let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
         let Err(ExecutionError::Exception(value)) = run(realm.execute(&program)) else {
@@ -81,7 +93,7 @@ fn rejected_writes() {
     }
     let program = run(compile(
         &Local,
-        "d.getUint32(0)",
+        include_str!("view_cases/rejected_writes_4.js"),
         CompileOptions::default(),
         &policy,
     ))
@@ -93,12 +105,18 @@ fn rejected_writes() {
 /// construction fit on a small native stack with either policy.
 #[test]
 fn bounded_stack() {
-    std::thread::Builder::new().stack_size(128*1024).spawn(|| {
-        for policy in [Policy::default(),Policy::permissive()] {
-            let source="var b = new ArrayBuffer(16); var d = new DataView(b); d.setBigInt64(8, '-18446744073709551617', true); var c = new BigUint64Array(new BigUint64Array(b)); c.at(-1) === 18446744073709551615n";
-            let program=run(compile(&Local,source,CompileOptions::default(),&policy)).unwrap();
-            let realm=Realm::new(&Local,&policy);
-            assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
-        }
-    }).unwrap().join().unwrap();
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            for policy in [Policy::default(), Policy::permissive()] {
+                let source = include_str!("view_cases/bounded_stack.js");
+                let program =
+                    run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+                let realm = Realm::new(&Local, &policy);
+                assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }

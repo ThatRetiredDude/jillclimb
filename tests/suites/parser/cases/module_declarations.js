@@ -1,0 +1,4 @@
+export { x };
+{
+  var x;
+}

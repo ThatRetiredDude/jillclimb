@@ -1,0 +1,2 @@
+'use strict'; let calls = 0;
+             function f(n) {{ if (!n) return calls; calls += 1; {body} }} f

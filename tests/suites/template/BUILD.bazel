@@ -4,6 +4,7 @@ host_test(
     name = "restore_test",
     size = "small",
     src = "restore_test.rs",
+    compile_data = glob(["restore_cases/*.js"]),
     deps = [
         "//jillclimb",
         "//tests/conformance/host",
@@ -15,6 +16,10 @@ host_test(
     name = "template_test",
     size = "small",
     src = "test.rs",
+    compile_data = glob([
+        "cases/*.js",
+        "cases/*.js.in",
+    ]),
     deps = [
         "//jillclimb",
         "//jillclimb/runtime/bytecode",

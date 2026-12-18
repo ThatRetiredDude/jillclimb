@@ -1,0 +1,10 @@
+
+    (function () {
+        let log=0;
+        function record(n) { log=log*10+n; }
+        const sink={ set async(n) { record(n); } };
+        function target() { record(2); return sink; }
+        function list() { record(1); return [4,5]; }
+        for (TARGET of list()) { record(3); }
+        return log;
+    })()

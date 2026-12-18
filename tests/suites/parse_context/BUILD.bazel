@@ -4,6 +4,7 @@ host_test(
     name = "parse_context_test",
     size = "small",
     src = "test.rs",
+    compile_data = glob(["cases/*.js"]),
     deps = [
         "//jillclimb/compiler/parse_context",
         "//jillclimb/compiler/parse_core",

@@ -1,0 +1,1 @@
+function* f(){ yield in x; }

@@ -215,19 +215,14 @@ fn independent_provider_on_execution_and_restore() {
     let options = CompileOptions::default();
     let setup = run(compile(
         &Local,
-        r"
-        let f = [];
-        for (let i = 0; i < 3; ++i) f[i] = () => ++i;
-        let alias = f[2];
-        alias()
-    ",
+        include_str!("providers_cases/independent_provider_on_execution_and_restore.js"),
         options,
         &Policy::default(),
     ))
     .unwrap();
     let resume = run(compile(
         &Local,
-        "alias === f[2] && f[0]() === 1 && alias() === 4 && f[2]() === 5",
+        include_str!("providers_cases/independent_provider_on_execution_and_restore_2.js"),
         options,
         &Policy::default(),
     ))

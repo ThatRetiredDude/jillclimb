@@ -94,7 +94,7 @@ fn module(
     let (mut builder, mut memory) = ready(Builder::with_sections(
         &Storage,
         budget,
-        "export {};",
+        include_str!("bytecode_cases/module_source.raw.js"),
         options,
         layout,
         sections,
@@ -372,7 +372,7 @@ fn module_verification_budget() {
 /// Emission owns its source and preserves operands and negative zero exactly.
 #[test]
 fn round_trip() {
-    let source = String::from("void(-0 + null)");
+    let source = String::from(include_str!("bytecode_cases/round_trip_source.raw.js"));
     let mut budget = Budget::new(&Policy::default());
     let layout = Layout {
         registers: 2,
@@ -587,7 +587,7 @@ fn multiple_forward_patches() {
 /// constants must survive without conversion through a Rust string.
 #[test]
 fn text_pool() {
-    let source = r#"let a = "\uD812"; a"#;
+    let source = include_str!("bytecode_cases/text_pool_source.raw.js");
     let mut budget = Budget::new(&Policy::default());
     let layout = Layout {
         registers: 1,
@@ -806,7 +806,7 @@ fn call_windows() {
 /// UTF-8 source span must all stay within independently verified bounds.
 #[test]
 fn function_regions() {
-    let source = "é=>é";
+    let source = include_str!("bytecode_cases/function_regions_source.raw.js");
     let options = CompileOptions::default();
     let layout = Layout {
         registers: 1,
@@ -2460,7 +2460,7 @@ fn pattern_locations() {
         let (mut code, mut guard) = ready(Builder::with_sections(
             &Storage,
             &mut budget,
-            "[π]",
+            include_str!("bytecode_cases/pattern_locations_source.raw.js"),
             CompileOptions::default(),
             layout,
             Sections::default(),

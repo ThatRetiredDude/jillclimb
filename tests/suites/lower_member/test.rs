@@ -40,7 +40,7 @@ fn call_window() {
     let policy = Policy::default();
     let code = run(compile(
         &Local,
-        "(obj[key()])(first,second)",
+        include_str!("cases/call_window.js"),
         CompileOptions::default(),
         &policy,
     ))
@@ -85,7 +85,7 @@ fn call_window() {
     );
     let ctor = run(compile(
         &Local,
-        "new C(first,second)",
+        include_str!("cases/call_window_2.js"),
         CompileOptions::default(),
         &policy,
     ))
@@ -103,10 +103,10 @@ fn call_window() {
 fn optional_short_circuits() {
     let policy = Policy::default();
     for source in [
-        "null?.[missing()].tail(missing())",
-        "(void 0)?.(missing())",
-        "(null?.value)?.(missing())",
-        "null?.method?.(missing()).tail",
+        include_str!("cases/optional_short_circuits.js"),
+        include_str!("cases/optional_short_circuits_2.js"),
+        include_str!("cases/optional_short_circuits_3.js"),
+        include_str!("cases/optional_short_circuits_4.js"),
     ] {
         let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
         let result = execute(&Realm::new(&Local, &policy), &code).unwrap();
@@ -118,7 +118,7 @@ fn optional_short_circuits() {
 /// arguments can then reuse the private pair before the outer call.
 #[test]
 fn identifier_receivers() {
-    let source = "(f)(g()); f?.(); f`x`; eval(...a); (0,f)(); new f();";
+    let source = include_str!("cases/identifier_receivers.raw.js");
     let code = run(compile(
         &Local,
         source,
@@ -157,13 +157,7 @@ fn identifier_receivers() {
 /// method used the same register window. A global getter is called once.
 #[test]
 fn ordinary_identifier_base() {
-    let source = r#"
-        let n = 0;
-        let fn = function() { 'use strict'; return this; };
-        const o = { fn };
-        Object.defineProperty(globalThis, 'g', { get() { ++n; return fn; } });
-        o.fn() === o && (fn)() === undefined && g?.() === undefined && n === 1;
-    "#;
+    let source = include_str!("cases/ordinary_identifier_base.raw.js");
     let policy = Policy::default();
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     for policy in [policy, Policy::permissive()] {
@@ -177,7 +171,7 @@ fn ordinary_identifier_base() {
 #[test]
 fn spread_windows() {
     let policy = Policy::default();
-    let src = "obj.f(1, 2, ...xs, new G(...ys), ...zs)";
+    let src = include_str!("cases/spread_windows.js");
     let code = run(compile(&Local, src, CompileOptions::default(), &policy)).unwrap();
     let mut lists = (0..code.layout().instructions)
         .map(|i| code.instruction(Target(i)).unwrap())
@@ -240,10 +234,22 @@ fn spread_windows() {
 fn spread_eval_and_optional() {
     let policy = Policy::default();
     for (source, kind) in [
-        ("(eval)(...xs)", CallKind::Eval),
-        ("'use strict'; eval(...xs)", CallKind::StrictEval),
-        ("eval?.(...xs)", CallKind::Call),
-        ("(0,eval)(...xs)", CallKind::Call),
+        (
+            include_str!("cases/spread_eval_and_optional.raw.js"),
+            CallKind::Eval,
+        ),
+        (
+            include_str!("cases/spread_eval_and_optional_2.js"),
+            CallKind::StrictEval,
+        ),
+        (
+            include_str!("cases/spread_eval_and_optional_3.js"),
+            CallKind::Call,
+        ),
+        (
+            include_str!("cases/spread_eval_and_optional_4.raw.js"),
+            CallKind::Call,
+        ),
     ] {
         let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
         assert!((0..code.layout().instructions).any(|i| matches!(
@@ -252,7 +258,7 @@ fn spread_eval_and_optional() {
     }
     let code = run(compile(
         &Local,
-        "null?.(...missing)",
+        include_str!("cases/spread_eval_and_optional_5.js"),
         CompileOptions::default(),
         &policy,
     ))
@@ -266,7 +272,10 @@ fn spread_eval_and_optional() {
 /// Consecutive calls reuse the same register window and one chain exit.
 #[test]
 fn deep_chain() {
-    let source = format!("null{}", "?.()".repeat(5000));
+    let source = format!(
+        include_str!("cases/deep_chain.js.in"),
+        include_str!("cases/deep_chain.raw.js").repeat(5000)
+    );
     let policy = Policy::default();
     let code = run(compile(&Local, &source, CompileOptions::default(), &policy)).unwrap();
     assert_eq!(code.layout().registers, 2);
@@ -281,10 +290,10 @@ fn deep_chain() {
 fn delete_references() {
     let policy = Policy::default();
     for source in [
-        "delete (null?.[missing()])",
-        "delete null?.method(missing()).x",
-        "delete null?.(missing())",
-        "delete (false, 1)",
+        include_str!("cases/delete_references.js"),
+        include_str!("cases/delete_references_2.js"),
+        include_str!("cases/delete_references_3.js"),
+        include_str!("cases/delete_references_4.js"),
     ] {
         let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
         assert_eq!(
@@ -292,7 +301,7 @@ fn delete_references() {
             Value::Boolean(true)
         );
     }
-    let source = "delete (name); delete (obj[prop]);";
+    let source = include_str!("cases/delete_references_5.raw.js");
     let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     let mut ops = (0..code.layout().instructions).map(|i| code.instruction(Target(i)).unwrap());
     assert!(
@@ -311,7 +320,7 @@ fn delete_references() {
 fn template_order() {
     let code = run(compile(
         &Local,
-        "`a${first()}b${second()}c`",
+        include_str!("cases/template_order.js"),
         CompileOptions::default(),
         &Policy::default(),
     ))
@@ -332,7 +341,7 @@ fn template_order() {
 fn tagged_arguments() {
     let code = run(compile(
         &Local,
-        "(obj.tag)`\\n${first()}\\xZ${second()}\r\n`",
+        &format!(include_str!("cases/tagged_arguments.js.in"), cr = '\r'),
         CompileOptions::default(),
         &Policy::default(),
     ))
@@ -407,15 +416,27 @@ fn tagged_arguments() {
 fn direct_eval_candidates() {
     let policy = Policy::default();
     for (source, direct) in [
-        ("eval('x')", Some(false)),
-        ("(eval)('x')", Some(false)),
-        (r"e\u0076al('x')?.tail", Some(false)),
-        ("'use strict'; ((eval))('x')", Some(true)),
-        ("eval?.('x')", None),
-        ("(0, eval)('x')", None),
-        ("obj.eval('x')", None),
-        ("eval`x`", None),
-        ("new eval('x')", None),
+        (
+            include_str!("cases/direct_eval_candidates.raw.js"),
+            Some(false),
+        ),
+        (
+            include_str!("cases/direct_eval_candidates_2.raw.js"),
+            Some(false),
+        ),
+        (
+            include_str!("cases/direct_eval_candidates_3.raw.js"),
+            Some(false),
+        ),
+        (
+            include_str!("cases/direct_eval_candidates_4.raw.js"),
+            Some(true),
+        ),
+        (include_str!("cases/direct_eval_candidates_5.raw.js"), None),
+        (include_str!("cases/direct_eval_candidates_6.raw.js"), None),
+        (include_str!("cases/direct_eval_candidates_7.raw.js"), None),
+        (include_str!("cases/direct_eval_candidates_8.raw.js"), None),
+        (include_str!("cases/direct_eval_candidates_9.raw.js"), None),
     ] {
         let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
         let mut calls = (0..code.layout().instructions).filter_map(|i| {
@@ -439,12 +460,12 @@ fn direct_eval_candidates() {
 fn member_execution() {
     let policy = Policy::default();
     for src in [
-        r"('A\u030A'.normalize)('NFC') === '\u00C5'",
-        r"('A\u030A'?.normalize)('NFC') === '\u00C5'",
-        r"'A\u030A'['normalize']?.('NFC') === '\u00C5'",
-        r"`a${1+2}b${true}\u{dc00}` === 'a3btrue\udc00'",
-        "delete missingName",
-        "let i = 0; null?.[i++]?.(i++); i === 0",
+        include_str!("cases/member_execution.js"),
+        include_str!("cases/member_execution_2.js"),
+        include_str!("cases/member_execution_3.js"),
+        include_str!("cases/member_execution_4.js"),
+        include_str!("cases/member_execution_5.js"),
+        include_str!("cases/member_execution_6.js"),
     ] {
         let code = run(compile(&Local, src, CompileOptions::default(), &policy)).unwrap();
         for _ in 0..2 {
@@ -461,21 +482,33 @@ fn malformed_member_operands() {
     let options = CompileOptions::default();
     for policy in [Policy::default(), Policy::permissive()] {
         for (source, kind, replacement) in [
-            ("delete missing", Kind::Unary, None),
             (
-                "delete ({})[1]",
+                include_str!("cases/malformed_member_operands.raw.js"),
+                Kind::Unary,
+                None,
+            ),
+            (
+                include_str!("cases/malformed_member_operands_2.raw.js"),
                 Kind::Number,
                 Some(Kind::PrivateIdentifier),
             ),
             (
-                "new Object() instanceof Object",
+                include_str!("cases/malformed_member_operands_3.raw.js"),
                 Kind::Identifier,
                 Some(Kind::Super),
             ),
-            ("(Boolean)(true)", Kind::Identifier, Some(Kind::Super)),
-            ("String.raw`x` === 'x'", Kind::Template, Some(Kind::String)),
             (
-                "String.raw`x` === 'x'",
+                include_str!("cases/malformed_member_operands_4.raw.js"),
+                Kind::Identifier,
+                Some(Kind::Super),
+            ),
+            (
+                include_str!("cases/malformed_member_operands_5.raw.js"),
+                Kind::Template,
+                Some(Kind::String),
+            ),
+            (
+                include_str!("cases/malformed_member_operands_5.raw.js"),
                 Kind::TemplatePart,
                 Some(Kind::String),
             ),
@@ -517,7 +550,7 @@ fn malformed_member_operands() {
 /// template strings. The raw spelling of the escape must survive lowering.
 #[test]
 fn interrupted_call_lowering() {
-    let source = r#"("x"?.padStart)(...[4, String.raw`\n${"π"}`]) === "\\nπx""#;
+    let source = include_str!("cases/interrupted_call_lowering.js");
     let options = CompileOptions::default();
     let mut policy = Policy::permissive();
     let tree = run(parse(&Local, source, options, &policy)).unwrap();

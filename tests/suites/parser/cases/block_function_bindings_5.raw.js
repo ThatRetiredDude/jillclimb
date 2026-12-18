@@ -1,0 +1,1 @@
+var f; if (true) function f() {}

@@ -19,7 +19,7 @@ fn program(source: &str, goal: Goal) -> Program<Vec<u8>> {
 
 fn check(source: &str) {
     let module = program(source, Goal::Module);
-    let read = program("globalThis.result", Goal::Script);
+    let read = program(include_str!("async_cases/check.js"), Goal::Script);
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);
         let Value::Object(promise) = run(realm.execute(&module)).unwrap() else {
@@ -40,18 +40,12 @@ fn check(source: &str) {
 fn disposal_order(body: &str, initial: &str, final_order: &str) {
     let start = program(
         &format!(
-            "let events = '', calls = 0, result;
-             async function cleanup() {{ {body} }}
-             cleanup().then(value => {{ result = value; ++calls; }});
-             events += '|';
-             calls === 0 ? events : null"
+            include_str!("async_cases/disposal_order.js.in"),
+            body = body
         ),
         Goal::Script,
     );
-    let finish = program(
-        "calls === 1 && result === true ? events : null",
-        Goal::Script,
-    );
+    let finish = program(include_str!("async_cases/disposal_order.js"), Goal::Script);
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);
         let trace = |code: &Program<Vec<u8>>| {
@@ -77,48 +71,15 @@ fn disposal_order(body: &str, initial: &str, final_order: &str) {
 /// throw, skips suspension and still disposes earlier synchronous resources.
 #[test]
 fn direct_throw() {
-    check(
-        "let events=0;
-         const reason={};
-         const item={
-             [Symbol.asyncDispose](){ events=10*events+this.v; throw reason; },
-             get [Symbol.dispose](){ throw 9; }
-         };
-         try {
-             using a={ [Symbol.dispose](){ events=10*events+3; } };
-             await using b=item;
-             events=1;
-             b.v=2;
-             item[Symbol.asyncDispose]=null;
-             throw 7;
-         } catch(e) {
-             globalThis.result=events===123 && e.error===reason && e.suppressed===7;
-         }",
-    );
+    check(include_str!("async_cases/direct_throw.js"));
 }
 
 /// A non-callable async method must fail without accessing the sync
 /// method. A failed acquisition and an unreached declaration cannot defer.
 #[test]
 fn failed_lookup() {
-    check(
-        "let read=false;
-         const item={ [Symbol.asyncDispose]:1, get [Symbol.dispose](){ read=true; } };
-         try {
-             await using a=item, b=null;
-         } catch(e) {
-             globalThis.result=!read && e.name==='TypeError';
-         }",
-    );
-    check(
-        "let n=0;
-         try {
-             using first={ [Symbol.dispose](){ ++n; } };
-             await using x={ [Symbol.asyncDispose]:null, [Symbol.dispose]:3 };
-         } catch(e) {
-             globalThis.result=n===1 && e.name==='TypeError';
-         }",
-    );
+    check(include_str!("async_cases/failed_lookup.js"));
+    check(include_str!("async_cases/failed_lookup_2.js"));
 }
 
 /// A throwing sync fallback rejects a promise. Both subsequent suppression
@@ -126,22 +87,7 @@ fn failed_lookup() {
 #[test]
 fn throwing_fallback_defers_remaining_disposal() {
     disposal_order(
-        "const body = {}, fallback = {}, first = {};
-         function stored(object, key, value) {
-             const d = Object.getOwnPropertyDescriptor(object, key);
-             return d.value === value && d.writable && !d.enumerable && d.configurable;
-         }
-         try {
-             using a = { [Symbol.dispose]() { events += 'A'; throw first; } };
-             await using b = { [Symbol.dispose]() { events += 'B'; throw fallback; } };
-             throw body;
-         } catch (outer) {
-             events += 'C';
-             const inner = outer.suppressed;
-             return outer instanceof SuppressedError && inner instanceof SuppressedError &&
-                    stored(outer, 'error', first) && stored(outer, 'suppressed', inner) &&
-                    stored(inner, 'error', fallback) && stored(inner, 'suppressed', body);
-         }",
+        include_str!("async_cases/throwing_fallback_defers_remaining_disposal.js"),
         "B|",
         "B|AC",
     );
@@ -152,22 +98,12 @@ fn throwing_fallback_defers_remaining_disposal() {
 #[test]
 fn empty_resource_selects_the_await_boundary() {
     disposal_order(
-        "{
-             using a = { [Symbol.dispose]() { events += 'S'; } };
-             await using b = null;
-         }
-         events += 'D';
-         return true;",
+        include_str!("async_cases/empty_resource_selects_the_await_boundary.js"),
         "|",
         "|SD",
     );
     disposal_order(
-        "{
-             await using a = { [Symbol.asyncDispose]() { events += 'A'; } };
-             await using b = null;
-         }
-         events += 'D';
-         return true;",
+        include_str!("async_cases/empty_resource_selects_the_await_boundary_2.js"),
         "A|",
         "A|D",
     );
@@ -178,13 +114,7 @@ fn empty_resource_selects_the_await_boundary() {
 #[test]
 fn synchronous_returns_do_not_inspect_then() {
     disposal_order(
-        "const value = { get then() { events += 'T'; throw 0; } };
-         {
-             await using a = { [Symbol.dispose]() { events += 'F'; return value; } };
-             using b = { [Symbol.dispose]() { events += 'S'; return value; } };
-         }
-         events += 'D';
-         return true;",
+        include_str!("async_cases/synchronous_returns_do_not_inspect_then.js"),
         "SF|",
         "SF|D",
     );
@@ -196,18 +126,16 @@ fn synchronous_returns_do_not_inspect_then() {
 fn throwing_async_method_preserves_pending_await() {
     for (empty, initial, end) in [
         ("", "ASC|", "ASC|"),
-        ("await using c = undefined;", "A|", "A|SC"),
+        (
+            include_str!("async_cases/throwing_async_method_preserves_pending_await.js"),
+            "A|",
+            "A|SC",
+        ),
     ] {
         disposal_order(
             &format!(
-                "try {{
-                    using a = {{ [Symbol.dispose]() {{ events += 'S'; }} }};
-                    await using b = {{ [Symbol.asyncDispose]() {{ events += 'A'; throw 5; }} }};
-                    {empty}
-                }} catch (reason) {{
-                    events += 'C';
-                    return reason === 5;
-                }}"
+                include_str!("async_cases/throwing_async_method_preserves_pending_await.js.in"),
+                empty = empty
             ),
             initial,
             end,
@@ -220,24 +148,36 @@ fn throwing_async_method_preserves_pending_await() {
 #[test]
 fn suspension_sites() {
     for (source, goal, asynchronous) in [
-        ("{ using x=a, y=b; }", Goal::Script, 0),
-        ("await using x=a, y=b;", Goal::Module, 2),
         (
-            "async function f(){using a=x; if(a){f()} await using b=y;}",
+            include_str!("async_cases/suspension_sites.js"),
+            Goal::Script,
+            0,
+        ),
+        (
+            include_str!("async_cases/suspension_sites_2.js"),
+            Goal::Module,
+            2,
+        ),
+        (
+            include_str!("async_cases/suspension_sites_3.js"),
             Goal::Script,
             1,
         ),
         (
-            "async function* f(){for(await using a=x;a;)yield a;}",
+            include_str!("async_cases/suspension_sites_4.js"),
             Goal::Script,
             1,
         ),
         (
-            "for (await using a of it) {using b=a; continue;}",
+            include_str!("async_cases/suspension_sites_5.js"),
             Goal::Module,
             1,
         ),
-        ("for await (await using a of it) break;", Goal::Module, 1),
+        (
+            include_str!("async_cases/suspension_sites_6.js"),
+            Goal::Module,
+            1,
+        ),
     ] {
         let code = program(source, goal);
         let mut fulfilled = 0;

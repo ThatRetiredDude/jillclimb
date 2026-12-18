@@ -1,0 +1,1 @@
+async () => await import.source('m')

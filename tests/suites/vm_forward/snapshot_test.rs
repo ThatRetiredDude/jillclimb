@@ -16,20 +16,9 @@ fn bound_aliases() {
     let policy = Policy::default();
     let compile_script =
         |text: &str| run(compile(&Local, text, CompileOptions::default(), &policy)).unwrap();
-    let init = compile_script(
-        r#"
-        const shared = { value: 10 };
-        function f(ref, tens, ones) {
-            if (this !== shared || ref !== shared) throw 1;
-            this.value = this.value + tens * 10 + ones;
-            return this.value;
-        }
-        const bound = f.bind(shared, shared).bind({}, 2);
-        const alias = bound;
-        "#,
-    );
-    let call = compile_script("if (bound !== alias) throw 2; alias(3)");
-    let read = compile_script("shared.value");
+    let init = compile_script(include_str!("snapshot_cases/bound_aliases.js"));
+    let call = compile_script(include_str!("snapshot_cases/bound_aliases_2.js"));
+    let read = compile_script(include_str!("snapshot_cases/bound_aliases_3.js"));
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         let original = Realm::new(&Local, &policy);
         run(original.execute(&init)).unwrap();
@@ -65,14 +54,11 @@ fn bound_aliases() {
 #[test]
 fn bound_integers() {
     let policy = Policy::default();
-    let code = r#"
-        function add(x) { "use strict"; return this + x; }
-        const bound = add.bind(1234567890123456789012345n, -1234567890123456789012344n);
-    "#;
+    let code = include_str!("snapshot_cases/bound_integers.js");
     let init = run(compile(&Local, code, CompileOptions::default(), &policy)).unwrap();
     let check = run(compile(
         &Local,
-        "bound() === 1n",
+        include_str!("snapshot_cases/bound_integers_2.js"),
         CompileOptions::default(),
         &policy,
     ))
@@ -146,15 +132,8 @@ fn escaped_bound_target() {
     let policy = Policy::default();
     let compile_script =
         |text: &str| run(compile(&Local, text, CompileOptions::default(), &policy)).unwrap();
-    let init = compile_script(
-        r#"
-        function Target() {}
-        function Factory() { this.read = () => new.target; }
-        const alternate = Target.bind(null).bind(null);
-        const saved = Reflect.construct(Factory, [], alternate);
-        "#,
-    );
-    let check = compile_script("saved.read() === alternate");
+    let init = compile_script(include_str!("snapshot_cases/escaped_bound_target.js"));
+    let check = compile_script(include_str!("snapshot_cases/escaped_bound_target_2.js"));
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         let original = Realm::new(&Local, &policy);
         run(original.execute(&init)).unwrap();

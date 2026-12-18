@@ -1,0 +1,1 @@
+(function(async) {{ for (async{separator}of [4,5]) {{}} return async; }})(0)

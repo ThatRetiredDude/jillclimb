@@ -1,0 +1,7 @@
+{kind} runningTotal = 0;
+             try {{
+                 for ({kind} counterValue = 0; counterValue < 1024; ++counterValue) {{
+                     runningTotal += counterValue;
+                 }}
+             }} catch (e) {{ runningTotal = -1 }}
+             runningTotal

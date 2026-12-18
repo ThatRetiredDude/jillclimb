@@ -1,0 +1,1 @@
+function outer(){ 'use strict'; return () => ++f(); }

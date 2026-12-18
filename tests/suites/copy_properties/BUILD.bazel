@@ -21,6 +21,7 @@ host_test(
     name = "copy_execution_test",
     size = "small",
     src = "execute_test.rs",
+    compile_data = glob(["execute_cases/*.js"]),
     deps = [
         "//jillclimb",
         "//tests/conformance/host",

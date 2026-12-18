@@ -16,22 +16,16 @@ fn retained_definitions() {
     let policy = Policy::default();
     let check = run(compile(
         &Local,
-        r"let a = new A, b = new B;
-          before === alias && before[k]() === before && before.index === 1 &&
-          a[k]() === a && a[k].name === '[key]' && a['\uD800'] === k &&
-          b.b() === b && b['\uD800'] === 'b' && a.index === 2 && b.index === 3",
+        include_str!("field_snapshot_cases/retained_definitions.js"),
         CompileOptions::default(),
         &policy,
     ))
     .unwrap();
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         let original = Realm::new(&Local, &policy);
-        let source = String::from(
-            r"let k = Symbol('key'), n = 0;
-              let make = key => class { [key] = () => this; ['\uD800'] = key; index = ++n }
-              let A = make(k), B = make('b');
-              let before = new A, alias = before;",
-        );
+        let source = String::from(include_str!(
+            "field_snapshot_cases/retained_definitions_2.js"
+        ));
         let program = run(compile(&Local, &source, CompileOptions::default(), &policy)).unwrap();
         drop(source);
         run(original.execute(&program)).unwrap();
@@ -80,7 +74,7 @@ fn incomplete_definition() {
     let realm = Realm::new(&Local, &policy);
     let program = run(compile(
         &Local,
-        "let n=0; try { class C { [++n] = 0; [missing] = 1 } } catch (e) { n += 2 }",
+        include_str!("field_snapshot_cases/incomplete_definition.js"),
         CompileOptions::default(),
         &policy,
     ))
@@ -95,7 +89,13 @@ fn incomplete_definition() {
         &mut out.input(),
     ))
     .unwrap();
-    let program = run(compile(&Local, "n", CompileOptions::default(), &policy)).unwrap();
+    let program = run(compile(
+        &Local,
+        include_str!("field_snapshot_cases/read_n.js"),
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
     assert_eq!(run(restored.execute(&program)).unwrap(), Value::Number(3.0));
 }
 
@@ -112,15 +112,12 @@ fn malformed_fields() {
         };
         id.index()
     };
-    let unrelated = id("let unrelated=class { x }; unrelated");
-    let owner = id(
-        "let other, arrow=()=>0, empty=class {}, scoped=class S { x };
-         let C=class { [(other=()=>1,'a')]=1; b=2 }; C",
-    );
-    let other = id("other");
-    let arrow = id("arrow");
-    let empty = id("empty");
-    let scoped = id("scoped");
+    let unrelated = id(include_str!("field_snapshot_cases/malformed_fields.js"));
+    let owner = id(include_str!("field_snapshot_cases/malformed_fields_2.js"));
+    let other = id(include_str!("field_snapshot_cases/malformed_fields_3.js"));
+    let arrow = id(include_str!("field_snapshot_cases/malformed_fields_4.js"));
+    let empty = id(include_str!("field_snapshot_cases/malformed_fields_5.js"));
+    let scoped = id(include_str!("field_snapshot_cases/malformed_fields_6.js"));
     let mut out = Output::new(Encoding::Fixed);
     let checkpoint = realm.snapshot(&mut out).unwrap();
     let mut input = out.input();
@@ -183,7 +180,7 @@ fn malformed_fields() {
     .unwrap();
     let check = run(compile(
         &Local,
-        "(new C).b",
+        include_str!("field_snapshot_cases/malformed_fields_7.js"),
         CompileOptions::default(),
         &policy,
     ))
@@ -199,19 +196,12 @@ fn interleaved_classes_with_integer_capture() {
     let limits = Policy::default();
     let compile_script =
         |text: &str| run(compile(&Local, text, CompileOptions::default(), &limits)).unwrap();
-    let init = compile_script(
-        "
-        let X, n=18446744073709551617n, track=0;
-        let C=class {
-            a=(track=track*10+1,n);
-            [(X=class { x=(track=track*10+3,-n); y=n+1n },'b')] = (track=track*10+2, new X);
-            a=(track=track*10+4, this.a + this.b.y)
-        };
-    ",
-    );
-    let verify = compile_script(
-        "let c=new C; track===1234 && c.a===36893488147419103235n && c.b.x===-n && c.b.y===n+1n",
-    );
+    let init = compile_script(include_str!(
+        "field_snapshot_cases/interleaved_classes_with_integer_capture.js"
+    ));
+    let verify = compile_script(include_str!(
+        "field_snapshot_cases/interleaved_classes_with_integer_capture_2.js"
+    ));
     for policy in [Policy::default(), Policy::permissive()] {
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let realm = Realm::new(&Local, &policy);
@@ -246,27 +236,9 @@ fn interleaved_classes_with_integer_capture() {
 fn retained_derived_receiver() {
     let policy = Policy::default();
     let plan = [
-        "
-        let total=0;
-        class A { constructor(x) {this.n=x; this.target=new.target; total+=x} }
-        class B extends A {
-            #v=this.n+1;
-            read(){return this.#v}
-            constructor(){ return {enter:x=>super(x), get:()=>this} }
-        }
-        let pending=new B;
-        ",
-        "
-        let errors=0;
-        try {pending.get()} catch(e){if(e.name==='ReferenceError') errors++}
-        let item=pending.enter(7);
-        item.target===B && item.n===7 && item.read()===8 && item===pending.get() &&
-          errors===1 && total===7
-        ",
-        "
-        try {pending.enter(4)} catch(e){if(e.name==='ReferenceError') errors++}
-        errors===2 && total===11 && item===pending.get() && item.read()===8
-        ",
+        include_str!("field_snapshot_cases/retained_derived_receiver.js"),
+        include_str!("field_snapshot_cases/retained_derived_receiver_2.js"),
+        include_str!("field_snapshot_cases/retained_derived_receiver_3.js"),
     ]
     .map(|source| run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap());
     for encoding in [Encoding::Fixed, Encoding::Varint] {
@@ -308,20 +280,12 @@ fn retained_field_super() {
             strict,
             ..CompileOptions::default()
         };
-        let source = String::from(
-            "
-            let C = class {
-                assign = v => (super.value = v);
-                static assign = v => (super.value = v);
-            };
-            let a = new C, b = new C, setInstance = a.assign, setClass = C.assign;
-            ",
-        );
+        let source = String::from(include_str!("field_snapshot_cases/retained_field_super.js"));
         let init = run(compile(&Local, &source, options, &Policy::default())).unwrap();
         drop(source);
         let checks = [
-            "setInstance(3)===3 && a.value===3 && b.value===undefined && C.value===undefined",
-            "setClass(7)===7 && a.value===3 && b.value===undefined && C.value===7",
+            include_str!("field_snapshot_cases/retained_field_super_2.js"),
+            include_str!("field_snapshot_cases/retained_field_super_3.js"),
         ]
         .map(|text| run(compile(&Local, text, options, &Policy::default())).unwrap());
         for policy in [Policy::default(), Policy::permissive()] {

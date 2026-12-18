@@ -10,15 +10,21 @@ use jillclimb_host::{Local, run};
 fn retained_source() {
     let policy = Policy::default();
     let realm = Realm::new(&Local, &policy);
-    let expected = format!("function f(a) {{ /*{}😀*/ return a; }}", "a".repeat(1004));
-    let script = format!("var saved = {expected};");
+    let expected = format!(
+        include_str!("cases/retained_source.js.in"),
+        "a".repeat(1004)
+    );
+    let script = format!(
+        include_str!("cases/retained_source_2.js.in"),
+        expected = expected
+    );
     let first = run(compile(&Local, &script, CompileOptions::default(), &policy)).unwrap();
     drop(script);
     run(realm.execute(&first)).unwrap();
     drop(first);
     let second = run(compile(
         &Local,
-        "saved.toString()",
+        include_str!("cases/retained_source.js"),
         CompileOptions::default(),
         &policy,
     ))
@@ -41,7 +47,7 @@ fn native_source() {
     let realm = Realm::new(&Local, &policy);
     let script = run(compile(
         &Local,
-        "var original = Object; Object = 42; original.toString()",
+        include_str!("cases/native_source.js"),
         CompileOptions::default(),
         &policy,
     ))

@@ -1,0 +1,5 @@
+let n=0;
+            function f(){{ ++n; return {{valueOf(){{++n}}}}; }}
+            let E=ReferenceError; ReferenceError=null;
+            try {{ {expression} }} catch(e) {{ if (e instanceof E) n+=3 }}
+            n

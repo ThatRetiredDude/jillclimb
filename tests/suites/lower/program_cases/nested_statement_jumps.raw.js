@@ -1,0 +1,1 @@
+a:b:do switch (0) {default: break; case 1: continue \u0061;} while(false);

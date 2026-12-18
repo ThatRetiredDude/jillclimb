@@ -4,6 +4,7 @@ host_test(
     name = "vm_function_test",
     size = "small",
     src = "test.rs",
+    compile_data = glob(["cases/*.js"]),
     deps = [
         "//jillclimb",
         "//jillclimb/runtime/bytecode",
@@ -14,6 +15,7 @@ host_test(
 host_test(
     name = "field_snapshot_test",
     src = "field_snapshot_test.rs",
+    compile_data = glob(["field_snapshot_cases/*.js"]),
     deps = [
         "//jillclimb",
         "//tests/conformance/host",

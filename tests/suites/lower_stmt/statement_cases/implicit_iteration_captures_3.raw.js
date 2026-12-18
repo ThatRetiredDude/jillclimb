@@ -1,0 +1,1 @@
+new a[0]().value * 10 + new a[1]().value

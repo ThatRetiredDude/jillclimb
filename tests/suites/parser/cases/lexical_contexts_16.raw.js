@@ -1,0 +1,1 @@
+class C { x = () => arg\u0075ments; }

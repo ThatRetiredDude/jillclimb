@@ -1,0 +1,1 @@
+(class { static \u0070rototype(){} })

@@ -30,8 +30,8 @@ macro_rules! slots {
     };
 }
 
-const CHOOSE: &str = "function choose(flag) { return flag ? 0x1_0000_0001n : 0n; }";
-const RESULT: &str = "choose(1) === 4294967297n && choose(0) === 0n;";
+const CHOOSE: &str = include_str!("publication_cases/choose.js");
+const RESULT: &str = include_str!("publication_cases/result.js");
 
 #[derive(Default)]
 struct Changing {
@@ -142,8 +142,22 @@ impl Error for Refused {}
 fn each_mutable_image_view_is_checked() {
     for policy in [Policy::default(), Policy::permissive()] {
         for (goal, source) in [
-            (Goal::Script, format!("{CHOOSE} {RESULT}")),
-            (Goal::Module, format!("export {CHOOSE} throw {RESULT}")),
+            (
+                Goal::Script,
+                format!(
+                    include_str!("publication_cases/each_mutable_image_view_is_checked.js.in"),
+                    CHOOSE = CHOOSE,
+                    RESULT = RESULT
+                ),
+            ),
+            (
+                Goal::Module,
+                format!(
+                    include_str!("publication_cases/each_mutable_image_view_is_checked_2.js.in"),
+                    CHOOSE = CHOOSE,
+                    RESULT = RESULT
+                ),
+            ),
         ] {
             let options = CompileOptions {
                 goal,

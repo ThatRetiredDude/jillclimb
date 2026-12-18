@@ -1,0 +1,10 @@
+let reason={{}}, touched=false, caught=false;
+             function f() {{ touched=true; }}
+             let items={{
+                [Symbol.iterator]() {{ return this; }},
+                next() {{ {step} }},
+                get return() {{ touched=true; }}
+             }};
+             try {{ f(...items, touched=true); }}
+             catch(e) {{ caught=e===reason; }}
+             caught && !touched;

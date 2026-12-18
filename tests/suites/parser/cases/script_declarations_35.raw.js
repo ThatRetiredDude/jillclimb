@@ -1,0 +1,1 @@
+let C; class C {}

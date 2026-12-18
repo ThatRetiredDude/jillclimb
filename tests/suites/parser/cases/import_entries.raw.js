@@ -1,0 +1,1 @@
+import a, {"x y" as b, c,} from "local" with { type: "json", };

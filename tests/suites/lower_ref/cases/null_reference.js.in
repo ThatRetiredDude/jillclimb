@@ -1,0 +1,1 @@
+let n = 0; try {{ null[n++] {op} (n += 10); }} catch {{ n += 100; }} n

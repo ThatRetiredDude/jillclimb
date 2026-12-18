@@ -77,7 +77,7 @@ fn own(heap: &Heap<Local>, budget: &mut Budget, object: ObjectId, name: &str) ->
 /// Both arrays inherit from this realm's Array.prototype and are frozen.
 #[test]
 fn identity_and_properties() {
-    let (code, sites) = program(r"f`\uD800${0}\xZ`; f`\uD800${0}\xZ`");
+    let (code, sites) = program(include_str!("cases/identity_and_properties.js"));
     let [first, second] = sites[..] else {
         panic!("expected two sites")
     };
@@ -154,7 +154,10 @@ fn identity_and_properties() {
 /// The reserved capacity includes decimal property keys above index nine.
 #[test]
 fn decimal_indices() {
-    let source = format!("tag`{}end`", "${0}".repeat(12));
+    let source = format!(
+        include_str!("cases/decimal_indices.js.in"),
+        "${0}".repeat(12)
+    );
     let (code, sites) = program(&source);
     let (mut heap, mut budget) = setup(&Policy::default());
     let cooked = run(get(
@@ -182,7 +185,7 @@ fn decimal_indices() {
 /// its interned strings unpublished. Exactly the measured cost succeeds.
 #[test]
 fn fuel_rollback() {
-    let (code, sites) = program("tag`new${0}value`");
+    let (code, sites) = program(include_str!("cases/fuel_rollback.js"));
     let target = sites[0];
     let site = TemplateSite {
         program: 0,
@@ -237,13 +240,13 @@ fn fuel_rollback() {
 fn tagged_execution() {
     let policy = Policy::default();
     for source in [
-        "let f = s => s; let g = () => f`x`; let a = g(); let b = g(); a === b && a.raw === b.raw && a !== f`x`",
-        "let f = function(s, v) { return this === obj && v === obj; }; let obj = {tag: f}; (obj.tag)`${obj}`",
-        r"let f = s => s; let a = f`\uD800${0}\xZ`; a[0] === '\uD800' && a[1] === undefined && a.raw[1] === '\\xZ'",
-        "let n = 0; let f = (s, a, b) => a === 1 && b === 2 && n === 2; f`${++n}${++n}`",
-        "let f = s => s; let a = f`x`; Object.isFrozen(a) && Object.isFrozen(a.raw) && Object.getPrototypeOf(a.raw) === Array.prototype",
-        r"String.raw`\xZ${42}\n` === '\\xZ42\\n'",
-        "let f = s => s; let a = f`x`; a[0] = 0; a.raw[0] = 1; a.raw = 2; a[0] === 'x' && a.raw[0] === 'x'",
+        include_str!("cases/tagged_execution.js"),
+        include_str!("cases/tagged_execution_2.js"),
+        include_str!("cases/tagged_execution_3.js"),
+        include_str!("cases/tagged_execution_4.js"),
+        include_str!("cases/tagged_execution_5.js"),
+        include_str!("cases/tagged_execution_6.js"),
+        include_str!("cases/tagged_execution_7.js"),
     ] {
         let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
         for _ in 0..2 {
@@ -262,7 +265,7 @@ fn tagged_execution() {
 fn retained_site() {
     let policy = Policy::default();
     let realm = Realm::new(&Local, &policy);
-    let source = "() => (s => s)`same`";
+    let source = include_str!("cases/retained_site.js");
     let mut functions = Vec::new();
     for _ in 0..2 {
         let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
@@ -343,13 +346,7 @@ fn literal_causes() {
 /// A complete tagged template with the same escape delivers its raw units.
 #[test]
 fn guest_literal_errors() {
-    let source = r#"
-        let caught = false;
-        try { eval("'\\u{110000}'"); }
-        catch (e) { caught = e instanceof SyntaxError; }
-        const parts = (s => s)`\u{110000}`;
-        caught && parts[0] === undefined && parts.raw[0] === '\\u{110000}'
-    "#;
+    let source = include_str!("cases/guest_literal_errors.js");
     let policy = Policy::default();
     let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     assert_eq!(

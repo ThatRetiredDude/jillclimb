@@ -1,0 +1,8 @@
+try {{
+                    using a = {{ [Symbol.dispose]() {{ events += 'S'; }} }};
+                    await using b = {{ [Symbol.asyncDispose]() {{ events += 'A'; throw 5; }} }};
+                    {empty}
+                }} catch (reason) {{
+                    events += 'C';
+                    return reason === 5;
+                }}

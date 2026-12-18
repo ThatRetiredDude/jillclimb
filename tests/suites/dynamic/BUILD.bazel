@@ -5,6 +5,7 @@ host_test(
     name = "dynamic_test",
     size = "small",
     src = "test.rs",
+    compile_data = glob(["cases/*.js"]),
     deps = [
         "//jillclimb",
         "//jillclimb/compiler/lower",
@@ -45,6 +46,10 @@ host_test(
     name = "sources_test",
     size = "small",
     src = "sources.rs",
+    compile_data = glob([
+        "sources_cases/*.js",
+        "sources_cases/*.js.in",
+    ]),
     deps = [
         "//jillclimb",
         "//tests/conformance/host",

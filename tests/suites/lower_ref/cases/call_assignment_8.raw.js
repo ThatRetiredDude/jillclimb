@@ -1,0 +1,1 @@
+let n=0; function f(){throw 17} try{ f() = (++n) }catch(e){e+n}

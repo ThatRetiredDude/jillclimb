@@ -221,8 +221,8 @@ impl<T> Drop for Buffer<T> {
 #[test]
 fn first_generation() {
     for source in [
-        "try { eval('42') } catch { -1 }",
-        "try { Function('return 42')() } catch { -1 }",
+        include_str!("retention_cases/first_generation.js"),
+        include_str!("retention_cases/first_generation_2.js"),
     ] {
         check_requests(source, false);
     }
@@ -232,8 +232,7 @@ fn first_generation() {
 /// from a nested scope. They require live authority until publication.
 #[test]
 fn host_script_admission() {
-    let source =
-        "let x = 42; { let x = 0; try { script('let y = x; y') === y && y } catch { -1 } }";
+    let source = include_str!("retention_cases/host_script_admission.js");
     check_requests(source, true);
 }
 

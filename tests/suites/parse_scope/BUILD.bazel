@@ -4,6 +4,7 @@ host_test(
     name = "scope_test",
     size = "small",
     src = "test.rs",
+    compile_data = glob(["cases/*.js"]),
     deps = [
         "//jillclimb/compiler/parse_core",
         "//jillclimb/compiler/parse_scope",

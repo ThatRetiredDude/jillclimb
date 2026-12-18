@@ -1,0 +1,2 @@
+let marker={{}}, rhs=false, x=2; try {{with({object}) x+=(rhs=true);false}}
+             catch(e) {{e===marker && !rhs && x===2}}

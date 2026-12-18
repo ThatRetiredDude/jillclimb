@@ -3,6 +3,10 @@ load("//build:rust.bzl", "host_test")
 host_test(
     name = "vm_dynamic_test",
     src = "test.rs",
+    compile_data = glob([
+        "cases/*.js",
+        "cases/*.js.in",
+    ]),
     deps = [
         "//jillclimb",
         "//tests/conformance/host",
@@ -13,6 +17,7 @@ host_test(
 host_test(
     name = "retention_test",
     src = "retention.rs",
+    compile_data = glob(["retention_cases/*.js"]),
     deps = [
         "//jillclimb",
         "//tests/conformance/host",

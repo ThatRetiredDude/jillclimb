@@ -1,0 +1,1 @@
+function impl\u0065ments() { 'use strict'; }

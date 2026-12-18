@@ -28,14 +28,7 @@ fn proxy_invariants() {
 /// A huge array-like length must not obscure the first invalid trap key.
 #[test]
 fn invalid_first_key() {
-    check(
-        r"
-        let seen = 0;
-        const keys = { length: Infinity, get 0() { ++seen; return 7; }, get 1() { throw 1; } };
-        throws(TypeError, () => Reflect.ownKeys(new Proxy({}, { ownKeys: () => keys })));
-        seen === 1;
-        ",
-    );
+    check(include_str!("cases/invalid_first_key.js"));
 }
 
 fn check_limited(source: &str) {
@@ -56,39 +49,14 @@ fn check_limited(source: &str) {
 /// fresh intrinsic `RangeError` even after the global constructor is replaced.
 #[test]
 fn stack_error_identity() {
-    check_limited(
-        r"
-        const Original = RangeError;
-        RangeError = TypeError;
-        function recurse() { return 1 + recurse(); }
-        function spread() { return 1 + spread(...[]); }
-        function take(f) { try { f(); } catch (error) { return error; } }
-        const a = take(recurse), b = take(spread);
-        a !== b && a instanceof Original && b instanceof Original
-        ",
-    );
+    check_limited(include_str!("cases/stack_error_identity.js"));
 }
 
 /// Cyclic lookups throw a catchable `RangeError` at the host's call limit.
 /// The proxy remains usable after the cycle is removed.
 #[test]
 fn cyclic_proxy_lookup() {
-    check_limited(
-        r"
-        for (const cycle of ['handler', 'target', 'indirect']) {
-            const target = {}, handler = {}, proxy = new Proxy(target, handler);
-            const link = cycle === 'handler' ? handler : target;
-            Object.setPrototypeOf(link, cycle === 'indirect' ? Object.create(proxy) : proxy);
-            throws(RangeError, () => proxy.key);
-            throws(RangeError, () => 'key' in proxy);
-            throws(RangeError, () => proxy.key = 3);
-            Object.setPrototypeOf(link, null);
-            proxy.key = 4;
-            check(target.key === 4);
-        }
-        true;
-        ",
-    );
+    check_limited(include_str!("cases/cyclic_proxy_lookup.js"));
 }
 
 /// Input and option validation, iterator closure and strict zip exhaustion.
@@ -107,7 +75,10 @@ fn iteration() {
 #[test]
 fn escaped_keyword() {
     let engine = Subject::new().unwrap();
-    let result = engine.compile(r"[tr\u0075e] = [0]", CompileOptions::default());
+    let result = engine.compile(
+        include_str!("cases/escaped_keyword.raw.js"),
+        CompileOptions::default(),
+    );
     assert!(matches!(result, Err(Error::Syntax(_))));
 }
 
@@ -127,13 +98,5 @@ fn builtins() {
 /// the length update fails. Some shells traverse every hole, so run locally.
 #[test]
 fn sparse_unshift() {
-    check(
-        r"
-        const last = 2 ** 32 - 2;
-        const items = [];
-        items[last] = 3;
-        throws(RangeError, () => items.unshift(8));
-        items[0] === 8 && !(last in items) && items[last + 1] === 3 && items.length === last + 1;
-        ",
-    );
+    check(include_str!("cases/sparse_unshift.js"));
 }

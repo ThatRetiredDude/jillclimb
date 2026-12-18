@@ -1,0 +1,6 @@
+{
+  let f;
+}
+{
+  function f() {}
+}

@@ -1,0 +1,1 @@
+function f(async) { for (async of []) {} }

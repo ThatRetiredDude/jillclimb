@@ -1,0 +1,1 @@
+a: { class C { static { break a; } } }

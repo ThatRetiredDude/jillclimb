@@ -1,0 +1,1 @@
+function outer(){if(x) function f(){}}

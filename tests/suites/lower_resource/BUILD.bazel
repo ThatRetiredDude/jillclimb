@@ -4,6 +4,10 @@ host_test(
     name = "resource_test",
     size = "small",
     src = "resource_test.rs",
+    compile_data = glob([
+        "resource_cases/*.js",
+        "resource_cases/*.js.in",
+    ]),
     deps = [
         "//jillclimb",
         "//tests/conformance/host",
@@ -14,6 +18,10 @@ host_test(
     name = "async_test",
     size = "small",
     src = "async_test.rs",
+    compile_data = glob([
+        "async_cases/*.js",
+        "async_cases/*.js.in",
+    ]),
     deps = [
         "//jillclimb",
         "//jillclimb/runtime/bytecode",

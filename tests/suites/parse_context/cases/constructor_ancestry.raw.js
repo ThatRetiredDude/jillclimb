@@ -1,0 +1,1 @@
+(class extends null {constructor(){super()}})

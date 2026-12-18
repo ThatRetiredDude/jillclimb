@@ -1,0 +1,1 @@
+(obj[key()])(first, second);

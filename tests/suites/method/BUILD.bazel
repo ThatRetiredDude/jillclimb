@@ -23,6 +23,10 @@ host_test(
     name = "script_test",
     size = "small",
     src = "script_test.rs",
+    compile_data = glob([
+        "script_cases/*.js",
+        "script_cases/*.js.in",
+    ]),
     deps = [
         "//jillclimb",
         "//tests/conformance/host",
@@ -33,6 +37,7 @@ host_test(
     name = "super_test",
     size = "small",
     src = "super_test.rs",
+    compile_data = glob(["super_cases/*.js"]),
     deps = [
         "//jillclimb",
         "//tests/conformance/host",

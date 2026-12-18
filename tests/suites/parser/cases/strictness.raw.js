@@ -1,0 +1,1 @@
+function f(x) { "other"; "use strict"; } function g(y) { "\8"; }

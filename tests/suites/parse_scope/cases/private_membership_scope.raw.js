@@ -1,0 +1,1 @@
+(class { #x = #y in o })

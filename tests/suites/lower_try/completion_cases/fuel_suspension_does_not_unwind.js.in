@@ -1,0 +1,1 @@
+try {{ {} }} catch {{ 2 }} finally {{ throw 3 }}

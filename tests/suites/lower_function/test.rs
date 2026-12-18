@@ -45,8 +45,11 @@ fn source(program: &Program<Vec<u8>>, function: Function) -> &str {
 /// All parameters are declared before the first initializer executes.
 #[test]
 fn default_closure() {
-    let function = "function f(a, b = () => a, ...tail) { return b; }";
-    let program = program(&format!("'use strict'; {function}"));
+    let function = include_str!("cases/default_closure.raw.js");
+    let program = program(&format!(
+        include_str!("cases/default_closure.js.in"),
+        function = function
+    ));
     assert_eq!(program.sections().functions, 2);
     let outer = program.function(FunctionId(0)).unwrap();
     let inner = program.function(FunctionId(1)).unwrap();
@@ -88,8 +91,11 @@ fn default_closure() {
 /// Its own name takes precedence over inference from the declaration.
 #[test]
 fn expression_local_name() {
-    let text = "function inner() { return inner; }";
-    let program = program(&format!("const outer = ({text});"));
+    let text = include_str!("cases/expression_local_name.raw.js");
+    let program = program(&format!(
+        include_str!("cases/expression_local_name.js.in"),
+        text = text
+    ));
     let function = program.function(FunctionId(0)).unwrap();
     assert_eq!(source(&program, function), text);
     assert_eq!(name(&program, function), "inner");
@@ -114,7 +120,11 @@ fn expression_local_name() {
 fn assignment_names() {
     for operator in ["=", "&&=", "||=", "??="] {
         for target in ["f", "(f)"] {
-            let program = program(&format!("let f; {target} {operator} (() => 0);"));
+            let program = program(&format!(
+                include_str!("cases/assignment_names.js.in"),
+                target = target,
+                operator = operator
+            ));
             let function = program.function(FunctionId(0)).unwrap();
             if target == "f" {
                 assert_eq!(name(&program, function), "f");
@@ -128,7 +138,10 @@ fn assignment_names() {
 /// Deep concise bodies use disjoint regions and independent register counts.
 #[test]
 fn nested_arrow_regions() {
-    let source = format!("{}1 - 2", "() => ".repeat(1024));
+    let source = format!(
+        include_str!("cases/nested_arrow_regions.js.in"),
+        include_str!("cases/nested_arrow_regions.raw.js").repeat(1024)
+    );
     let program = run(compile(
         &Local,
         &source,
@@ -155,7 +168,7 @@ fn nested_arrow_regions() {
 /// Arrows read the enclosing binding, including through identifier escapes.
 #[test]
 fn mapped_arguments() {
-    let program = program(r"function f(x, y, y) { return () => argum\u0065nts; }");
+    let program = program(include_str!("cases/mapped_arguments.raw.js"));
     let code = region(&program, Some(FunctionId(0)));
     for (op, expected) in code.iter().zip(["y", "y", "x"]) {
         let Instruction::Declare {
@@ -193,11 +206,11 @@ fn mapped_arguments() {
 #[test]
 fn unmapped_arguments() {
     for source in [
-        "function f(x = arguments) { let arguments; return x; }",
-        "function f({x = arguments}) { let arguments; return x; }",
-        "function f({[arguments[0]]: x}) { let arguments; return x; }",
-        "function f(...xs) { return arguments; }",
-        "function f(x) { 'use strict'; return arguments; }",
+        include_str!("cases/unmapped_arguments.js"),
+        include_str!("cases/unmapped_arguments_2.js"),
+        include_str!("cases/unmapped_arguments_3.js"),
+        include_str!("cases/unmapped_arguments_4.js"),
+        include_str!("cases/unmapped_arguments_5.js"),
     ] {
         let code = region(&program(source), Some(FunctionId(0)));
         let first_input = code
@@ -222,29 +235,14 @@ fn unmapped_arguments() {
 #[test]
 fn arguments_scope() {
     for (source, needed) in [
-        ("function f(arguments) { return arguments; }", false),
-        (
-            r"function f({x: argum\u0065nts}) { return arguments; }",
-            false,
-        ),
-        (
-            "function f(x) { function arguments() {} return arguments; }",
-            false,
-        ),
-        (
-            "function f({x}) { let arguments; return arguments; }",
-            false,
-        ),
-        (
-            "function f() { return function() { return arguments; }; }",
-            false,
-        ),
-        ("function f() { var arguments; return arguments; }", true),
-        (
-            "function f() { { let arguments; } return arguments; }",
-            true,
-        ),
-        (r"function f() { return () => \u0065val; }", true),
+        (include_str!("cases/arguments_scope.js"), false),
+        (include_str!("cases/arguments_scope_2.raw.js"), false),
+        (include_str!("cases/arguments_scope_3.js"), false),
+        (include_str!("cases/arguments_scope_4.js"), false),
+        (include_str!("cases/arguments_scope_5.js"), false),
+        (include_str!("cases/arguments_scope_6.js"), true),
+        (include_str!("cases/arguments_scope_7.js"), true),
+        (include_str!("cases/arguments_scope_8.raw.js"), true),
     ] {
         let code = region(&program(source), Some(FunctionId(0)));
         assert_eq!(
@@ -260,7 +258,7 @@ fn arguments_scope() {
 /// parameters without shortening the function's declared length.
 #[test]
 fn nested_parameter_expressions() {
-    let program = program("function f({a = () => a}, b, ...xs) { var a; return a; }");
+    let program = program(include_str!("cases/nested_parameter_expressions.js"));
     let outer = program.function(FunctionId(0)).unwrap();
     assert_eq!(outer.length, 2);
     assert_eq!(
@@ -285,8 +283,7 @@ fn nested_parameter_expressions() {
 /// leaves the entire function through its active cleanup path.
 #[test]
 fn generator_return_edges() {
-    let program =
-        program("function* f() { yield; try { return 4 + (yield 3) } finally { yield 2 } }");
+    let program = program(include_str!("cases/generator_return_edges.js"));
     let bounds = program.bounds(Some(FunctionId(0))).unwrap();
     let mut count = 0;
     for pc in bounds.start.0..bounds.end.0 {
@@ -324,7 +321,7 @@ fn generator_return_edges() {
 /// Await evaluates its operand before suspension in an async region.
 #[test]
 fn await_operand() {
-    let program = program("async function f(x) { return 1 + await x; }");
+    let program = program(include_str!("cases/await_operand.js"));
     assert!(region(&program,Some(FunctionId(0))).windows(2).any(|ops|matches!(ops,
         [Instruction::LoadName{dst:source,..},Instruction::Await{src,dst}] if src==source&&dst==source)));
 }
@@ -333,8 +330,7 @@ fn await_operand() {
 /// are installed. Even a generator with an empty body must suspend.
 #[test]
 fn generator_instantiation() {
-    let program =
-        program("function* g(x = 1) { function h(){} let y = x; return y; } function* empty(){}");
+    let program = program(include_str!("cases/generator_instantiation.js"));
     let code = region(&program, Some(FunctionId(0)));
     let start = code
         .iter()
@@ -365,12 +361,10 @@ fn generator_instantiation() {
 /// Functions close over body lexicals, and handlers restore all live scopes.
 #[test]
 fn body_environments() {
-    for (directive, scopes) in [("", 3), ("'use strict';", 2)] {
+    for (directive, scopes) in [("", 3), (include_str!("cases/body_environments.js"), 2)] {
         let source = format!(
-            "{directive} function f(x = 1) {{
-            var x; function h() {{return y;}} let y = x;
-            try {{ return h(); }} catch {{ return 0; }}
-        }}"
+            include_str!("cases/body_environments.js.in"),
+            directive = directive
         );
         let code = region(&program(&source), Some(FunctionId(0)));
         assert_eq!(code[0] == Instruction::EnterScope, directive.is_empty());
@@ -416,7 +410,7 @@ fn body_environments() {
 #[test]
 fn body_variable_sharing() {
     let code = region(
-        &program("function f({x}, ...tail) { var x; return x; }"),
+        &program(include_str!("cases/body_variable_sharing.js")),
         Some(FunctionId(0)),
     );
     assert!(code.windows(2).any(|ops| matches!(
@@ -431,7 +425,10 @@ fn body_variable_sharing() {
             }
         ]
     )));
-    let code = region(&program("(x = 42) => x"), Some(FunctionId(0)));
+    let code = region(
+        &program(include_str!("cases/body_variable_sharing_2.js")),
+        Some(FunctionId(0)),
+    );
     assert!(matches!(&code[code.len() - 5..], [
         Instruction::EnterBody { parameter_expressions: true },
         Instruction::LoadName { dst, .. },
@@ -445,8 +442,7 @@ fn body_variable_sharing() {
 /// the resumption handler. Ordinary yield and return await their operands.
 #[test]
 fn async_generator_awaits() {
-    let program =
-        program("async function* f(it) {yield 1; yield* it; function n(){return 2} return 3}");
+    let program = program(include_str!("cases/async_generator_awaits.js"));
     let code = region(&program, Some(FunctionId(0)));
     assert!(
         code.iter()
@@ -485,7 +481,7 @@ fn async_generator_awaits() {
 /// when the winning definition uses a parameter's name.
 #[test]
 fn function_body_order() {
-    let script = r"function outer(a) { async function* \u0061(){yield 1} function b(){} function a(){return b} }";
+    let script = include_str!("cases/function_body_order.raw.js");
     let program = program(script);
     assert_eq!(program.source(), Some(script));
     assert_eq!(program.sections().functions, 3);
@@ -500,9 +496,9 @@ fn function_body_order() {
 #[test]
 fn parameter_store_strictness() {
     for (source, expected) in [
-        ("function f(x) { return x; }", false),
-        ("function f(x) { 'use strict'; return x; }", true),
-        ("'use strict'; function f(x) { return x; }", true),
+        (include_str!("cases/parameter_store_strictness.js"), false),
+        (include_str!("cases/parameter_store_strictness_2.js"), true),
+        (include_str!("cases/parameter_store_strictness_3.js"), true),
     ] {
         let compiled = program(source);
         let code = region(&compiled, Some(FunctionId(0)));

@@ -194,7 +194,7 @@ fn replay(program: &Program<Vec<u8>>, policy: &Policy) -> Program<Vec<u8>> {
 /// indirect export. Distinct same-length names keep their own bindings.
 #[test]
 fn hoisted_function_and_export() {
-    let source = "export function base(){return 40} export let tail=2; throw base()+tail";
+    let source = include_str!("cases/hoisted_function_and_export.js");
     let options = CompileOptions {
         goal: Goal::Module,
         strict: false,
@@ -233,15 +233,7 @@ fn hoisted_function_and_export() {
 /// inside a real iterator loop. A spread call cannot gain a super binding.
 #[test]
 fn script_operands() {
-    let source = r"
-        const proto = {points: 40};
-        const bump = {['f']: function(n) { return n + 2; }};
-        let total = 0;
-        for (let item of [{__proto__: proto}]) {
-            if (/ok/u.test('ok')) total += bump.f(...[item.points]);
-        }
-        total;
-    ";
+    let source = include_str!("cases/script_operands.js");
     for policy in [Policy::default(), Policy::permissive()] {
         let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
         reject(&program, &policy, BytecodeError::Operand, |record| {
@@ -279,7 +271,7 @@ fn script_operands() {
 /// diagnostics nor a compatibility error should expose the literal pool.
 #[test]
 fn diagnostics_do_not_resolve_guest_text() {
-    let source = "export let hiddenName = 'hiddenValue'; hiddenName = 42;";
+    let source = include_str!("cases/diagnostics_do_not_resolve_guest_text.js");
     let policy = Policy::default();
     let options = CompileOptions {
         goal: Goal::Module,
@@ -336,7 +328,7 @@ fn diagnostics_do_not_resolve_guest_text() {
 /// An earlier latched quota failure wins even over that late cancellation.
 #[test]
 fn cancel_during_scratch_release() {
-    let source = "{let x=42; /abc/g; x;}";
+    let source = include_str!("cases/cancel_during_scratch_release.js");
     let options = CompileOptions::default();
     for policy in [Policy::default(), Policy::permissive()] {
         let program = run(compile(&Local, source, options, &policy)).unwrap();
@@ -416,7 +408,7 @@ fn cancel_during_scratch_release() {
 /// Cancellation during the borrow still takes precedence over a short view.
 #[test]
 fn changing_scratch_before_release() {
-    let source = "{let x=42; /abc/g; x;}";
+    let source = include_str!("cases/cancel_during_scratch_release.js");
     let options = CompileOptions::default();
     for policy in [Policy::default(), Policy::permissive()] {
         let program = run(compile(&Local, source, options, &policy)).unwrap();

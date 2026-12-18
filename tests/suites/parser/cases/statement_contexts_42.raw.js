@@ -1,0 +1,1 @@
+'use strict'; if (x) function f() {}

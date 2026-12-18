@@ -4,7 +4,7 @@ host_test(
     name = "error_conditions_test",
     size = "small",
     src = "test.rs",
-    compile_data = [
+    compile_data = glob(["cases/*.js"]) + [
         "assert.js",
         "builtins.js",
         "destructuring.js",

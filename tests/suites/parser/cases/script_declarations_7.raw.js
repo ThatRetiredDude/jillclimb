@@ -1,0 +1,1 @@
+switch (n) {case 1: let x; default: let x;}

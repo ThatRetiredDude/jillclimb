@@ -1,0 +1,1 @@
+import defer * as x from 'm' with { a: '1', 'a': '2' }

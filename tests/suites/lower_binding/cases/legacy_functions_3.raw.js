@@ -1,0 +1,1 @@
+if(false) function f(){} else function f(){return 2} f()===2

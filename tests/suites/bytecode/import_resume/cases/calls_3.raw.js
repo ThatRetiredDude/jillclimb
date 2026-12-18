@@ -1,0 +1,1 @@
+import.source((yield 5, spec))

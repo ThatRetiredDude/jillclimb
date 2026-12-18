@@ -4,6 +4,7 @@ host_test(
     name = "async_test",
     size = "small",
     src = "test.rs",
+    compile_data = glob(["cases/*.js"]),
     deps = [
         "//jillclimb",
         "//tests/conformance/host",

@@ -4,5 +4,6 @@ host_test(
     name = "lexer_test",
     size = "small",
     src = "lexer_test.rs",
+    compile_data = glob(["lexer_cases/*.js"]),
     deps = ["//jillclimb/compiler/lexer"],
 )

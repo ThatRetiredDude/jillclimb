@@ -33,17 +33,7 @@ fn text(program: &Program<Vec<u8>>, id: ConstantId) -> String {
 /// imports and exports emit no executable instructions.
 #[test]
 fn requests() {
-    let program = module(
-        r"
-        import d, {'\u{1f408}' as c} from 'a' with {'\x74ype': 'json'};
-        export {c as 'cat'};
-        export * from 'b';
-        export * as ns from 'c';
-        export {'a b' as ''} from 'd';
-        import * as other from 'e';
-        import 'f';
-    ",
-    );
+    let program = module(include_str!("cases/requests.js"));
     let mut requests = Vec::new();
     let mut imported = Vec::new();
     let mut exports = Vec::new();
@@ -76,9 +66,7 @@ fn requests() {
 /// before evaluation. Function display names and binding names remain distinct.
 #[test]
 fn declarations() {
-    let program = module(
-        "let x; export function f() {} { var v; } export {v}; export const c=1; export default function() {}",
-    );
+    let program = module(include_str!("cases/declarations.js"));
     let mut locals = Vec::new();
     let mut functions = Vec::new();
     for entry in rows(&program) {
@@ -119,11 +107,21 @@ fn declarations() {
 #[test]
 fn default_binding() {
     for (source, local, display, initializes) in [
-        ("export default () => 42", "*default*", "default", true),
-        ("export default class {}", "*default*", "default", true),
-        ("export default class C {}", "C", "C", true),
         (
-            "export default function named() {}",
+            include_str!("cases/default_binding.js"),
+            "*default*",
+            "default",
+            true,
+        ),
+        (
+            include_str!("cases/default_binding_2.js"),
+            "*default*",
+            "default",
+            true,
+        ),
+        (include_str!("cases/default_binding_3.js"), "C", "C", true),
+        (
+            include_str!("cases/default_binding_4.js"),
             "named",
             "named",
             false,
@@ -145,11 +143,7 @@ fn default_binding() {
 /// keys and declarations inside default expressions introduce no exports.
 #[test]
 fn pattern_names() {
-    let program = module(
-        "export const { [key]: [a = function hidden() {},, ...tail], ...rest } = obj;
-         export let [first, { prop: renamed }] = list;
-         { var { key: v } = obj; } export { v as last };",
-    );
+    let program = module(include_str!("cases/pattern_names.js"));
     let mut exports = Vec::new();
     for row in rows(&program) {
         if let ModuleEntry::Export { local, exported } = row {

@@ -1,0 +1,5 @@
+let n=0;
+             function f(){{ ++n }}
+             function* g(){{ try {{ for(f(yield 1) {kind} [1]); }} finally {{ n+=2 }} }}
+             let it=g(), first=it.next().value;
+             try {{ it.return(7) }} catch(e) {{ e instanceof ReferenceError && n===2 && first===1 }}

@@ -1,0 +1,1 @@
+({ get, async: x, set() {} });

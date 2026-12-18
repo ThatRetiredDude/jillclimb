@@ -21,7 +21,7 @@ fn script(source: &str) -> Program<Vec<u8>> {
 /// grouping, the original source and observable operand coercions.
 #[test]
 fn fold_number_addition() {
-    let source = "() => { tag: 0x5 + 0b11; }";
+    let source = include_str!("cases/fold_number_addition.js");
     let program = script(source);
     assert_eq!(program.source(), Some(source));
     let bounds = program.bounds(Some(FunctionId(0))).unwrap();
@@ -34,11 +34,7 @@ fn fold_number_addition() {
         }
     }
     assert!(folded);
-    let code = script(
-        "let n = 0, obj = { valueOf() { ++n; return 'a'; } };\
-         1 + 2 + obj === '3a' && 1 + (2 + obj) === '12a' && n === 2 &&\
-         0.1 + 0.2 === 0.30000000000000004 && 1e308 + 1e308 === Infinity",
-    );
+    let code = script(include_str!("cases/fold_number_addition_2.js"));
     let realm = Realm::new(&Local, &Policy::default());
     assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
 }
@@ -48,17 +44,26 @@ fn fold_number_addition() {
 #[test]
 fn evaluate_initializers() {
     for (source, expected) in [
-        ("let a = [,3,,]; a.length + a[1]", Value::Number(6.0)),
-        ("[,][0]", Value::Undefined),
         (
-            "let k = 0; let o = {[k = k + 2]: k + 1}; o[2] + k",
+            include_str!("cases/evaluate_initializers.js"),
+            Value::Number(6.0),
+        ),
+        (
+            include_str!("cases/evaluate_initializers_2.js"),
+            Value::Undefined,
+        ),
+        (
+            include_str!("cases/evaluate_initializers_3.js"),
             Value::Number(5.0),
         ),
         (
-            r"let p = { x: 11 }; let o = {'\x5f_proto__':p, ['__proto__']:22}; o.x + o.__proto__",
+            include_str!("cases/evaluate_initializers_4.js"),
             Value::Number(33.0),
         ),
-        ("let x = 4; ({x}).x", Value::Number(4.0)),
+        (
+            include_str!("cases/evaluate_initializers_5.js"),
+            Value::Number(4.0),
+        ),
     ] {
         let program = script(source);
         let realm = Realm::new(&Local, &Policy::default());
@@ -74,7 +79,7 @@ fn evaluate_initializers() {
 /// getter and leaves the current array index available for subsequent items.
 #[test]
 fn spread() {
-    let program = script("[, ...xs, 7, , ...ys]");
+    let program = script(include_str!("cases/spread.js"));
     let code = (0..program.layout().instructions)
         .map(|i| program.instruction(Target(i)).unwrap())
         .collect::<Vec<_>>();
@@ -125,7 +130,7 @@ fn spread() {
 /// lowering of method bodies into separate function regions.
 #[test]
 fn methods() {
-    let source = "({m(){},get x(){}, set x(v=10){}, *[y](){}, foo: (()=>0)})";
+    let source = include_str!("cases/methods.raw.js");
     let program = script(source);
     let mut methods = Vec::new();
     for i in 0..program.layout().instructions {
@@ -167,7 +172,11 @@ fn methods() {
 fn nesting() {
     let n = 1_000;
     for (prefix, suffix) in [("[", "]"), ("[...xs,", ",0]"), ("({[k]:", "})")] {
-        let source = format!("{}7{}", prefix.repeat(n), suffix.repeat(n));
+        let source = format!(
+            include_str!("cases/nesting.js.in"),
+            prefix.repeat(n),
+            suffix.repeat(n)
+        );
         let program = script(&source);
         assert!(program.layout().registers >= 2_001);
     }
@@ -178,22 +187,7 @@ fn nesting() {
 /// preserve their own naming rules across repeated runs.
 #[test]
 fn computed_definition_names() {
-    let source = String::from(
-        "let k = 4; const s = Symbol('sym');
-         const o = {
-             [k = k + 1]: (function () {}),
-             [s]: class { static seen = this.name },
-             0x1f: (() => 4),
-             ['a']: function kept() {},
-             ['b']: class Named {},
-             ['c']: (1, () => 0),
-             ['__proto__']: () => 9
-         };
-         k === 5 && o[5].name === '5' && o[s].name === '[sym]' &&
-            o[s].seen === '[sym]' && o[31].name === '31' && o.a.name === 'kept' &&
-            o.b.name === 'Named' && o.c.name === '' && o.__proto__.name === '__proto__' &&
-            ({ __proto__: function () {} }).name === ''",
-    );
+    let source = String::from(include_str!("cases/computed_definition_names.raw.js"));
     let program = script(&source);
     drop(source);
     for policy in [Policy::default(), Policy::permissive()] {

@@ -1,0 +1,1 @@
+({'\x5f_proto__': x, ['__proto__']: y, __proto__}); ({__proto__: x} = o)

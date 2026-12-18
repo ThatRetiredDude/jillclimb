@@ -1,0 +1,3 @@
+let effects=0, n=42, o={{n:1, get [Symbol.unscopables]() {{ delete this.n }} }};
+             try {{ with (o) {{ {body} }} false }}
+             catch (e) {{ e instanceof ReferenceError && n===42 && effects===0 && !('n' in o) }}

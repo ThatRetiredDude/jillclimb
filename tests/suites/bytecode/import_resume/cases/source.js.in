@@ -1,0 +1,16 @@
+
+            let trace = 0;
+            const marker = {{}};
+            const spec = {{ toString() {{ trace = trace * 10 + 4; return 'dep'; }} }};
+            function* load() {{
+                try {{ return {call}; }}
+                catch (e) {{ trace = trace * 10 + 1; return e; }}
+                finally {{ trace = trace * 10 + 2; }}
+            }}
+            const it = load(), first = it.next();
+            Promise.resolve().then(() => {{
+                const result = it.{method}(marker);
+                if (result.done && result.value === marker) trace = trace * 10 + 3;
+            }});
+            !first.done && first.value === 5 && trace === 0
+        

@@ -16,6 +16,7 @@ host_test(
 host_test(
     name = "providers",
     src = "providers.rs",
+    compile_data = glob(["providers_cases/*.js"]),
     deps = [
         "//jillclimb",
         "//jillclimb/runtime/environment",

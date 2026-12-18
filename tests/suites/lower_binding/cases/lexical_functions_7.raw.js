@@ -1,0 +1,1 @@
+let f=6; if(true) function f(){} f===6

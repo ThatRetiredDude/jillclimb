@@ -1,0 +1,1 @@
+export {a as '\u{1f408}', b as '\ud83d\udc08'} from 'm'

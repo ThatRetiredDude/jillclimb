@@ -1,0 +1,1 @@
+class C extends Base { x; y; constructor(a){super(a)} }

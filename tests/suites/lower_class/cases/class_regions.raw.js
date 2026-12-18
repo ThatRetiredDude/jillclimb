@@ -1,0 +1,1 @@
+class C { [k](){} static get p(){} constructor(x){} static set p(v = 1){} }

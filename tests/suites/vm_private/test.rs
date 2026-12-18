@@ -31,128 +31,44 @@ fn check(source: &str) {
 /// property lookup and prototype inheritance cannot reveal private slots.
 #[test]
 fn repeated_evaluations() {
-    check(
-        "function make(n) {
-             return class {
-                 #n = n;
-                 read() { return this.#n }
-                 has(x) { return #n in x }
-                 add(v) { this.#n += v; return () => this.#n++ }
-             };
-         }
-         let A=make(7), B=make(11), a=new A(), b=new B(), c=new A();
-         let next=a.add(2), before=next();
-         let hidden=a['#n']===undefined;
-         a['#n']=99;
-         hidden && before===9 && a.read()===10 && b.read()===11 && c.read()===7 &&
-         a.has(c) && !a.has(b) && !b.has(a) && !a.has(Object.create(a)) && a['#n']===99",
-    );
+    check(include_str!("cases/repeated_evaluations.js"));
 }
 
 /// A public property with the same spelling cannot pass a brand check.
 /// Freezing the receiver keeps its private field mutable.
 #[test]
 fn receiver_checks() {
-    check(
-        "let failures=0;
-         class C {
-             #x;
-             write(t) { t.#x = 17 }
-             has(t) { return #x in t }
-             get(t) { return t?.#x }
-         }
-         let c=new C(), fake={'#x': 1};
-         try { c.write(fake) } catch (e) { if (e instanceof TypeError) failures++ }
-         try { c.has(null) } catch (e) { if (e instanceof TypeError) failures++ }
-         try { c.get(3) } catch (e) { if (e instanceof TypeError) failures++ }
-         let empty=c.has(c) && c.get(c)===undefined && c.get(null)===undefined;
-         Object.freeze(c);
-         c.write(c);
-         failures===3 && empty && !c.has(fake) && fake['#x']===1 && c.get(c)===17",
-    );
+    check(include_str!("cases/receiver_checks.js"));
 }
 
 /// Without a private method brand the duplicate field is detected only after
 /// its initializer has run. Rejection must preserve the original field value.
 #[test]
 fn field_stamp_evaluates_before_duplicate_check() {
-    check(
-        "let calls = 0, duplicate = false, receiver = Object.freeze({});
-         class Substitute { constructor(o) { return o } }
-         class Stamp extends Substitute {
-             #value = ++calls;
-             static read(o) { return o.#value }
-         }
-         new Stamp(receiver);
-         try { new Stamp(receiver) } catch(e) { duplicate = e instanceof TypeError }
-         duplicate && calls === 2 && Stamp.read(receiver) === 1",
-    );
+    check(include_str!(
+        "cases/field_stamp_evaluates_before_duplicate_check.js"
+    ));
 }
 
 /// Nested classes retain other private names from the enclosing class.
 /// Static and instance initialization use the same decoded spellings.
 #[test]
 fn nested_classes() {
-    check(
-        r"class Outer {
-             static #a=5;
-             #\u0062=2;
-             inner() {
-                 let outer=this;
-                 return class {
-                     #a=3;
-                     sum() { return this.#a + outer.#b }
-                 }
-             }
-             static read() { return this.#a }
-         }
-         let x=new Outer(), Inner=x.inner(), y=new Inner();
-         Outer.read()===5 && y.sum()===5",
-    );
+    check(include_str!("cases/nested_classes.raw.js"));
 }
 
 /// Direct eval inherits private names and its returned closures retain the
 /// particular class evaluation. Nested class declarations shadow by spelling.
 #[test]
 fn direct_eval_captures() {
-    check(
-        r#"function make(n) {
-             return class {
-                 #x=n;
-                 capture() { return eval('o=>#x in o ? ++o.#x : 0') }
-                 read() { return (()=>eval('this.#\\u0078'))() }
-                 inner() {
-                     return eval('new (class { #x=9; read(){return this.#x} })().read()')
-                 }
-             };
-         }
-         let A=make(3), B=make(5), a=new A, b=new B, add=a.capture();
-         add(a)===4 && add(b)===0 && a.read()===4 && b.read()===5 && a.inner()===9"#,
-    );
+    check(include_str!("cases/direct_eval_captures.js"));
 }
 
 /// Invalid private names reject the entire eval before any effects. Indirect
 /// eval and dynamic functions have no access to the caller's private names.
 #[test]
 fn eval_private_boundary() {
-    check(
-        "let ran=0, rejected=0;
-         class C {
-             #x=1;
-             test() {
-                 try { eval('ran++; function unused(){return this.#absent}') }
-                 catch(e) { if(e instanceof SyntaxError) rejected++ }
-                 try { (0,eval)('ran++; this.#x') }
-                 catch(e) { if(e instanceof SyntaxError) rejected++ }
-                 try { eval?.('ran++; this.#x') }
-                 catch(e) { if(e instanceof SyntaxError) rejected++ }
-                 try { Function('return this.#x') }
-                 catch(e) { if(e instanceof SyntaxError) rejected++ }
-                 return eval('this.#x')===1;
-             }
-         }
-         new C().test() && rejected===4 && ran===0",
-    );
+    check(include_str!("cases/eval_private_boundary.js"));
 }
 
 /// Structurally valid bytecode holding an undeclared private spelling

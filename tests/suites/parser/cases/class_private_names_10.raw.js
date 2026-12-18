@@ -1,0 +1,1 @@
+(class extends obj.#x { #x })

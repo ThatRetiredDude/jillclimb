@@ -1,0 +1,1 @@
+function f(){let x=17;return (eval)(...[],...['x'])} f()===17

@@ -168,7 +168,11 @@ fn arguments(strings: &[&str]) -> (Heap<Local>, Vec<Value>) {
 /// No constructor declaration is executed or bound to the caller's scope.
 #[test]
 fn canonical_function_source() {
-    let (heap, args) = arguments(&["x", "π", "'use strict';return x+π"]);
+    let (heap, args) = arguments(&[
+        "x",
+        "π",
+        include_str!("cases/canonical_function_source.raw.js"),
+    ]);
     let host = Storage::default();
     let source = Source::Function {
         kind: Constructor::Normal,
@@ -193,7 +197,10 @@ fn canonical_function_source() {
 /// The work already spent on conversion remains charged.
 #[test]
 fn constructor_rejects_symbols() {
-    let (heap, args) = arguments(&["x", "return x"]);
+    let (heap, args) = arguments(&[
+        "x",
+        include_str!("cases/constructor_rejects_symbols.raw.js"),
+    ]);
     for policy in [Policy::default(), Policy::permissive()] {
         for (position, cost) in [(0, 1), (1, 3)] {
             let mut values = [args[0], args[1]];
@@ -226,12 +233,24 @@ fn constructor_rejects_symbols() {
 fn constructor_boundaries() {
     let host = Storage::default();
     for (params, body) in [
-        ("/*", "*/ ) {"),
-        ("a) { return a; } function f(", "return 13"),
-        ("a", "return 1; } function f() {"),
-        ("x=1", "'use strict'"),
-        ("x,x", "'use strict'; return x"),
-        ("x", "let x"),
+        (
+            include_str!("cases/constructor_boundaries.raw.js"),
+            include_str!("cases/constructor_boundaries_2.raw.js"),
+        ),
+        (
+            include_str!("cases/constructor_boundaries_3.raw.js"),
+            include_str!("cases/constructor_boundaries_4.raw.js"),
+        ),
+        ("a", include_str!("cases/constructor_boundaries_5.raw.js")),
+        (
+            include_str!("cases/constructor_boundaries_6.raw.js"),
+            include_str!("cases/constructor_boundaries_7.raw.js"),
+        ),
+        (
+            include_str!("cases/constructor_boundaries_8.raw.js"),
+            include_str!("cases/constructor_boundaries_9.raw.js"),
+        ),
+        ("x", include_str!("cases/constructor_boundaries_10.raw.js")),
     ] {
         let (heap, args) = arguments(&[params, body]);
         let source = Source::Function {
@@ -257,9 +276,9 @@ fn constructor_boundaries() {
 fn eval_super_call() {
     let host = Storage::default();
     for text in [
-        "super(a(), b())",
-        "super(a(), ...xs, b())",
-        "() => super(a(), ...xs, b())",
+        include_str!("cases/eval_super_call.raw.js"),
+        include_str!("cases/eval_super_call_2.raw.js"),
+        include_str!("cases/eval_super_call_3.raw.js"),
     ] {
         let units: Vec<_> = text.encode_utf16().collect();
         let mut budget = Budget::new(&Policy::default());
@@ -348,7 +367,7 @@ fn permission_and_source() {
             Err(Fault::Unsupported)
         ));
         drop(encoded);
-        let text = "'use strict'; '😀'";
+        let text = include_str!("cases/permission_and_source.raw.js");
         let units: Vec<_> = text.encode_utf16().collect();
         let result = ready(script(&units).compile(&host, &mut budget))
             .unwrap()
@@ -366,7 +385,9 @@ fn eval_goal_is_internal() {
     let host = Storage::default();
     let policy = Policy::permissive();
     let mut budget = Budget::new(&policy);
-    let units: Vec<_> = "new.target".encode_utf16().collect();
+    let units: Vec<_> = include_str!("cases/eval_goal_is_internal.raw.js")
+        .encode_utf16()
+        .collect();
     assert!(matches!(
         ready(script(&units).compile(&host, &mut budget)),
         Ok(Err(Rejection::Syntax(None)))
@@ -388,11 +409,21 @@ fn eval_goal_is_internal() {
         Err(ExecutionError::Fault(Fault::InvalidState))
     ));
     assert!(matches!(
-        ready(jillclimb::compile(&host, "42", options, &policy)),
+        ready(jillclimb::compile(
+            &host,
+            include_str!("cases/eval_goal_is_internal_2.raw.js"),
+            options,
+            &policy
+        )),
         Err(CompileError::Fault(Fault::InvalidState))
     ));
     assert!(matches!(
-        ready(jillclimb::parse(&host, "42", options, &policy)),
+        ready(jillclimb::parse(
+            &host,
+            include_str!("cases/eval_goal_is_internal_2.raw.js"),
+            options,
+            &policy
+        )),
         Err(CompileError::Fault(Fault::InvalidState))
     ));
 }
@@ -402,7 +433,9 @@ fn eval_goal_is_internal() {
 #[test]
 fn cumulative_quotas() {
     let host = Storage::default();
-    let units: Vec<_> = "1 + 23".encode_utf16().collect();
+    let units: Vec<_> = include_str!("cases/cumulative_quotas.js")
+        .encode_utf16()
+        .collect();
     let source = script(&units);
     let mut original = Budget::new(&Policy::permissive());
     drop(
@@ -443,7 +476,9 @@ fn cumulative_quotas() {
 /// Cancelling or dropping a suspended compilation releases partial storage.
 #[test]
 fn all_storage_failures() {
-    let units: Vec<_> = "(1 + 2) * (3 + 4)".encode_utf16().collect();
+    let units: Vec<_> = include_str!("cases/all_storage_failures.js")
+        .encode_utf16()
+        .collect();
     let source = script(&units);
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Storage::default();
@@ -512,7 +547,7 @@ fn all_storage_failures() {
 #[test]
 fn host_script_goal() {
     let host = Storage::default();
-    let source = "'use strict'; let lexical=30; var result=12;";
+    let source = include_str!("cases/host_script_goal.js");
     let units = source.encode_utf16().collect::<Vec<_>>();
     let script = Source::Script(&units);
     for policy in [Policy::default(), Policy::permissive()] {
@@ -524,7 +559,7 @@ fn host_script_goal() {
         ready(realm.execute(&compiled.code)).unwrap();
         let check = ready(jillclimb::compile(
             &jillclimb_host::Local,
-            "lexical+result===42 && !delete result",
+            include_str!("cases/host_script_goal_2.js"),
             CompileOptions::default(),
             &policy,
         ))
@@ -540,7 +575,9 @@ fn host_script_goal() {
         ));
         assert_eq!(host.requests.load(Relaxed), requests);
         host.denied.store(false, Relaxed);
-        let invalid = "new.target".encode_utf16().collect::<Vec<_>>();
+        let invalid = include_str!("cases/eval_goal_is_internal.raw.js")
+            .encode_utf16()
+            .collect::<Vec<_>>();
         assert!(matches!(
             ready(Source::Script(&invalid).compile(&host, &mut budget)),
             Ok(Err(Rejection::Syntax(None)))
@@ -554,7 +591,9 @@ fn host_script_goal() {
 #[test]
 fn private_resolver_moves_exclusively() {
     let host = Storage::default();
-    let units: Vec<_> = "(#key in a) && (#key in b)".encode_utf16().collect();
+    let units: Vec<_> = include_str!("cases/private_resolver_moves_exclusively.raw.js")
+        .encode_utf16()
+        .collect();
     let source = Source::Eval {
         units: &units,
         scope: EvalScope::Method,
@@ -598,76 +637,80 @@ fn private_resolver_moves_exclusively() {
 fn grammar_causes() {
     for (source, marker, cause) in [
         (
-            "/*Ω*/ for (async /*secret*/ of xs) {}",
+            include_str!("cases/grammar_causes.raw.js"),
             "of",
             GrammarSyntax::AsyncForOf,
         ),
         (
-            "for (secret?.async of xs) {}",
+            include_str!("cases/grammar_causes_2.raw.js"),
             "secret",
             GrammarSyntax::InvalidForTarget,
         ),
         (
-            "for ((secret + 1) in xs) {}",
+            include_str!("cases/grammar_causes_3.raw.js"),
             "secret",
             GrammarSyntax::InvalidForTarget,
         ),
         (
-            "function* g(){ [yield {secret = 1}] = []; }",
+            include_str!("cases/grammar_causes_4.raw.js"),
             "secret",
             GrammarSyntax::ShorthandInitializer,
         ),
         (
-            "function* g(){ [yield* [{secret = 1}]] = []; }",
+            include_str!("cases/grammar_causes_5.raw.js"),
             "secret",
             GrammarSyntax::ShorthandInitializer,
         ),
         (
-            "({ x = {secret = 1} } = {})",
+            include_str!("cases/grammar_causes_6.raw.js"),
             "secret",
             GrammarSyntax::ShorthandInitializer,
         ),
-        ("[...secret,] = []", "...", GrammarSyntax::ArrayRestComma),
         (
-            "[...secret = 1] = []",
+            include_str!("cases/grammar_causes_7.raw.js"),
+            "...",
+            GrammarSyntax::ArrayRestComma,
+        ),
+        (
+            include_str!("cases/grammar_causes_8.raw.js"),
             "secret",
             GrammarSyntax::ArrayRestInitializer,
         ),
         (
-            "[secret()] = []",
+            include_str!("cases/grammar_causes_9.raw.js"),
             "secret",
             GrammarSyntax::InvalidPatternTarget,
         ),
         (
-            "'use strict'; [eval] = []",
+            include_str!("cases/grammar_causes_10.raw.js"),
             "eval",
             GrammarSyntax::StrictEval {
                 shorthand_initializer: false,
             },
         ),
         (
-            "'use strict'; [arguments] = []",
+            include_str!("cases/grammar_causes_11.raw.js"),
             "arguments",
             GrammarSyntax::StrictArguments {
                 shorthand_initializer: false,
             },
         ),
         (
-            "'use strict'; ({eval = 1} = {})",
+            include_str!("cases/grammar_causes_12.raw.js"),
             "eval",
             GrammarSyntax::StrictEval {
                 shorthand_initializer: true,
             },
         ),
         (
-            "'use strict'; ({arguments = 1} = {})",
+            include_str!("cases/grammar_causes_13.raw.js"),
             "arguments",
             GrammarSyntax::StrictArguments {
                 shorthand_initializer: true,
             },
         ),
         (
-            r"var \u0069nstanceof",
+            include_str!("cases/grammar_causes_14.raw.js"),
             r"\u0069",
             GrammarSyntax::EscapedKeyword { bytes: 15 },
         ),
@@ -711,7 +754,7 @@ fn grammar_causes() {
 /// rejection the host retains spent work and recovers all live storage.
 #[test]
 fn grammar_depth() {
-    let text = "let [[[x]]] = [[[42]]]";
+    let text = include_str!("cases/grammar_depth.js");
     let units: Vec<_> = text.encode_utf16().collect();
     for policy in [Policy::default(), Policy::permissive()] {
         let tree = ready(parse(
@@ -752,9 +795,9 @@ fn grammar_depth() {
 #[test]
 fn escaped_keyword_span() {
     let mut units = vec![0x2f, 0x2a, 0xd800, 0xdb80, 0xdc00];
-    units.extend("secret*/var ".encode_utf16());
+    units.extend(include_str!("cases/escaped_keyword_span.raw.js").encode_utf16());
     let start = u32::try_from(units.len()).unwrap();
-    units.extend(r"\u0069nstanceof".encode_utf16());
+    units.extend(include_str!("cases/escaped_keyword_span_2.raw.js").encode_utf16());
     let mut budget = Budget::new(&Policy::default());
     let reason = ready(script(&units).compile(&Storage::default(), &mut budget))
         .unwrap()
@@ -772,7 +815,7 @@ fn escaped_keyword_span() {
 /// work. A lower policy or a revoked grant cannot yield a catchable error.
 #[test]
 fn grammar_rejection() {
-    let source = "function* g(){ [yield {secret = 1}] = []; }";
+    let source = include_str!("cases/grammar_causes_4.raw.js");
     let units: Vec<_> = source.encode_utf16().collect();
     let code = script(&units);
     for mut policy in [Policy::default(), Policy::permissive()] {

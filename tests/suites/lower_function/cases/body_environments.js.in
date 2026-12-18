@@ -1,0 +1,4 @@
+{directive} function f(x = 1) {{
+            var x; function h() {{return y;}} let y = x;
+            try {{ return h(); }} catch {{ return 0; }}
+        }}

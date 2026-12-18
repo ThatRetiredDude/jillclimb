@@ -1,0 +1,1 @@
+(#key in a) && (#key in b)

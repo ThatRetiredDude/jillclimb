@@ -1,0 +1,6 @@
+var points = [], i, text;
+         for (i = 0; i < {WIDTH}; i++) points[i] = 0x1f680;
+         try {{
+             for (i = 0; i < 5; i++) text = String.fromCodePoint.apply(null, points);
+         }} catch (error) {{ text = false; }}
+         text;

@@ -1,0 +1,1 @@
+t.formatToParts(NaN, hook);

@@ -1,0 +1,1 @@
+try {} catch (x) { function x() {} }

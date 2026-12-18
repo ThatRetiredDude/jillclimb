@@ -1,0 +1,1 @@
+export const [x] = a; export {y as x} from 'm';

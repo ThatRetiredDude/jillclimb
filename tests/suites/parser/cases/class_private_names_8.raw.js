@@ -1,0 +1,1 @@
+(class { get #x() {} set #x(v) {} set #x(v) {} })

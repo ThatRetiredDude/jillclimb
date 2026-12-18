@@ -13,11 +13,11 @@ use jillclimb_snapshot_examples::{Encoding, Output};
 
 const NO_LOADER: Fault<TryReserveError> = Fault::MissingCapability(Capability::ModuleLoader);
 const CALLS: [(Fault<TryReserveError>, &str); 5] = [
-    (NO_LOADER, "import((yield 5, spec))"),
-    (NO_LOADER, "import(spec, (yield 5, {}))"),
-    (Fault::Unsupported, "import.source((yield 5, spec))"),
-    (Fault::Unsupported, "import.defer((yield 5, spec))"),
-    (Fault::Unsupported, "import.defer(spec, (yield 5, {}))"),
+    (NO_LOADER, include_str!("cases/calls.raw.js")),
+    (NO_LOADER, include_str!("cases/calls_2.raw.js")),
+    (Fault::Unsupported, include_str!("cases/calls_3.raw.js")),
+    (Fault::Unsupported, include_str!("cases/calls_4.raw.js")),
+    (Fault::Unsupported, include_str!("cases/calls_5.raw.js")),
 ];
 
 #[derive(Clone, Copy)]
@@ -35,22 +35,9 @@ impl Resume {
             Self::Next => "next",
         };
         format!(
-            r"
-            let trace = 0;
-            const marker = {{}};
-            const spec = {{ toString() {{ trace = trace * 10 + 4; return 'dep'; }} }};
-            function* load() {{
-                try {{ return {call}; }}
-                catch (e) {{ trace = trace * 10 + 1; return e; }}
-                finally {{ trace = trace * 10 + 2; }}
-            }}
-            const it = load(), first = it.next();
-            Promise.resolve().then(() => {{
-                const result = it.{method}(marker);
-                if (result.done && result.value === marker) trace = trace * 10 + 3;
-            }});
-            !first.done && first.value === 5 && trace === 0
-        "
+            include_str!("cases/source.js.in"),
+            call = call,
+            method = method
         )
     }
 
@@ -85,7 +72,13 @@ impl Resume {
 fn resume_import_operand() {
     let options = CompileOptions::default();
     let defaults = Policy::default();
-    let read = run(compile(&Local, "trace", options, &defaults)).unwrap();
+    let read = run(compile(
+        &Local,
+        include_str!("cases/read_trace.js"),
+        options,
+        &defaults,
+    ))
+    .unwrap();
     for (failure, call) in CALLS {
         for resume in [Resume::Return, Resume::Throw, Resume::Next] {
             let source = resume.source(call);
