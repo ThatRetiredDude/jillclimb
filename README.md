@@ -1,4 +1,4 @@
-# jillclimb
+# jillclimb: a JavaScript hillclimb
 
 jillclimb is a Rust runtime designed to run untrusted JavaScript and
 WebAssembly in your process.
@@ -28,6 +28,8 @@ The two interpreters share these properties.
 * Versioned snapshots of [JavaScript realms](tests/suites/snapshot_examples/round_trip.rs)
   and [WebAssembly stores](tests/suites/wasm_snapshot/test.rs) preserve runtime
   state and spent fuel. The host chooses the encoding.
+
+[Try the browser demo](https://jillclimb.openai.chatgpt.site/)
 
 A [build-time check](build/panic_check/link.sh) also verifies that the optimized
 JavaScript interpreter links without a Rust panic handler.[^panic]
