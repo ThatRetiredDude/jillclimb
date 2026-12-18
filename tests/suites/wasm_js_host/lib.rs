@@ -115,6 +115,7 @@ pub struct Javascript<'a> {
     clock: TickClock,
     random: SplitMix64,
     children: bool,
+    imports: jillclimb_host::Imports,
     assets: Option<&'a [Vec<u8>]>,
     pub bridge: Mutex<Option<Bridge<'a, Wasm>>>,
 }
@@ -125,6 +126,7 @@ impl<'a> Javascript<'a> {
             clock: TickClock::default(),
             random: SplitMix64::default(),
             children: false,
+            imports: jillclimb_host::Imports::default(),
             assets: None,
             bridge: Mutex::new(Some(Bridge::new(host, policy, limits))),
         }
@@ -137,11 +139,17 @@ impl<'a> Javascript<'a> {
             clock,
             random: SplitMix64::default(),
             children: false,
+            imports: jillclimb_host::Imports::default(),
             assets,
             bridge: Mutex::new(
                 assets.map(|_| Bridge::new(host, Policy::permissive(), Limits::default())),
             ),
         }
+    }
+
+    pub fn with_imports(self) -> Self {
+        self.imports.set(true);
+        self
     }
 
     pub fn with_children(mut self) -> Self {
@@ -198,7 +206,15 @@ impl jillclimb::SecondaryRealmHost for Javascript<'_> {
     }
 }
 
-jillclimb_host::conformance_host!(Javascript<'_> => js_storage; clock, entropy, realms);
+impl jillclimb::ImportHost for Javascript<'_> {
+    type Imports = jillclimb_host::Imports;
+
+    fn imports(&self) -> &Self::Imports {
+        &self.imports
+    }
+}
+
+jillclimb_host::conformance_host!(Javascript<'_> => js_storage; clock, entropy, realms, imports);
 
 impl ExtensionHost for Javascript<'_> {
     async fn extension(

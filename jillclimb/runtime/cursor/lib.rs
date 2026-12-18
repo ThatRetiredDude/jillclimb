@@ -25,6 +25,8 @@ pub struct Cursor {
     pub depth: u32,
     /// Absent until the current top-level program is retained by the realm.
     pub code: Option<CodeId>,
+    /// Trusted adapters forward the active script even through a tail call.
+    pub origin: Origin,
     pub function: Option<FunctionId>,
     pub callee: Option<ObjectId>,
     /// Only a construction frame applies constructor return rules.
@@ -48,6 +50,7 @@ impl Cursor {
             variable_scope: EnvironmentId::GLOBAL,
             depth: 0,
             code: None,
+            origin: Origin::Defining,
             function: None,
             callee: None,
             construct: None,
@@ -240,4 +243,10 @@ pub struct AsyncBody {
 pub enum Receiver {
     Base(ObjectId),
     Derived,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Origin {
+    Defining,
+    Adapter { replaced: Option<CodeId> },
 }

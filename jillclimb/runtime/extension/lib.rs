@@ -497,6 +497,8 @@ pub enum HostResult {
     CollectGarbage,
     /// Drain ready Promise jobs on the active guest stack. This never
     /// performs an import, polls an agent or re-enters the interpreter.
+    /// While async modules are pending, leave all jobs on the queue so
+    /// the outer scheduler can advance their parents after each job.
     RunPromiseJobs,
     /// Throw a new intrinsic error in the running realm.
     Error(ErrorKind),

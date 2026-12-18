@@ -6,10 +6,11 @@
 use jillclimb_await_pair::Handlers;
 use jillclimb_heap::{AsyncGenerator, Heap, HeapHost, ObjectKind};
 use jillclimb_jobs::{
-    Callback, Callbacks, Capture, Function, Job, JobHost, Jobs, Promise, Reactions, RealmTarget,
-    Restore, Settlement,
+    Callback, Callbacks, Capture, Function, Job, JobContext, JobHost, Jobs, Promise, Reactions,
+    RealmTarget, Restore, Settlement,
 };
 use jillclimb_policy::{Budget, Fault, Host};
+use jillclimb_programs::{CodeId, ScriptOrModule};
 use jillclimb_promise_elements::{Element, Kind};
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use jillclimb_value::{BigIntId, ObjectId, RealmId, StringId, Value};
@@ -17,6 +18,13 @@ use jillclimb_value::{BigIntId, ObjectId, RealmId, StringId, Value};
 /// Precedes a ready job tag only for a non-primary realm. Dormant
 /// reactions have no captured realm until the promise settles.
 const REALM_PREFIX: u8 = 255;
+const SOURCE_PREFIX: u8 = 254;
+
+/// Forward references into previously restored interpreter stores.
+pub struct Links<B, S> {
+    pub valid_bigint: B,
+    pub resolve: S,
+}
 
 /// A group owns each link exclusively. A strictly decreasing traversal
 /// cannot visit a link twice. Equal totals exclude disconnected records
@@ -112,7 +120,8 @@ impl Ready {
     fn read<H, R>(
         input: &mut Decoder<'_, H, R>,
         heap: &Heap<H>,
-    ) -> Result<(Self, RealmId), SnapshotError<H::Error, R::Error>>
+        resolve: &impl Fn(CodeId) -> Result<Option<ScriptOrModule>, Fault<H::Error>>,
+    ) -> Result<(Self, JobContext), SnapshotError<H::Error, R::Error>>
     where
         H: HeapHost,
         R: Reader,
@@ -129,6 +138,19 @@ impl Ready {
         } else {
             RealmId::PRIMARY
         };
+        let source = if tag == SOURCE_PREFIX {
+            let code = CodeId(input.u32()?);
+            let source = resolve(code)
+                .map_err(SnapshotError::link)?
+                .ok_or(SnapshotError::Invalid)?;
+            if source.code() != code {
+                return Err(SnapshotError::Invalid);
+            }
+            tag = input.u8()?;
+            Some(source)
+        } else {
+            None
+        };
         let kind = match tag {
             0 => Self::Reaction,
             1 => Self::Thenable,
@@ -138,7 +160,10 @@ impl Ready {
             4 => Self::ImportReaction,
             _ => return Err(SnapshotError::Invalid),
         };
-        Ok((kind, realm))
+        if source.is_some() && matches!(kind, Self::Import { .. } | Self::Imported) {
+            return Err(SnapshotError::Invalid);
+        }
+        Ok((kind, JobContext { realm, source }))
     }
 
     /// Use the same write sites for the three fixed-width records to keep
@@ -223,9 +248,13 @@ where
     let mut ready = jobs.ready_jobs();
     out.u32(ready.count())?;
     while let Some(queued) = ready.next(jobs)? {
-        if queued.realm != RealmId::PRIMARY {
+        if queued.context.realm != RealmId::PRIMARY {
             out.u8(REALM_PREFIX)?;
-            out.u32(queued.realm.index())?;
+            out.u32(queued.context.realm.index())?;
+        }
+        if let Some(source) = queued.context.source {
+            out.u8(SOURCE_PREFIX)?;
+            out.u32(source.code().0)?;
         }
         Ready::write(out, queued.job)?;
     }
@@ -285,7 +314,10 @@ pub async fn read_snapshot<H, R>(
     input: &mut Decoder<'_, H, R>,
     heap: &mut Heap<H>,
     timers: usize,
-    valid_bigint: impl Fn(BigIntId) -> bool,
+    links: Links<
+        impl Fn(BigIntId) -> bool,
+        impl Fn(CodeId) -> Result<Option<ScriptOrModule>, Fault<H::Error>>,
+    >,
     is_constructor: impl Fn(
         &mut Decoder<'_, H, R>,
         &Heap<H>,
@@ -296,12 +328,16 @@ where
     H: HeapHost + JobHost,
     R: Reader,
 {
+    let Links {
+        valid_bigint,
+        resolve,
+    } = links;
     Jobs::read_snapshot(host, budget, input, timers, |input, ready, jobs| {
         if ready != 0 {
             heap.index_job_realms(input)?;
         }
         for _ in 0..ready {
-            read_ready(input, heap, jobs, &valid_bigint)?;
+            read_ready(input, heap, jobs, &valid_bigint, &resolve)?;
         }
         let slot_count = heap.slot_count()?;
         let mut chains = Chains::default();
@@ -418,7 +454,7 @@ where
                     jobs.reaction(promise, reactions, None)?;
                 }
                 4 if heap.realm_of(id)? == RealmId::PRIMARY => {
-                    read_import_reaction(input, heap, jobs, promise, false)?
+                    read_import_reaction(input, heap, jobs, promise, None)?
                 }
                 _ => return Err(SnapshotError::Invalid),
             }
@@ -502,12 +538,14 @@ fn read_ready<H, R>(
     heap: &mut Heap<H>,
     jobs: &mut Restore<'_, H>,
     valid_bigint: &impl Fn(BigIntId) -> bool,
+    resolve: &impl Fn(CodeId) -> Result<Option<ScriptOrModule>, Fault<H::Error>>,
 ) -> Result<(), SnapshotError<H::Error, R::Error>>
 where
     H: HeapHost + JobHost,
     R: Reader,
 {
-    let (tag, realm) = Ready::read(input, heap)?;
+    let (tag, context) = Ready::read(input, heap, resolve)?;
+    let realm = context.realm;
     let id = ObjectId::new(input.u32()?);
     let mut promise = source(heap, id)?;
     if matches!(
@@ -524,7 +562,7 @@ where
             let reactions = read_reactions(input, heap, id, fulfilled)?;
             let target = reactions.selected(result).realm_target(id);
             check_capture(input, heap, realm, target)?;
-            return jobs.reaction(&mut promise, reactions, Some(realm));
+            return jobs.reaction(&mut promise, reactions, Some(context));
         }
         Ready::Thenable => {
             let thenable = ObjectId::new(input.u32()?);
@@ -537,7 +575,7 @@ where
             };
             check_capture(input, heap, realm, target)?;
             let then = Callback { function, realm };
-            jobs.thenable(&mut promise, thenable, then)?;
+            jobs.thenable(&mut promise, thenable, then, context.source)?;
         }
         Ready::Import { typed } => {
             // The VM verifies the referrer against its retained programs.
@@ -563,7 +601,7 @@ where
             jobs.imported(&mut promise, result)?;
         }
         Ready::ImportReaction => {
-            return read_import_reaction(input, heap, jobs, &mut promise, true);
+            return read_import_reaction(input, heap, jobs, &mut promise, Some(context));
         }
     }
     heap.set_kind(id, ObjectKind::Promise(promise))?;
@@ -575,7 +613,7 @@ fn read_import_reaction<H, R>(
     heap: &mut Heap<H>,
     jobs: &mut Restore<'_, H>,
     evaluation: &mut Promise,
-    ready: bool,
+    ready: Option<JobContext>,
 ) -> Result<(), SnapshotError<H::Error, R::Error>>
 where
     H: HeapHost + JobHost,

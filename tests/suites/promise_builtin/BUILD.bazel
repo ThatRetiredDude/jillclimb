@@ -36,6 +36,7 @@ compile_fail_test(
     deps = [
         "//jillclimb/runtime/builtins/promise_elements",
         "//jillclimb/runtime/jobs",
+        "//jillclimb/runtime/programs",
         "//jillclimb/runtime/value",
     ],
 )

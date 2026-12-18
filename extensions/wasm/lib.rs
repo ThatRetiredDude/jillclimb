@@ -856,7 +856,7 @@ where
     ))
     .await
     .map_err(SetupError::Execute)?;
-    pin!(realm.execute(&program))
+    pin!(realm.install_adapter(&program))
         .await
         .map_err(SetupError::Execute)?;
     Ok(realm)

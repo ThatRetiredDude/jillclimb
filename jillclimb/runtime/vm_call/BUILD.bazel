@@ -49,6 +49,7 @@ interpreter_library(
         "//jillclimb/runtime/jobs",
         "//jillclimb/runtime/lexical",
         "//jillclimb/runtime/module_import",
+        "//jillclimb/runtime/module_state",
         "//jillclimb/runtime/numeric_call",
         "//jillclimb/runtime/operand",
         "//jillclimb/runtime/policy",

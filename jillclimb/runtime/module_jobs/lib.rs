@@ -55,7 +55,7 @@ where
     let Job::Import(import) = queued.job else {
         return Ok(None);
     };
-    if queued.realm != RealmId::PRIMARY {
+    if queued.context.realm != RealmId::PRIMARY {
         return Err(Fault::InvalidState);
     }
     // A restored FIFO can contain a request from a more permissive host.

@@ -6,7 +6,7 @@ use core::pin::pin;
 use jillclimb_activation_site::{Site, YieldSource, site};
 use jillclimb_bigint_store::{BigIntHost, BigInts};
 use jillclimb_bytecode::{FunctionId, Program, Target, VerificationSlot};
-use jillclimb_cursor::{AsyncBody, Cursor};
+use jillclimb_cursor::{AsyncBody, Cursor, Origin};
 use jillclimb_environment::{EnvironmentArena, ScopeBuffer, ScopeKind};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_jobs::{Job, JobHost, Jobs, Reactions};
@@ -95,6 +95,12 @@ where
                 out.u32(id.index())?;
             }
             out.u32(cursor.base.index())?;
+            if let Origin::Adapter { replaced } = cursor.origin {
+                out.u8(u8::from(replaced.is_some()))?;
+                if let Some(id) = replaced {
+                    out.u32(id.0)?;
+                }
+            }
             out.u32(cursor.current.index())?;
             if role != Role::Module {
                 out.u32(cursor.variable_scope.index())?;
@@ -291,8 +297,27 @@ where
             let base = self.environments.environment(input.u32()?)?;
             (Some(callee), Some(FunctionId(function)), program, base)
         };
+        let origin = if self
+            .programs
+            .is_adapter(CodeId(program))
+            .map_err(SnapshotError::link)?
+        {
+            let replaced = if input.flag()? {
+                let id = CodeId(input.u32()?);
+                if self.programs.is_adapter(id).map_err(SnapshotError::link)? {
+                    return Err(SnapshotError::Invalid);
+                }
+                Some(id)
+            } else {
+                None
+            };
+            Origin::Adapter { replaced }
+        } else {
+            Origin::Defining
+        };
         let cursor = Cursor {
             pc,
+            origin,
             callee,
             code: Some(CodeId(program)),
             function,

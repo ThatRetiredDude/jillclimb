@@ -78,6 +78,20 @@ impl<H: ProgramHost> Programs<H> {
         slot.record.origin().resolve(id, goal, slots)
     }
 
+    /// Host-installed adapter frames forward the active script or module.
+    /// Detached guest code instead ends the lookup with no referrer.
+    pub fn is_adapter(&self, id: CodeId) -> Result<bool, Fault<H::Error>> {
+        Ok(matches!(self.slot(id)?.record.origin(), Origin::Adapter))
+    }
+
+    /// Resolve a defining program to the only identity a job may retain.
+    pub fn script_or_module(
+        &self,
+        code: CodeId,
+    ) -> Result<Option<ScriptOrModule>, Fault<H::Error>> {
+        Ok(self.source_of(code)?.map(ScriptOrModule))
+    }
+
     /// A completed load belongs to a specific referrer and interned
     /// name. The host must still authorize the retained target.
     pub fn loaded(
@@ -266,6 +280,26 @@ impl<H: ProgramHost> Programs<H> {
         memory.keep();
         modules.keep();
         Ok(id)
+    }
+
+    /// Only the host installation path may designate a trusted adapter.
+    /// Ordinary executions of the same bytecode still get a fresh source.
+    pub async fn retain_adapter<B>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        program: &Program<B>,
+    ) -> Result<AdapterId, Fault<H::Error>>
+    where
+        B: AsRef<[u8]> + Sync,
+    {
+        if program.options().goal != Goal::Script {
+            return Err(Fault::InvalidState);
+        }
+        let (code, mut memory) = pin!(program.duplicate(host, budget)).await?;
+        let id = pin!(self.insert(host, &mut memory, code, Origin::Adapter)).await?;
+        memory.keep();
+        Ok(AdapterId(id))
     }
 
     /// Accept owned code and its exact live charge from compilation in this
@@ -463,10 +497,11 @@ impl<H: ProgramHost> Programs<H> {
         for slot in self.occupied()? {
             let program = slot.code.as_ref().ok_or(Fault::InvalidState)?;
             match slot.record.origin() {
-                Origin::Source => encoder.u8(0)?,
-                Origin::Detached => encoder.u8(1)?,
+                Origin::Source => encoder.u8(Origin::SOURCE)?,
+                Origin::Detached => encoder.u8(Origin::DETACHED)?,
+                Origin::Adapter => encoder.u8(Origin::ADAPTER)?,
                 Origin::Inherited(source) => {
-                    encoder.u8(2)?;
+                    encoder.u8(Origin::INHERITED)?;
                     encoder.u32(source.0)?;
                 }
             }
@@ -560,9 +595,10 @@ impl<H: ProgramHost> Programs<H> {
                 .ok_or(Fault::Capacity)?;
             let slot = rest.first_mut().ok_or(Fault::Capacity)?;
             let origin = match decoder.u8()? {
-                0 => Origin::Source,
-                1 => Origin::Detached,
-                2 => Origin::Inherited(CodeId(decoder.u32()?)),
+                Origin::SOURCE => Origin::Source,
+                Origin::DETACHED => Origin::Detached,
+                Origin::INHERITED => Origin::Inherited(CodeId(decoder.u32()?)),
+                Origin::ADAPTER => Origin::Adapter,
                 _ => return Err(SnapshotRecordError::Reference.into()),
             };
             let (code, guard) = pin!(Program::read_snapshot(host, &mut memory, decoder)).await?;
@@ -710,6 +746,27 @@ pub struct PendingId(u32);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CodeId(pub u32);
 
+/// A real script or module in this store. Generated and adapter code may
+/// never appear as the referrer of an import.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ScriptOrModule(CodeId);
+
+impl ScriptOrModule {
+    pub const fn code(self) -> CodeId {
+        self.0
+    }
+}
+
+/// A retained adapter script ready for installation.
+#[derive(Clone, Copy)]
+pub struct AdapterId(CodeId);
+
+impl AdapterId {
+    pub const fn code(self) -> CodeId {
+        self.0
+    }
+}
+
 /// Guest outcome of an evaluated dynamic module. No loader identity is
 /// retained. A resolution for the same name must match this program.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -831,9 +888,15 @@ enum Origin {
     Source,
     Detached,
     Inherited(CodeId),
+    Adapter,
 }
 
 impl Origin {
+    const SOURCE: u8 = 0;
+    const DETACHED: u8 = 1;
+    const INHERITED: u8 = 2;
+    const ADAPTER: u8 = 3;
+
     fn resolve<B, E>(
         self,
         id: CodeId,
@@ -851,6 +914,12 @@ impl Origin {
                 Ok(Some(id))
             }
             Self::Detached => Ok(None),
+            Self::Adapter => {
+                if goal != Goal::Script {
+                    return Err(Fault::InvalidState);
+                }
+                Ok(None)
+            }
             Self::Inherited(source) => {
                 if goal != Goal::Eval || source.0 >= id.0 {
                     return Err(Fault::InvalidState);

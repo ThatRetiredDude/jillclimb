@@ -42,3 +42,19 @@ fn awaiting_requires_both_handlers() {
     check(client, "fulfilled: ok", "fulfilled: None", "E0308");
     check(client, "rejected: error", "rejected: None", "E0308");
 }
+
+/// A bytecode slot can name generated or adapter code. Only a resolved
+/// script or module can become the source of a job.
+#[test]
+fn job_context_rejects_unchecked_program_slots() {
+    check(
+        "use jillclimb_jobs::JobContext;
+         use jillclimb_programs::ScriptOrModule;
+         pub fn issue(ctx: &mut JobContext, source: ScriptOrModule) {
+             ctx.source = Some(source);
+         }",
+        "Some(source)",
+        "Some(source.code())",
+        "E0308",
+    );
+}

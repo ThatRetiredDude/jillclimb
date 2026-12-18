@@ -9,6 +9,7 @@ use core::pin::pin;
 use jillclimb_date::Time;
 use jillclimb_heap_storage::Storage;
 use jillclimb_policy::{Budget, Fault, Host, Resource};
+use jillclimb_programs::ScriptOrModule;
 use jillclimb_promise_elements::Element;
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use jillclimb_value::{ModuleName, ObjectId, RealmId, Value};
@@ -39,6 +40,7 @@ pub struct Jobs<H: JobHost> {
     slots: Storage<H::JobBuffer>,
     free: Option<u32>,
     ready: List,
+    pending: Option<List>,
 }
 
 impl<H: JobHost> Jobs<H> {
@@ -47,11 +49,52 @@ impl<H: JobHost> Jobs<H> {
             slots: Storage::empty(),
             free: None,
             ready: List::EMPTY,
+            pending: None,
         }
     }
 
     pub const fn ready(&self) -> u32 {
         self.ready.count
+    }
+
+    /// During dispatch, hold new reactions until the issuing script is
+    /// retained. The outer scheduler has no script and needs no capture.
+    pub const fn capture(&mut self) -> Result<Capturing<'_, H>, Fault<H::Error>> {
+        if self.pending.is_some() {
+            return Err(Fault::InvalidState);
+        }
+        self.pending = Some(List::EMPTY);
+        Ok(Capturing(self))
+    }
+
+    pub fn needs_source(&self) -> bool {
+        self.pending.is_some_and(|jobs| jobs.count != 0)
+    }
+
+    pub async fn publish(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        source: Option<ScriptOrModule>,
+    ) -> Result<(), Fault<H::Error>> {
+        let pending = self.pending.ok_or(Fault::InvalidState)?;
+        if pending.count == 0 {
+            return Err(Fault::InvalidState);
+        }
+        let slots = self.slots.write()?;
+        let mut list = pending;
+        while list.count != 0 {
+            budget.charge_fuel(host, 1).await?;
+            let slot = slots.get_mut(index(list.first)?).ok_or(Fault::Capacity)?;
+            let Some(Payload::Job(queued)) = &mut slot.payload else {
+                return Err(Fault::InvalidState);
+            };
+            queued.context.source = source;
+            list = list.rest(slot.next).ok_or(Fault::InvalidState)?;
+        }
+        self.ready.append(slots, pending)?;
+        self.pending = Some(List::EMPTY);
+        Ok(())
     }
 
     /// The charged extent also determines snapshot size and future growth.
@@ -128,7 +171,18 @@ impl<H: JobHost> Jobs<H> {
             promise: promise.pair.promise,
             reactions,
         };
-        self.attach(host, budget, promise, Queued { job, realm })
+        self.attach(
+            host,
+            budget,
+            promise,
+            Queued {
+                job,
+                context: JobContext {
+                    realm,
+                    source: None,
+                },
+            },
+        )
     }
 
     fn attach(
@@ -228,7 +282,10 @@ impl<H: JobHost> Jobs<H> {
                     thenable,
                     then: then.function,
                 },
-                realm: then.realm,
+                context: JobContext {
+                    realm: then.realm,
+                    source: None,
+                },
             },
             None,
         )?;
@@ -491,7 +548,20 @@ impl<H: JobHost> Jobs<H> {
         }
         let next = free.next;
         budget.check(host)?;
-        let list = dormant.unwrap_or(&mut self.ready);
+        let list = match dormant {
+            Some(list) => list,
+            None if matches!(
+                payload,
+                Payload::Job(Queued {
+                    job: Job::Import(_),
+                    ..
+                })
+            ) =>
+            {
+                &mut self.ready
+            }
+            None => self.pending.as_mut().unwrap_or(&mut self.ready),
+        };
         if let Payload::Request(owner, _) = payload
             && list.count != 0
         {
@@ -523,6 +593,20 @@ impl<H: JobHost> Default for Jobs<H> {
     }
 }
 
+pub struct Capturing<'a, H: JobHost>(&'a mut Jobs<H>);
+
+impl<H: JobHost> Capturing<'_, H> {
+    pub const fn jobs(&mut self) -> &mut Jobs<H> {
+        self.0
+    }
+}
+
+impl<H: JobHost> Drop for Capturing<'_, H> {
+    fn drop(&mut self) {
+        self.0.pending = None;
+    }
+}
+
 /// Holds exclusive access to the staged reactions until the heap and
 /// queue can commit together. No callback or suspension may intervene.
 pub struct SettlementPlan<'a, H: JobHost> {
@@ -544,7 +628,11 @@ impl<H: JobHost> SettlementPlan<'_, H> {
                 return Err(Fault::InvalidState);
             }
             quota.check(host)?;
-            self.jobs.ready.append(slots, reactions)?;
+            self.jobs
+                .pending
+                .as_mut()
+                .unwrap_or(&mut self.jobs.ready)
+                .append(slots, reactions)?;
         }
         self.promise.state = State::Settled {
             result: self.result,
@@ -1271,11 +1359,19 @@ pub enum Job {
     ImportReaction(ImportReaction),
 }
 
+/// `HostEnqueuePromiseJob` fixes two independent identities. A null source
+/// ends the search for a referrer, including at a nested checkpoint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct JobContext {
+    pub realm: RealmId,
+    pub source: Option<ScriptOrModule>,
+}
+
 /// A job's realm survives revocation of any proxy in its callback chain.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Queued {
     pub job: Job,
-    pub realm: RealmId,
+    pub context: JobContext,
 }
 
 impl Queued {
@@ -1283,7 +1379,7 @@ impl Queued {
         if matches!(self.job, Job::ImportReaction(_)) && realm != RealmId::PRIMARY {
             return Err(Fault::InvalidState);
         }
-        self.realm = realm;
+        self.context.realm = realm;
         Ok(())
     }
 
@@ -1291,7 +1387,10 @@ impl Queued {
     const fn primary(job: Job) -> Self {
         Self {
             job,
-            realm: RealmId::PRIMARY,
+            context: JobContext {
+                realm: RealmId::PRIMARY,
+                source: None,
+            },
         }
     }
 }
@@ -1518,13 +1617,13 @@ impl<H: JobHost> Restore<'_, H> {
         &mut self,
         source: &mut Promise,
         reactions: Reactions,
-        realm: Option<RealmId>,
+        context: Option<JobContext>,
     ) -> Result<(), SnapshotError<H::Error, C>> {
         let job = Job::Reaction {
             promise: source.pair.promise,
             reactions,
         };
-        self.attach(source, job, realm)
+        self.attach(source, job, context)
     }
 
     pub fn import_reaction<C>(
@@ -1532,18 +1631,14 @@ impl<H: JobHost> Restore<'_, H> {
         promise: &mut Promise,
         evaluation: &mut Promise,
         namespace: ObjectId,
-        ready: bool,
+        context: Option<JobContext>,
     ) -> Result<(), SnapshotError<H::Error, C>> {
         let reaction =
             ImportReaction::new(promise, evaluation, namespace).ok_or(SnapshotError::Invalid)?;
         let phase = promise
             .phase(Phase::Unlinked(Owner::ImportReaction))
             .ok_or(SnapshotError::Invalid)?;
-        self.attach(
-            evaluation,
-            Job::ImportReaction(reaction),
-            ready.then_some(RealmId::PRIMARY),
-        )?;
+        self.attach(evaluation, Job::ImportReaction(reaction), context)?;
         *phase = Phase::Queued(Owner::ImportReaction);
         Ok(())
     }
@@ -1552,11 +1647,11 @@ impl<H: JobHost> Restore<'_, H> {
         &mut self,
         source: &mut Promise,
         job: Job,
-        realm: Option<RealmId>,
+        context: Option<JobContext>,
     ) -> Result<(), SnapshotError<H::Error, C>> {
         if !source.handled()
             || self.jobs.free.is_none()
-            || source.result().is_some() != realm.is_some()
+            || source.result().is_some() != context.is_some()
         {
             return Err(SnapshotError::Invalid);
         }
@@ -1566,7 +1661,10 @@ impl<H: JobHost> Restore<'_, H> {
             self.budget,
             Payload::Job(Queued {
                 job,
-                realm: realm.unwrap_or(RealmId::PRIMARY),
+                context: context.unwrap_or(JobContext {
+                    realm: RealmId::PRIMARY,
+                    source: None,
+                }),
             }),
             list,
         )?;
@@ -1578,6 +1676,7 @@ impl<H: JobHost> Restore<'_, H> {
         source: &mut Promise,
         thenable: ObjectId,
         then: Callback,
+        origin: Option<ScriptOrModule>,
     ) -> Result<(), SnapshotError<H::Error, C>> {
         if source.pair.promise == thenable {
             return Err(SnapshotError::Invalid);
@@ -1592,7 +1691,10 @@ impl<H: JobHost> Restore<'_, H> {
             Owner::Thenable,
             Queued {
                 job,
-                realm: then.realm,
+                context: JobContext {
+                    realm: then.realm,
+                    source: origin,
+                },
             },
         )
     }

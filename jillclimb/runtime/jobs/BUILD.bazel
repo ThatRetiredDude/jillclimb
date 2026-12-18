@@ -12,6 +12,7 @@ interpreter_library(
         "//jillclimb/runtime/builtins/promise_elements",
         "//jillclimb/runtime/heap_storage",
         "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/programs",
         "//jillclimb/runtime/snapshot",
         "//jillclimb/runtime/value",
     ],

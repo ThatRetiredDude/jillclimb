@@ -18,6 +18,12 @@ const MODULE: &str = r#"(module
     (func (export "plus") (result i32)
       (call $effect (i32.load8_u (i32.const 9)))))"#;
 
+const TABLE_IMPORT: &str = r#"
+    const table = new WebAssembly.Table({element:"externref", initial:1});
+    const get = table.get.bind(table, {valueOf: eval.bind(null, "import('dep'); 0")});
+    get
+"#;
+
 fn capture(host: &Javascript<'_>) -> (Checkpoint, Stream) {
     let mut stream = Stream::default();
     let checkpoint = host
@@ -433,4 +439,134 @@ fn memory_mirror_ownership() {
     let live = run(realm.execute(&check)).unwrap();
     let restored = run(resumed.execute(&check)).unwrap();
     assert_eq!((live, restored), (Value::Number(0.0), Value::Number(0.0)));
+}
+
+fn script(realm: &Realm<'_, Javascript<'_>>, source: &str) -> Value {
+    let code = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &conformance_policy(),
+    ))
+    .unwrap();
+    run(realm.execute(&code)).unwrap()
+}
+
+fn with_imports(setup: &[&str], test: impl Fn(&Realm<'_, Javascript<'_>>)) {
+    let policy = conformance_policy();
+    let limits = Limits::default();
+    let wasm = Wasm::default();
+    let js = Javascript::new(&wasm, policy.clone(), limits).with_imports();
+    let realm = run(jillclimb_extension_wasm::realm(&js, &policy, SERVICE)).unwrap();
+    for source in setup {
+        script(&realm, source);
+    }
+    let mut output = Output::new(Encoding::Fixed);
+    let js_saved = realm.snapshot(&mut output).unwrap();
+    let (saved, stream) = capture(&js);
+    let fresh = Wasm::default();
+    let host = Javascript::new(&fresh, policy.clone(), limits).with_imports();
+    let bridge = run(Bridge::restore(
+        &fresh,
+        policy.clone(),
+        limits,
+        &saved,
+        &mut Reader(&stream.0),
+    ))
+    .unwrap();
+    *host.bridge.lock().unwrap() = Some(bridge);
+    let resumed = run(Realm::restore(
+        &host,
+        &policy,
+        &js_saved,
+        &mut output.input(),
+    ))
+    .unwrap();
+    saved.trusted_rebind(&resumed, SERVICE).unwrap();
+
+    test(&realm);
+    test(&resumed);
+}
+
+fn check_referrer(realm: &Realm<'_, Javascript<'_>>, source: &str) {
+    assert_eq!(
+        realm
+            .pending_module(|r| r.referrer().source() == Some(source))
+            .unwrap(),
+        Some(true)
+    );
+}
+
+/// Indirect eval during Wasm argument coercion must use the guest caller
+/// even after the private adapter and bound functions cross a checkpoint.
+#[test]
+fn wasm_adapter_forwards_guest_referrer() {
+    with_imports(&[TABLE_IMPORT], |realm| {
+        let source = "get()";
+        script(realm, source);
+        check_referrer(realm, source);
+    });
+}
+
+/// Replacing a strict tail caller with an adapter preserves the defining
+/// script, even when the older guest frame belongs to a different script.
+#[test]
+fn wasm_adapter_forwards_tail_referrer() {
+    with_imports(&[TABLE_IMPORT], |realm| {
+        let source = "'use strict'; const tail = () => get();";
+        script(realm, source);
+        script(realm, "tail()");
+        check_referrer(realm, source);
+    });
+}
+
+/// A host call has no ambient script. Private Wasm frames must not grant
+/// their own loader identity to eval.
+#[test]
+fn wasm_adapter_cannot_supply_detached_referrer() {
+    with_imports(&[TABLE_IMPORT], |realm| {
+        let Value::Object(get) = script(realm, "get") else {
+            panic!()
+        };
+        let outcome = run(realm.call(get, Value::Undefined, &[]));
+        assert!(matches!(
+            outcome,
+            Err(jillclimb::ExecutionError::Fault(
+                jillclimb::Fault::MissingCapability(jillclimb::Capability::ModuleLoader)
+            ))
+        ));
+    });
+}
+
+/// A bound Wasm callback in a ready Promise reaction forwards the source
+/// that enqueued the job.
+#[test]
+fn wasm_adapter_forwards_job_referrer() {
+    with_imports(&[TABLE_IMPORT], |realm| {
+        let source = "Promise.resolve().then(get)";
+        script(realm, source);
+        assert!(run(realm.run_next_job()).unwrap());
+        check_referrer(realm, source);
+    });
+}
+
+/// A suspended adapter uses its job's script or the strict tail caller
+/// it replaced. Serializing its activation cannot change either identity.
+#[test]
+fn wasm_instantiation_forwards_referrer_after_await() {
+    let bytes = wat(r#"(module (import "js" "f" (func)))"#);
+    let setup = format!(
+        r#"const bytes = new Uint8Array({bytes:?});
+           const bindings = Object.defineProperty({{}}, "js", {{
+               get: eval.bind(null, "import('dep'); ({{f: Math.abs}})")
+           }});"#
+    );
+    let direct = "WebAssembly.instantiate(bytes, bindings)";
+    let tail = "'use strict'; const make = () => WebAssembly.instantiate(bytes, bindings)";
+    for (before, invoke, source) in [("", direct, direct), (tail, "make()", tail)] {
+        with_imports(&[&setup, before, invoke], |realm| {
+            assert!(run(realm.run_next_job()).unwrap());
+            check_referrer(realm, source);
+        });
+    }
 }

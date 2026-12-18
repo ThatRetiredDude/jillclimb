@@ -310,7 +310,10 @@ impl Instance {
                 &mut input,
                 &mut instance.heap,
                 0,
-                |_| false,
+                jillclimb_job_snapshot::Links {
+                    valid_bigint: |_| false,
+                    resolve: |_| Ok(None)
+                },
                 |input, heap, id| {
                     input.check()?;
                     Ok(matches!(heap.kind(id)?,ObjectKind::Builtin(b) if b.is_constructor()))
@@ -726,7 +729,10 @@ fn check_elements(
         &mut input,
         &mut instance.heap,
         0,
-        |_| false,
+        jillclimb_job_snapshot::Links {
+            valid_bigint: |_| false,
+            resolve: |_| Ok(None),
+        },
         |_, _, _| Ok(false),
     ))?;
     input.finish()
@@ -834,7 +840,10 @@ fn changed_views_during_realm_capture() {
             .unwrap();
         promise = plan.commit(&host, &mut budget).unwrap();
         assert_eq!(promise.result(), Some(outcome));
-        assert_eq!(jobs.peek().unwrap().unwrap().realm, RealmId::PRIMARY);
+        assert_eq!(
+            jobs.peek().unwrap().unwrap().context.realm,
+            RealmId::PRIMARY
+        );
         assert_eq!(budget.used(Resource::Jobs), 1);
     }
 }
@@ -896,7 +905,10 @@ fn captured_reaction_realm() {
                 &mut input,
                 &mut heap,
                 0,
-                |_| false,
+                jillclimb_job_snapshot::Links {
+                    valid_bigint: |_| false,
+                    resolve: |_| Ok(None),
+                },
                 |_, _, _| Ok(false),
             ));
             if jobs.is_err() {
@@ -1473,7 +1485,10 @@ fn partial_job_restore_releases_the_arena() {
                         &mut a,
                         &mut b,
                         THENABLE,
-                        matches!(cut, Link::ReadyTooSoon),
+                        matches!(cut, Link::ReadyTooSoon).then_some(jillclimb_jobs::JobContext {
+                            realm: jillclimb_value::RealmId::PRIMARY,
+                            source: None,
+                        }),
                     )?;
                     if matches!(cut, Link::ExtraReaction) {
                         staged.reaction(&mut b, FORWARD, None)?;

@@ -12,7 +12,7 @@ use jillclimb_bytecode::{CallKind, FunctionId, FunctionKind, Instruction, Progra
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, OwnQuery, Source, WorkStep};
 use jillclimb_collection::{CollectionAccess, Collections};
 use jillclimb_compile_permission::StringCompilationHost;
-use jillclimb_cursor::Cursor;
+use jillclimb_cursor::{Cursor, Origin};
 use jillclimb_derived::{Derived, Fields};
 use jillclimb_environment::{
     EnvironmentAccess, EnvironmentArena, EnvironmentId, Environments, ScopeBuffer, TailScopes,
@@ -26,7 +26,7 @@ use jillclimb_intrinsic::{
     ArrayMethod, AsyncFunctionMethod, Builtin, DisposableMethod, FunctionMethod, GeneratorMethod,
     Intrinsic,
 };
-use jillclimb_jobs::{Callbacks, JobHost, Jobs, Resumption};
+use jillclimb_jobs::{Callbacks, JobContext, JobHost, Jobs, Resumption};
 use jillclimb_policy::{Budget, Fault, Host, Stop};
 use jillclimb_programs::{CodeId, Pending, ProgramHost, Programs};
 use jillclimb_realm_permission::SecondaryRealmHost;
@@ -51,6 +51,28 @@ pub enum Activation {
 }
 
 impl Activation {
+    pub fn source(&self) -> Option<ActiveSource> {
+        match self {
+            Self::Guest(cursor) => match cursor.origin {
+                Origin::Defining => Some(
+                    cursor
+                        .code
+                        .map_or(ActiveSource::Borrowed, ActiveSource::Code),
+                ),
+                Origin::Adapter { replaced } => replaced.map(ActiveSource::Code),
+            },
+            Self::Native(native) => match native.origin {
+                NativeOrigin::Tail(Tail::Guest(id)) => Some(ActiveSource::Code(id)),
+                NativeOrigin::Job(job) => {
+                    Some(job.source.map_or(ActiveSource::Detached, |source| {
+                        ActiveSource::Code(source.code())
+                    }))
+                }
+                NativeOrigin::Tail(Tail::Native) | NativeOrigin::Forward => None,
+            },
+        }
+    }
+
     /// The current snapshot format cannot represent native cleanup.
     pub const fn disposing(&self) -> bool {
         matches!(
@@ -107,7 +129,7 @@ pub struct Native {
     target: Option<Invocation>,
     destination: Option<Register>,
     resume: Option<Resume>,
-    tail: Option<Tail>,
+    origin: NativeOrigin,
 }
 
 impl Native {
@@ -117,7 +139,7 @@ impl Native {
             target,
             destination: None,
             resume: None,
-            tail: None,
+            origin: NativeOrigin::Forward,
         }
     }
 
@@ -141,7 +163,7 @@ impl Native {
         if let Some(Resume::Method(Method::Builtin(next))) = &self.resume {
             return next.forwards();
         }
-        if self.tail.is_none() {
+        if !matches!(self.origin, NativeOrigin::Tail(_)) {
             return false;
         }
         if let Some(Resume::Method(Method::ProxyCall(next))) = &self.resume {
@@ -235,7 +257,7 @@ impl Native {
             } else {
                 return Err(Fault::InvalidState);
             };
-            self.tail = None;
+            self.origin = NativeOrigin::Forward;
             return Ok((target.destination.take(), output));
         }
         if self.draining().is_none() {
@@ -469,15 +491,29 @@ pub enum SuperCall {
     Bind(ObjectId),
 }
 
-pub enum Flow {
-    Async(Async),
-    Generator(Generator),
-    SuperCall(SuperCall),
-    Run,
+/// Top-level jobs return to the scheduler after one turn. A guest
+/// checkpoint needs a borrow proving that no module needs advancement.
+pub enum JobEntry<'a> {
+    TopLevel,
+    Checkpoint(Option<jillclimb_module_state::NestedJobs<'a>>),
+}
+
+/// Actions that borrow the call machinery. Guest instructions and dynamic
+/// compilation can run without its argument and dispatch temporaries.
+pub enum CallAction {
+    Checkpoint,
+    Super(SuperCall),
     Invoke(Invocation, Input),
     /// The native frame owns the arguments. Poll the handler after the
     /// invocation and frame setup futures have returned.
     Dispatch(ObjectKind, Invocation),
+}
+
+pub enum Flow {
+    Call(CallAction),
+    Async(Async),
+    Generator(Generator),
+    Run,
     Dynamic(Dynamic),
     /// Deliver a guest completion to the current caller. Terminal faults
     /// never enter this path.
@@ -520,11 +556,11 @@ impl Flow {
         {
             kind == CallKind::StrictEval
         } else {
-            return Ok(Self::Invoke(target, args));
+            return Ok(Self::Call(CallAction::Invoke(target, args)));
         };
         let heap = heap.ok_or(Fault::InvalidState)?;
         if target.callee != heap.intrinsic(Intrinsic::Eval)? {
-            return Ok(Self::Invoke(target, args));
+            return Ok(Self::Call(CallAction::Invoke(target, args)));
         }
         let view = stack.top()?;
         let Activation::Guest(caller) = view.context else {
@@ -603,17 +639,11 @@ impl Dynamic {
         let mut retained = None;
         // OrdinaryFunctionCreate and PerformEval inherit the active script
         // or module even across forwarding built-ins such as Reflect.apply.
-        let caller = match Self::source(host, stack)? {
-            None => Caller::Detached,
-            Some(Activation::Guest(cursor)) => match cursor.code {
-                Some(id) => Caller::Retained(id),
-                None => Caller::Script(root.ok_or(Fault::InvalidState)?, &mut retained),
-            },
-            Some(Activation::Native(native)) => {
-                let Some(Tail::Guest(id)) = native.tail else {
-                    return Err(Fault::InvalidState);
-                };
-                Caller::Retained(id)
+        let caller = match ActiveSource::nearest(host, stack)? {
+            ActiveSource::Detached => Caller::Detached,
+            ActiveSource::Code(id) => Caller::Retained(id),
+            ActiveSource::Borrowed => {
+                Caller::Script(root.ok_or(Fault::InvalidState)?, &mut retained)
             }
         };
         match self {
@@ -705,19 +735,6 @@ impl Dynamic {
         }
     }
 
-    fn source<'a, H>(
-        host: &H,
-        stack: &'a mut Stack<'_, H, Activation>,
-    ) -> Result<Option<&'a mut Activation>, Fault<H::StackError>>
-    where
-        H: StackHost<Activation>,
-    {
-        stack.nearest(host, |context| match context {
-            Activation::Guest(_) => true,
-            Activation::Native(native) => matches!(native.tail, Some(Tail::Guest(_))),
-        })
-    }
-
     fn save_root<H>(
         host: &H,
         stack: &mut Stack<'_, H, Activation>,
@@ -727,7 +744,9 @@ impl Dynamic {
         H: StackHost<Activation>,
     {
         if let Some(id) = retained {
-            let Some(Activation::Guest(cursor)) = Self::source(host, stack)? else {
+            let Some(Activation::Guest(cursor)) =
+                stack.nearest(host, |frame| frame.source().is_some())?
+            else {
                 return Err(Fault::InvalidState);
             };
             if cursor.code.is_some() {
@@ -736,6 +755,60 @@ impl Dynamic {
             cursor.code = Some(id);
         }
         Ok(())
+    }
+}
+
+/// Transparent forwarders supply no context. Detached code and a job with
+/// no script both end the search, even on a reentrant interpreter stack.
+#[derive(Clone, Copy)]
+pub enum ActiveSource {
+    Detached,
+    Code(CodeId),
+    Borrowed,
+}
+
+impl ActiveSource {
+    fn nearest<H>(
+        host: &H,
+        stack: &mut Stack<'_, H, Activation>,
+    ) -> Result<Self, Fault<H::StackError>>
+    where
+        H: StackHost<Activation>,
+    {
+        Ok(stack
+            .nearest(host, |frame| frame.source().is_some())?
+            .and_then(|frame| frame.source())
+            .unwrap_or(Self::Detached))
+    }
+
+    /// Resolve the issuing activation before a new job can run. A dormant
+    /// reaction needs no source and a borrowed script is retained only once.
+    pub async fn publish<H>(
+        frame: Option<Self>,
+        host: &H,
+        stack: &mut Stack<'_, H, Activation>,
+        root: Option<&Program<&[u8]>>,
+        programs: &mut Programs<H>,
+        jobs: &mut Jobs<H>,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: StackHost<Activation, StackError = <H as Host>::Error> + ProgramHost + JobHost,
+    {
+        let active = match frame {
+            Some(active) => active,
+            None => Self::nearest(host, stack)?,
+        };
+        let source = match active {
+            Self::Detached => None,
+            Self::Code(id) => programs.script_or_module(id)?,
+            Self::Borrowed => {
+                let root = root.ok_or(Fault::InvalidState)?;
+                let id = pin!(programs.retain(host, stack.budget(), root)).await?;
+                Dynamic::save_root(host, stack, Some(id))?;
+                programs.script_or_module(id)?
+            }
+        };
+        pin!(jobs.publish(host, stack.budget(), source)).await
     }
 }
 
@@ -794,7 +867,7 @@ where
                 pin!(self.heap.collect(self.host, stack.budget())).await?;
                 BuiltinStep::Return(Value::Undefined)
             }
-            HostResult::RunPromiseJobs => return pin!(self.checkpoint(stack)).await,
+            HostResult::RunPromiseJobs => return Ok(Flow::Call(CallAction::Checkpoint)),
             HostResult::Error(kind) => BuiltinStep::Error(kind),
             HostResult::CreateRealm(setup) => return Ok(Flow::Dynamic(Dynamic::Realm(setup))),
             HostResult::EvaluateScript(source) => {
@@ -1035,7 +1108,7 @@ where
             )),
             SuperCall::Invoke(mut target, input) => {
                 target.new_target = Some(derived.new_target());
-                Ok(Flow::Invoke(target, input))
+                Ok(Flow::Call(CallAction::Invoke(target, input)))
             }
             SuperCall::Bind(object) => {
                 let step =
@@ -1084,7 +1157,12 @@ where
             && target.destination.is_none()
         {
             target.destination = caller.destination;
-            return Ok(Entry::Replace(None, native.tail.unwrap_or(Tail::Native)));
+            let tail = match native.origin {
+                NativeOrigin::Tail(tail) => tail,
+                NativeOrigin::Forward => Tail::Native,
+                NativeOrigin::Job(_) => return Err(Fault::InvalidState),
+            };
+            return Ok(Entry::Replace(None, tail));
         }
         if let Activation::Guest(caller) = view.context
             && caller.function.is_some()
@@ -1105,7 +1183,11 @@ where
                 } else {
                     None
                 };
-                return Ok(Entry::Replace(previous, Tail::Guest(code)));
+                let tail = match caller.origin {
+                    Origin::Defining => Tail::Guest(code),
+                    Origin::Adapter { replaced } => replaced.map_or(Tail::Native, Tail::Guest),
+                };
+                return Ok(Entry::Replace(previous, tail));
             }
         }
         Ok(Entry::Push)
@@ -1189,7 +1271,7 @@ where
             function,
             environment,
         };
-        let Some(context) = pin!(closure.enter(
+        let Some(mut context) = pin!(closure.enter(
             host,
             stack.budget(),
             self.heap,
@@ -1202,6 +1284,14 @@ where
             return Ok(Flow::error(ErrorKind::Type));
         };
         let registers = usize::try_from(meta.registers).map_err(|_| Fault::Overflow)?;
+        if self.programs.is_adapter(code)? {
+            let replaced = if let Entry::Replace(_, Tail::Guest(id)) = entry {
+                Some(id)
+            } else {
+                None
+            };
+            context.origin = Origin::Adapter { replaced };
+        }
         let previous = match entry {
             Entry::Replace(base, _) => base,
             Entry::Push => None,
@@ -1314,7 +1404,7 @@ where
             .await?;
             return complete(host, stack, done);
         }
-        Ok(Flow::Dispatch(kind, target))
+        Ok(Flow::Call(CallAction::Dispatch(kind, target)))
     }
 
     /// Accessors may be extracted and called with any receiver. Validate
@@ -1605,7 +1695,7 @@ where
         };
         // Dropping an intervening tail caller cannot make its call a
         // direct invocation of an intrinsic reaction by a Promise job.
-        if native.tail.is_some()
+        if matches!(native.origin, NativeOrigin::Tail(_))
             || stack.is_empty()
             || !matches!(
                 stack.top()?.context,
@@ -1624,12 +1714,39 @@ where
     pub async fn job(
         &mut self,
         stack: &mut Stack<'_, H, Activation>,
+        entry: JobEntry<'_>,
     ) -> Result<Flow, Fault<H::Error>> {
-        let realm = self.jobs.peek()?.ok_or(Fault::InvalidState)?.realm;
+        match entry {
+            JobEntry::TopLevel => {
+                if !stack.is_empty() {
+                    return Err(Fault::InvalidState);
+                }
+            }
+            JobEntry::Checkpoint(permit) => {
+                if permit.is_none() || self.jobs.ready() == 0 {
+                    return complete(self.host, stack, BuiltinStep::Return(Value::Undefined));
+                }
+                let Activation::Native(native) = stack.top()?.context else {
+                    return Err(Fault::InvalidState);
+                };
+                native.resume = Some(Resume::Checkpoint);
+            }
+        }
+        let queued = self.jobs.peek()?.ok_or(Fault::InvalidState)?;
+        if matches!(queued.job, jillclimb_jobs::Job::Import(_)) {
+            return Err(Fault::MissingCapability(
+                jillclimb_policy::Capability::ModuleLoader,
+            ));
+        }
+        let context = queued.context;
+        let realm = context.realm;
         self.heap.enter_realm(realm)?;
         pin!(stack.push(
             self.host,
-            Activation::Native(Native::new(realm, None)),
+            Activation::Native(Native {
+                origin: NativeOrigin::Job(context),
+                ..Native::new(realm, None)
+            }),
             0,
             Arguments::Values(&[])
         ))
@@ -1645,27 +1762,6 @@ where
         advance(self.host, stack, &step, |next| {
             Resume::Method(Method::Promise(next))
         })
-    }
-
-    /// Resume the shell's call after each job. New reactions go to the
-    /// back of the same FIFO. Never bypass an import at the head.
-    async fn checkpoint(
-        &mut self,
-        stack: &mut Stack<'_, H, Activation>,
-    ) -> Result<Flow, Fault<H::Error>> {
-        let Some(queued) = self.jobs.peek()? else {
-            return complete(self.host, stack, BuiltinStep::Return(Value::Undefined));
-        };
-        if matches!(queued.job, jillclimb_jobs::Job::Import(_)) {
-            return Err(Fault::MissingCapability(
-                jillclimb_policy::Capability::ModuleLoader,
-            ));
-        }
-        let Activation::Native(native) = stack.top()?.context else {
-            return Err(Fault::InvalidState);
-        };
-        native.resume = Some(Resume::Checkpoint);
-        pin!(self.job(stack)).await
     }
 
     pub async fn resume(
@@ -1686,7 +1782,7 @@ where
             Resume::Checkpoint => {
                 return match result {
                     Err(reason) => complete(host, stack, BuiltinStep::Throw(reason)),
-                    Ok(_) => pin!(self.checkpoint(stack)).await,
+                    Ok(_) => Ok(Flow::Call(CallAction::Checkpoint)),
                 };
             }
             Resume::Async(next) => return next.complete(stack, result),
@@ -2110,6 +2206,13 @@ enum Tail {
     Guest(CodeId),
 }
 
+#[derive(Clone, Copy, Debug)]
+enum NativeOrigin {
+    Forward,
+    Tail(Tail),
+    Job(JobContext),
+}
+
 enum Entry {
     Push,
     Replace(Option<TailScopes>, Tail),
@@ -2144,9 +2247,9 @@ impl Entry {
         H: StackHost<Activation>,
     {
         let frame = Activation::Native(Native {
-            tail: match self {
-                Self::Push => None,
-                Self::Replace(_, tail) => Some(tail),
+            origin: match self {
+                Self::Push => NativeOrigin::Forward,
+                Self::Replace(_, tail) => NativeOrigin::Tail(tail),
             },
             ..Native::new(realm, Some(*target))
         });
@@ -2279,7 +2382,7 @@ where
     // Convert only the callback stored on the frame. A complete method
     // can pop without materializing a second, larger call step.
     native.resume = Some(convert(*resume));
-    Ok(Flow::Invoke(target, Input::Native(input)))
+    Ok(Flow::Call(CallAction::Invoke(target, Input::Native(input))))
 }
 
 /// A completed handler has no guest continuation. Consume its result

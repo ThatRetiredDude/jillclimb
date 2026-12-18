@@ -14,6 +14,7 @@ interpreter_library(
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/jobs",
         "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/programs",
         "//jillclimb/runtime/snapshot",
         "//jillclimb/runtime/value",
     ],

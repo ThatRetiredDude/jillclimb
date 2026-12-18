@@ -224,7 +224,7 @@ fn invalid_source_rolls_back_the_native_handler() {
             );
             assert_eq!(budget.used(Resource::Jobs), 1);
             let queued = jobs.peek().unwrap().unwrap();
-            assert_eq!(queued.realm, heap.realm());
+            assert_eq!(queued.context.realm, heap.realm());
             assert_eq!(jobs.pop(&Local, &mut budget).unwrap(), Some(queued.job));
             assert_eq!(
                 queued.job,

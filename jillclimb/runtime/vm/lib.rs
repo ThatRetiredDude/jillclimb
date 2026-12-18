@@ -35,7 +35,7 @@ use jillclimb_module_jobs::{Dispatch, ModuleResult};
 use jillclimb_module_state::{ModuleStateHost, Modules, Prior, Readiness, Stage};
 use jillclimb_modules::Instance;
 use jillclimb_policy::{Budget, Capability, Fault, Host, Policy, Resource};
-use jillclimb_programs::{CodeId, Pending, ProgramHost, Programs};
+use jillclimb_programs::{AdapterId, CodeId, Pending, ProgramHost, Programs};
 use jillclimb_realm_lease::{Changes, ReadLease, Retirement, Slot, SnapshotWait, WriteLease};
 use jillclimb_realm_permission::SecondaryRealmHost;
 use jillclimb_shared_wait::{Agent, Delivery, Reason, WaitQueue};
@@ -44,7 +44,9 @@ use jillclimb_snapshot::{
 };
 use jillclimb_suspension::{SuspensionAccess, Suspensions};
 use jillclimb_value::{BigIntId, ObjectId, RealmId, StringId, Value};
-use jillclimb_vm_call::{Activation, Async, CallArgs, Calls, Flow, Generator, GuestError};
+use jillclimb_vm_call::{
+    Activation, Async, CallAction, CallArgs, Calls, Flow, Generator, GuestError,
+};
 use jillclimb_vm_dynamic::DynamicCompiler;
 use jillclimb_vm_flow::{Step, write};
 use jillclimb_vm_step::Action;
@@ -812,6 +814,33 @@ impl<'h, H: Runtime> Realm<'h, H> {
         result
     }
 
+    /// Install a trusted host API implemented in JavaScript. Its frames
+    /// forward the active script or module and have no import identity of
+    /// their own. Never install guest-supplied code as an adapter.
+    pub async fn install_adapter<B>(
+        &self,
+        program: &Program<B>,
+    ) -> Result<(), ExecutionError<H::Error>>
+    where
+        B: AsRef<[u8]> + Sync,
+    {
+        let Some(mut lease) = WriteLease::new(&self.state, self) else {
+            return Err(ExecutionError::Busy);
+        };
+        let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
+        state.budget.enter(self.host).await?;
+        program.admit(self.host, &mut state.budget)?;
+        let adapter = pin!(
+            state
+                .programs
+                .retain_adapter(self.host, &mut state.budget, program)
+        )
+        .await?;
+        changes.mark();
+        let result = pin!(self.drive(state, Entry::Adapter(adapter), changes)).await;
+        state.finish(self.host, changes, result).await.map(|_| ())
+    }
+
     /// Run a program and identify its result for a possible host grant.
     /// A primitive result yields `None`. Check that the program selects the
     /// intended object before authorizing any service or shared block.
@@ -1520,11 +1549,12 @@ impl<'h, H: Runtime> Realm<'h, H> {
         let mut code = state.budget.reserve(host, Resource::MemoryBytes, memory)?;
         let mut json = jillclimb_json_builtin::WorkScope::new(&mut code);
         let (budget, work) = json.split();
+        let mut capturing = state.jobs.capture()?;
         let mut stores = Stores {
             heap: &mut state.heap,
             environments: &mut state.environments,
             programs: &mut state.programs,
-            jobs: &mut state.jobs,
+            jobs: capturing.jobs(),
             integers: &mut state.integers,
             buffers: &mut state.buffers,
             agent: self.agent.as_ref(),
@@ -1537,7 +1567,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
         loop {
             // Dispatch finishes the same invocation. Do not introduce
             // another credit or cancellation poll after entering the frame.
-            if !matches!(flow, Flow::Dispatch(..)) {
+            if !matches!(flow, Flow::Call(CallAction::Dispatch(..))) {
                 pin!(stack.budget().fuel(host, 0))
                     .await
                     .map_err(jillclimb_policy::Stop::fault)?;
@@ -1545,18 +1575,19 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     return Err(ExecutionError::Fault(fault));
                 }
             }
+            // Dispatch and suspension can pop the issuing frame. Transparent
+            // native calls leave their defining caller on the stack.
+            let source = if stack.is_empty() {
+                None
+            } else {
+                stack.top()?.context.source()
+            };
             // One pending dispatch result avoids duplicating large temporaries
             // for each handler in an unoptimized native frame.
             let next = match flow {
                 Flow::Run => pin!(self.guest(&mut stack, root, &mut stores, changes)).await,
-                Flow::Invoke(target, input) => {
-                    let mut calls = stores.calls(host)?;
-                    changes.mark();
-                    pin!(calls.start(&mut stack, target, CallArgs::from(&input))).await
-                }
-                Flow::Dispatch(kind, target) => {
-                    let mut calls = stores.calls(host)?;
-                    pin!(calls.dispatch(&mut stack, kind, target)).await
+                Flow::Call(action) => {
+                    pin!(stores.call(host, &mut stack, &state.modules, changes, action)).await
                 }
                 Flow::Async(action) => {
                     changes.mark();
@@ -1568,11 +1599,6 @@ impl<'h, H: Runtime> Realm<'h, H> {
                         suspensions: &mut state.suspensions,
                     };
                     pin!(functions.run(&mut stack, action)).await
-                }
-                Flow::SuperCall(op) => {
-                    changes.mark();
-                    let mut calls = stores.calls(host)?;
-                    pin!(calls.derived(&mut stack, op)).await
                 }
                 Flow::Generator(action) => {
                     changes.mark();
@@ -1601,23 +1627,21 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     if stack.is_empty() {
                         return entry.finish(host, stack.budget(), &mut stores, &staged, result);
                     }
-                    let mut view = stack.top()?;
-                    if let Some(heap) = stores.heap.as_mut() {
-                        view.context.activate(heap, stores.environments)?;
-                    }
-                    if matches!(view.context, Activation::Native(_)) {
-                        let mut calls = stores.calls(host)?;
-                        pin!(calls.resume(&mut stack, result)).await
-                    } else if let Some(reason) =
-                        stores.complete_guest(host, root, &mut view, dst, result)?
-                    {
-                        finish_guest(host, &mut stack, &mut stores, Err(reason))
-                    } else {
-                        Ok(Flow::Run)
-                    }
+                    pin!(stores.resume(host, &mut stack, root, dst, result)).await
                 }
             };
             flow = next?;
+            if stores.jobs.needs_source() {
+                pin!(jillclimb_vm_call::ActiveSource::publish(
+                    source,
+                    host,
+                    &mut stack,
+                    root,
+                    stores.programs,
+                    stores.jobs
+                ))
+                .await?;
+            }
         }
     }
 
@@ -1699,7 +1723,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
                 };
             let step = match action {
                 Action::Direct(step) => step.into(),
-                Action::SuperCall(op) => return Ok(Flow::SuperCall(op)),
+                Action::SuperCall(op) => return Ok(Flow::Call(CallAction::Super(op))),
                 Action::ImportMeta(dst) => {
                     let (Some(code), Some(heap)) = (context.code, heap.as_mut()) else {
                         return Err(Fault::InvalidState);
@@ -1856,6 +1880,7 @@ enum SnapshotBlocker {
 #[derive(Clone, Copy)]
 enum Entry<'a> {
     Script(&'a Program<&'a [u8]>),
+    Adapter(AdapterId),
     Module(Instance),
     Call(Invocation, &'a [Value]),
     Job,
@@ -1875,6 +1900,13 @@ impl Entry<'_> {
     {
         let (cursor, registers) = match self {
             Self::Script(program) => (Cursor::script(), program.layout().registers),
+            Self::Adapter(adapter) => {
+                let mut cursor = Cursor::script();
+                cursor.code = Some(adapter.code());
+                cursor.origin = jillclimb_cursor::Origin::Adapter { replaced: None };
+                let registers = stores.programs.borrowed(adapter.code())?.layout().registers;
+                (cursor, registers)
+            }
             Self::Module(instance) => {
                 let cursor = instance.cursor();
                 let registers = current(None, stores.programs, &cursor)?.layout().registers;
@@ -1889,7 +1921,7 @@ impl Entry<'_> {
             Self::Job => {
                 let mut calls = stores.calls(host)?;
                 changes.mark();
-                return pin!(calls.job(stack)).await;
+                return pin!(calls.job(stack, jillclimb_vm_call::JobEntry::TopLevel)).await;
             }
         };
         let count = usize::try_from(registers).map_err(|_| Fault::Overflow)?;
@@ -2145,7 +2177,10 @@ impl<H: Runtime> State<H> {
                 input,
                 &mut heap,
                 timers,
-                valid_bigint,
+                jillclimb_job_snapshot::Links {
+                    valid_bigint,
+                    resolve: |id| programs.script_or_module(id)
+                },
                 |input, heap, id| jillclimb_constructors::is_constructor_with(
                     heap,
                     &self.programs,
@@ -2551,6 +2586,30 @@ struct Stores<'a, H: Runtime> {
 }
 
 impl<H: Runtime> Stores<'_, H> {
+    /// Keep return and unwinding temporaries off the dispatch frame while
+    /// the interpreter is polling a guest instruction.
+    async fn resume(
+        &mut self,
+        host: &H,
+        stack: &mut Stack<'_, H, Activation>,
+        root: Option<&Program<&[u8]>>,
+        dst: Option<Register>,
+        result: Result<Value, Value>,
+    ) -> Result<Flow, Fault<H::Error>> {
+        let mut view = stack.top()?;
+        if let Some(heap) = self.heap.as_mut() {
+            view.context.activate(heap, self.environments)?;
+        }
+        if matches!(view.context, Activation::Native(_)) {
+            let mut calls = self.calls(host)?;
+            pin!(calls.resume(stack, result)).await
+        } else if let Some(reason) = self.complete_guest(host, root, &mut view, dst, result)? {
+            finish_guest(host, stack, self, Err(reason))
+        } else {
+            Ok(Flow::Run)
+        }
+    }
+
     /// Advance a suspended instruction or transfer to its handler. An
     /// uncaught exception must unwind this guest frame in the dispatch loop.
     fn complete_guest(
@@ -2587,6 +2646,33 @@ impl<H: Runtime> Stores<'_, H> {
             }
         }
         Ok(None)
+    }
+
+    /// Keep call dispatch off the native stack while polling guest instructions.
+    async fn call(
+        &mut self,
+        host: &H,
+        stack: &mut Stack<'_, H, Activation>,
+        modules: &Modules<H>,
+        changes: &mut Changes,
+        action: CallAction,
+    ) -> Result<Flow, Fault<H::Error>> {
+        let mut calls = self.calls(host)?;
+        match action {
+            CallAction::Checkpoint => {
+                let entry = jillclimb_vm_call::JobEntry::Checkpoint(modules.nested_jobs());
+                pin!(calls.job(stack, entry)).await
+            }
+            CallAction::Invoke(target, input) => {
+                changes.mark();
+                pin!(calls.start(stack, target, CallArgs::from(&input))).await
+            }
+            CallAction::Dispatch(kind, target) => pin!(calls.dispatch(stack, kind, target)).await,
+            CallAction::Super(op) => {
+                changes.mark();
+                pin!(calls.derived(stack, op)).await
+            }
+        }
     }
 
     fn calls<'a>(&'a mut self, host: &'a H) -> Result<Calls<'a, H>, Fault<H::Error>> {

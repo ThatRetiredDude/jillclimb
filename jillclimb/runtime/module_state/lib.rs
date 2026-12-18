@@ -29,6 +29,10 @@ pub trait ModuleStateHost: Host {
     ) -> impl Future<Output = Result<Self::ModuleStateBuffer, Self::Error>> + Send;
 }
 
+/// Permission to drain jobs without advancing module evaluations.
+#[derive(Clone, Copy)]
+pub struct NestedJobs<'a>(core::marker::PhantomData<&'a ()>);
+
 /// Records stay in code ID order for lookup. Evaluation has its own
 /// postorder because a later import can enter an unvisited cycle elsewhere.
 pub struct Modules<H: ModuleStateHost> {
@@ -45,6 +49,16 @@ impl<H: ModuleStateHost> Modules<H> {
             len: 0,
             visited: 0,
             active: 0,
+        }
+    }
+
+    /// A nested drain cannot settle async dependencies between jobs.
+    /// Borrow this state until the drain ends so no evaluation can start.
+    pub const fn nested_jobs(&self) -> Option<NestedJobs<'_>> {
+        if self.active == 0 {
+            Some(NestedJobs(core::marker::PhantomData))
+        } else {
+            None
         }
     }
 

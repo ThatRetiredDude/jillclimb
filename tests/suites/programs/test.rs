@@ -1362,3 +1362,53 @@ fn shared_identity_restore_work() {
     });
     assert!(2 * large <= 5 * small, "small: {small}, large: {large}");
 }
+
+/// Adapter provenance belongs to an installation, never to the bytecode.
+/// Reject a module marked as an adapter or a generated import identity
+/// that points at an adapter, including on restore.
+#[test]
+fn adapter_identity() {
+    let host = Storage::default();
+    let policy = Policy::default();
+    let mut budget = Budget::new(&policy);
+    let mut programs = Programs::new();
+    let script = code();
+    let module = module();
+    let eval = code_with_goal(Goal::Eval);
+    for invalid in [&module, &eval] {
+        assert!(matches!(
+            ready(programs.retain_adapter(&host, &mut budget, invalid)),
+            Err(Fault::InvalidState)
+        ));
+    }
+    assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    let adapter_tag = save(&programs, &budget).0.len();
+    let adapter = ready(programs.retain_adapter(&host, &mut budget, &script))
+        .unwrap()
+        .code();
+    let source = ready(programs.retain(&host, &mut budget, &script)).unwrap();
+    let module_tag = save(&programs, &budget).0.len();
+    ready(programs.retain(&host, &mut budget, &module)).unwrap();
+    let eval_tag = save(&programs, &budget).0.len();
+    let (copy, memory) = ready(eval.duplicate(&host, &mut budget)).unwrap();
+    let inherited = ready(programs.adopt_from(&host, copy, memory, Some(source))).unwrap();
+    let (atoms, checkpoint) = save(&programs, &budget);
+    let (restored, _) = restore(&host, &atoms, &checkpoint, &policy).unwrap();
+    for table in [&programs, &restored] {
+        assert!(table.is_adapter(adapter).unwrap());
+        assert_eq!(table.source_of(adapter).unwrap(), None);
+        assert!(!table.is_adapter(source).unwrap());
+        assert_eq!(table.source_of(inherited).unwrap(), Some(source));
+    }
+    for (index, atom) in [
+        (module_tag, atoms[adapter_tag]),
+        (eval_tag + 1, Atom::U32(adapter.0)),
+    ] {
+        let mut invalid = atoms.clone();
+        invalid[index] = atom;
+        assert!(matches!(
+            restore(&host, &invalid, &checkpoint, &policy),
+            Err(SnapshotError::Record(SnapshotRecordError::Reference))
+        ));
+    }
+}

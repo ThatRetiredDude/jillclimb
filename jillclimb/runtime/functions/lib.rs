@@ -255,6 +255,7 @@ impl Closure {
             variable_scope: base,
             depth: 0,
             code: Some(self.code),
+            origin: jillclimb_cursor::Origin::Defining,
             function: Some(self.function),
             callee: Some(call.callee),
             construct,

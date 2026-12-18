@@ -887,3 +887,48 @@ fn profile_fuel() {
         Ok(Observed::Number(3.0))
     ));
 }
+
+/// A nested checkpoint cannot run observers ahead of a newly ready parent.
+#[test]
+fn module_checkpoint_parent() {
+    let engine = Subject::new().unwrap();
+    for checkpoint in ["", "Promise.resolve().then(() => runQueuedPromiseJobs());"] {
+        let child = format!(
+            "globalThis.allowed = true; {checkpoint}
+             await 0;
+             Promise.resolve().then(() => 0).then(() => {{ globalThis.observed = allowed; }});"
+        );
+        let run = engine.run(Grants::default(), |s| {
+            s.install_iterator_shell()?;
+            s.module(
+                "import './child'; globalThis.allowed = false;",
+                &[("./child", &child)],
+            )?;
+            s.script("observed === false && !allowed")
+        });
+        assert!(
+            matches!(run.result, Ok(Observed::Boolean(true))),
+            "{checkpoint}: {run:?}"
+        );
+    }
+}
+
+/// Dependencies reject in completion order, even during a nested drain.
+#[test]
+fn module_checkpoint_rejection() {
+    let engine = Subject::new().unwrap();
+    for checkpoint in ["", "Promise.resolve().then(() => runQueuedPromiseJobs());"] {
+        let slow = format!("{checkpoint} await 0; await 0; throw 1;");
+        let run = engine.run(Grants::default(), |s| {
+            s.install_iterator_shell()?;
+            s.module(
+                "import './slow'; import './fast';",
+                &[("./slow", &slow), ("./fast", "await 0; throw 2;")],
+            )
+        });
+        assert!(
+            matches!(run.result, Err(Error::Throw(None, Observed::Number(2.0)))),
+            "{checkpoint}: {run:?}"
+        );
+    }
+}

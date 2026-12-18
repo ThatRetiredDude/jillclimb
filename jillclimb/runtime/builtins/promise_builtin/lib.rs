@@ -997,7 +997,7 @@ where
     let Some(queued) = jobs.peek()? else {
         return Ok(None);
     };
-    if queued.realm != heap.realm() {
+    if queued.context.realm != heap.realm() {
         return Err(Fault::InvalidState);
     }
     let action = match queued.job {

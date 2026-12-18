@@ -854,7 +854,10 @@ fn interrupted_realm_selection() {
         promise = captured.commit(&host, &mut budget).unwrap();
         assert_eq!(promise.result(), Some(result));
         for _ in 1..=3 {
-            assert_eq!(jobs.peek().unwrap().unwrap().realm, RealmId::new(44));
+            assert_eq!(
+                jobs.peek().unwrap().unwrap().context.realm,
+                RealmId::new(44)
+            );
             assert!(jobs.pop(&host, &mut budget).unwrap().is_some());
         }
         assert_eq!(budget.used(Resource::Jobs), 0);
@@ -1196,7 +1199,7 @@ fn retry_mixed_import_reactions() {
             .commit(&host, &mut budget)
             .unwrap();
         assert_eq!(budget.used(Resource::Jobs), 2);
-        assert_eq!(jobs.peek().unwrap().unwrap().realm, foreign);
+        assert_eq!(jobs.peek().unwrap().unwrap().context.realm, foreign);
         assert_eq!(
             jobs.pop(&host, &mut budget).unwrap(),
             Some(Job::Reaction {
@@ -1204,7 +1207,7 @@ fn retry_mixed_import_reactions() {
                 reactions
             })
         );
-        assert_eq!(jobs.peek().unwrap().unwrap().realm, primary);
+        assert_eq!(jobs.peek().unwrap().unwrap().context.realm, primary);
         let Some(Job::ImportReaction(reaction)) = jobs.pop(&host, &mut budget).unwrap() else {
             panic!("expected the import completion")
         };
