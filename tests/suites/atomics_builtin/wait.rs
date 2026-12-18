@@ -13,17 +13,7 @@ fn count_and_reentry() {
     for policy in [Policy::default(), Policy::permissive()] {
         let script =
             |src: &str| run(compile(&Local, src, CompileOptions::default(), &policy)).unwrap();
-        let program = script(
-            "var b=new SharedArrayBuffer(4), a=new Int32Array(b), effects=''; \
-             function wait(k){var w=Atomics.waitAsync(a,0,0); if(!w.async)throw 1;\
-             w.value.then(function(v){if(v==='ok')effects+=k;});} \
-             wait('A');wait('B'); \
-             var empty=Atomics.notify(a,0,{valueOf:()=>undefined}); \
-             var count={valueOf:function(){if(Atomics.notify(a,0,1)!==1)throw 2; wait('C');return 1.5;}}; \
-             var n=Atomics.notify(a,0,count); \
-             var no=Atomics.notify(a,0,-Infinity), last=Atomics.notify(a,0,undefined); \
-             empty===0 && no===0 && n===1 && last===1 && effects==='' && Atomics.notify(a,0)===0",
-        );
+        let program = script(include_str!("wait_cases/count_and_reentry.js"));
         let realm = Realm::new(&Local, &policy);
         assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
         for _ in 0..3 {
@@ -31,7 +21,7 @@ fn count_and_reentry() {
         }
         assert!(!run(realm.run_next_job()).unwrap());
         assert_eq!(
-            run(realm.execute(&script("effects==='ABC'"))).unwrap(),
+            run(realm.execute(&script(include_str!("wait_cases/count_and_reentry_2.js")))).unwrap(),
             Value::Boolean(true)
         );
     }
@@ -43,21 +33,9 @@ fn count_and_reentry() {
 fn pending_snapshots() {
     let base = Policy::default();
     let script = |src: &str| run(compile(&Local, src, CompileOptions::default(), &base)).unwrap();
-    let setup = script(
-        "var b=new SharedArrayBuffer(16,{maxByteLength: 32}), a=new Int32Array(b), \
-         z=new BigInt64Array(b,8), log='', one=Atomics.waitAsync(a,2,0,Infinity), two=Atomics.waitAsync(z,0,0n,NaN); \
-         one.value.then(function(v){if(v==='ok')log+='A';}); \
-         two.value.then(function(v){if(v==='ok')log+='B';}); \
-         b.grow(32); var zero=Atomics.notify(a,3), first=Atomics.notify(z,0,1); \
-         one.async===true && two.async===true && one.value instanceof Promise && two.value instanceof Promise && \
-         one.value!==two.value && zero===0 && first===1 && log===''",
-    );
-    let notify = script(
-        "Promise.resolve().then(function(){log+='X';}); \
-         var second=Atomics.notify(a,2,Infinity); \
-         second===1 && Atomics.notify(z,0)===0 && b.byteLength===32 && log===''",
-    );
-    let read = script("log==='AXB' && one.value!==two.value");
+    let setup = script(include_str!("wait_cases/pending_snapshots.js"));
+    let notify = script(include_str!("wait_cases/pending_snapshots_2.js"));
+    let read = script(include_str!("wait_cases/pending_snapshots_3.js"));
     for policy in [Policy::default(), Policy::permissive()] {
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let live = Realm::new(&Local, &policy);

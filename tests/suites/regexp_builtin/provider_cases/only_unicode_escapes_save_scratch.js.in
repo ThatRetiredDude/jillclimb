@@ -1,0 +1,2 @@
+/[\\u{{{padding}61}}]/u.test("0") && /[\u{{{padding}61}}]/.test("6") &&
+            /[\\\u{{{padding}61}}]/u.test("a") && !/[\u{{{padding}61}}]/v.test("0")

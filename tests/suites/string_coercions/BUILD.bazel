@@ -4,6 +4,10 @@ host_test(
     name = "markup",
     size = "small",
     src = "markup.rs",
+    compile_data = glob([
+        "markup_cases/*.js",
+        "markup_cases/*.js.in",
+    ]),
     deps = [
         "//jillclimb",
         "//tests/conformance/host",

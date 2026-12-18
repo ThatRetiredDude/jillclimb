@@ -4,6 +4,7 @@ host_test(
     name = "embedding_test",
     size = "small",
     src = "embedding_test.rs",
+    compile_data = glob(["embedding_cases/*.js"]),
     deps = [
         "//jillclimb",
         "//tests/conformance/host",
@@ -14,6 +15,7 @@ host_test(
     name = "proxy_test",
     size = "small",
     src = "proxy_test.rs",
+    compile_data = glob(["proxy_cases/*.js"]),
     deps = [
         "//jillclimb",
         "//tests/conformance/host",

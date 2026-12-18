@@ -28,7 +28,9 @@ fn symbol_keys_in_isolated_realms() {
     let left = Realm::from_template(&Local, &policy, &template);
     let right = Realm::from_template(&Local, &policy, &template);
     let program = {
-        let source = String::from("let bag={}; bag[Symbol.for('s')] = 1; bag");
+        let source = String::from(include_str!(
+            "embedding_cases/symbol_keys_in_isolated_realms.js"
+        ));
         run(compile(&Local, &source, CompileOptions::default(), &policy)).unwrap()
     };
     for realm in [&left, &right] {
@@ -38,10 +40,34 @@ fn symbol_keys_in_isolated_realms() {
         ));
     }
     drop(program);
-    assert_eq!(eval(&left, "bag[Symbol.for('s')] = 2"), Value::Number(2.0));
-    assert_eq!(eval(&left, "bag[Symbol('s')]"), Value::Undefined);
-    assert_eq!(eval(&left, "bag[Symbol.for('s')]"), Value::Number(2.0));
-    assert_eq!(eval(&right, "bag[Symbol.for('s')]"), Value::Number(1.0));
+    assert_eq!(
+        eval(
+            &left,
+            include_str!("embedding_cases/symbol_keys_in_isolated_realms_2.js")
+        ),
+        Value::Number(2.0)
+    );
+    assert_eq!(
+        eval(
+            &left,
+            include_str!("embedding_cases/symbol_keys_in_isolated_realms_3.js")
+        ),
+        Value::Undefined
+    );
+    assert_eq!(
+        eval(
+            &left,
+            include_str!("embedding_cases/symbol_keys_in_isolated_realms_4.js")
+        ),
+        Value::Number(2.0)
+    );
+    assert_eq!(
+        eval(
+            &right,
+            include_str!("embedding_cases/symbol_keys_in_isolated_realms_4.js")
+        ),
+        Value::Number(1.0)
+    );
 }
 
 /// Prototype methods retain wrapper branding. Primitive descriptions and
@@ -50,18 +76,21 @@ fn symbol_keys_in_isolated_realms() {
 fn primitive_operations() {
     let realm = Realm::new(&Local, &Policy::default());
     for source in [
-        "Boolean(new Boolean(false))",
-        "Boolean(Symbol())",
-        "(new Boolean(1)).toString() === 'true'",
-        "Boolean.prototype.valueOf() === false",
-        "Symbol.for() === Symbol.for('undefined')",
-        "Symbol.keyFor(Symbol.iterator) === undefined",
-        "Symbol.keyFor(Symbol.for('\\ud800')) === '\\ud800'",
-        "Symbol('x') !== Symbol('x')",
+        include_str!("embedding_cases/primitive_operations.js"),
+        include_str!("embedding_cases/primitive_operations_2.js"),
+        include_str!("embedding_cases/primitive_operations_3.js"),
+        include_str!("embedding_cases/primitive_operations_4.js"),
+        include_str!("embedding_cases/primitive_operations_5.js"),
+        include_str!("embedding_cases/primitive_operations_6.js"),
+        include_str!("embedding_cases/primitive_operations_7.js"),
+        include_str!("embedding_cases/primitive_operations_8.js"),
     ] {
         assert_eq!(eval(&realm, source), Value::Boolean(true), "{source}");
     }
-    let Value::String(id) = eval(&realm, "Symbol('\\ud800').toString()") else {
+    let Value::String(id) = eval(
+        &realm,
+        include_str!("embedding_cases/primitive_operations_9.js"),
+    ) else {
         panic!("expected text")
     };
     realm
@@ -82,19 +111,7 @@ fn bigint_descriptions_and_registry_reentry() {
             strict,
             ..CompileOptions::default()
         };
-        let source = "
-            let n=-9007199254740993n;
-            let key='-9007199254740993';
-            let nested;
-            let count=0;
-            BigInt.prototype.toString=function(){throw 7};
-            let symbol=Symbol.for({toString(){
-                count+=1;
-                nested=Symbol.for(key);
-                return n
-            }});
-            symbol===nested && count===1 && Symbol.keyFor(symbol)===key
-                && Symbol(n).description===key && Symbol.for(0n)===Symbol.for('0')";
+        let source = include_str!("embedding_cases/bigint_descriptions_and_registry_reentry.js");
         let realm = Realm::from_template(&Local, &policy, &template);
         let program = run(compile(&Local, source, options, &policy)).unwrap();
         assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
@@ -108,11 +125,11 @@ fn invalid_symbol_operations() {
     let policy = Policy::default();
     let realm = Realm::new(&Local, &policy);
     for source in [
-        "new Symbol()",
-        "Symbol.keyFor(1)",
-        "Symbol.for(Symbol.iterator)",
-        "Symbol.prototype.toString()",
-        "let detached=Boolean.prototype.valueOf; detached()",
+        include_str!("embedding_cases/invalid_symbol_operations.js"),
+        include_str!("embedding_cases/invalid_symbol_operations_2.js"),
+        include_str!("embedding_cases/invalid_symbol_operations_3.js"),
+        include_str!("embedding_cases/invalid_symbol_operations_4.js"),
+        include_str!("embedding_cases/invalid_symbol_operations_5.js"),
     ] {
         let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
         let Err(ExecutionError::Exception(thrown)) = run(realm.execute(&program)) else {
@@ -120,33 +137,20 @@ fn invalid_symbol_operations() {
         };
         assert_eq!(realm.error_kind(thrown).unwrap(), Some(ErrorKind::Type));
     }
-    assert_eq!(eval(&realm, "Boolean(false)"), Value::Boolean(false));
+    assert_eq!(
+        eval(
+            &realm,
+            include_str!("embedding_cases/invalid_symbol_operations_6.js")
+        ),
+        Value::Boolean(false)
+    );
 }
 
 /// A queued reaction, a boxed key and a closure keep the same unique symbol
 /// across restore. The registry key with the same description stays distinct.
 #[test]
 fn restored_symbol_keys() {
-    let source = r"
-        let check = (() => {
-            const name = '\uDC00';
-            const local = Symbol(name);
-            const global = Symbol.for(name);
-            const box = Object(local);
-            const record = { [global]: box, [Symbol.toStringTag]: name };
-            Promise.resolve(local).then(key => { record[key] = Symbol.for(name); });
-            return changed => {
-                const keys = Object.getOwnPropertySymbols(record);
-                return Symbol.keyFor(local) === undefined && local.description === name
-                    && keys[0] === Symbol.for(name) && Symbol.keyFor(global) === name
-                    && keys[1] === Symbol.toStringTag && record[keys[1]] === name
-                    && record[global].valueOf() === local && global !== local
-                    && (changed
-                        ? keys.length === 3 && keys[2] === local && record[box] === global
-                        : keys.length === 2 && !(box in record));
-            };
-        })();
-        check(false)";
+    let source = include_str!("embedding_cases/restored_symbol_keys.js");
     let policy = Policy::default();
     let original = Realm::new(&Local, &policy);
     assert_eq!(eval(&original, source), Value::Boolean(true));
@@ -160,14 +164,38 @@ fn restored_symbol_keys() {
             &mut encoded.input(),
         ))
         .unwrap();
-        assert_eq!(eval(&restored, "check(false)"), Value::Boolean(true));
+        assert_eq!(
+            eval(
+                &restored,
+                include_str!("embedding_cases/restored_symbol_keys_2.js")
+            ),
+            Value::Boolean(true)
+        );
         assert!(run(restored.run_next_job()).unwrap());
-        assert_eq!(eval(&restored, "check(true)"), Value::Boolean(true));
+        assert_eq!(
+            eval(
+                &restored,
+                include_str!("embedding_cases/restored_symbol_keys_3.js")
+            ),
+            Value::Boolean(true)
+        );
         assert!(!run(restored.run_next_job()).unwrap());
-        assert_eq!(eval(&original, "check(false)"), Value::Boolean(true));
+        assert_eq!(
+            eval(
+                &original,
+                include_str!("embedding_cases/restored_symbol_keys_2.js")
+            ),
+            Value::Boolean(true)
+        );
     }
     assert!(run(original.run_next_job()).unwrap());
-    assert_eq!(eval(&original, "check(true)"), Value::Boolean(true));
+    assert_eq!(
+        eval(
+            &original,
+            include_str!("embedding_cases/restored_symbol_keys_3.js")
+        ),
+        Value::Boolean(true)
+    );
 }
 
 /// Discarding the result of `Symbol.for` still runs `ToString` on its key.
@@ -175,17 +203,7 @@ fn restored_symbol_keys() {
 #[test]
 fn discarded_registry_lookup() {
     let realm = Realm::new(&Local, &Policy::default());
-    let source = "
-        let trace = '';
-        const key = {
-            [Symbol.toPrimitive](hint) {
-                trace += hint;
-                return Symbol.iterator;
-            }
-        };
-        try { Symbol.for(key); }
-        catch (error) { if (error instanceof TypeError) trace += '!'; }
-        trace === 'string!'";
+    let source = include_str!("embedding_cases/discarded_registry_lookup.js");
     assert_eq!(eval(&realm, source), Value::Boolean(true));
 }
 
@@ -197,27 +215,9 @@ fn restored_registry_membership() {
     let original = Realm::new(&Local, &policy);
     eval(
         &original,
-        "
-        const absent = Symbol(), empty = Symbol(''), blank = Symbol.for('');
-        const known = Symbol.iterator, local = Symbol(known.description);
-        const registered = Symbol.for(known.description);
-        const weak = new WeakMap([[known, absent], [local, empty]]);
-        ",
+        include_str!("embedding_cases/restored_registry_membership.js"),
     );
-    let check = "
-        let rejected = false;
-        try { weak.set(registered, blank); }
-        catch (e) { rejected = e instanceof TypeError; }
-        rejected && !weak.has(registered) && known === Symbol.iterator
-            && local.description === known.description
-            && Symbol.keyFor(known) === undefined && Symbol.keyFor(local) === undefined
-            && Symbol.keyFor(registered) === known.description
-            && registered === Symbol.for(local.description)
-            && weak.get(known) === absent && absent.description === undefined
-            && weak.get(local) === empty && empty.description === ''
-            && Symbol.keyFor(empty) === undefined && Symbol.keyFor(blank) === ''
-            && blank === Symbol.for(empty.description)
-    ";
+    let check = include_str!("embedding_cases/restored_registry_membership_check.js");
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         let mut out = Output::new(encoding);
         let checkpoint = original.snapshot(&mut out).unwrap();
@@ -238,13 +238,6 @@ fn restored_registry_membership() {
 #[test]
 fn many_registered_names() {
     let realm = Realm::new(&Local, &Policy::default());
-    let source = r"
-        const prefix = '\uDC00' + 'label/', data = Object.create(null);
-        for (let n = 0; n < 1024; ++n) data[Symbol.for(prefix + n)] = n;
-        const keys = Object.getOwnPropertySymbols(new Proxy(data, {}));
-        keys.length === 1024 && keys[0] === Symbol.for(prefix + 0)
-            && data[keys[512]] === 512 && keys[1023] === Symbol.for(prefix + 1023)
-            && Symbol.keyFor(keys[512]) === prefix + 512
-    ";
+    let source = include_str!("embedding_cases/many_registered_names.js");
     assert_eq!(eval(&realm, source), Value::Boolean(true));
 }

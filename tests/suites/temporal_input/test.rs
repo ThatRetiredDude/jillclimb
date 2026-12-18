@@ -15,18 +15,18 @@ use jillclimb_temporal_test::check;
 fn strings() {
     let realm = Realm::new(&Local, &Policy::default());
     for script in [
-        "Temporal.Instant.from('1970-01-01T00:00:00.000000001Z[u-ca=bad]').epochNanoseconds===1n",
-        "Temporal.Instant.from({toString(){return '1970-01-01T00:01+00:01'}}).epochNanoseconds===0n",
-        "Temporal.Duration.from('-P1DT1.25H').toString()==='-P1DT1H15M'",
-        "Temporal.PlainDate.from('2024-02-29T18:00+01:00[Europe/Paris]').day===29",
-        "Temporal.PlainTime.from('T03:04:05,000000006').nanosecond===6",
-        "Temporal.PlainTime.from('2024-02-29T23:59:60').second===59",
-        "Temporal.PlainDateTime.from('2024-02-29').hour===0",
-        "Temporal.PlainYearMonth.from('2024-02-29').equals(new Temporal.PlainYearMonth(2024,2))",
-        "Temporal.PlainMonthDay.from('2000-02-29').equals('--02-29')",
-        "Temporal.ZonedDateTime.from('1900-01-01T00:00+00:09[Europe/Paris]').offset==='+00:09:21'",
-        "Temporal.ZonedDateTime.from('1970-01-01T00:00Z[-05:00]',{offset:'ignore'}).epochNanoseconds===0n",
-        "Temporal.ZonedDateTime.from('2011-12-30[Pacific/Apia]').day===31",
+        include_str!("cases/strings.js"),
+        include_str!("cases/strings_2.js"),
+        include_str!("cases/strings_3.js"),
+        include_str!("cases/strings_4.js"),
+        include_str!("cases/strings_5.js"),
+        include_str!("cases/strings_6.js"),
+        include_str!("cases/strings_7.js"),
+        include_str!("cases/strings_8.js"),
+        include_str!("cases/strings_9.js"),
+        include_str!("cases/strings_10.js"),
+        include_str!("cases/strings_11.js"),
+        include_str!("cases/strings_12.js"),
     ] {
         check(&realm, script);
     }
@@ -37,28 +37,19 @@ fn strings() {
 #[test]
 fn offset_date_limit() {
     let realm = Realm::new(&Local, &Policy::default());
-    check(
-        &realm,
-        "
-        const from=Temporal.ZonedDateTime.from;
-        const lower='-271821-04-19T23:00-01:00[-01:00]';
-        const upper='+275760-09-13T01:00+01:00[+01:00]';
-        const min=from(lower,{offset:'use'}), max=from(upper);
-        min.epochNanoseconds===-8640000000000000000000n &&
-        max.epochNanoseconds===8640000000000000000000n &&
-        min.equals(from(lower,{offset:'ignore'})) &&
-        Temporal.ZonedDateTime.compare(max,upper)===0
-    ",
-    );
+    check(&realm, include_str!("cases/offset_date_limit.js"));
     for operation in [
-        "from(lower)",
-        "from(lower,{offset:'prefer'})",
-        "min.equals(lower)",
-        "Temporal.ZonedDateTime.compare(min,lower)",
+        include_str!("cases/offset_date_limit_2.js"),
+        include_str!("cases/offset_date_limit_3.js"),
+        include_str!("cases/offset_date_limit_4.js"),
+        include_str!("cases/offset_date_limit_5.js"),
     ] {
         check(
             &realm,
-            &format!("try{{{operation};false}}catch(e){{e instanceof RangeError}}"),
+            &format!(
+                include_str!("cases/offset_date_limit.js.in"),
+                operation = operation
+            ),
         );
     }
 }
@@ -69,15 +60,15 @@ fn offset_date_limit() {
 fn brands_and_ordering() {
     let realm = Realm::new(&Local, &Policy::default());
     for script in [
-        "const dt=new Temporal.PlainDateTime(1999,1,2,3); Object.defineProperty(dt,'day',{get(){throw 1}}); const d=Temporal.PlainDate.from(dt); d.day===2 && Temporal.PlainTime.from(dt).hour===3",
-        "const copy=Temporal.PlainDate.from(d); copy!==d && copy.equals(d)",
-        "const g=d.withCalendar('gregory'); !g.equals(d) && Temporal.PlainDate.compare(g,d)===0",
-        "Temporal.PlainTime.compare({ hour: 1 },'01:00:00.000000001')===-1",
-        "Temporal.PlainDateTime.compare(dt,d)===1",
-        "Temporal.PlainYearMonth.compare(new Temporal.PlainYearMonth(2024,2,'iso8601',29),'2024-02')===1",
-        "const z=new Temporal.ZonedDateTime(-1n,'US/Eastern'); z.equals(z.withTimeZone('America/New_York')) && !z.equals(z.withTimeZone('-05:00'))",
-        "Temporal.ZonedDateTime.compare(z,z.withTimeZone('Asia/Tokyo'))===0 && Temporal.Instant.compare(z,'1970-01-01T00:00Z')===-1",
-        "Temporal.Duration.from(new Temporal.Duration(0,0,0,1,24)).hours===24",
+        include_str!("cases/brands_and_ordering.js"),
+        include_str!("cases/brands_and_ordering_2.js"),
+        include_str!("cases/brands_and_ordering_3.js"),
+        include_str!("cases/brands_and_ordering_4.js"),
+        include_str!("cases/brands_and_ordering_5.js"),
+        include_str!("cases/brands_and_ordering_6.js"),
+        include_str!("cases/brands_and_ordering_7.js"),
+        include_str!("cases/brands_and_ordering_8.js"),
+        include_str!("cases/brands_and_ordering_9.js"),
     ] {
         check(&realm, script);
     }
@@ -89,25 +80,7 @@ fn brands_and_ordering() {
 fn legacy_city_links() {
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);
-        check(
-            &realm,
-            "
-            const early = Temporal.Instant.from('1840-01-01T00:00Z');
-            function linked(id, region, link, historical) {
-                const z = new Temporal.ZonedDateTime(0n, id);
-                const city = z.withTimeZone(region);
-                return z.timeZoneId === id && z.offset === city.offset && z.equals(city) &&
-                    city.equals(z.withTimeZone(link)) &&
-                    Temporal.ZonedDateTime.compare(z, city) === 0 &&
-                    early.toZonedDateTimeISO(id).offset === historical &&
-                    early.toZonedDateTimeISO(region).offset === historical;
-            }
-            linked('CST6CDT', 'America/Chicago', 'US/Central', '-05:50:36') &&
-            linked('EST5EDT', 'America/New_York', 'US/Eastern', '-04:56:02') &&
-            linked('MST7MDT', 'America/Denver', 'US/Mountain', '-06:59:56') &&
-            linked('PST8PDT', 'America/Los_Angeles', 'US/Pacific', '-07:52:58')
-        ",
-        );
+        check(&realm, include_str!("cases/legacy_city_links.js"));
     }
 }
 
@@ -117,16 +90,16 @@ fn legacy_city_links() {
 fn property_bags() {
     let realm = Realm::new(&Local, &Policy::default());
     for script in [
-        "const d=Temporal.PlainDate.from({year:2024,monthCode:'M02',day:99}); d.day===29 && d.with({ year: 2023 }).day===28 && d.with({ month: 12 }).monthCode==='M12'",
-        "Temporal.PlainTime.from({hour:1e300,minute:-123,second:5.9}).toString()==='23:00:05'",
-        "Temporal.PlainMonthDay.from({year:4e20,month:2,day:29}).day===29",
-        "const md=d.toPlainMonthDay(); md.toPlainDate({ year: 2023 }).day===28 && md.with({ year: 2024 }).equals(md)",
-        "d.toPlainYearMonth().toPlainDate({ day: 31 }).day===29",
-        "const j=Temporal.PlainDate.from({calendar:'japanese',era:'reiwa',eraYear:1,month:5,day:1}); j.year===2019 && j.with({ month: 4 }).era==='heisei'",
-        "const t=d.toPlainDateTime({ minute: 9 }); t.with({ hour: 1 }).minute===9 && t.withPlainTime().minute===0 && t.withPlainTime('12:00').hour===12",
-        "const z=d.toZonedDateTime({timeZone:'+01:00',plainTime:{ hour: 8 }}); z.hour===8 && z.withPlainTime().hour===0 && d.toZonedDateTime(z).offset==='+01:00'",
-        "const fold=Temporal.ZonedDateTime.from('2024-11-03T01:00-05:00[US/Eastern]'); fold.with({ minute: 15 }).offset==='-05:00' && fold.withPlainTime('01:15').offset==='-04:00'",
-        "Temporal.Duration.from({months:1,minutes:2}).with({ months: 3 }).toString()==='P3MT2M'",
+        include_str!("cases/property_bags.js"),
+        include_str!("cases/property_bags_2.js"),
+        include_str!("cases/property_bags_3.js"),
+        include_str!("cases/property_bags_4.js"),
+        include_str!("cases/property_bags_5.js"),
+        include_str!("cases/property_bags_6.js"),
+        include_str!("cases/property_bags_7.js"),
+        include_str!("cases/property_bags_8.js"),
+        include_str!("cases/property_bags_9.js"),
+        include_str!("cases/property_bags_10.js"),
     ] {
         check(&realm, script);
     }
@@ -137,39 +110,10 @@ fn property_bags() {
 #[test]
 fn field_order() {
     let realm = Realm::new(&Local, &Policy::default());
-    check(&realm,"
-        let log='';
-        function n(mark,value){log+=mark;return {valueOf(){log+='.';return value}}}
-        function s(mark,value){log+=mark;return {toString(){log+='.';return value}}}
-        const z=Temporal.ZonedDateTime.from({
-            get calendar(){log+='C';return 'gregory'},
-            get year(){return n('Y',2024)}, get monthCode(){return s('B','M01')},
-            get day(){return n('D',1)}, get era(){return s('E','ce')}, get eraYear(){return n('e',2024)},
-            get hour(){return n('H',1)}, get microsecond(){return n('u',0)},
-            get millisecond(){return n('l',0)}, get minute(){return n('m',0)}, get month(){return n('M',1)},
-            get nanosecond(){return n('N',0)}, get second(){return n('S',0)},
-            get offset(){return s('O','+00:00')}, get timeZone(){log+='Z';return 'UTC'}
-        },{get overflow(){return s('v','reject')},get offset(){return s('o','reject')},
-           get disambiguation(){return s('d','compatible')} });
-        z.hour===1 && log==='CD.E.e.H.u.l.m.M.B.N.O.S.ZY.d.o.v.'");
-    check(
-        &realm,
-        "log=''; Temporal.ZonedDateTime.from(z,{
-        get disambiguation(){log+='d'},get offset(){log+='o'},get overflow(){log+='v'}
-    }).equals(z) && log==='dov'",
-    );
-    check(
-        &realm,
-        "log=''; const u=Temporal.ZonedDateTime.from(z).with({
-         get calendar(){log+='c'},get timeZone(){log+='t'},get hour(){return n('H',2)},
-         get minute(){return n('m',7)}}); log==='ctH.m.' && u.minute===7",
-    );
-    check(
-        &realm,
-        "log=''; Temporal.PlainDate.compare(
-         {get day(){return n('L',1)},month:2,year:2024},
-         {day:1,month:2,get year(){return n('R',2024)}})===0 && log==='L.R.'",
-    );
+    check(&realm, include_str!("cases/field_order.js"));
+    check(&realm, include_str!("cases/field_order_2.js"));
+    check(&realm, include_str!("cases/field_order_3.js"));
+    check(&realm, include_str!("cases/field_order_4.js"));
 }
 
 /// Errors intrinsic to a supplied field interrupt the next read.
@@ -179,69 +123,73 @@ fn error_order() {
     let realm = Realm::new(&Local, &Policy::default());
     for (expr, expected) in [
         (
-            "Temporal.PlainDate.from({day:0,get month(){throw 42}})",
-            "e instanceof RangeError",
+            include_str!("cases/error_order.js"),
+            include_str!("cases/error_order_2.js"),
         ),
         (
-            "Temporal.PlainDate.from({monthCode:'bad',get year(){throw 42}})",
-            "e instanceof RangeError",
+            include_str!("cases/error_order_3.js"),
+            include_str!("cases/error_order_2.js"),
         ),
         (
-            "Temporal.PlainDate.from({monthCode:{toString(){return 1}},get year(){throw 42}})",
-            "e instanceof TypeError",
+            include_str!("cases/error_order_4.js"),
+            include_str!("cases/error_order_5.js"),
         ),
         (
-            "Temporal.PlainDate.from({ year: 2024 }, {get overflow(){throw 42}})",
-            "e===42",
+            include_str!("cases/error_order_6.js"),
+            include_str!("cases/error_order_7.js"),
         ),
         (
-            "Temporal.PlainDate.from({monthCode:'M12',month:1,day:1,year:2024},{get overflow(){throw 42}})",
-            "e===42",
+            include_str!("cases/error_order_8.js"),
+            include_str!("cases/error_order_7.js"),
         ),
         (
-            "Temporal.PlainDate.from('2024-02-31',{get overflow(){throw 42}})",
-            "e instanceof RangeError",
+            include_str!("cases/error_order_9.js"),
+            include_str!("cases/error_order_2.js"),
         ),
         (
-            "Temporal.PlainTime.from({minute:{valueOf(){}}},{get overflow(){throw 42}})",
-            "e instanceof RangeError",
+            include_str!("cases/error_order_10.js"),
+            include_str!("cases/error_order_2.js"),
         ),
         (
-            "Temporal.PlainTime.from({}, {get overflow(){throw 42}})",
-            "e instanceof TypeError",
+            include_str!("cases/error_order_11.js"),
+            include_str!("cases/error_order_5.js"),
         ),
         (
-            "Temporal.PlainTime.from({ hour: -1 },{overflow:'reject'})",
-            "e instanceof RangeError",
+            include_str!("cases/error_order_12.js"),
+            include_str!("cases/error_order_2.js"),
         ),
         (
-            "Temporal.Duration.from({days:1.5,get hours(){throw 42}})",
-            "e instanceof RangeError",
+            include_str!("cases/error_order_13.js"),
+            include_str!("cases/error_order_2.js"),
         ),
         (
-            "Temporal.ZonedDateTime.from({get year(){throw 42}})",
-            "e instanceof TypeError",
+            include_str!("cases/error_order_14.js"),
+            include_str!("cases/error_order_5.js"),
         ),
         (
-            "Temporal.ZonedDateTime.from('1900-01-01T00:00+00:09:00[Europe/Paris]')",
-            "e instanceof RangeError",
+            include_str!("cases/error_order_15.js"),
+            include_str!("cases/error_order_2.js"),
         ),
         (
-            "Temporal.Instant.from({toString(){return 123}})",
-            "e instanceof TypeError",
+            include_str!("cases/error_order_16.js"),
+            include_str!("cases/error_order_5.js"),
         ),
         (
-            "Temporal.PlainTime.from('12:00').with({calendar:null,get timeZone(){throw 42}})",
-            "e instanceof TypeError",
+            include_str!("cases/error_order_17.js"),
+            include_str!("cases/error_order_5.js"),
         ),
         (
-            "Temporal.PlainDate.from('-271821-04-19').toPlainDateTime()",
-            "e instanceof RangeError",
+            include_str!("cases/error_order_18.js"),
+            include_str!("cases/error_order_2.js"),
         ),
     ] {
         check(
             &realm,
-            &format!("try{{{expr};false}}catch(e){{{expected}}}"),
+            &format!(
+                include_str!("cases/error_order.js.in"),
+                expr = expr,
+                expected = expected
+            ),
         );
     }
 }
@@ -250,14 +198,7 @@ fn error_order() {
 /// bypasses guest exception handlers in either preset.
 #[test]
 fn nested_fields() {
-    let script = "
-        let depth=128;
-        const input={get minute(){
-            if(depth>0){depth--;return Temporal.PlainTime.from(input).minute}
-            return 11
-        }};
-        try {Temporal.PlainTime.from(input).minute===11 && depth===0}
-        catch(e) {false}";
+    let script = include_str!("cases/nested_fields.js");
     thread::Builder::new()
         .stack_size(128 * 1024)
         .spawn(move || {

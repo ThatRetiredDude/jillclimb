@@ -1,0 +1,3 @@
+var v = new Temporal.{args}; var s = v.toString();
+             v.toString = function() {{ throw 1 }};
+             s === '{expected}' && v.toJSON(null) === s

@@ -1,0 +1,1 @@
+var C=BRAND, result={}, count=0; function make(v){var h=Proxy.revocable(C.bind(null), {get:function(){h.revoke();return v;}}); return Reflect.construct(C,[0],h.proxy);} try{make(2);}catch(e){if(e instanceof TypeError)count++;} count===1 && Object.getPrototypeOf(make(result))===result

@@ -32,23 +32,16 @@ fn eval(realm: &Realm<'_, Local>, source: &str) -> Value {
 fn brand_and_repeat() {
     let realm = Realm::new(&Local, &Policy::default());
     assert_eq!(
-        eval(
-            &realm,
-            r#"
-        const a = new AsyncDisposableStack(), b = new DisposableStack();
-        let n = 0;
-        const p = a.disposeAsync(), q = a[Symbol.asyncDispose]();
-        p.then(v => { if (v === undefined) n++; });
-        a.disposeAsync.call(b).catch(e => { if (e instanceof TypeError) n++; });
-        p !== q && a.disposed && !b.disposed && n === 0
-    "#
-        ),
+        eval(&realm, include_str!("script_cases/brand_and_repeat.js")),
         Value::Boolean(true)
     );
     assert!(run(realm.run_next_job()).unwrap());
     assert!(run(realm.run_next_job()).unwrap());
     assert!(!run(realm.run_next_job()).unwrap());
-    assert_eq!(eval(&realm, "n"), Value::Number(2.0));
+    assert_eq!(
+        eval(&realm, include_str!("script_cases/read_n.js")),
+        Value::Number(2.0)
+    );
 }
 
 /// A direct throw continues synchronously, while a sync fallback throw
@@ -57,37 +50,18 @@ fn brand_and_repeat() {
 fn rejected_cleanup() {
     let realm = Realm::new(&Local, &Policy::default());
     assert_eq!(
-        eval(
-            &realm,
-            r#"
-        const s = new AsyncDisposableStack(), x = {};
-        let n = 0, error;
-        s.use(null);
-        s.defer(() => { n = n*10+1; throw 1; });
-        s.use({[Symbol.dispose]() {n=n*10+2; throw x;}});
-        s.adopt(3, v => { n = v; throw undefined; });
-        s.disposeAsync().catch(e => { error=e; });
-        s.disposed && n === 32 && error === undefined
-    "#
-        ),
+        eval(&realm, include_str!("script_cases/rejected_cleanup.js")),
         Value::Boolean(true)
     );
     assert!(run(realm.run_next_job()).unwrap());
     assert_eq!(
-        eval(&realm, "n === 321 && error === undefined"),
+        eval(&realm, include_str!("script_cases/rejected_cleanup_2.js")),
         Value::Boolean(true)
     );
     assert!(run(realm.run_next_job()).unwrap());
     assert!(!run(realm.run_next_job()).unwrap());
     assert_eq!(
-        eval(
-            &realm,
-            r#"
-       error instanceof SuppressedError && error.error === 1 &&
-         error.suppressed instanceof SuppressedError &&
-         error.suppressed.error === x && error.suppressed.suppressed === undefined
-    "#
-        ),
+        eval(&realm, include_str!("script_cases/rejected_cleanup_3.js")),
         Value::Boolean(true)
     );
 }
@@ -97,18 +71,13 @@ fn rejected_cleanup() {
 #[test]
 fn placeholders() {
     let realm = Realm::new(&Local, &Policy::default());
-    eval(
-        &realm,
-        r#"
-        const s=new AsyncDisposableStack(); let n=0;
-        s.use(null); s.defer(() => {throw 2}); s.use(undefined);
-        s.disposeAsync().catch(x=>{n=n*10+x});
-        s.disposeAsync().then(()=>{n=1});
-    "#,
-    );
+    eval(&realm, include_str!("script_cases/placeholders.js"));
     for value in [0.0, 1.0, 12.0] {
         assert!(run(realm.run_next_job()).unwrap());
-        assert_eq!(eval(&realm, "n"), Value::Number(value));
+        assert_eq!(
+            eval(&realm, include_str!("script_cases/read_n.js")),
+            Value::Number(value)
+        );
     }
     assert!(!run(realm.run_next_job()).unwrap());
 }
@@ -119,24 +88,12 @@ fn placeholders() {
 fn resolution_throw() {
     let realm = Realm::new(&Local, &Policy::default());
     assert_eq!(
-        eval(
-            &realm,
-            r#"
-        const s = new AsyncDisposableStack(), x = {}, p = Promise.resolve(0);
-        let stage = 0, caught;
-        Object.defineProperty(p, "constructor", { get() { stage++; throw x; } });
-        s.defer(() => { stage++; throw 1; });
-        s.defer(() => p);
-        s.use(null);
-        s.disposeAsync().catch(e => { caught = e; });
-        stage === 2 && caught === undefined
-    "#
-        ),
+        eval(&realm, include_str!("script_cases/resolution_throw.js")),
         Value::Boolean(true)
     );
     assert!(run(realm.run_next_job()).unwrap());
     assert_eq!(
-        eval(&realm, "caught.error === 1 && caught.suppressed === x"),
+        eval(&realm, include_str!("script_cases/resolution_throw_2.js")),
         Value::Boolean(true)
     );
     assert!(!run(realm.run_next_job()).unwrap());
@@ -149,14 +106,7 @@ fn job_quota_and_native_stack() {
     thread::Builder::new()
         .stack_size(128 * 1024)
         .spawn(|| {
-            let source = r#"
-            const s = new AsyncDisposableStack();
-            let last = s, n=0;
-            for (let i=0; i<100; ++i) last=last.use(new AsyncDisposableStack());
-            last.use(null);
-            try { s.disposeAsync().then(()=>{n=1}); } catch(e) { n=-1; }
-            n
-        "#;
+            let source = include_str!("script_cases/job_quota_and_native_stack.js");
             let mut policy = Policy::permissive();
             let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
             policy.set(Resource::Jobs, Limit::Finite(0));
@@ -171,7 +121,10 @@ fn job_quota_and_native_stack() {
                 assert!(run(realm.run_next_job()).unwrap());
             }
             assert!(!run(realm.run_next_job()).unwrap());
-            assert_eq!(eval(&realm, "n"), Value::Number(1.0));
+            assert_eq!(
+                eval(&realm, include_str!("script_cases/read_n.js")),
+                Value::Number(1.0)
+            );
         })
         .unwrap()
         .join()
@@ -186,26 +139,9 @@ fn pending_cleanup() {
     for policy in [Policy::default(), Policy::permissive()] {
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let realm = Realm::new(&Local, &policy);
-            eval(
-                &realm,
-                r#"
-                const s = new AsyncDisposableStack(), gate = Promise.withResolvers();
-                let moved, trace = "", result;
-                s.use({[Symbol.dispose]() {
-                    trace += "s";
-                    return {get then() {throw 99;}};
-                }});
-                s.adopt(gate.promise, p => {trace += "p"; return p;});
-                s.use({get [Symbol.asyncDispose]() {
-                    moved = s.move();
-                    result = moved.disposeAsync();
-                    return () => {trace += "late";};
-                }});
-                result.then(() => {trace += "!";});
-                "#,
-            );
+            eval(&realm, include_str!("script_cases/pending_cleanup.js"));
             assert_eq!(
-                eval(&realm, "s.disposed && moved.disposed && trace === 'p'"),
+                eval(&realm, include_str!("script_cases/pending_cleanup_2.js")),
                 Value::Boolean(true)
             );
             assert!(!run(realm.run_next_job()).unwrap());
@@ -228,11 +164,14 @@ fn pending_cleanup() {
                 let mut wait = pin!(realm.wait_snapshot(&mut image));
                 assert!(wait.as_mut().poll(&mut cx).is_pending());
                 assert_eq!(wakes.0.load(SeqCst), 0);
-                eval(&realm, "gate.resolve()");
+                eval(&realm, include_str!("script_cases/pending_cleanup_3.js"));
                 refuse_export();
                 assert!(wait.as_mut().poll(&mut cx).is_pending());
                 assert!(run(realm.run_next_job()).unwrap());
-                assert_eq!(eval(&realm, "trace === 'ps'"), Value::Boolean(true));
+                assert_eq!(
+                    eval(&realm, include_str!("script_cases/pending_cleanup_4.js")),
+                    Value::Boolean(true)
+                );
                 refuse_export();
                 assert!(wait.as_mut().poll(&mut cx).is_pending());
                 let before = wakes.0.load(SeqCst);
@@ -250,7 +189,10 @@ fn pending_cleanup() {
             for active in [&realm, &restored] {
                 assert!(run(active.run_next_job()).unwrap());
                 assert!(!run(active.run_next_job()).unwrap());
-                assert_eq!(eval(active, "trace === 'ps!'"), Value::Boolean(true));
+                assert_eq!(
+                    eval(active, include_str!("script_cases/pending_cleanup_5.js")),
+                    Value::Boolean(true)
+                );
             }
         }
     }
@@ -263,26 +205,7 @@ fn thenable_after_throw() {
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);
         assert_eq!(
-            eval(
-                &realm,
-                r#"
-            let trace = "", error;
-            const s = new AsyncDisposableStack(), a = {}, b = {};
-            s.adopt(a, v => ({ get then() {
-                trace += "g";
-                return function (resolve, reject) {
-                    trace += "h";
-                    reject(v);
-                    resolve(0);
-                    throw 1;
-                };
-            } }));
-            s.defer(() => { trace += "d"; throw b; });
-            s.disposeAsync().catch(e => { trace += "e"; error = e; });
-            s.disposeAsync().then(() => { trace += "r"; });
-            s.disposed && trace === "dg"
-        "#
-            ),
+            eval(&realm, include_str!("script_cases/thenable_after_throw.js")),
             Value::Boolean(true)
         );
         for _ in 0..4 {
@@ -292,10 +215,7 @@ fn thenable_after_throw() {
         assert_eq!(
             eval(
                 &realm,
-                r#"
-            trace === "dghre" && error instanceof SuppressedError &&
-            error.error === a && error.suppressed === b
-        "#
+                include_str!("script_cases/thenable_after_throw_2.js")
             ),
             Value::Boolean(true)
         );
@@ -306,25 +226,7 @@ fn thenable_after_throw() {
 /// Its body error survives both stack failures and suspension.
 #[test]
 fn module_closes_captured_stack() {
-    let source = r"
-        const x = globalThis.x = {body:{}, early:{}, late:{}, trace:'', ok:false};
-        try {
-            await using stack = new AsyncDisposableStack();
-            x.stack = stack;
-            stack.defer(() => { x.trace+='F'; throw x.early; });
-            stack.adopt(x.late, reason => { x.trace+='L'; return Promise.reject(reason); });
-            Object.defineProperty(stack, Symbol.asyncDispose, { value(){ x.trace+='?'; } });
-            await 0;
-            x.trace += 'B';
-            throw x.body;
-        } catch (e) {
-            x.ok = e instanceof SuppressedError && e.suppressed === x.body &&
-                e.error instanceof SuppressedError &&
-                e.error.error === x.early && e.error.suppressed === x.late;
-            x.trace += 'C';
-        }
-        export { x }
-    ";
+    let source = include_str!("script_cases/module_closes_captured_stack.js");
     let options = CompileOptions {
         goal: Goal::Module,
         ..CompileOptions::default()
@@ -341,7 +243,10 @@ fn module_closes_captured_stack() {
                     panic!("expected a module promise");
                 };
                 assert_eq!(
-                    eval(&realm, "x.trace==='' && !x.stack.disposed"),
+                    eval(
+                        &realm,
+                        include_str!("script_cases/module_closes_captured_stack_2.js")
+                    ),
                     Value::Boolean(true)
                 );
                 for _ in 0..prefix {
@@ -358,9 +263,9 @@ fn module_closes_captured_stack() {
                 .unwrap();
                 for current in [&realm, &restored] {
                     for check in [
-                        "x.stack.disposed && x.trace==='BL'",
-                        "!x.ok && x.trace==='BLF'",
-                        "x.ok && x.trace==='BLFC'",
+                        include_str!("script_cases/module_closes_captured_stack_3.js"),
+                        include_str!("script_cases/module_closes_captured_stack_4.js"),
+                        include_str!("script_cases/module_closes_captured_stack_5.js"),
                     ]
                     .into_iter()
                     .skip(prefix)

@@ -15,23 +15,7 @@ use jillclimb_snapshot_examples::{Encoding, Output};
 /// caches in each realm. Exact string inputs retain digits beyond 2^53.
 #[test]
 fn isolated_formatters() {
-    let source = String::from(
-        r"
-        const money = Intl.NumberFormat('en', { style: 'currency', currency: 'uSD' });
-        const other = new Intl.NumberFormat('en');
-        const show = money.format;
-        const parts = money.formatToParts('123.1');
-        const range = other.formatRangeToParts(2, 3);
-        show === money.format && show !== other.format &&
-            show('9007199254740993.250') === '$9,007,199,254,740,993.25' &&
-            money.resolvedOptions().currency === 'USD' &&
-            parts[0].type === 'currency' && parts[1].value === '123' &&
-            parts[3].value === '10' && range[0].source === 'startRange' &&
-            range[1].source === 'shared' && range[2].source === 'endRange' &&
-            other.formatRange(0.99999, 1.00001) === '~1' &&
-            (0.255).toLocaleString('en', {style: 'percent'}) === '26%';
-    ",
-    );
+    let source = String::from(include_str!("cases/isolated_formatters.js"));
     let program = run(compile(
         &Local,
         &source,
@@ -53,31 +37,14 @@ fn restored_bound_function() {
     let policy = Policy::default();
     let first = run(compile(
         &Local,
-        r"
-        var fmt = new Intl.NumberFormat('EN-us-u-nu-mathbold', {
-            minimumFractionDigits: 2, maximumFractionDigits: 2, roundingMode: 'halfEven'
-        });
-        var display = fmt.format;
-        var date = Intl.DateTimeFormat('en', {timeZone: 'UTC'});
-        var saved = {f: display, g: date.format, x: Object(12345n)};
-        var regional = new Intl.NumberFormat('EN-in-u-nu-mathbold');
-        saved.regional = regional.format;
-    ",
+        include_str!("cases/restored_bound_function.js"),
         CompileOptions::default(),
         &policy,
     ))
     .unwrap();
     let later = run(compile(
         &Local,
-        r"
-        display === saved.f && display === fmt.format &&
-            saved.g !== display && saved.g === date.format && saved.g(0) === '1/1/1970' &&
-            fmt.resolvedOptions().locale === 'en-US-u-nu-mathbold' &&
-            regional.resolvedOptions().locale === 'en-IN-u-nu-mathbold' &&
-            saved.regional === regional.format && saved.regional(1234567n) === '𝟏𝟐,𝟑𝟒,𝟓𝟔𝟕' &&
-            saved.f(saved.x) === '𝟏𝟐,𝟑𝟒𝟓.𝟎𝟎' &&
-            saved.f('1234.325') === '𝟏,𝟐𝟑𝟒.𝟑𝟐';
-    ",
+        include_str!("cases/restored_bound_function_2.js"),
         CompileOptions::default(),
         &policy,
     ))
@@ -127,15 +94,9 @@ fn supplementary_digits_cost_fuel() {
     let policy = Policy::permissive();
     let script =
         |source: &str| run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
-    let setup = script(
-        r"
-        var options = {minimumFractionDigits: 100};
-        var show = [new Intl.NumberFormat('en', options).format,
-                    new Intl.NumberFormat('en-u-nu-mathbold', options).format];
-    ",
-    );
-    let ascii = script("try { show[0](1); } catch (e) { 'caught'; }");
-    let wide = script("try { show[1](1); } catch (e) { 'caught'; }");
+    let setup = script(include_str!("cases/supplementary_digits_cost_fuel.js"));
+    let ascii = script(include_str!("cases/supplementary_digits_cost_fuel_2.js"));
+    let wide = script(include_str!("cases/supplementary_digits_cost_fuel_3.js"));
     let expected = format!("𝟏.{}", "𝟎".repeat(100));
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         let realm = Realm::new(&Local, &policy);
@@ -182,29 +143,17 @@ fn guest_errors() {
     let policy = Policy::default();
     let realm = Realm::new(&Local, &policy);
     for (source, kind) in [
-        ("Intl.NumberFormat.prototype.format", ErrorKind::Type),
-        (
-            "Intl.NumberFormat.prototype.formatToParts(1)",
-            ErrorKind::Type,
-        ),
-        (
-            "Intl.NumberFormat(['en','bad_tag'], null)",
-            ErrorKind::Range,
-        ),
-        ("Intl.NumberFormat('en', {style:'unit'})", ErrorKind::Type),
-        (
-            "Intl.NumberFormat('en', { roundingIncrement: 3 })",
-            ErrorKind::Range,
-        ),
-        ("Intl.NumberFormat().formatRange(NaN, 2)", ErrorKind::Range),
-        ("Intl.NumberFormat().formatRange(NaN)", ErrorKind::Type),
-        (
-            "Intl.NumberFormat().format(Symbol.iterator)",
-            ErrorKind::Type,
-        ),
-        ("Intl.DateTimeFormat.prototype.format", ErrorKind::Type),
-        ("Intl.DateTimeFormat().format(NaN)", ErrorKind::Range),
-        ("Intl.DateTimeFormat().formatRange(0)", ErrorKind::Type),
+        (include_str!("cases/guest_errors.js"), ErrorKind::Type),
+        (include_str!("cases/guest_errors_2.js"), ErrorKind::Type),
+        (include_str!("cases/guest_errors_3.js"), ErrorKind::Range),
+        (include_str!("cases/guest_errors_4.js"), ErrorKind::Type),
+        (include_str!("cases/guest_errors_5.js"), ErrorKind::Range),
+        (include_str!("cases/guest_errors_6.js"), ErrorKind::Range),
+        (include_str!("cases/guest_errors_7.js"), ErrorKind::Type),
+        (include_str!("cases/guest_errors_8.js"), ErrorKind::Type),
+        (include_str!("cases/guest_errors_9.js"), ErrorKind::Type),
+        (include_str!("cases/guest_errors_10.js"), ErrorKind::Range),
+        (include_str!("cases/guest_errors_11.js"), ErrorKind::Type),
     ] {
         let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
         let outcome = run(realm.execute(&program));
@@ -222,7 +171,7 @@ fn no_ambient_clock() {
     for policy in [Policy::default(), Policy::permissive()] {
         let program = run(compile(
             &Local,
-            "new Intl.DateTimeFormat().format()",
+            include_str!("cases/no_ambient_clock.js"),
             CompileOptions::default(),
             &policy,
         ))
@@ -247,42 +196,46 @@ fn range_conversion_order() {
         let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
         run(realm.execute(&program))
     };
-    let source = r"
-        var fmt = Intl.NumberFormat('en', {useGrouping: false});
-        var log = '';
-        var start = {};
-        start[Symbol.toPrimitive] = function(hint) {
-            log = log + hint;
-            return '9007199254740993';
-        };
-        var end = {valueOf: function() { log = log + 'end'; return 2; }};
-        var result = fmt.formatRange(start, end);
-        log === 'numberend' && result === '9007199254740993–2' &&
-            fmt.format(start) === '9007199254740993';
-    ";
+    let source = include_str!("cases/range_conversion_order.js");
     assert_eq!(evaluate(source).unwrap(), Value::Boolean(true));
     for (source, kind, log) in [
-        ("fmt.formatRange(start)", ErrorKind::Type, ""),
-        ("fmt.formatRange(Symbol.iterator, end)", ErrorKind::Type, ""),
-        ("fmt.formatRange(NaN, end)", ErrorKind::Range, "end"),
         (
-            "fmt.formatRangeToParts({valueOf: function() { return undefined; }}, end)",
+            include_str!("cases/range_conversion_order_2.js"),
+            ErrorKind::Type,
+            "",
+        ),
+        (
+            include_str!("cases/range_conversion_order_3.js"),
+            ErrorKind::Type,
+            "",
+        ),
+        (
+            include_str!("cases/range_conversion_order_4.js"),
+            ErrorKind::Range,
+            "end",
+        ),
+        (
+            include_str!("cases/range_conversion_order_5.js"),
             ErrorKind::Range,
             "end",
         ),
     ] {
-        evaluate("log = ''").unwrap();
+        evaluate(include_str!("cases/range_conversion_order_6.js")).unwrap();
         let outcome = evaluate(source);
         let Err(ExecutionError::Exception(error)) = outcome else {
             panic!("{source} {outcome:?}")
         };
         assert_eq!(realm.error_kind(error).unwrap(), Some(kind), "{source}");
         assert_eq!(
-            evaluate(&format!("log === '{log}'")).unwrap(),
+            evaluate(&format!(
+                include_str!("cases/range_conversion_order.js.in"),
+                log = log
+            ))
+            .unwrap(),
             Value::Boolean(true)
         );
     }
-    let thrown = evaluate("fmt.formatToParts({valueOf: function() { throw true; }})");
+    let thrown = evaluate(include_str!("cases/range_conversion_order_7.js"));
     assert!(matches!(
         thrown,
         Err(ExecutionError::Exception(Value::Boolean(true)))
@@ -297,22 +250,7 @@ fn native_stack() {
         .stack_size(128 * 1024)
         .spawn(|| {
             let policy = Policy::permissive();
-            let source = r"
-                var fmt = Intl.NumberFormat('en-u-nu-mathbold', {
-                    minimumFractionDigits: 100, style: 'percent', useGrouping: false
-                });
-                var inner = Intl.NumberFormat().format;
-                var depth = 0;
-                var item = {valueOf: function() {
-                    depth = depth + 1;
-                    if (depth < 350) return inner(item);
-                    return 1;
-                }};
-                var range = fmt.formatRange('1e308', '1.5e308');
-                range.length === 1651 &&
-                    range === fmt.format('1e308') + ' – ' + fmt.format('1.5e308') &&
-                    inner(item) === '1' && depth === 350;
-            ";
+            let source = include_str!("cases/native_stack.js");
             let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
             let realm = Realm::new(&Local, &policy);
             assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
@@ -326,28 +264,7 @@ fn native_stack() {
 /// writable data property must bypass an inherited setter.
 #[test]
 fn resolved_options_are_own_data() {
-    let source = r"
-        const formatters = [
-            new Intl.Collator('en'),
-            new Intl.DateTimeFormat('en', {timeZone: 'UTC'}),
-            new Intl.DisplayNames('en', {type: 'language'}),
-            new Intl.DurationFormat('en'),
-            new Intl.ListFormat('en'),
-            new Intl.NumberFormat('en'),
-            new Intl.RelativeTimeFormat('en')
-        ];
-        Object.defineProperty(Object.prototype, 'locale', {set() { throw 1; }});
-        formatters.every(f => {
-            const a = f.resolvedOptions();
-            const d = Object.getOwnPropertyDescriptor(a, 'locale');
-            a.locale = 'changed';
-            const b = f.resolvedOptions();
-            return Object.getPrototypeOf(a) === Object.prototype &&
-                Object.keys(a)[0] === 'locale' && d.value === 'en' &&
-                d.writable && d.enumerable && d.configurable &&
-                a !== b && b.locale === 'en';
-        });
-    ";
+    let source = include_str!("cases/resolved_options_are_own_data.js");
     let code = run(compile(
         &Local,
         source,

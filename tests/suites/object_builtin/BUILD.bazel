@@ -22,6 +22,7 @@ host_test(
 host_test(
     name = "embedding_test",
     src = "embedding_test.rs",
+    compile_data = glob(["embedding_cases/*.js"]),
     deps = [
         "//jillclimb",
         "//tests/conformance/host",

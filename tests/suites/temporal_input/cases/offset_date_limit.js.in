@@ -1,0 +1,1 @@
+try{{{operation};false}}catch(e){{e instanceof RangeError}}

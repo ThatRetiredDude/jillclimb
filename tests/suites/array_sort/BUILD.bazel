@@ -22,6 +22,7 @@ host_test(
     name = "public_test",
     size = "small",
     src = "public.rs",
+    compile_data = glob(["public_cases/*.js"]),
     deps = [
         "//jillclimb",
         "//tests/conformance/host",

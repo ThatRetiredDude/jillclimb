@@ -47,45 +47,9 @@ jillclimb_host::implement_storage!(Service);
 fn links_and_revocation() {
     let policy = Policy::default();
     let script = |s: &str| run(compile(&Local, s, CompileOptions::default(), &policy)).unwrap();
-    let setup = script(
-        r#"
-        const receiver = {};
-        const target = (function C() {}).bind(null);
-        const handler = {
-            apply(f, self, args) { return this === handler && f === target && self === receiver && args[0] === receiver; },
-            construct(f, args, nt) { if (f !== target || nt !== outer) throw 1; return args; }
-        };
-        const pair = Proxy.revocable(target, handler);
-        const alias = pair.proxy;
-        const outer = new Proxy(alias, {});
-        const revoke = pair.revoke.bind(receiver);
-        const arrow = Proxy.revocable(() => 7, {});
-        const plain = Proxy.revocable(receiver, {});
-        arrow.revoke(); plain.revoke();
-    "#,
-    );
-    let active = script(
-        r#"
-        if (!Reflect.apply(outer, receiver, [receiver])) throw 2;
-        const copy = new outer(receiver);
-        if (copy[0] !== receiver || pair.proxy !== alias) throw 3;
-        revoke();
-    "#,
-    );
-    let revoked = script(
-        r#"
-        pair.revoke(); arrow.revoke();
-        let reads = 0;
-        const args = {get length() { reads++; return 0; }};
-        try { Reflect.construct(alias, args); throw 4; }
-        catch (e) { if (!(e instanceof TypeError)) throw 5; }
-        if (reads !== 1) throw 6;
-        try { Reflect.construct(arrow.proxy, args); throw 7; }
-        catch (e) { if (!(e instanceof TypeError)) throw 8; }
-        try { outer(); throw 9; } catch (e) { if (!(e instanceof TypeError)) throw 10; }
-        reads === 1 && typeof alias === "function" && typeof arrow.proxy === "function" && typeof plain.proxy === "object";
-    "#,
-    );
+    let setup = script(include_str!("snapshot_cases/links_and_revocation.js"));
+    let active = script(include_str!("snapshot_cases/links_and_revocation_2.js"));
+    let revoked = script(include_str!("snapshot_cases/links_and_revocation_3.js"));
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         let original = Realm::new(&Local, &policy);
         run(original.execute(&setup)).unwrap();
@@ -132,11 +96,12 @@ fn links_and_revocation() {
 fn host_trap_requires_rebinding() {
     let policy = Policy::default();
     let script = |s: &str| run(compile(&Local, s, CompileOptions::default(), &policy)).unwrap();
-    let setup = script(
-        "const trap = new Proxy(grant, {}); const guarded = new Proxy(() => 0, {apply: trap}); trap;",
-    );
-    let call =
-        script("let answer; try { answer = guarded(); } catch (e) { answer = false; } answer;");
+    let setup = script(include_str!(
+        "snapshot_cases/host_trap_requires_rebinding.js"
+    ));
+    let call = script(include_str!(
+        "snapshot_cases/host_trap_requires_rebinding_2.js"
+    ));
     for limits in [Policy::default(), Policy::permissive()] {
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let original = Realm::new(&Service, &limits);
@@ -192,7 +157,7 @@ fn malformed_links() {
     let policy = Policy::permissive();
     let setup = run(compile(
         &Local,
-        "const pair = Proxy.revocable((function C() {}).bind(null), () => 1); pair.proxy;",
+        include_str!("snapshot_cases/malformed_links.js"),
         CompileOptions::default(),
         &policy,
     ))
@@ -297,29 +262,8 @@ fn malformed_links() {
 fn private_brand_and_alias() {
     let policy = Policy::default();
     let script = |s: &str| run(compile(&Local, s, CompileOptions::default(), &policy)).unwrap();
-    let setup = script(
-        r#"
-        class C {
-            #slot;
-            set(x) { this.#slot = x; }
-            static read(obj) { return obj.#slot; }
-            static has(obj) { return #slot in obj; }
-        }
-        const target = new C();
-        const pair = Proxy.revocable(target, { has() { throw 1; }, get() { throw 2; } });
-        target.set(pair.proxy);
-        "#,
-    );
-    let check = script(
-        r#"
-        const alias = C.read(target);
-        if (alias !== pair.proxy || C.has(alias)) throw 3;
-        try { C.read(alias); throw 4; }
-        catch (e) { if (!(e instanceof TypeError)) throw 5; }
-        pair.revoke();
-        C.has(target) && !C.has(alias) && C.read(target) === alias;
-        "#,
-    );
+    let setup = script(include_str!("snapshot_cases/private_brand_and_alias.js"));
+    let check = script(include_str!("snapshot_cases/private_brand_and_alias_2.js"));
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         let original = Realm::new(&Local, &policy);
         run(original.execute(&setup)).unwrap();
@@ -344,50 +288,9 @@ fn private_brand_and_alias() {
 fn stamped_proxy() {
     let base = Policy::default();
     let script = |s: &str| run(compile(&Local, s, CompileOptions::default(), &base)).unwrap();
-    let setup = script(
-        r#"
-        let count = 0, nt;
-        class Base {
-            constructor(obj) { nt = () => new.target; return obj; }
-        }
-        class Stamp extends Base {
-            #item = (++count, this);
-            static has(obj) { return #item in obj; }
-            static read(obj) { return obj.#item; }
-            static write(obj, value) { obj.#item = value; }
-        }
-        const raw = Object.freeze({});
-        const pair = Proxy.revocable(raw, {
-            has() { throw 1; }, get() { throw 2; }, defineProperty() { throw 3; }
-        });
-        const alt = Proxy.revocable(function () {}, {
-            get(t, k) {
-                if (k !== 'prototype') throw 4;
-                alt.revoke();
-                return {};
-            }
-        });
-        const result = Reflect.construct(Stamp, [pair.proxy], alt.proxy);
-        const peek = nt;
-        peek() === alt.proxy && Stamp.read(result) === pair.proxy && !Stamp.has(raw);
-        "#,
-    );
-    let revoke = script(
-        r#"
-        if (result !== pair.proxy || !Stamp.has(result)) throw 5;
-        pair.revoke();
-        try { new Stamp(result); throw 6; }
-        catch (e) { if (!(e instanceof TypeError)) throw 7; }
-        Stamp.write(result, peek);
-        count === 2 && nt() === Stamp && peek() === alt.proxy;
-        "#,
-    );
-    let check = script(
-        r#"
-        try { result.item; throw 8; } catch (e) { if (!(e instanceof TypeError)) throw 9; }
-        Stamp.has(result) && !Stamp.has(raw) && Stamp.read(result) === peek && peek() === alt.proxy;
-        "#,
-    );
+    let setup = script(include_str!("snapshot_cases/stamped_proxy.js"));
+    let revoke = script(include_str!("snapshot_cases/stamped_proxy_2.js"));
+    let check = script(include_str!("snapshot_cases/stamped_proxy_3.js"));
     for policy in [Policy::default(), Policy::permissive()] {
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let original = Realm::new(&Local, &policy);

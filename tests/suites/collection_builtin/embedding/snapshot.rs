@@ -40,29 +40,8 @@ impl SnapshotReader for Stream {
 fn resume_collections() {
     let policy = Policy::default();
     let script = |source| run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
-    let setup = script(
-        "
-        let k={}, m=new Map(), alias=m;
-        m.set(k,1); m.set(8,2); let it=m.keys(); it.next();
-        let entries=m.entries(), first=entries.next().value;
-        m.delete(8); m.set(9,3);
-        let s=new Set([k]), cursor=s.values(); cursor.next();
-        s.clear(); let ended=s.entries(); ended.next(); s.add(5);
-        let w=new WeakMap(), weak=new WeakSet(), sym=Symbol('key');
-        w.set(k,m); weak.add(sym);
-        Promise.resolve(123n).then(v=>{alias.set(k,v); alias.set(8,v);});
-    ",
-    );
-    let check = script(
-        "
-        let second=entries.next().value, third=entries.next().value;
-        m===alias && m.get(k)===123n && w.get(k)===m && weak.has(sym) &&
-        first[0]===k && first[1]===1 && second[0]===9 && second[1]===3 &&
-        third[0]===8 && third[1]===123n && entries.next().done && ended.next().done &&
-        it.next().value===9 && it.next().value===8 && it.next().done &&
-        cursor.next().value===5 && cursor.next().done
-    ",
-    );
+    let setup = script(include_str!("snapshot_cases/resume_collections.js"));
+    let check = script(include_str!("snapshot_cases/resume_collections_2.js"));
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         let live = Realm::new(&Local, &policy);
         run(live.execute(&setup)).unwrap();
@@ -113,14 +92,7 @@ fn reject_invalid_links() {
     let policy = Policy::permissive();
     let script = |source| run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     let realm = Realm::new(&Local, &policy);
-    let setup = script(
-        "
-        let m=new Map(), start=m.keys(), n=new Map(), w=new WeakMap();
-        let local=Symbol('local'), reg=Symbol.for('r');
-        w.set(local,m); m.set(4,500n);
-        let it=m.keys(); it.next(); reg;
-    ",
-    );
+    let setup = script(include_str!("snapshot_cases/reject_invalid_links.js"));
     let Value::Symbol(reg) = run(realm.execute(&setup)).unwrap() else {
         panic!()
     };
@@ -160,9 +132,9 @@ fn reject_invalid_links() {
     stream.cursor = 0;
     let replay = run(Realm::restore(&Local, &policy, &checkpoint, &mut stream)).unwrap();
     assert_eq!(
-        run(replay.execute(&script(
-            "w.get(local)===m && m.get(4)===500n && it.next().done && start.next().value===4"
-        )))
+        run(replay.execute(&script(include_str!(
+            "snapshot_cases/reject_invalid_links_2.js"
+        ))))
         .unwrap(),
         Value::Boolean(true)
     );
@@ -174,23 +146,12 @@ fn reject_invalid_links() {
 fn restore_weak_identities_and_registrations() {
     let policy = Policy::default();
     let script = |source| run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
-    let setup = script(
-        "
-        let k={}, s=Symbol(), old=Symbol(), w=new WeakRef(k), v=new WeakRef(s);
-        let a=new FinalizationRegistry(()=>{}), b=new FinalizationRegistry(()=>{});
-        a.register(k,10,old); a.register(s,k,old); b.register(k,30,old);
-        a.unregister(old); a.register(s,500n,k); a.register(k,v,s);
-        a.register(s,k,s); a.unregister(s); a.register(s,50,s);
-        a.register(k,s);
-    ",
-    );
-    let check = script(
-        "
-        w.deref()===k && v.deref()===s && !a.unregister(old) && b.unregister(old)
-          && !b.unregister(k) && a.unregister(k) && !a.unregister(k)
-          && a.unregister(s) && !a.unregister(s) && !b.unregister(old)
-    ",
-    );
+    let setup = script(include_str!(
+        "snapshot_cases/restore_weak_identities_and_registrations.js"
+    ));
+    let check = script(include_str!(
+        "snapshot_cases/restore_weak_identities_and_registrations_2.js"
+    ));
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         let live = Realm::new(&Local, &policy);
         run(live.execute(&setup)).unwrap();
@@ -226,15 +187,9 @@ fn reject_corrupt_weak_captures() {
     let policy = Policy::permissive();
     let realm = Realm::new(&Local, &policy);
     let script = |source| run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
-    let setup = script(
-        "
-        let k={}, s=Symbol(), bad=Symbol.for('registered');
-        let w=new WeakRef(k), v=new WeakRef(s), f=()=>{};
-        let r=new FinalizationRegistry(f), held=100n;
-        r.register(k,w,s); r.register(s,held); r.register(k,5,s); r.unregister(s);
-        let later=()=>{};
-    ",
-    );
+    let setup = script(include_str!(
+        "snapshot_cases/reject_corrupt_weak_captures.js"
+    ));
     run(realm.execute(&setup)).unwrap();
     let id = |source| match run(realm.execute(&script(source))).unwrap() {
         Value::Object(value) => value.index(),
@@ -253,7 +208,9 @@ fn reject_corrupt_weak_captures() {
     let registry = id("r");
     let cleanup = id("f");
     let later = id("later");
-    let Value::BigInt(held) = run(realm.execute(&script("held"))).unwrap() else {
+    let Value::BigInt(held) =
+        run(realm.execute(&script(include_str!("snapshot_cases/read_held.js")))).unwrap()
+    else {
         panic!("expected the live held integer");
     };
     let mut stream = Stream::default();
@@ -324,7 +281,10 @@ fn reject_corrupt_weak_captures() {
     stream.cursor = 0;
     let replay = run(Realm::restore(&Local, &policy, &cp, &mut stream)).unwrap();
     assert_eq!(
-        run(replay.execute(&script("w.deref()===k && !r.unregister(s)"))).unwrap(),
+        run(replay.execute(&script(include_str!(
+            "snapshot_cases/reject_corrupt_weak_captures_2.js"
+        ))))
+        .unwrap(),
         Value::Boolean(true)
     );
 }
@@ -335,47 +295,12 @@ fn reject_corrupt_weak_captures() {
 fn restored_keys_change_iterator_methods() {
     let policy = Policy::default();
     let script = |source| run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
-    let setup = script(
-        "
-        const sym = Symbol('key'), reason = {};
-        function make(group, fail) {
-            let i = 0, trace = '';
-            const it = {
-                [Symbol.iterator]() { return this },
-                next() {
-                    if (++i === 4) return {done: true};
-                    return {value: group ? i : [key, i]};
-                },
-                return() { trace += 'wrong' }
-            };
-            const key = {
-                [Symbol.toPrimitive](hint) {
-                    trace += hint + i;
-                    it.next = null;
-                    if (i !== 2) return sym;
-                    if (!fail) return '__proto__';
-                    Object.defineProperty(it, 'return', { get() {
-                        trace += 'get';
-                        return function() { if (this === it) trace += 'close'; throw 8; }
-                    }});
-                    throw reason;
-                }
-            };
-            return () => {
-                try {
-                    const r = group ? Object.groupBy(it, () => key) : Object.fromEntries(it);
-                    return !fail && trace === 'string1string2string3' && Object.hasOwn(r, '__proto__') &&
-                        (group ? Object.getPrototypeOf(r) === null && r[sym].join() === '1,3' && r.__proto__[0] === 2
-                               : Object.getPrototypeOf(r) === Object.prototype && r[sym] === 3 && r.__proto__ === 2);
-                } catch (e) {
-                    return fail && e === reason && trace === 'string1string2getclose';
-                }
-            };
-        }
-        const checks = [make(true, true), make(false, true), make(true, false), make(false, false)];
-    ",
-    );
-    let check = script("checks.map(f => f()).join() === 'true,true,true,true'");
+    let setup = script(include_str!(
+        "snapshot_cases/restored_keys_change_iterator_methods.js"
+    ));
+    let check = script(include_str!(
+        "snapshot_cases/restored_keys_change_iterator_methods_2.js"
+    ));
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         let live = Realm::new(&Local, &policy);
         run(live.execute(&setup)).unwrap();

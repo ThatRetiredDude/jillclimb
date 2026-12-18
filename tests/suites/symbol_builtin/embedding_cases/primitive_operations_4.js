@@ -1,0 +1,1 @@
+Boolean.prototype.valueOf() === false;

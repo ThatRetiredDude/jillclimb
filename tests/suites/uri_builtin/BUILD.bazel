@@ -19,6 +19,7 @@ host_test(
 host_test(
     name = "globals_test",
     src = "globals_test.rs",
+    compile_data = glob(["globals_cases/*.js"]),
     deps = [
         "//jillclimb",
         "//tests/conformance/host",

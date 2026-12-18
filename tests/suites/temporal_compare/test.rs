@@ -24,13 +24,13 @@ fn units() {
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);
         for script in [
-            "const cmp = Temporal.Duration.compare; cmp('P1D','PT24H') === 0",
-            "cmp({nanoseconds:1}, 'PT0S') === 1 && cmp('-PT0.000000001S','PT0S') === -1",
-            "cmp({seconds:9007199254740991,nanoseconds:1},{seconds:9007199254740991}) === 1",
-            "cmp({months:1}, 'P29D', {relativeTo:new Temporal.PlainDateTime(2024,1,31,23)}) === 0",
-            "cmp('P1D','PT24H',{relativeTo:'2024-03-10[America/New_York]'}) === -1",
-            "cmp('P1D','PT24H',{relativeTo:{year:2024,month:11,day:3,timeZone:'America/New_York'}}) === 1",
-            "cmp('P1M','P1M') === 0 && cmp('P1Y','P12M',{relativeTo:'2020-09-11[u-ca=coptic]'}) === 1",
+            include_str!("cases/units.js"),
+            include_str!("cases/units_2.js"),
+            include_str!("cases/units_3.js"),
+            include_str!("cases/units_4.js"),
+            include_str!("cases/units_5.js"),
+            include_str!("cases/units_6.js"),
+            include_str!("cases/units_7.js"),
         ] {
             check(&realm, script);
         }
@@ -42,19 +42,7 @@ fn units() {
 #[test]
 fn comparison_bounds() {
     let realm = Realm::new(&Local, &Policy::default());
-    check(
-        &realm,
-        "
-        const cmp = Temporal.Duration.compare;
-        const z = new Temporal.ZonedDateTime(8640000000000000000000n,'UTC');
-        const p = z.toPlainDate();
-        let rejected = false;
-        try { cmp('P1D', '-P1M', { relativeTo: z }); }
-        catch(e) { rejected = e instanceof RangeError; }
-        rejected && cmp('P1D', '-P1M', { relativeTo: p }) === 1 &&
-        cmp('P200000001D', '-P1M', { relativeTo: p }) === 1
-        ",
-    );
+    check(&realm, include_str!("cases/comparison_bounds.js"));
 }
 
 /// The first duration is captured before reading the second. Each
@@ -62,27 +50,7 @@ fn comparison_bounds() {
 #[test]
 fn reentry() {
     let realm = Realm::new(&Local, &Policy::default());
-    check(
-        &realm,
-        r"
-        const cmp = Temporal.Duration.compare;
-        let log = '';
-        const a = {get days() {
-            log += 'a'; return {valueOf(){log += 'b'; return 1;}};
-        }};
-        const b = {get hours() {
-            log += 'c';
-            Object.defineProperty(a,'days',{value: 500});
-            return cmp('PT2H','PT1H') + 22;
-        }};
-        const opts = {get relativeTo() {
-            log += 'd';
-            return {year:2024, month:3, day:10,
-                get timeZone(){log += 'e'; return 'America/New_York';}};
-        }};
-        cmp(a,b,opts) === 0 && log === 'abcde';
-    ",
-    );
+    check(&realm, include_str!("cases/reentry.js"));
 }
 
 /// Branded arguments bypass getters. Even identical calendar durations
@@ -90,39 +58,14 @@ fn reentry() {
 #[test]
 fn identical() {
     let realm = Realm::new(&Local, &Policy::default());
-    check(
-        &realm,
-        r"
-        const cmp = Temporal.Duration.compare;
-        const d = new Temporal.Duration(0,1), stop = {};
-        Object.defineProperty(d,'months',{get(){throw 1;}});
-        let a,b,c,e;
-        try {cmp(d,d,5);} catch (err) {a = err instanceof TypeError;}
-        try {cmp(d,d,{get relativeTo(){throw stop;}});} catch (err) {b = err === stop;}
-        try {cmp(d,d,{relativeTo:'bad'});} catch (err) {c = err instanceof RangeError;}
-        try {cmp(d,'P30D');} catch (err) {e = err instanceof RangeError;}
-        a && b && c && e && cmp(d,'P1M') === 0;
-    ",
-    );
+    check(&realm, include_str!("cases/identical.js"));
 }
 
 /// Conversion errors prevent later fields and options from being read.
 #[test]
 fn abrupt() {
     let realm = Realm::new(&Local, &Policy::default());
-    check(
-        &realm,
-        r"
-        const cmp = Temporal.Duration.compare;
-        let log = '', one, two;
-        const x = {get days(){log+='a';return {valueOf(){log+='b';throw 42;}};}};
-        const y = {get hours(){log+='c';return 1.25;},get years(){log+='d';}};
-        const z = {get relativeTo(){log+='e';}};
-        try {cmp(x,y,z);} catch (err) {one = err === 42;}
-        try {cmp('PT0S',y,z);} catch (err) {two = err instanceof RangeError;}
-        one && two && log === 'abc';
-    ",
-    );
+    check(&realm, include_str!("cases/abrupt.js"));
 }
 
 /// Repeatedly suspending a comparison in its second operand keeps the
@@ -134,13 +77,7 @@ fn nested_comparisons() {
     thread::Builder::new()
         .stack_size(128 * 1024)
         .spawn(|| {
-            let source = r"
-                function compare(n) {
-                    if (n === 0) return 0;
-                    return Temporal.Duration.compare({days: n},
-                        {get days(){return n + compare(n-1);}});
-                }
-                try {compare(128);} catch(e) {99;}";
+            let source = include_str!("cases/nested_comparisons.js");
             let mut policy = Policy::permissive();
             let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
             let realm = Realm::new(&Local, &policy);
@@ -246,28 +183,7 @@ fn option_publication_requires_full_fuel() {
 fn nested_relative_getter() {
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);
-        check(
-            &realm,
-            r"
-            const cmp = Temporal.Duration.compare;
-            const a = { seconds: 1 }, b = { nanoseconds: 999999999 }, stop = {};
-            let trace = '', fail = false;
-            const opts = {get relativeTo() {
-                trace += 'r';
-                a.seconds = 0;
-                b.nanoseconds = 1000000001;
-                if (cmp(a,b) !== -1) throw 17;
-                trace += 'c';
-                if (fail) throw stop;
-            }};
-            const outer = cmp(a,b,opts);
-            fail = true;
-            let caught, invalid;
-            try { cmp(a,b,opts); } catch(e) { caught = e; }
-            try { cmp(null,b,opts); } catch(e) { invalid = e instanceof TypeError; }
-            outer === 1 && trace === 'rcrc' && invalid && caught === stop && cmp(a,b) === -1
-            ",
-        );
+        check(&realm, include_str!("cases/nested_relative_getter.js"));
     }
 }
 

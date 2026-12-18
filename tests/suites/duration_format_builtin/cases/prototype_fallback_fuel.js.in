@@ -1,0 +1,5 @@
+let t = function(){{}};
+             for (let k=0; k<48; ++k) t = t.bind(null);
+             const proto = [{{}}, 0][{i}];
+             const target = new Proxy(t, {{get() {{return proto}}}});
+             try {{ Reflect.construct(Intl.DurationFormat, [], target) }} catch(e) {{ false }}

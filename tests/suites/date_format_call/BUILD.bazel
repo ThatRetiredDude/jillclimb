@@ -3,6 +3,7 @@ load("//build:rust.bzl", "host_test")
 host_test(
     name = "embedding_test",
     src = "test.rs",
+    compile_data = glob(["cases/*.js"]),
     deps = [
         "//jillclimb",
         "//tests/conformance/host",
@@ -14,6 +15,7 @@ host_test(
     name = "temporal_locale_test",
     size = "small",
     src = "temporal.rs",
+    compile_data = glob(["temporal_cases/*.js"]),
     deps = [
         "//jillclimb",
         "//tests/conformance/host",

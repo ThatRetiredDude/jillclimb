@@ -1,0 +1,9 @@
+
+            let seen=0;
+            let original={{}}, other={{}};
+            Promise.{method}(original)
+                .finally(() => {{seen=10; {callback}}})
+                .then(n => {{if (n===original) seen+=1;}},
+                      e => {{if (e===original) seen+=2; if (e===other) seen+=3;}});
+            seen;
+        

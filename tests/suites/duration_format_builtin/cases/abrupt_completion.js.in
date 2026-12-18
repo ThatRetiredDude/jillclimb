@@ -1,0 +1,1 @@
+try{{{expr};false}}catch(e){{{expected}}}

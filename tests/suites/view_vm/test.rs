@@ -9,11 +9,7 @@ use jillclimb_host::{Local, run};
 /// guest code. Resumption reads current bytes in the original realm.
 #[test]
 fn nested_getters_and_operands() {
-    let source = "var bytes=Uint8Array.fromHex('0102');var order=''; \
-                var operand={valueOf:function(){order+='v';return 3;}}; \
-                var opts={get alphabet(){order+='a'; Atomics.add(bytes,0,operand); return 'base64';}, \
-                get omitPadding(){order+='o'; return true;}}; \
-                bytes.toBase64(opts)==='BAI' && order==='avo' && bytes[0]===4";
+    let source = include_str!("cases/nested_getters_and_operands.js");
     for policy in [Policy::default(), Policy::permissive()] {
         let script = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
         let realm = Realm::new(&Local, &policy);

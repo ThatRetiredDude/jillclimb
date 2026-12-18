@@ -13,14 +13,7 @@ use jillclimb_host::{Local, run};
 /// The same verified code runs in fresh realms under both presets.
 #[test]
 fn isolated_sorts() {
-    let source = String::from(
-        r#"
-        const src = [10, 2, 1];
-        const copy = src.toSorted();
-        const same = src.sort((a, b) => a - b);
-        copy !== src && same === src && copy[1] === 10 && src[1] === 2;
-    "#,
-    );
+    let source = String::from(include_str!("cases/isolated_sorts.js"));
     let program = run(compile(
         &Local,
         &source,
@@ -43,14 +36,7 @@ fn nested_comparators() {
         .stack_size(128 * 1024)
         .spawn(|| {
             let policy = Policy::permissive();
-            let source = r#"
-            function f(n) {
-                const a = [2, 1];
-                a.sort((x,y) => n > 0 ? (x-y)*f(n-1) : x-y);
-                return a[0];
-            }
-            f(120);
-        "#;
+            let source = include_str!("cases/nested_comparators.js");
             let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
             let realm = Realm::new(&Local, &policy);
             assert_eq!(run(realm.execute(&program)).unwrap(), Value::Number(1.0));
@@ -65,13 +51,7 @@ fn nested_comparators() {
 #[test]
 fn throw_and_retry() {
     let policy = Policy::default();
-    let source = r#"
-        const a = [2, 1];
-        let result = 0;
-        try { a.sort(() => { throw 7; }); }
-        catch (e) { result = e + a[0]; }
-        result + a.sort()[0];
-    "#;
+    let source = include_str!("cases/throw_and_retry.js");
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     let realm = Realm::new(&Local, &policy);
     assert_eq!(run(realm.execute(&program)).unwrap(), Value::Number(10.0));
@@ -81,15 +61,11 @@ fn throw_and_retry() {
 #[test]
 fn work_limits() {
     for (resource, limit, source) in [
-        (
-            Resource::Frames,
-            2,
-            "try { [2,1].sort((a,b)=>a-b) } catch(e) { 1; }",
-        ),
+        (Resource::Frames, 2, include_str!("cases/work_limits.js")),
         (
             Resource::MemoryBytes,
             8 * 1024 * 1024,
-            "const a=[]; a[1000000]=1; try { a.sort() } catch(e) { 1; }",
+            include_str!("cases/work_limits_2.js"),
         ),
     ] {
         let mut policy = Policy::permissive();
@@ -112,17 +88,7 @@ fn work_limits() {
 /// sorting and raises `TypeError` when returned by a numeric comparator.
 #[test]
 fn bigint_sorting() {
-    let source = r#"
-        BigInt.prototype.toString = function() {throw 1;};
-        const big = 10000000000000000000002n;
-        const ary = [3n, big, -7n, 0n, 22];
-        const copy = ary.toSorted();
-        let threw = false;
-        try { ary.sort(() => 3n); }
-        catch(e) { threw = e instanceof TypeError; }
-        threw && ary[0] === 3n && copy[0] === -7n && copy[1] === 0n
-            && copy[2] === big && copy[3] === 22 && copy[4] === 3n;
-    "#;
+    let source = include_str!("cases/bigint_sorting.js");
     let program = run(compile(
         &Local,
         source,
@@ -140,26 +106,7 @@ fn bigint_sorting() {
 /// and preserves identities across register-window growth and nested calls.
 #[test]
 fn collect_iterator() {
-    let source = r#"
-        const alias = {};
-        let count = 0;
-        const iterator = {
-            get [Symbol.iterator]() { throw 1; },
-            get next() {
-                if (++count > 1) throw 2;
-                let index = 0;
-                return function() {
-                    if (this !== iterator || arguments.length) throw 3;
-                    if (index === 96) return {done: true, get value() { throw 4; }};
-                    return {value: index++ % 2 ? alias : [index].values().toArray()[0]};
-                };
-            },
-            get return() { throw 5; }
-        };
-        const a = Iterator.prototype.toArray.call(iterator, 7);
-        Array.isArray(a) && a.length === 96 && a[94] === 95 &&
-            a[1] === alias && a[95] === alias && count === 1;
-    "#;
+    let source = include_str!("cases/collect_iterator.js");
     let program = run(compile(
         &Local,
         source,
@@ -177,20 +124,7 @@ fn collect_iterator() {
 /// to close. A later collection starts with an empty register window.
 #[test]
 fn collect_after_throw() {
-    let source = r#"
-        let err = {}, caught, reads = 0, closed = 0;
-        let i = {
-            next() {
-                if (++reads === 1) return {value: 8};
-                if (reads === 2) return {get value() {throw err;}};
-                return {done: true};
-            },
-            return() { closed++; }
-        };
-        try { Iterator.prototype.toArray.call(i); } catch (e) { caught = e; }
-        const a = Iterator.prototype.toArray.call(i);
-        a.length === 0 && caught === err && reads === 3 && closed === 0;
-    "#;
+    let source = include_str!("cases/collect_after_throw.js");
     let policy = Policy::default();
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     let realm = Realm::new(&Local, &policy);

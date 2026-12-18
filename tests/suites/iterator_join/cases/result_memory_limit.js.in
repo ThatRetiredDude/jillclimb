@@ -1,0 +1,5 @@
+const sep = '.'.repeat(8192), input = new Array(600).values();
+             let ok = false;
+             try {{ ok = input.join({separator}).length === 599 * {separator}.length; }}
+             catch (error) {{}}
+             ok

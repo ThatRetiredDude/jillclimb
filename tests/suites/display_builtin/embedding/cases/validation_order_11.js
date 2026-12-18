@@ -1,0 +1,1 @@
+D.prototype.resolvedOptions();

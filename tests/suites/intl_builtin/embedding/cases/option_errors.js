@@ -1,0 +1,1 @@
+"text".normalize("nfc");

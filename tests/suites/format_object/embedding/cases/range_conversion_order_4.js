@@ -1,0 +1,1 @@
+fmt.formatRange(NaN, end);

@@ -86,8 +86,12 @@ fn rejects_switched_table_and_retries_from_original_bytes() {
         ))
         .unwrap()
     };
-    let populate = compile_script("var o = { n: 5n }, alias = o; o.n === 5n");
-    let resume = compile_script("try { alias === o && Number(alias.n) } catch (e) { -1 }");
+    let populate = compile_script(include_str!(
+        "public_cases/rejects_switched_table_and_retries_from_original_bytes.js"
+    ));
+    let resume = compile_script(include_str!(
+        "public_cases/rejects_switched_table_and_retries_from_original_bytes_2.js"
+    ));
     for policy in [Policy::default(), Policy::permissive()] {
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let host = Services::default();
@@ -141,11 +145,7 @@ fn rejects_switched_table_and_retries_from_original_bytes() {
 fn signed_binary_power() {
     let program = run(compile(
         &Local,
-        "let order = '';
-         let base = { valueOf() { order += 'b'; return -4294967296n; } };
-         let exponent = { valueOf() { order += 'e'; return 513n; } };
-         let power = base ** exponent;
-         order === 'be' && power",
+        include_str!("public_cases/signed_binary_power.js"),
         CompileOptions::default(),
         &Policy::default(),
     ))
@@ -177,7 +177,7 @@ fn signed_binary_power() {
 fn dense_power() {
     let program = run(compile(
         &Local,
-        "(-3n) ** 131073n",
+        include_str!("public_cases/dense_power.js"),
         CompileOptions::default(),
         &Policy::default(),
     ))

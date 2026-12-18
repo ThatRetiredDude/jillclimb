@@ -1,0 +1,10 @@
+var ok=false, trace=0, items={{}};
+             items[Symbol.{protocol}]=function(){{return {{
+               get next(){{trace=1;return null}},
+               get return(){{trace=7;throw 7}}
+             }}}};
+             function C(){{trace=trace*10+2}}
+             Array.fromAsync.call(C,items).then(undefined,e=>{{
+                 ok=e instanceof TypeError && trace===12
+             }});
+             trace===12

@@ -13,18 +13,7 @@ use jillclimb_host::{Local, run};
 #[test]
 fn numeric_hooks() {
     let trusted = Policy::permissive();
-    let source = String::from(
-        r#"
-        let order = 0;
-        const left = {valueOf: function () { order = 1; return '2'; }};
-        const right = {};
-        right[Symbol.toPrimitive] = function (hint) {
-            if (hint === 'number') order = order * 10 + 2;
-            return Math.floor(3.9);
-        };
-        Math.pow(left,right) === 8 && order === 12
-    "#,
-    );
+    let source = String::from(include_str!("cases/numeric_hooks.js"));
     let program = run(compile(
         &Local,
         &source,
@@ -51,15 +40,7 @@ fn numeric_hooks() {
 #[test]
 fn late_throw() {
     let policy = Policy::default();
-    let source = r#"
-        const error = {};
-        let count = 0;
-        const a = {valueOf: function () { count++; throw error; }};
-        const b = {valueOf: function () { count++; return 42; }};
-        let caught = false;
-        try { Math.max(NaN, a, b); } catch (e) { caught = e === error; }
-        caught && count === 1
-    "#;
+    let source = include_str!("cases/late_throw.js");
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     let realm = Realm::new(&Local, &policy);
     assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
@@ -70,7 +51,7 @@ fn late_throw() {
 #[test]
 fn entropy_requires_host() {
     let policy = Policy::permissive();
-    let source = "try { Math.random() } catch (e) { 0 }";
+    let source = include_str!("cases/entropy_requires_host.js");
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     let realm = Realm::new(&Local, &policy);
     assert!(matches!(

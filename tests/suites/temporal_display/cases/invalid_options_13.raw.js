@@ -1,0 +1,1 @@
+{timeZone:{toString(){throw 1}}}

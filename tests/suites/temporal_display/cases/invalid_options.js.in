@@ -1,0 +1,2 @@
+try {{ new Temporal.{constructor}.toString({options}); false }}
+             catch(e) {{ e instanceof {error} }}

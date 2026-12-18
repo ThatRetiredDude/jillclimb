@@ -4,6 +4,7 @@ host_test(
     name = "iterator_joint_test",
     size = "small",
     src = "test.rs",
+    compile_data = glob(["cases/*.js"]),
     deps = [
         "//jillclimb",
         "//jillclimb/runtime/builtins/iterator_joint_step",

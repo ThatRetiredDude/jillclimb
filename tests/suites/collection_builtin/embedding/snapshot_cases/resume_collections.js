@@ -1,0 +1,21 @@
+let k = {}, m = new Map(), alias = m;
+m.set(k, 1);
+m.set(8, 2);
+let it = m.keys();
+it.next();
+let entries = m.entries(), first = entries.next().value;
+m.delete(8);
+m.set(9, 3);
+let s = new Set([k]), cursor = s.values();
+cursor.next();
+s.clear();
+let ended = s.entries();
+ended.next();
+s.add(5);
+let w = new WeakMap(), weak = new WeakSet(), sym = Symbol("key");
+w.set(k, m);
+weak.add(sym);
+Promise.resolve(123n).then(v => {
+  alias.set(k, v);
+  alias.set(8, v);
+});

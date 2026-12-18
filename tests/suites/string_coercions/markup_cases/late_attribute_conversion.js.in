@@ -1,0 +1,16 @@
+(function() {
+        let log = '';
+        const attr = { [Symbol.toPrimitive]() { throw 'premature conversion' } };
+        const receiver = {
+            [Symbol.toPrimitive](hint) {
+                log += 'R' + hint;
+                attr[Symbol.toPrimitive] = function(hint) {
+                    log += 'A' + hint;
+                    return '"&"\udfff';
+                };
+                return '\ud800<"&';
+            }
+        };
+        const result = String.prototype.METHOD.call(receiver, attr);
+        return log + result;
+    })()

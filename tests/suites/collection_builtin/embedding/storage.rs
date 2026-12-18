@@ -34,13 +34,9 @@ macro_rules! storage {
     };
 }
 
-const SETUP: &str = "
-    const m=new Map([[1,2]]), alias=m, i=m.keys();
-    i.next(); m.clear(); m.set(3,8);
-    const k={}, w=new WeakMap([[k,m]]);
-";
+const SETUP: &str = include_str!("storage_cases/setup.js");
 
-const CHECK: &str = "m===alias && w.get(k)===m && i.next().value===3";
+const CHECK: &str = include_str!("storage_cases/check.js");
 
 #[derive(Default)]
 struct State {
@@ -144,7 +140,10 @@ jillclimb_host::implement_storage!(Checked => storage; collections = custom);
 
 fn check_execution(body: &str) {
     let host = Checked::default();
-    let source = format!("try {{{body}}} catch(e) {{false;}}");
+    let source = format!(
+        include_str!("storage_cases/check_execution.js.in"),
+        body = body
+    );
     let policy = Policy::default();
     let program = run(compile(&host, &source, CompileOptions::default(), &policy)).unwrap();
     let template = run(Pristine::new(&host, &policy)).unwrap();
@@ -165,22 +164,18 @@ fn check_execution(body: &str) {
 /// a later lookup or a copy into a replacement buffer.
 #[test]
 fn execution_views() {
-    check_execution(&format!("{SETUP} {CHECK};"));
+    check_execution(&format!(
+        include_str!("storage_cases/execution_views.js.in"),
+        SETUP = SETUP,
+        CHECK = CHECK
+    ));
 }
 
 /// A nested serializer grows scratch storage while a reviver still owns
 /// its records. Every JSON and collection view must retain its accepted length.
 #[test]
 fn nested_json_views() {
-    check_execution(
-        "const m = new Map();
-         const result = JSON.parse('[1,2]', (k,v) => {
-             if (k !== '0') return v;
-             m.set(k,v);
-             return JSON.stringify([m.get(k),3,4]);
-         });
-         result[0] === '[1,3,4]' && result[1] === 2 && m.get('0') === 1;",
-    );
+    check_execution(include_str!("storage_cases/nested_json_views.js"));
 }
 
 /// A single incorrect read or write during restore remains a typed
@@ -220,33 +215,12 @@ fn restore_views() {
 /// An incorrect view anywhere in the lookup, callback or update must escape.
 #[test]
 fn computed_insertion_views() {
-    check_execution(
-        "const m = new Map(), w = new WeakMap(), k = {};
-         let calls = 0;
-         function insert(key) {
-             ++calls;
-             if (!Object.is(key, 0)) throw 'key';
-             return w.getOrInsertComputed(k, obj => {
-                 m.set(key, 1);
-                 w.set(obj, 2);
-                 return undefined;
-             });
-         }
-         m.getOrInsertComputed(-0, insert) === undefined &&
-         m.has(0) && m.size === 1 && w.has(k) && w.get(k) === undefined &&
-         m.getOrInsertComputed(0, insert) === undefined && calls === 1;",
-    );
+    check_execution(include_str!("storage_cases/computed_insertion_views.js"));
 }
 
 /// Grouping checks every view when creating, extending and looking up
 /// groups. After refusal a fresh realm must preserve the input identities.
 #[test]
 fn grouping_views() {
-    check_execution(
-        "const key = {}, a = {key}, b = {key}, c = {key: {}};
-         const groups = Map.groupBy([a, c, b], obj => obj.key);
-         const first = groups.getOrInsert(key, false);
-         groups.size === 2 && first.length === 2 &&
-         first[0] === a && first[1] === b && groups.get(c.key)[0] === c;",
-    );
+    check_execution(include_str!("storage_cases/grouping_views.js"));
 }

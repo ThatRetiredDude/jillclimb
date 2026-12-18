@@ -61,19 +61,7 @@ jillclimb_host::implement_storage!(Deferred);
 /// re-entry is denied, and cancellation bypasses catch even without quotas.
 #[test]
 fn suspended_trap() {
-    let source = r#"
-        const marker = {};
-        function f() { throw 1; }
-        const pair = Proxy.revocable(f, {
-            get apply() { pair.revoke(); return defer; }
-        });
-        let valid = false;
-        try {
-            const result = Reflect.apply(pair.proxy, 17, [marker, 9]);
-            valid = result[0] === marker && result[1] === 9;
-        } catch (e) { valid = false; }
-        valid;
-    "#;
+    let source = include_str!("embedding_cases/suspended_trap.js");
     let program = run(compile(
         &Local,
         source,

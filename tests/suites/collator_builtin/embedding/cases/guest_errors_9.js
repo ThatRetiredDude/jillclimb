@@ -1,0 +1,1 @@
+Intl.Collator("en", { sensitivity: "" });

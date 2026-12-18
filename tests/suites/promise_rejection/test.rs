@@ -132,17 +132,26 @@ fn handled_rejections_and_reaction_jobs() {
         execute(&realm, &code).unwrap()
     };
     assert!(!realm.has_unhandled_rejection().unwrap());
-    evaluate("let p = Promise.reject(17);");
+    evaluate(include_str!(
+        "cases/handled_rejections_and_reaction_jobs.js"
+    ));
     assert!(realm.has_unhandled_rejection().unwrap());
     assert!(realm.has_unhandled_rejection().unwrap());
-    evaluate("let child = p.then(() => 0);");
+    evaluate(include_str!(
+        "cases/handled_rejections_and_reaction_jobs_2.js"
+    ));
     assert!(!realm.has_unhandled_rejection().unwrap());
     assert!(advance(&realm).unwrap());
     assert!(realm.has_unhandled_rejection().unwrap());
-    evaluate("let observed; child.catch(x => { observed = x });");
+    evaluate(include_str!(
+        "cases/handled_rejections_and_reaction_jobs_3.js"
+    ));
     assert!(!realm.has_unhandled_rejection().unwrap());
     assert!(advance(&realm).unwrap());
-    assert_eq!(evaluate("observed"), Value::Number(17.0));
+    assert_eq!(
+        evaluate(include_str!("cases/read_observed.js")),
+        Value::Number(17.0)
+    );
     assert!(!realm.has_unhandled_rejection().unwrap());
 }
 
@@ -152,11 +161,7 @@ fn handled_rejections_and_reaction_jobs() {
 fn identity_and_exclusion() {
     let policy = Policy::default();
     let realm = Realm::new(&Local, &policy);
-    let code = program(
-        "let p = Promise.reject(null); Object.setPrototypeOf(p, null);
-         Object.defineProperty(p, 'then', {get(){ throw 1 }});
-         'text';",
-    );
+    let code = program(include_str!("cases/identity_and_exclusion.js"));
     let Value::String(id) = execute(&realm, &code).unwrap() else {
         panic!("expected string");
     };
@@ -171,7 +176,9 @@ fn identity_and_exclusion() {
         .with_string(id, |_| realm.unhandled_rejections())
         .unwrap();
     assert!(matches!(inner, Err(ExecutionError::Busy)));
-    let Value::Object(promise) = execute(&realm, &program("p")).unwrap() else {
+    let Value::Object(promise) =
+        execute(&realm, &program(include_str!("cases/read_p.js"))).unwrap()
+    else {
         panic!("expected promise");
     };
     assert_eq!(
@@ -184,7 +191,7 @@ fn identity_and_exclusion() {
 /// guest has used its entire initial grant. They leave usage unchanged.
 #[test]
 fn scans_preserve_guest_credit() {
-    let code = program("let p = Promise.reject(7); let trailing = {}; p");
+    let code = program(include_str!("cases/scans_preserve_guest_credit.js"));
     for mut policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);
         execute(&realm, &code).unwrap();
@@ -213,13 +220,11 @@ fn scans_preserve_guest_credit() {
 #[test]
 fn restored_and_uninterrupted_observations_match() {
     let policy = Policy::default();
-    let code = program(
-        "
-        let observed, p = Promise.reject(11);
-        Promise.resolve().then(() => { p.catch(v => observed = v) });",
-    );
-    let read = program("observed");
-    let promise = program("p");
+    let code = program(include_str!(
+        "cases/restored_and_uninterrupted_observations_match.js"
+    ));
+    let read = program(include_str!("cases/read_observed.js"));
+    let promise = program(include_str!("cases/read_p.js"));
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         let original = Realm::new(&Local, &policy);
         execute(&original, &code).unwrap();
@@ -261,7 +266,7 @@ fn final_heap_view_is_checked() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Probe::default();
         let controls = &host.controls;
-        let code = program("Promise.reject(42);");
+        let code = program(include_str!("cases/final_heap_view_is_checked.js"));
         let realm = Realm::new(&host, &policy);
         execute(&realm, &code).unwrap();
         controls.reads.store(0, Ordering::Relaxed);
@@ -303,19 +308,28 @@ fn sole_rejection_uses_promise_identity() {
     };
     let observe = || realm.unhandled_rejections().unwrap();
     assert_eq!(observe(), UnhandledRejections::None);
-    let first =
-        object("let reason = new TypeError(), a = Promise.reject(reason), alias = a; alias");
+    let first = object(include_str!(
+        "cases/sole_rejection_uses_promise_identity.js"
+    ));
     assert_eq!(observe(), UnhandledRejections::One(first));
-    let second = object("let b = Promise.reject(reason); b");
+    let second = object(include_str!(
+        "cases/sole_rejection_uses_promise_identity_2.js"
+    ));
     assert_ne!(first, second);
     assert_eq!(observe(), UnhandledRejections::Multiple);
-    let child = object("let child = alias.then(() => 0); child");
+    let child = object(include_str!(
+        "cases/sole_rejection_uses_promise_identity_3.js"
+    ));
     assert_eq!(observe(), UnhandledRejections::One(second));
     assert!(advance(&realm).unwrap());
     assert_eq!(observe(), UnhandledRejections::Multiple);
-    object("b.catch(() => {})");
+    object(include_str!(
+        "cases/sole_rejection_uses_promise_identity_4.js"
+    ));
     assert_eq!(observe(), UnhandledRejections::One(child));
-    object("child.catch(() => {})");
+    object(include_str!(
+        "cases/sole_rejection_uses_promise_identity_5.js"
+    ));
     assert_eq!(observe(), UnhandledRejections::None);
 }
 
@@ -323,8 +337,12 @@ fn sole_rejection_uses_promise_identity() {
 /// Do not publish the first identity if the second view faults.
 #[test]
 fn second_rejection_requires_a_checked_view() {
-    let code = program("Promise.reject(1); Promise.reject(1)");
-    let third = program("Promise.reject(1)");
+    let code = program(include_str!(
+        "cases/second_rejection_requires_a_checked_view.js"
+    ));
+    let third = program(include_str!(
+        "cases/second_rejection_requires_a_checked_view_2.js"
+    ));
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Probe::default();
         let realm = Realm::new(&host, &policy);
@@ -374,8 +392,12 @@ fn second_rejection_requires_a_checked_view() {
 /// clean scan. A fresh realm on the same host is still usable.
 #[test]
 fn failed_write_has_no_observable_promise_state() {
-    let stop = program("Promise.reject(7); try { Math.random() } catch (e) { 1 }");
-    let fresh = program("Promise.resolve(8); 3 + 5");
+    let stop = program(include_str!(
+        "cases/failed_write_has_no_observable_promise_state.js"
+    ));
+    let fresh = program(include_str!(
+        "cases/failed_write_has_no_observable_promise_state_2.js"
+    ));
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Probe::default();
         let realm = Realm::new(&host, &policy);
@@ -407,14 +429,13 @@ fn failed_write_has_no_observable_promise_state() {
 /// reaction. Observing the queue preserves both and their effects.
 #[test]
 fn passive_inspection_preserves_async_effects() {
-    let start = program(
-        "var seen = 0, finish, reason = new TypeError();
-         new Promise(resolve => { finish = resolve }).then(() => { seen++ });
-         let child = Promise.resolve().then(() => { seen++; throw reason });
-         throw reason;",
-    );
-    let count = program("seen");
-    let finish = program("child.catch(() => { finish() })");
+    let start = program(include_str!(
+        "cases/passive_inspection_preserves_async_effects.js"
+    ));
+    let count = program(include_str!("cases/read_seen.js"));
+    let finish = program(include_str!(
+        "cases/passive_inspection_preserves_async_effects_2.js"
+    ));
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         let policy = Policy::default();
         let original = Realm::new(&Local, &policy);
@@ -460,7 +481,13 @@ fn ready_import_still_requires_authority() {
     let policy = Policy::default();
     host.controls.imports.set(true);
     let original = Realm::new(&host, &policy);
-    execute(&original, &program("import('dep')")).unwrap();
+    execute(
+        &original,
+        &program(include_str!(
+            "cases/ready_import_still_requires_authority.js"
+        )),
+    )
+    .unwrap();
     let mut out = Output::new(Encoding::Varint);
     let saved = original.snapshot(&mut out).unwrap();
     host.controls.imports.set(false);
@@ -497,7 +524,9 @@ fn ready_import_still_requires_authority() {
 /// queue view can retry. Cancellation on the final read remains latched.
 #[test]
 fn passive_queue_checks_are_free_and_cancellable() {
-    let submit = program("Promise.resolve().then(() => 7)");
+    let submit = program(include_str!(
+        "cases/passive_queue_checks_are_free_and_cancellable.js"
+    ));
     for preset in [Policy::default(), Policy::permissive()] {
         for units in [0, 1] {
             let mut policy = preset.clone();

@@ -69,19 +69,7 @@ fn check(source: &str) {
 /// unaddressable block fails after it, even with zero initial bytes.
 #[test]
 fn constructor_order() {
-    let source = "
-        const marker={}, target=new Proxy(function(){}, {get(t,k){throw marker}});
-        function check(C){
-            try{Reflect.construct(C,[256,{maxByteLength: 255}],target);return false}
-            catch(e){if(!(e instanceof RangeError))throw e}
-            try{Reflect.construct(C,[0,{maxByteLength: 256}],target);return false}
-            catch(e){if(e!==marker)throw e}
-            try{new C(0,{maxByteLength: 256});return false}
-            catch(e){if(!(e instanceof RangeError))throw e}
-            try{new C(256);return false}
-            catch(e){return e instanceof RangeError}
-        }
-        check(ArrayBuffer) && check(SharedArrayBuffer)";
+    let source = include_str!("addressability_cases/constructor_order.js");
     check(source);
 }
 
@@ -89,12 +77,12 @@ fn constructor_order() {
 /// rejected. Shared construction validates its entire block first.
 #[test]
 fn initial_allocation_failure() {
-    let ordinary = "try{new ArrayBuffer(1,{maxByteLength: 256})}catch(e){e instanceof RangeError}";
+    let ordinary = include_str!("addressability_cases/initial_allocation_failure.js");
     check(ordinary);
     let ordinary = script(ordinary);
-    let shared = script(
-        "try{new SharedArrayBuffer(1,{maxByteLength: 256})}catch(e){e instanceof RangeError}",
-    );
+    let shared = script(include_str!(
+        "addressability_cases/initial_allocation_failure_2.js"
+    ));
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&Small::Refuse(1), &policy);
         assert_eq!(run(realm.execute(&shared)).unwrap(), Value::Boolean(true));
@@ -109,15 +97,7 @@ fn initial_allocation_failure() {
 /// source and its aliases. The bound applies separately to each block.
 #[test]
 fn transfer_and_typed_creation() {
-    let source = "
-        const b=new ArrayBuffer(1,{maxByteLength: 255}), a=new Uint8Array(b);
-        a[0]=17; b.resize(255);
-        const s=new SharedArrayBuffer(0,{maxByteLength: 255});
-        s.grow(255);
-        function range(f){try{f()}catch(e){return e instanceof RangeError}return false}
-        range(()=>b.transferToFixedLength(256)) && !b.detached && a[0]===17
-            && a.length===255 && s.byteLength===255 && new Uint16Array(127).byteLength===254
-            && range(()=>new Uint16Array(128)) && range(()=>Uint32Array.from({length: 64}))";
+    let source = include_str!("addressability_cases/transfer_and_typed_creation.js");
     check(source);
 }
 
@@ -125,16 +105,12 @@ fn transfer_and_typed_creation() {
 /// mismatch. An empty iterable passed to `from` has no values to convert.
 #[test]
 fn typed_copy_allocation_order() {
-    check(
-        "function rejected(n,kind){
-            try{new BigInt64Array(new Uint8Array(n))}
-            catch(e){return e instanceof kind}
-            return false;
-        }
-        rejected(32,RangeError) && rejected(31,TypeError) && rejected(0,TypeError)
-            && BigInt64Array.from(new Uint8Array(0)).length===0",
-    );
-    let program = script("try{new BigInt64Array(new Uint8Array(1))}catch(e){true}");
+    check(include_str!(
+        "addressability_cases/typed_copy_allocation_order.js"
+    ));
+    let program = script(include_str!(
+        "addressability_cases/typed_copy_allocation_order_2.js"
+    ));
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&Small::Refuse(8), &policy);
         assert!(matches!(
@@ -149,10 +125,22 @@ fn typed_copy_allocation_order() {
 #[test]
 fn restore_on_smaller_host() {
     for (source, valid) in [
-        ("new ArrayBuffer(0,{maxByteLength: 256})", false),
-        ("new SharedArrayBuffer(256)", false),
-        ("new Uint8Array(255)", true),
-        ("new ArrayBuffer(256).transfer(0)", true),
+        (
+            include_str!("addressability_cases/restore_on_smaller_host.js"),
+            false,
+        ),
+        (
+            include_str!("addressability_cases/restore_on_smaller_host_2.js"),
+            false,
+        ),
+        (
+            include_str!("addressability_cases/restore_on_smaller_host_3.js"),
+            true,
+        ),
+        (
+            include_str!("addressability_cases/restore_on_smaller_host_4.js"),
+            true,
+        ),
     ] {
         let program = script(source);
         for policy in [Policy::default(), Policy::permissive()] {

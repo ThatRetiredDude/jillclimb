@@ -30,9 +30,8 @@ macro_rules! buffers {
     };
 }
 
-const SOURCE: &str =
-    "var pattern = /ab/g, alias = pattern; alias.test('abab') && pattern.lastIndex === 2";
-const NEXT: &str = "alias === pattern && pattern.test('abab') && alias.lastIndex === 4";
+const SOURCE: &str = include_str!("provider_cases/source.js");
+const NEXT: &str = include_str!("provider_cases/next.js");
 
 // Refuse exactly one requested extent, including a growth request.
 struct Nodes(Option<usize>);
@@ -406,7 +405,7 @@ fn selection_requires_admission() {
 /// Cache import and execution need neither grammar nor lowering storage.
 #[test]
 fn independent_compile_failures() {
-    let source = "{ let x = 5; x }";
+    let source = include_str!("provider_cases/independent_compile_failures.js");
     let options = CompileOptions::default();
     for policy in [Policy::default(), Policy::permissive()] {
         let program = run(compile(&Services::new(false), source, options, &policy)).unwrap();
@@ -476,7 +475,7 @@ fn emitter_and_verifier_can_be_different_types() {
         let (mut builder, mut memory) = run(Builder::new(
             &emitter,
             &mut budget,
-            "{ 6; }",
+            include_str!("provider_cases/emitter_and_verifier_can_be_different_types_source.js"),
             CompileOptions::default(),
             layout,
         ))
@@ -524,7 +523,12 @@ fn grammar_admission() {
             policy.set(resource, Limit::Finite(limit));
             let mut host = Services::new(false);
             host.stack.0 = Some(1);
-            let result = run(compile(&host, "1", CompileOptions::default(), &policy));
+            let result = run(compile(
+                &host,
+                include_str!("provider_cases/grammar_admission.raw.js"),
+                CompileOptions::default(),
+                &policy,
+            ));
             if f == 0 {
                 assert!(
                     matches!(result, Err(CompileError::Fault(Fault::Exhausted(r))) if r == resource)
@@ -548,7 +552,7 @@ fn grammar_admission() {
 /// either growth retains its purpose through compilation and permits retry.
 #[test]
 fn grammar_growth_errors() {
-    let source = "let a = ((((((((((1+2+3+4+5+6)))))))))); a * 2";
+    let source = include_str!("provider_cases/grammar_growth_errors.raw.js");
     let options = CompileOptions::default();
     for policy in [Policy::default(), Policy::permissive()] {
         for (nodes, stack, purpose) in [
@@ -577,13 +581,8 @@ fn grammar_growth_errors() {
 /// cannot hide a denied match, and another realm can resume the same aliases.
 #[test]
 fn idle_patterns_use_the_receiving_match_provider() {
-    let source = "var pattern = /(ab+)/g, alias = pattern; alias.lastIndex = 1";
-    let next = "
-        var caught = false, result;
-        try { result = alias.exec('xabb'); } catch (_) { caught = true; }
-        !caught && pattern === alias && pattern.lastIndex === 4 && result[1] === 'abb'
-            && 'abxabb'.replace(pattern, '[$1]') === '[ab]x[abb]'
-            && 'xabby'.split(pattern).join(':') === 'x:abb:y'";
+    let source = include_str!("provider_cases/idle_patterns_use_the_receiving_match_provider.js");
+    let next = include_str!("provider_cases/idle_patterns_use_the_receiving_match_provider_2.js");
     let options = CompileOptions::default();
     for policy in [Policy::default(), Policy::permissive()] {
         let mut denied = Services::new(false);
@@ -638,15 +637,11 @@ fn padded_escapes_round_trip() {
     let padding = "0".repeat(4096);
     let literal = format!(r"(\u{{{padding}1F41B}})");
     let source = format!(
-        r#"var pattern = /{literal}/gu, alias = pattern;
-           var other = new RegExp(pattern.source, "v");
-           function resume() {{ return alias.exec("🐛🐛")[1]; }}
-           pattern.source.length === {} && other.source === pattern.source &&
-           other.test("🐛") && resume() === "🐛" && pattern.lastIndex === 2"#,
-        literal.len()
+        include_str!("provider_cases/padded_escapes_round_trip.js.in"),
+        literal.len(),
+        literal = literal
     );
-    let continuation = r#"pattern === alias && resume() === "🐛" &&
-        pattern.lastIndex === 4 && !other.test("x")"#;
+    let continuation = include_str!("provider_cases/padded_escapes_round_trip.js");
     let options = CompileOptions::default();
     for mut policy in [Policy::default(), Policy::permissive()] {
         let mut host = Services::new(false);
@@ -702,10 +697,13 @@ fn only_unicode_escapes_save_scratch() {
     let padding = "0".repeat(128);
     let options = CompileOptions::default();
     let script = format!(
-        r#"/[\\u{{{padding}61}}]/u.test("0") && /[\u{{{padding}61}}]/.test("6") &&
-            /[\\\u{{{padding}61}}]/u.test("a") && !/[\u{{{padding}61}}]/v.test("0")"#
+        include_str!("provider_cases/only_unicode_escapes_save_scratch.js.in"),
+        padding = padding
     );
-    let invalid = format!(r"/\u{{{padding}110000}}/u");
+    let invalid = format!(
+        include_str!("provider_cases/only_unicode_escapes_save_scratch_2.js.in"),
+        padding = padding
+    );
     for policy in [Policy::default(), Policy::permissive()] {
         let mut host = Services::new(false);
         let program = run(compile(&host, &script, options, &policy)).unwrap();

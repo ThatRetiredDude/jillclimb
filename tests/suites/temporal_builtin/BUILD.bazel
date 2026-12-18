@@ -4,6 +4,7 @@ host_test(
     name = "temporal_script_test",
     size = "small",
     src = "test.rs",
+    compile_data = glob(["cases/*.js"]),
     deps = [
         "//jillclimb",
         "//jillclimb/runtime/builtins/temporal_builtin",
@@ -16,6 +17,7 @@ host_test(
     name = "clock_test",
     size = "small",
     src = "clock.rs",
+    compile_data = glob(["clock_cases/*.js"]),
     deps = [
         "//jillclimb",
         "//tests/conformance/host",

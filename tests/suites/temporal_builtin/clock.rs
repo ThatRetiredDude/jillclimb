@@ -67,21 +67,7 @@ jillclimb_host::implement_storage!(Clock; clock);
 #[test]
 fn explicit_clock() {
     let policy = Policy::default();
-    let source = r"
-        let invalid = false;
-        try { Temporal.Now.plainTimeISO('+24:00') }
-        catch(e) { invalid = e instanceof RangeError }
-        const zone = 'America/New_York';
-        const instant = Temporal.Now.instant();
-        const zoned = Temporal.Now.zonedDateTimeISO(zone);
-        invalid && Temporal.Now.timeZoneId() === 'UTC' &&
-            instant.epochNanoseconds === BigInt(instant.epochMilliseconds) * 1000000n &&
-            zoned.toInstant().equals(instant) &&
-            Temporal.Now.plainDateISO(zone).equals(zoned.toPlainDate()) &&
-            Temporal.Now.plainTimeISO(zone).equals(zoned.toPlainTime()) &&
-            Temporal.Now.plainDateTimeISO(zone).equals(zoned.toPlainDateTime()) &&
-            instant.epochMilliseconds
-    ";
+    let source = include_str!("clock_cases/explicit_clock.js");
     let script = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     for (millis, expected) in [(-1, -1.), (1_710_054_000_123, 1_710_054_000_123.)] {
         let clock = Clock {
@@ -104,7 +90,7 @@ fn explicit_clock() {
 /// timestamps escape guest handlers under either policy preset.
 #[test]
 fn clock_interruptions() {
-    let source = "try { Temporal.Now.instant().epochMilliseconds } catch(e) { 7 }";
+    let source = include_str!("clock_cases/clock_interruptions.js");
     let script = run(compile(
         &Local,
         source,

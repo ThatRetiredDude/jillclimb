@@ -98,39 +98,23 @@ fn wrap(realm: &Realm<'_, Local>, setup: &str) {
 fn completed_value() {
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);
-        wrap(
-            &realm,
-            r#"
-           let log=0, d=Promise.withResolvers(), w, i={};
-           i.next=function(v){
-             if(this!==i || v!==42) throw 1;
-             log=1;
-             return {
-               get done(){ log=log*10+2; return true; },
-               get value(){ log=log*10+3; return d.promise; }
-             };
-           };
-        "#,
-        );
+        wrap(&realm, include_str!("cases/completed_value.js"));
         assert_eq!(
-            eval(
-                &realm,
-                r#"
-           let ok=false;
-           i.next=null;
-           Promise.resolve=()=>{throw 2};
-           w.next(42).then(x=>{ok=x.done && x.value===43});
-           log
-        "#
-            ),
+            eval(&realm, include_str!("cases/completed_value_2.js")),
             Value::Number(123.0)
         );
         assert!(!run(realm.run_next_job()).unwrap());
-        eval(&realm, "d.resolve(43)");
+        eval(&realm, include_str!("cases/completed_value_3.js"));
         assert!(run(realm.run_next_job()).unwrap());
-        assert_eq!(eval(&realm, "ok"), Value::Boolean(false));
+        assert_eq!(
+            eval(&realm, include_str!("cases/read_ok.js")),
+            Value::Boolean(false)
+        );
         assert!(run(realm.run_next_job()).unwrap());
-        assert_eq!(eval(&realm, "ok"), Value::Boolean(true));
+        assert_eq!(
+            eval(&realm, include_str!("cases/read_ok.js")),
+            Value::Boolean(true)
+        );
         assert!(!run(realm.run_next_job()).unwrap());
     }
 }
@@ -144,18 +128,11 @@ fn rejected_yield_after_restore() {
         let realm = Realm::new(&Local, &policy);
         wrap(
             &realm,
-            r#"
-            let log=0, reason={}, d=Promise.withResolvers(), w, i={};
-            i.next=()=>({ value: d.promise });
-        "#,
+            include_str!("cases/rejected_yield_after_restore.js"),
         );
         eval(
             &realm,
-            r#"
-            w.next().catch(e=>{if(e===reason) log=log*10+2});
-            i.return=function(){if(this===i)log=1;throw 9};
-            d.reject(reason);
-        "#,
+            include_str!("cases/rejected_yield_after_restore_2.js"),
         );
         let mut image = Output::new(encoding);
         let checkpoint = realm.snapshot(&mut image).unwrap();
@@ -167,11 +144,20 @@ fn rejected_yield_after_restore() {
         ))
         .unwrap();
         for r in [&realm, &copy] {
-            assert_eq!(eval(r, "log"), Value::Number(0.0));
+            assert_eq!(
+                eval(r, include_str!("cases/read_log.js")),
+                Value::Number(0.0)
+            );
             assert!(run(r.run_next_job()).unwrap());
-            assert_eq!(eval(r, "log"), Value::Number(1.0));
+            assert_eq!(
+                eval(r, include_str!("cases/read_log.js")),
+                Value::Number(1.0)
+            );
             assert!(run(r.run_next_job()).unwrap());
-            assert_eq!(eval(r, "log"), Value::Number(12.0));
+            assert_eq!(
+                eval(r, include_str!("cases/read_log.js")),
+                Value::Number(12.0)
+            );
             assert!(!run(r.run_next_job()).unwrap());
         }
     }
@@ -185,51 +171,24 @@ fn nested_close_survives_restore() {
         let realm = Realm::new(&Local, &policy);
         eval(
             &realm,
-            r#"
-            const first={}, second={}, gate=Promise.withResolvers();
-            let trace='', calls=0, caught=false;
-            const inner={
-                next(){ trace+='n'; return { value: 7 } },
-                get return(){
-                    trace+='g';
-                    return function(){
-                        if(this!==inner) throw 1;
-                        trace+='c';
-                        throw calls++===0 ? first : second;
-                    };
-                }
-            };
-            const outer={
-                [Symbol.asyncIterator](){ return this },
-                next(){ return { value: 7 } },
-                get return(){
-                    trace+='G';
-                    return function(){
-                        if(this!==outer) throw 2;
-                        trace+='C';
-                        return gate.promise;
-                    };
-                }
-            };
-            Array.fromAsync(outer, v=>Iterator.zip([inner,inner]).some(pair=>{
-                trace+='s';
-                return pair[0]===v && pair[1]===v;
-            })).catch(e=>{ trace+='r'; caught=e===first });
-        "#,
+            include_str!("cases/nested_close_survives_restore.js"),
         );
         assert!(run(realm.run_next_job()).unwrap());
         assert!(!run(realm.run_next_job()).unwrap());
         assert_eq!(
-            eval(&realm, "trace==='nnsgcgcGC' && !caught"),
+            eval(
+                &realm,
+                include_str!("cases/nested_close_survives_restore_2.js")
+            ),
             Value::Boolean(true)
         );
         let finish = |r: &Realm<'_, Local>| {
-            eval(r, "gate.reject(second)");
+            eval(r, include_str!("cases/nested_close_survives_restore_3.js"));
             assert!(run(r.run_next_job()).unwrap());
             assert!(run(r.run_next_job()).unwrap());
             assert!(!run(r.run_next_job()).unwrap());
             assert_eq!(
-                eval(r, "trace==='nnsgcgcGCr' && caught"),
+                eval(r, include_str!("cases/nested_close_survives_restore_4.js")),
                 Value::Boolean(true)
             );
         };
@@ -262,24 +221,26 @@ fn close_on_rejection() {
         ("return", true, 1.0),
     ] {
         let realm = Realm::new(&Local, &Policy::default());
-        wrap(
-            &realm,
-            r#"
-            let w,i={},n=0,done,observed,d=Promise.withResolvers();
-            i.next=()=>({value:d.promise,done});
-            i.throw=i.next;
-            i.return=()=>{n++;return i.next()};
-        "#,
-        );
+        wrap(&realm, include_str!("cases/close_on_rejection.js"));
         eval(
             &realm,
-            &format!("done={done};w.{action}().catch(e=>observed=e);d.reject(31)"),
+            &format!(
+                include_str!("cases/close_on_rejection.js.in"),
+                done = done,
+                action = action
+            ),
         );
         assert!(run(realm.run_next_job()).unwrap());
         assert!(run(realm.run_next_job()).unwrap());
         assert!(!run(realm.run_next_job()).unwrap());
-        assert_eq!(eval(&realm, "observed"), Value::Number(31.0));
-        assert_eq!(eval(&realm, "n"), Value::Number(expected));
+        assert_eq!(
+            eval(&realm, include_str!("cases/read_observed.js")),
+            Value::Number(31.0)
+        );
+        assert_eq!(
+            eval(&realm, include_str!("cases/read_n.js")),
+            Value::Number(expected)
+        );
     }
 }
 
@@ -288,32 +249,35 @@ fn close_on_rejection() {
 #[test]
 fn missing_methods() {
     let realm = Realm::new(&Local, &Policy::default());
-    wrap(
-        &realm,
-        "let w,i={},v=Promise.withResolvers().promise,ok=false,n=0;",
+    wrap(&realm, include_str!("cases/missing_methods.js"));
+    eval(&realm, include_str!("cases/missing_methods_2.js"));
+    assert!(run(realm.run_next_job()).unwrap());
+    assert_eq!(
+        eval(&realm, include_str!("cases/read_ok.js")),
+        Value::Boolean(true)
     );
-    eval(&realm, "w.return(v).then(x=>{ok=x.done && x.value===v})");
-    assert!(run(realm.run_next_job()).unwrap());
-    assert_eq!(eval(&realm, "ok"), Value::Boolean(true));
-    eval(
-        &realm,
-        r#"
-        i.return=()=>{n=1;return {}};
-        w.throw(57).catch(e=>{if(e.name==='TypeError')n+=2});
-    "#,
-    );
-    assert_eq!(eval(&realm, "n"), Value::Number(1.0));
-    assert!(run(realm.run_next_job()).unwrap());
-    assert_eq!(eval(&realm, "n"), Value::Number(3.0));
-    eval(&realm, "i.return=()=>{throw 13};w.throw(57).catch(e=>n=e)");
-    assert!(run(realm.run_next_job()).unwrap());
-    assert_eq!(eval(&realm, "n"), Value::Number(13.0));
-    eval(
-        &realm,
-        "ok=false;i.next=()=>({});w.next().catch(e=>{ok=e.name==='TypeError'})",
+    eval(&realm, include_str!("cases/missing_methods_3.js"));
+    assert_eq!(
+        eval(&realm, include_str!("cases/read_n.js")),
+        Value::Number(1.0)
     );
     assert!(run(realm.run_next_job()).unwrap());
-    assert_eq!(eval(&realm, "ok"), Value::Boolean(true));
+    assert_eq!(
+        eval(&realm, include_str!("cases/read_n.js")),
+        Value::Number(3.0)
+    );
+    eval(&realm, include_str!("cases/missing_methods_4.js"));
+    assert!(run(realm.run_next_job()).unwrap());
+    assert_eq!(
+        eval(&realm, include_str!("cases/read_n.js")),
+        Value::Number(13.0)
+    );
+    eval(&realm, include_str!("cases/missing_methods_5.js"));
+    assert!(run(realm.run_next_job()).unwrap());
+    assert_eq!(
+        eval(&realm, include_str!("cases/read_ok.js")),
+        Value::Boolean(true)
+    );
     assert!(!run(realm.run_next_job()).unwrap());
 }
 
@@ -322,19 +286,22 @@ fn missing_methods() {
 #[test]
 fn getter_errors() {
     for source in [
-        "throw reason",
-        "return {get done(){throw reason}}",
-        "return {done:true,get value(){throw reason}}",
+        include_str!("cases/getter_errors.js"),
+        include_str!("cases/getter_errors_2.js"),
+        include_str!("cases/getter_errors_3.js"),
     ] {
         let realm = Realm::new(&Local, &Policy::default());
         wrap(
             &realm,
-            &format!("let w, reason={{}}, hits=0, i={{next(){{{source}}},return(){{hits++}}}};"),
+            &format!(include_str!("cases/getter_errors.js.in"), source = source),
         );
-        eval(&realm, "w.next().catch(e=>{if(e===reason)hits+=2})");
+        eval(&realm, include_str!("cases/getter_errors_4.js"));
         assert!(run(realm.run_next_job()).unwrap());
         assert!(!run(realm.run_next_job()).unwrap());
-        assert_eq!(eval(&realm, "hits"), Value::Number(2.0));
+        assert_eq!(
+            eval(&realm, include_str!("cases/read_hits.js")),
+            Value::Number(2.0)
+        );
     }
 }
 
@@ -343,23 +310,17 @@ fn getter_errors() {
 #[test]
 fn abrupt_promise_resolution() {
     let realm = Realm::new(&Local, &Policy::default());
-    wrap(
-        &realm,
-        r#"
-        let w, reason={}, d=Promise.withResolvers(), log=0;
-        Object.defineProperty(d.promise, 'constructor', {
-            get(){ log=1; throw reason; }
-        });
-        let i={
-            next(){return {value:d.promise}},
-            get return(){log=log*10+2;throw 7}
-        };
-    "#,
+    wrap(&realm, include_str!("cases/abrupt_promise_resolution.js"));
+    eval(&realm, include_str!("cases/abrupt_promise_resolution_2.js"));
+    assert_eq!(
+        eval(&realm, include_str!("cases/read_log.js")),
+        Value::Number(12.0)
     );
-    eval(&realm, "w.next().catch(e=>{if(e===reason)log=log*10+3})");
-    assert_eq!(eval(&realm, "log"), Value::Number(12.0));
     assert!(run(realm.run_next_job()).unwrap());
-    assert_eq!(eval(&realm, "log"), Value::Number(123.0));
+    assert_eq!(
+        eval(&realm, include_str!("cases/read_log.js")),
+        Value::Number(123.0)
+    );
     assert!(!run(realm.run_next_job()).unwrap());
 }
 
@@ -368,28 +329,9 @@ fn abrupt_promise_resolution() {
 #[test]
 fn supplied_arguments() {
     let realm = Realm::new(&Local, &Policy::default());
-    wrap(
-        &realm,
-        r#"
-        let w, count=0, getters=0;
-        function f(){ if(this===i)count=count*10+arguments.length; return {}; }
-        let i={
-           get next(){getters++;return f},
-           get throw(){getters++;return f},
-           get return(){getters++;return f}
-        };
-    "#,
-    );
+    wrap(&realm, include_str!("cases/supplied_arguments.js"));
     assert_eq!(
-        eval(
-            &realm,
-            r#"
-        w.next(undefined); w.next();
-        w.throw(1,2); w.throw();
-        w.return(2,3); w.return();
-        count*10+getters
-    "#
-        ),
+        eval(&realm, include_str!("cases/supplied_arguments_2.js")),
         Value::Number(1_010_105.0)
     );
     for _ in 0..6 {
@@ -406,11 +348,11 @@ fn nested_callbacks() {
         .stack_size(128 * 1024)
         .spawn(|| {
             let realm = Realm::new(&Local, &Policy::permissive());
-            wrap(
-                &realm,
-                "let count=0,w,i={next(){if(++count<96)w.next();return {}}};",
+            wrap(&realm, include_str!("cases/nested_callbacks.js"));
+            assert_eq!(
+                eval(&realm, include_str!("cases/nested_callbacks_2.js")),
+                Value::Number(96.0)
             );
-            assert_eq!(eval(&realm, "w.next();count"), Value::Number(96.0));
             for _ in 0..96 {
                 assert!(run(realm.run_next_job()).unwrap());
             }
@@ -426,22 +368,20 @@ fn nested_callbacks() {
 #[test]
 fn async_disposal() {
     let realm = Realm::new(&Local, &Policy::default());
-    wrap(&realm, "let w,i={};");
-    eval(
-        &realm,
-        r#"
-        let log=0,d=Promise.withResolvers();
-        let obj = {return(){if(arguments.length===0)log=1;return d.promise}};
-        obj.dispose = w[Symbol.asyncDispose];
-        obj.dispose(9).then(x=>{if(x===undefined)log+=2});
-    "#,
+    wrap(&realm, include_str!("cases/async_disposal.js"));
+    eval(&realm, include_str!("cases/async_disposal_2.js"));
+    assert_eq!(
+        eval(&realm, include_str!("cases/read_log.js")),
+        Value::Number(1.0)
     );
-    assert_eq!(eval(&realm, "log"), Value::Number(1.0));
     assert!(!run(realm.run_next_job()).unwrap());
-    eval(&realm, "d.resolve(5)");
+    eval(&realm, include_str!("cases/async_disposal_3.js"));
     assert!(run(realm.run_next_job()).unwrap());
     assert!(run(realm.run_next_job()).unwrap());
-    assert_eq!(eval(&realm, "log"), Value::Number(3.0));
+    assert_eq!(
+        eval(&realm, include_str!("cases/read_log.js")),
+        Value::Number(3.0)
+    );
     assert!(!run(realm.run_next_job()).unwrap());
 }
 
@@ -451,25 +391,16 @@ fn async_disposal() {
 fn dispose_lookup_outcomes() {
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);
-        let pending = eval(
-            &realm,
-            r"
-            const dispose = (async function*(){})()[Symbol.asyncDispose], token = {};
-            let trace = '';
-            dispose.call(null).catch(e=>{trace += e instanceof TypeError ? 'n' : '?'});
-            dispose.call({}).then(v=>{trace += v===undefined ? 'a' : '?'});
-            dispose.call({ return: false }).catch(e=>{trace += e instanceof TypeError ? 't' : '?'});
-            dispose.call({ get return(){trace += 'g'; throw token} })
-                .catch(e=>{trace += e===token ? 'e' : '?'});
-            trace==='g'
-            ",
-        );
+        let pending = eval(&realm, include_str!("cases/dispose_lookup_outcomes.js"));
         assert_eq!(pending, Value::Boolean(true));
         for _ in 0..4 {
             assert!(run(realm.run_next_job()).unwrap());
         }
         assert!(!run(realm.run_next_job()).unwrap());
-        assert_eq!(eval(&realm, "trace==='gnate'"), Value::Boolean(true));
+        assert_eq!(
+            eval(&realm, include_str!("cases/dispose_lookup_outcomes_2.js")),
+            Value::Boolean(true)
+        );
     }
 }
 
@@ -481,26 +412,11 @@ fn adapter_brand_and_invalid_methods() {
         let realm = Realm::new(&Local, &policy);
         wrap(
             &realm,
-            r"
-            let w, trace='', i={
-                next(){trace+='n'; return 7},
-                get throw(){trace+='t'; return {}},
-                get return(){trace+='r'; return 1}
-            };
-            ",
+            include_str!("cases/adapter_brand_and_invalid_methods.js"),
         );
         let pending = eval(
             &realm,
-            r"
-            let bad=0;
-            for (const target of [null,i]) {
-                try { w.next.call(target) } catch(e) { if(e instanceof TypeError) ++bad }
-            }
-            for (const name of ['next','throw','return']) {
-                w[name]().catch(e=>{trace += e instanceof TypeError ? name : '?'});
-            }
-            bad===2 && trace==='ntr'
-            ",
+            include_str!("cases/adapter_brand_and_invalid_methods_2.js"),
         );
         assert_eq!(pending, Value::Boolean(true));
         for _ in 0..3 {
@@ -508,7 +424,10 @@ fn adapter_brand_and_invalid_methods() {
         }
         assert!(!run(realm.run_next_job()).unwrap());
         assert_eq!(
-            eval(&realm, "trace==='ntrnextthrowreturn'"),
+            eval(
+                &realm,
+                include_str!("cases/adapter_brand_and_invalid_methods_3.js")
+            ),
             Value::Boolean(true)
         );
     }
@@ -520,45 +439,19 @@ fn adapter_brand_and_invalid_methods() {
 fn intercepted_results() {
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);
-        wrap(
-            &realm,
-            r#"
-            let log='', w, ok=0;
-            const result=new Proxy({}, {get(t,k,r){
-                if(r!==result)throw 9;
-                log+=k;
-                return k==='done' ? true : 17;
-            }});
-            const i=new Proxy({}, {get(t,k,r){
-                if(r!==i)throw 8;
-                log+=k;
-                if(k==='throw')throw 7;
-                return function(n){
-                    if(this!==i || n!==3 || arguments.length!==1)throw 6;
-                    return result;
-                };
-            }});
-            Reflect.get=null;
-        "#,
-        );
+        wrap(&realm, include_str!("cases/intercepted_results.js"));
         assert_eq!(
-            eval(
-                &realm,
-                r#"
-            function done(x){if(x.done && x.value===17)ok++;}
-            w.next(3).then(done);
-            w.return(3).then(done);
-            w.throw().then(undefined, e=>{if(e===7)ok++;});
-            ok===0 && log==='nextdonevaluereturndonevaluethrow';
-        "#
-            ),
+            eval(&realm, include_str!("cases/intercepted_results_2.js")),
             Value::Boolean(true)
         );
         for _ in 0..5 {
             assert!(run(realm.run_next_job()).unwrap());
         }
         assert!(!run(realm.run_next_job()).unwrap());
-        assert_eq!(eval(&realm, "ok"), Value::Number(3.0));
+        assert_eq!(
+            eval(&realm, include_str!("cases/read_ok.js")),
+            Value::Number(3.0)
+        );
     }
 }
 
@@ -568,28 +461,16 @@ fn intercepted_results() {
 fn revoked_adapter() {
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);
-        wrap(
-            &realm,
-            r#"
-            let w, count=0;
-            const p=Proxy.revocable({next(){return {value:5,done:false}}}, {}), i=p.proxy;
-        "#,
-        );
-        eval(
-            &realm,
-            r#"
-            function reject(e){if(e instanceof TypeError)count++;}
-            p.revoke();
-            w.next().then(x=>{if(x.value===5)count++;});
-            w.return().then(undefined,reject);
-            w[Symbol.asyncDispose].call(i).then(undefined,reject);
-        "#,
-        );
+        wrap(&realm, include_str!("cases/revoked_adapter.js"));
+        eval(&realm, include_str!("cases/revoked_adapter_2.js"));
         for _ in 0..4 {
             assert!(run(realm.run_next_job()).unwrap());
         }
         assert!(!run(realm.run_next_job()).unwrap());
-        assert_eq!(eval(&realm, "count"), Value::Number(3.0));
+        assert_eq!(
+            eval(&realm, include_str!("cases/read_count.js")),
+            Value::Number(3.0)
+        );
     }
 }
 
@@ -599,7 +480,7 @@ fn revoked_adapter() {
 fn ready_job_limit() {
     let code = run(compile(
         &Local,
-        "try{w.next()}catch(e){1}",
+        include_str!("cases/ready_job_limit.js"),
         CompileOptions::default(),
         &Policy::default(),
     ))
@@ -608,7 +489,7 @@ fn ready_job_limit() {
         for limit in [0, 1] {
             policy.set(Resource::Jobs, Limit::Finite(limit));
             let realm = Realm::new(&Local, &policy);
-            wrap(&realm, "let w,i={next(){return {value: 1}}};");
+            wrap(&realm, include_str!("cases/ready_job_limit_2.js"));
             let result = run(realm.execute(&code));
             if limit == 0 {
                 assert!(matches!(
@@ -635,41 +516,27 @@ fn thenable_adoption_preserves_close_and_error_order() {
                 wrap(
                     &realm,
                     &format!(
-                        "let w,i={{}}, done={done};{}",
-                        r#"
-                    let trace=0, reason={};
-                    const t={get then(){
-                        trace=trace*10+3;
-                        return function(yes,no){
-                            trace=trace*10+4;
-                            no(reason);yes(null);throw 9;
-                        };
-                    }};
-                    function f(){return {
-                        get done(){trace=trace*10+1;return done},
-                        get value(){trace=trace*10+2;return t}
-                    };}
-                    i.next=f; i.return=f; i.throw=f;
-                "#
+                        include_str!(
+                            "cases/thenable_adoption_preserves_close_and_error_order.js.in"
+                        ),
+                        include_str!("cases/thenable_adoption_preserves_close_and_error_order.js"),
+                        done = done
                     ),
                 );
                 let input = format!(
-                    "const p=w.{op}();{}",
-                    r#"
-                    Object.defineProperty(i,'return',{get(){
-                        trace=trace*10+5;
-                        return function(){if(this===i)trace=trace*10+6;throw 7};
-                    }});
-                    p.then(()=>{trace=0},err=>{if(err===reason)trace=trace*10+8});
-                    trace;
-                "#
+                    include_str!("cases/thenable_adoption_preserves_close_and_error_order_2.js.in"),
+                    include_str!("cases/thenable_adoption_preserves_close_and_error_order_2.js"),
+                    op = op
                 );
                 assert_eq!(eval(&realm, &input), Value::Number(123.0));
                 let closed = op != "return" && !done;
                 let at_close = if closed { 123_456.0 } else { 1234.0 };
                 for value in [1234.0, at_close, 10.0 * at_close + 8.0] {
                     assert!(run(realm.run_next_job()).unwrap());
-                    assert_eq!(eval(&realm, "trace"), Value::Number(value));
+                    assert_eq!(
+                        eval(&realm, include_str!("cases/read_trace.js")),
+                        Value::Number(value)
+                    );
                 }
                 assert!(!run(realm.run_next_job()).unwrap());
             }
@@ -684,25 +551,18 @@ fn disposal_and_yield_ignore_guest_then() {
     let realm = Realm::new(&Local, &Policy::default());
     wrap(
         &realm,
-        r#"
-        let w, d=Promise.withResolvers(), trace=0;
-        let i={ next(){return {value:d.promise}} };
-        Object.defineProperty(d.promise,"then",{ get(){throw 9} });
-    "#,
+        include_str!("cases/disposal_and_yield_ignore_guest_then.js"),
     );
     eval(
         &realm,
-        r#"
-        const obj={return(){return d.promise}};
-        obj.finish=w[Symbol.asyncDispose];
-        obj.finish().then(n=>{if(n===undefined)trace=trace*10+1});
-        w.next().then(x=>{trace=trace*10+x.value});
-        d.resolve(2);
-    "#,
+        include_str!("cases/disposal_and_yield_ignore_guest_then_2.js"),
     );
     for trace in [0.0, 0.0, 1.0, 12.0] {
         assert!(run(realm.run_next_job()).unwrap());
-        assert_eq!(eval(&realm, "trace"), Value::Number(trace));
+        assert_eq!(
+            eval(&realm, include_str!("cases/read_trace.js")),
+            Value::Number(trace)
+        );
     }
     assert!(!run(realm.run_next_job()).unwrap());
 }
@@ -714,24 +574,21 @@ fn missing_throw_does_not_unwrap_close_result() {
     let realm = Realm::new(&Local, &Policy::default());
     wrap(
         &realm,
-        r"
-        let w, log=0;
-        let i={
-            get throw(){log=1;return null;},
-            get return(){log=log*10+2;return function(){
-                if(this===i && arguments.length===0) log=log*10+3;
-                return {get then(){log=log*10+4;throw 9;}};
-            };}
-        };
-    ",
+        include_str!("cases/missing_throw_does_not_unwrap_close_result.js"),
     );
     eval(
         &realm,
-        "w.throw(17).catch(e=>{if(e.name==='TypeError')log=log*10+5;});",
+        include_str!("cases/missing_throw_does_not_unwrap_close_result_2.js"),
     );
-    assert_eq!(eval(&realm, "log"), Value::Number(123.0));
+    assert_eq!(
+        eval(&realm, include_str!("cases/read_log.js")),
+        Value::Number(123.0)
+    );
     assert!(run(realm.run_next_job()).unwrap());
-    assert_eq!(eval(&realm, "log"), Value::Number(1235.0));
+    assert_eq!(
+        eval(&realm, include_str!("cases/read_log.js")),
+        Value::Number(1235.0)
+    );
     assert!(!run(realm.run_next_job()).unwrap());
 }
 
@@ -743,23 +600,26 @@ fn throwing_thenable_getter_defers_close_until_rejection_job() {
         let realm = Realm::new(&Local, &policy);
         wrap(
             &realm,
-            r"
-            let w, log=0, reason={}, v={get then(){log=1;throw reason;}};
-            let i={ next(){return {value:v};},return(){log=7;} };
-        ",
+            include_str!("cases/throwing_thenable_getter_defers_close_until_rejection_job.js"),
         );
         eval(
             &realm,
-            r"
-            w.next().catch(e=>{if(e===reason)log=log*10+3;});
-            i.return=function(){if(this===i)log=log*10+2;throw 4;};
-        ",
+            include_str!("cases/throwing_thenable_getter_defers_close_until_rejection_job_2.js"),
         );
-        assert_eq!(eval(&realm, "log"), Value::Number(1.0));
+        assert_eq!(
+            eval(&realm, include_str!("cases/read_log.js")),
+            Value::Number(1.0)
+        );
         assert!(run(realm.run_next_job()).unwrap());
-        assert_eq!(eval(&realm, "log"), Value::Number(12.0));
+        assert_eq!(
+            eval(&realm, include_str!("cases/read_log.js")),
+            Value::Number(12.0)
+        );
         assert!(run(realm.run_next_job()).unwrap());
-        assert_eq!(eval(&realm, "log"), Value::Number(123.0));
+        assert_eq!(
+            eval(&realm, include_str!("cases/read_log.js")),
+            Value::Number(123.0)
+        );
         assert!(!run(realm.run_next_job()).unwrap());
     }
 }

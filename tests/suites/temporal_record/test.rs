@@ -9,33 +9,9 @@ use jillclimb::{
 use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
-const SETUP: &str = "
-    const zoned=Temporal.ZonedDateTime.from('2024-11-03T01:30:00.000000001-05:00[US/Eastern]');
-    const date=zoned.toPlainDate().withCalendar('japanese');
-    const instant=new Temporal.Instant(-1n);
-    const time=zoned.toPlainTime();
-    function Parent(){}
-    const local=Reflect.construct(Temporal.PlainDateTime,[2020,5,6,7],Parent);
-    const month=new Temporal.PlainYearMonth(2024,11,'gregory',21);
-    const day=new Temporal.PlainMonthDay(2,29,'gregory',2000);
-    const span=Temporal.Duration.from({months:5,nanoseconds:9007199254740992});
-    const remember=(function(item){return function(){return item}})(span);
-    span.link=date;
-    date.link=zoned;
-    zoned.link=span;
-    true
-";
+const SETUP: &str = include_str!("cases/setup.js");
 
-const CHECK: &str = "
-    remember()===span && span.link===date && date.link===zoned && zoned.link===span &&
-    date.calendarId==='japanese' && date.era==='reiwa' && date.eraYear===6 &&
-    zoned.hoursInDay===25 && zoned.offset==='-05:00' && zoned.timeZoneId==='US/Eastern' &&
-    zoned.nanosecond===1 && zoned.with({ minute: 15 }).offset===zoned.offset &&
-    time.equals(zoned) && instant.epochNanoseconds===-1n && instant.epochMilliseconds===-1 &&
-    Object.getPrototypeOf(local)===Parent.prototype && Temporal.PlainDateTime.from(local).hour===7 &&
-    month.toJSON()==='2024-11-21[u-ca=gregory]' && day.toJSON()==='2000-02-29[u-ca=gregory]' &&
-    span.months===5 && span.nanoseconds===9007199254740992
-";
+const CHECK: &str = include_str!("cases/check.js");
 
 /// Restore preserves references, internal slots and derived prototypes.
 #[test]
@@ -72,14 +48,14 @@ fn restore_policy() {
     let policy = Policy::default();
     let plain = run(compile(
         &Local,
-        "new Temporal.Instant(1n)",
+        include_str!("cases/restore_policy.js"),
         CompileOptions::default(),
         &policy,
     ))
     .unwrap();
     let clock = run(compile(
         &Local,
-        "try{Temporal.Now.instant()}catch(e){false}",
+        include_str!("cases/restore_policy_2.js"),
         CompileOptions::default(),
         &policy,
     ))

@@ -23,6 +23,7 @@ host_test(
     name = "proxy_test",
     size = "small",
     src = "proxy_test.rs",
+    compile_data = glob(["proxy_cases/*.js"]),
     deps = [
         "//jillclimb",
         "//tests/conformance/host",

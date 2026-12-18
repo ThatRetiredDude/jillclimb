@@ -25,13 +25,13 @@ fn cases(programs: &[&str]) {
 #[test]
 fn indices_and_names() {
     cases(&[
-        "var a = new Uint8Array(2); a[-0] = 259; a['-0'] = 17; a['00'] = 99; a[0] === 3 && a['-0'] === undefined && a['00'] === 99",
-        "var a = new Float32Array(4); a[1] = 7.5; a[1] += 1; a[1] === 8.5 && a[1.25] === undefined",
-        "var a = new Int8Array(0); Int8Array.prototype[0] = 19; Int8Array.prototype.NaN = 23; a[0] === undefined && a[NaN] === undefined",
-        "var a = new BigUint64Array(1); a[0n] = -1n; a[0] === 18446744073709551615n",
-        "var a = new Uint8Array(2); a[9007199254740993n] = 3; a['9007199254740993'] === 3 && a[9007199254740992n] === undefined",
-        "var a = new Uint8Array(1); a[-1180591620717411303423n] = 11; a[1180591620717411303424n] = 9; a[-1180591620717411303423n] + a[1180591620717411303424n] === 20",
-        "var a = new Uint8Array(3); a[1] = 5; var d = new DataView(a.buffer); d.getUint8(1) === 5 && a.length === 3",
+        include_str!("cases/indices_and_names.js"),
+        include_str!("cases/indices_and_names_2.js"),
+        include_str!("cases/indices_and_names_3.js"),
+        include_str!("cases/indices_and_names_4.js"),
+        include_str!("cases/indices_and_names_5.js"),
+        include_str!("cases/indices_and_names_6.js"),
+        include_str!("cases/indices_and_names_7.js"),
     ]);
 }
 
@@ -40,10 +40,10 @@ fn indices_and_names() {
 #[test]
 fn conversions_recheck_bounds() {
     cases(&[
-        "var b = new ArrayBuffer(1, {maxByteLength: 2}); var a = new Uint8Array(b); var v = {valueOf: function(){ b.resize(2); return 7; }}; (a[1] = v) === v && a[1] === 7",
-        "var b = new ArrayBuffer(2, {maxByteLength: 2}); var a = new Uint8Array(b); var k = {toString: function(){ b.resize(1); return '1'; }}; a[k] = 11; b.resize(2); a[1] === 0",
-        "var b = new ArrayBuffer(1); var a = new Uint8Array(b); var moved; a[0] = {valueOf: function(){ moved=b.transfer(); return 9; }}; a[0] === undefined && new Uint8Array(moved)[0] === 0",
-        "var a = new Int16Array(1); var order = ''; var k = {toString:function(){ order += 'k'; return '0'; }}; var v = {valueOf:function(){ order += 'v'; return 7; }}; a[k] = v; order === 'kv' && a[0] === 7",
+        include_str!("cases/conversions_recheck_bounds.js"),
+        include_str!("cases/conversions_recheck_bounds_2.js"),
+        include_str!("cases/conversions_recheck_bounds_3.js"),
+        include_str!("cases/conversions_recheck_bounds_4.js"),
     ]);
 }
 
@@ -52,9 +52,9 @@ fn conversions_recheck_bounds() {
 fn missing_index_conversion_errors() {
     let policy = Policy::default();
     for source in [
-        "var a = new BigUint64Array(0); a[0] = 1",
-        "var a = new Uint8Array(1); a[-1] = 1n",
-        "var a = new Uint8Array(0); a['-0'] = {valueOf: function(){ return 2n; }}",
+        include_str!("cases/missing_index_conversion_errors.js"),
+        include_str!("cases/missing_index_conversion_errors_2.js"),
+        include_str!("cases/missing_index_conversion_errors_3.js"),
     ] {
         let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
         let realm = Realm::new(&Local, &policy);
@@ -68,9 +68,14 @@ fn missing_index_conversion_errors() {
 /// Nested value coercions use explicit guest frames on a small host stack.
 #[test]
 fn bounded_stack() {
-    std::thread::Builder::new().stack_size(128*1024).spawn(|| {
-        cases(&["var a = new Uint8Array(1); var n = 350; var v = {valueOf:function () { if (n > 0) { n = n - 1; a[0] = v; } return 17; }}; a[0] = v; a[0] === 17 && n === 0"]);
-    }).unwrap().join().unwrap();
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            cases(&[include_str!("cases/bounded_stack.js")]);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 /// A missed or rejected integer-key write leaves no permanent decimal name.
@@ -81,7 +86,7 @@ fn transient_integer_keys() {
     let policy = Policy::default();
     let compile_script =
         |s: &str| run(compile(&Local, s, CompileOptions::default(), &policy)).unwrap();
-    let setup = compile_script("var a = new Uint8Array(1); var k = 123456789123n;");
+    let setup = compile_script(include_str!("cases/transient_integer_keys.js"));
     let integer = Realm::new(&Local, &policy);
     let number = Realm::new(&Local, &policy);
     let mut left = Output::new(Encoding::Fixed);
@@ -91,9 +96,15 @@ fn transient_integer_keys() {
         (&number, "123456789123", &mut right),
     ] {
         run(realm.execute(&setup)).unwrap();
-        let present = compile_script(&format!("a[{key}]"));
+        let present = compile_script(&format!(
+            include_str!("cases/transient_integer_keys.js.in"),
+            key = key
+        ));
         assert_eq!(run(realm.execute(&present)).unwrap(), Value::Undefined);
-        let assign = compile_script(&format!("a[{key}] = k"));
+        let assign = compile_script(&format!(
+            include_str!("cases/transient_integer_keys_2.js.in"),
+            key = key
+        ));
         let Err(ExecutionError::Exception(error)) = run(realm.execute(&assign)) else {
             panic!()
         };
@@ -109,8 +120,8 @@ fn transient_integer_keys() {
 #[test]
 fn delete_element() {
     cases(&[
-        "let a = new Uint16Array([17]); a['00']=99; !(delete a[0]) && a[0]===17 && delete a['-0'] && delete a['00'] && a['00']===undefined",
-        "'use strict'; let a = new Uint8Array(1); try {delete a[-0]; false} catch(e) { e instanceof TypeError && delete a[1] }",
-        "let b = new ArrayBuffer(1); let a = new Uint8Array(b); let k = {toString:function () { b.transfer(); return '0'; }}; delete a[k] && a[0] === undefined",
+        include_str!("cases/delete_element.js"),
+        include_str!("cases/delete_element_2.js"),
+        include_str!("cases/delete_element_3.js"),
     ]);
 }

@@ -1,0 +1,1 @@
+let w, reason={{}}, hits=0, i={{next(){{{source}}},return(){{hits++}}}};

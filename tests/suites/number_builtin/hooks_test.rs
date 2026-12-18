@@ -18,15 +18,14 @@ fn constructor_and_predicates() {
     let policy = Policy::default();
     let pristine = run(Pristine::new(&Local, &policy)).unwrap();
     for source in [
-        "Number() === 0 && Number.isNaN(Number(undefined))",
-        "Number(9007199254740993n) === 9007199254740992",
-        "Number(-9007199254740995n) === -9007199254740996",
-        "Number(1n << 1024n) === Infinity",
-        "var a = {valueOf: function () { return 42n; }}; new Number(a).valueOf() === 42",
-        "var a = {valueOf: function () { throw 42; }}; \
-         !Number.isFinite(a) && !Number.isNaN(a) && !Number.isInteger(a) && !Number.isSafeInteger(a)",
-        "var a = {valueOf: function () { return '0x2a'; }}; isFinite(a) && !isNaN(a)",
-        "try { Number({valueOf: function () { throw 12n; }}) } catch (e) { e === 12n }",
+        include_str!("hooks_cases/constructor_and_predicates.js"),
+        include_str!("hooks_cases/constructor_and_predicates_2.js"),
+        include_str!("hooks_cases/constructor_and_predicates_3.js"),
+        include_str!("hooks_cases/constructor_and_predicates_4.js"),
+        include_str!("hooks_cases/constructor_and_predicates_5.js"),
+        include_str!("hooks_cases/constructor_and_predicates_6.js"),
+        include_str!("hooks_cases/constructor_and_predicates_7.js"),
+        include_str!("hooks_cases/constructor_and_predicates_8.js"),
     ] {
         let realm = Realm::from_template(&Local, &policy, &pristine);
         let program = run(compile(&Local, source, CompileOptions::default(), &policy))
@@ -46,20 +45,13 @@ fn parser_order() {
     let policy = Policy::default();
     let pristine = run(Pristine::new(&Local, &policy)).unwrap();
     for source in [
-        "parseInt(123n, 2) === 1 && Number.parseInt(-123n, 16) === -291",
-        "parseInt(9007199254740995n) === 9007199254740996",
-        "parseFloat({toString: function () { return -9007199254740993n; }}) === -9007199254740992",
-        "var log = 0; var a = {toString: function () { log = 1; return 122n; }}; \
-         var b = {valueOf: function () { log = log * 10 + 2; return 3; }}; \
-         parseInt(a, b) === 17 && log === 12",
-        "var log = 0; var b = {valueOf: function () { log = 1; return 10; }}; \
-         try { parseInt(Symbol(), b) } catch (e) { log === 0 && e instanceof TypeError }",
-        "var log = 0; var a = {toString: function () { throw 23; }}; \
-         var b = {valueOf: function () { log = 1; return 16; }}; \
-         try { parseInt(a, b) } catch (e) { log === 0 && e === 23 }",
-        "var log = ''; var a = {}; a[Symbol.toPrimitive] = function (hint) { log += hint; return 12n; }; \
-         var b = {}; b[Symbol.toPrimitive] = function (hint) { log += hint; return 16; }; \
-         parseInt(a, b) === 18 && log === 'stringnumber'",
+        include_str!("hooks_cases/parser_order.js"),
+        include_str!("hooks_cases/parser_order_2.js"),
+        include_str!("hooks_cases/parser_order_3.js"),
+        include_str!("hooks_cases/parser_order_4.js"),
+        include_str!("hooks_cases/parser_order_5.js"),
+        include_str!("hooks_cases/parser_order_6.js"),
+        include_str!("hooks_cases/parser_order_7.js"),
     ] {
         let realm = Realm::from_template(&Local, &policy, &pristine);
         let program = run(compile(&Local, source, CompileOptions::default(), &policy))
@@ -79,27 +71,36 @@ fn number_errors() {
     let policy = Policy::default();
     let realm = Realm::new(&Local, &policy);
     for (source, kind) in [
-        ("isFinite(1n)", ErrorKind::Type),
         (
-            "isNaN({valueOf: function () { return 1n; }})",
-            ErrorKind::Type,
-        ),
-        ("Number(Symbol())", ErrorKind::Type),
-        ("parseInt(123n, 16n)", ErrorKind::Type),
-        (
-            "(42).toFixed({valueOf: function () { return 1n; }})",
+            include_str!("hooks_cases/number_errors.js"),
             ErrorKind::Type,
         ),
         (
-            "(42).toString({valueOf: function () { return undefined; }})",
+            include_str!("hooks_cases/number_errors_2.js"),
+            ErrorKind::Type,
+        ),
+        (
+            include_str!("hooks_cases/number_errors_3.js"),
+            ErrorKind::Type,
+        ),
+        (
+            include_str!("hooks_cases/number_errors_4.js"),
+            ErrorKind::Type,
+        ),
+        (
+            include_str!("hooks_cases/number_errors_5.js"),
+            ErrorKind::Type,
+        ),
+        (
+            include_str!("hooks_cases/number_errors_6.js"),
             ErrorKind::Range,
         ),
         (
-            "(42).toPrecision({valueOf: function () { return undefined; }})",
+            include_str!("hooks_cases/number_errors_7.js"),
             ErrorKind::Range,
         ),
         (
-            "Number.prototype.toFixed.call(null, {valueOf: function () { throw 23; }})",
+            include_str!("hooks_cases/number_errors_8.js"),
             ErrorKind::Type,
         ),
     ] {
@@ -118,9 +119,7 @@ fn nested_conversions() {
     thread::Builder::new()
         .stack_size(128 * 1024)
         .spawn(|| {
-            let source = "var i = 120; var a = { valueOf: function () { \
-                      i -= 1; if (i === 0) return 1n; return Number(a) + 1; } }; \
-                      try { Number(a) } catch (e) { 0 }";
+            let source = include_str!("hooks_cases/nested_conversions.js");
             let mut policy = Policy::permissive();
             let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
             policy.set(Resource::Frames, Limit::Finite(241));
@@ -144,21 +143,20 @@ fn nested_conversions() {
 fn nested_method_jobs() {
     for policy in [Policy::default(), Policy::permissive()] {
         let pristine = run(Pristine::new(&Local, &policy)).unwrap();
-        let source = "
-            var log = ''; var ok = false; var reason = {};
-            var inner = {valueOf: function () { log += 'B'; if (fail) throw reason; return 42; }};
-            var outer = {valueOf: function () {
-                log += 'N';
-                return JSON.parse('2', function (k,v) { log += 'J'; return BigInt(inner); });
-            }};
-            Promise.resolve(0).then(function () { log += 'P'; return Number(outer); })
-                .then(function (n) { ok = !fail && n === 42; },
-                      function (e) { ok = fail && e === reason; });
-            log === ''";
+        let source = include_str!("hooks_cases/nested_method_jobs.js");
         let options = CompileOptions::default();
         let start = run(compile(&Local, source, options, &policy)).unwrap();
-        let check = run(compile(&Local, "ok && log === 'PNJB'", options, &policy)).unwrap();
-        for flag in ["var fail = true;", "var fail = false;"] {
+        let check = run(compile(
+            &Local,
+            include_str!("hooks_cases/nested_method_jobs_2.js"),
+            options,
+            &policy,
+        ))
+        .unwrap();
+        for flag in [
+            include_str!("hooks_cases/nested_method_jobs_3.js"),
+            include_str!("hooks_cases/nested_method_jobs_4.js"),
+        ] {
             let toggle = run(compile(&Local, flag, options, &policy)).unwrap();
             let realm = Realm::from_template(&Local, &policy, &pristine);
             run(realm.execute(&toggle)).unwrap();
@@ -175,25 +173,7 @@ fn nested_method_jobs() {
 /// primitive conversion. Revocation only prevents primitive fallback.
 #[test]
 fn intercepted_wrapper_prototypes() {
-    let source = "
-        Reflect.get=null;
-        function check(C, useObject) {
-            let trace='', value, error;
-            let proto={};
-            let input={valueOf(){trace+='n'; return 9007199254740993n}};
-            let ctor=Proxy.revocable(function(){}, {get(t,k,r){
-                if(k!=='prototype' || r!==ctor.proxy) throw 'wrong lookup';
-                trace+='p'; ctor.revoke(); return useObject ? proto : null;
-            }});
-            try {value=Reflect.construct(C,[input],ctor.proxy)} catch(e){error=e}
-            if(trace!==(C===Number?'np':'p')) return false;
-            if(!useObject) return error instanceof TypeError;
-            return Object.getPrototypeOf(value)===proto
-                && C.prototype.valueOf.call(value)===(C===Number?9007199254740992:true);
-        }
-        check(Number,true) && check(Number,false)
-            && check(Boolean,true) && check(Boolean,false)
-    ";
+    let source = include_str!("hooks_cases/intercepted_wrapper_prototypes.js");
     let policy = Policy::default();
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     for limits in [policy, Policy::permissive()] {
@@ -207,31 +187,17 @@ fn intercepted_wrapper_prototypes() {
 /// negative zero or the original bytes of a signaling NaN.
 #[test]
 fn restored_number_slots() {
-    let source = "
-        let verified = false;
-        {
-            const view = new DataView(new ArrayBuffer(8));
-            view.setUint32(0, 0x7ff00001);
-            view.setUint32(4, 0x13579bdf);
-            const zero = new Number(-0);
-            const wide = new Number(2 ** 67);
-            const keys = new Map([[view.getFloat64(0), zero], [-0, wide]]);
-            const format = Number.prototype.toString;
-            delete Number.prototype.toString;
-            Object.setPrototypeOf(wide, null);
-            Promise.resolve(zero).then(alias => {
-                verified = keys.get(NaN) === alias && zero === alias
-                    && Object.is(zero.valueOf(), -0) && keys.get(0) === wide
-                    && format.call(wide, 27) === '19b5f5f5fpid000'
-                    && view.getUint32(0) === 0x7ff00001
-                    && view.getUint32(4) === 0x13579bdf;
-            });
-        }
-        verified";
+    let source = include_str!("hooks_cases/restored_number_slots.js");
     let options = CompileOptions::default();
     let policy = Policy::default();
     let start = run(compile(&Local, source, options, &policy)).unwrap();
-    let check = run(compile(&Local, "verified", options, &policy)).unwrap();
+    let check = run(compile(
+        &Local,
+        include_str!("hooks_cases/read_verified.js"),
+        options,
+        &policy,
+    ))
+    .unwrap();
     for limits in [policy, Policy::permissive()] {
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let realm = Realm::new(&Local, &limits);

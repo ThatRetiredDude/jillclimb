@@ -14,28 +14,8 @@ use jillclimb_temporal_test::check;
 #[test]
 fn inherited_reads() {
     let realm = Realm::new(&Local, &Policy::default());
-    check(
-        &realm,
-        "
-        let log='';
-        const base=new Proxy({year:2024,month:2,day:29},{
-            get(t,k,r){
-                if (r!==bag) throw 1;
-                log+=k+' ';
-                if(k==='month') return {valueOf(){log+='number ';return t[k]}};
-                return t[k];
-            }
-        });
-        const bag=Object.create(base);
-        const opts=new Proxy({}, {get(t,k){log+=k;return 'reject'}});
-        Temporal.PlainDate.from(bag,opts).day===29 &&
-        log==='calendar day month number monthCode year overflow'",
-    );
-    check(&realm,"
-        log='';
-        const delta=new Proxy({ days: 1 },{get(t,k){log+=k+' ';return t[k]}});
-        Temporal.Duration.from(delta).days===1 &&
-        log==='days hours microseconds milliseconds minutes months nanoseconds seconds weeks years '");
+    check(&realm, include_str!("cases/inherited_reads.js"));
+    check(&realm, include_str!("cases/inherited_reads_2.js"));
 }
 
 /// Proxy invariant failures and revocation interrupt the field sequence.
@@ -44,10 +24,10 @@ fn inherited_reads() {
 fn abrupt_reads() {
     let realm = Realm::new(&Local, &Policy::default());
     for script in [
-        "let count=0; const t={}; Object.defineProperty(t,'hour',{value:1,writable:false,configurable:false}); const p=new Proxy(t,{get(){count++;return 2}}); try{Temporal.PlainTime.from(p);false}catch(e){count===1 && e instanceof TypeError}",
-        "const rev=Proxy.revocable({}, {get(){rev.revoke();return 1}}); try{Temporal.PlainTime.from(rev.proxy);false}catch(e){e instanceof TypeError}",
-        "const d=new Temporal.PlainDate(2024,1,2); try{Temporal.PlainDate.from(new Proxy(d,{}));false}catch(e){e instanceof TypeError}",
-        "try{d.toString(new Proxy({},{get(){throw d}}));false}catch(e){e===d}",
+        include_str!("cases/abrupt_reads.js"),
+        include_str!("cases/abrupt_reads_2.js"),
+        include_str!("cases/abrupt_reads_3.js"),
+        include_str!("cases/abrupt_reads_4.js"),
     ] {
         check(&realm, script);
     }
@@ -59,11 +39,11 @@ fn abrupt_reads() {
 fn constructor_prototypes() {
     let realm = Realm::new(&Local, &Policy::default());
     for script in [
-        "function F(){} const proto={}; let reads=0; const target=new Proxy(F,{get(f,k){if(k==='prototype'){reads++;return proto}return f[k]}}); const d=Reflect.construct(Temporal.PlainDate,[2024,2,29],target); reads===1 && Object.getPrototypeOf(d)===proto && Temporal.PlainDate.from(d).day===29",
-        "try{Reflect.construct(Temporal.PlainDate,[2023,2,29],target);false}catch(e){reads===1 && e instanceof RangeError}",
-        "const t=Reflect.construct(Temporal.Duration,[1,2,3],target); reads===2 && Object.getPrototypeOf(t)===proto && Temporal.Duration.from(t).weeks===3",
-        "const rev=Proxy.revocable(F,{get(){rev.revoke();return null}}); try{Reflect.construct(Temporal.PlainTime,[],rev.proxy);false}catch(e){e instanceof TypeError}",
-        "const obj=Proxy.revocable(F,{get(){obj.revoke();return proto}}); Object.getPrototypeOf(Reflect.construct(Temporal.PlainTime,[],obj.proxy))===proto",
+        include_str!("cases/constructor_prototypes.js"),
+        include_str!("cases/constructor_prototypes_2.js"),
+        include_str!("cases/constructor_prototypes_3.js"),
+        include_str!("cases/constructor_prototypes_4.js"),
+        include_str!("cases/constructor_prototypes_5.js"),
     ] {
         check(&realm, script);
     }
@@ -75,18 +55,7 @@ fn constructor_prototypes() {
 fn proxied_conversion() {
     check(
         &Realm::new(&Local, &Policy::default()),
-        "
-        let log='';
-        const p=new Proxy({}, {get(t,k,r){
-            if(k!==Symbol.toPrimitive)throw 1;
-            return function(hint){
-                if(this!==r)throw 2;
-                log+=hint;
-                return hint==='number'?29:'M02';
-            };
-        }});
-        const d=Temporal.PlainDate.from({year:2024,monthCode:p,day:p});
-        d.day===29 && d.month===2 && log==='numberstring'",
+        include_str!("cases/proxied_conversion.js"),
     );
 }
 
@@ -94,16 +63,7 @@ fn proxied_conversion() {
 /// Exhaustion on the same path bypasses JavaScript catch clauses.
 #[test]
 fn nested_traps() {
-    let script = "
-        let count=64;
-        const bag=new Proxy({}, {get(t,k,r){
-            if(k==='hour') {
-                if(count>0) {count--;return Temporal.PlainTime.from(r).hour}
-                return 13;
-            }
-        }});
-        try {Temporal.PlainTime.from(bag).hour===13 && count===0}
-        catch(e) {false}";
+    let script = include_str!("cases/nested_traps.js");
     thread::Builder::new()
         .stack_size(128 * 1024)
         .spawn(move || {

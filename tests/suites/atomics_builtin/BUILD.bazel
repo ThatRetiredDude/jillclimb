@@ -26,6 +26,7 @@ host_test(
     name = "script",
     size = "small",
     src = "script.rs",
+    compile_data = glob(["script_cases/*.js"]),
     deps = [
         "//jillclimb",
         "//tests/conformance/host",
@@ -36,6 +37,7 @@ host_test(
     name = "timer_test",
     size = "small",
     src = "timer.rs",
+    compile_data = glob(["timer_cases/*.js"]),
     deps = [
         "//jillclimb",
         "//tests/conformance/host",
@@ -47,6 +49,7 @@ host_test(
     name = "wait_test",
     size = "small",
     src = "wait.rs",
+    compile_data = glob(["wait_cases/*.js"]),
     deps = [
         "//jillclimb",
         "//tests/conformance/host",

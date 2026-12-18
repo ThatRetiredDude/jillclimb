@@ -4,6 +4,10 @@ host_test(
     name = "embedding",
     size = "medium",
     src = "test.rs",
+    compile_data = glob([
+        "cases/*.js",
+        "cases/*.js.in",
+    ]),
     deps = [
         "//jillclimb",
         "//tests/conformance/host",

@@ -43,22 +43,7 @@ fn check(source: &str, expected: &[u16]) {
 /// named attributes invoke it. Both strings preserve lone surrogates.
 #[test]
 fn late_attribute_conversion() {
-    let source = r#"(function() {
-        let log = '';
-        const attr = { [Symbol.toPrimitive]() { throw 'premature conversion' } };
-        const receiver = {
-            [Symbol.toPrimitive](hint) {
-                log += 'R' + hint;
-                attr[Symbol.toPrimitive] = function(hint) {
-                    log += 'A' + hint;
-                    return '"&"\udfff';
-                };
-                return '\ud800<"&';
-            }
-        };
-        const result = String.prototype.METHOD.call(receiver, attr);
-        return log + result;
-    })()"#;
+    let source = include_str!("markup_cases/late_attribute_conversion.js.in");
     for (name, tag, attribute) in METHODS {
         let mut expected: Vec<_> = "Rstring".encode_utf16().collect();
         if attribute.is_empty() {
@@ -77,27 +62,7 @@ fn late_attribute_conversion() {
 /// Abrupt conversions preserve thrown object identity and stop later effects.
 #[test]
 fn abrupt_conversion() {
-    let source = r"(function() {
-        let log = '';
-        const marker = {};
-        const bad = {toString() { log += '!'; throw marker }};
-        const receiver = {toString() { log += 'R'; return 18446744073709551617n }};
-        const attr = {toString() { log += 'A'; return -0 }};
-        function attempt(x, y) {
-            try { return String.prototype.fontsize.call(x, y) }
-            catch (e) {
-                log += e === marker ? 'M' : e instanceof TypeError ? 'T' : '?';
-            }
-        }
-        attempt(null, bad);
-        attempt(undefined, bad);
-        attempt(Symbol(), bad);
-        attempt(bad, attr);
-        attempt(receiver, bad);
-        attempt(receiver, Symbol());
-        const result = attempt(receiver, attr);
-        return log + result;
-    })()";
+    let source = include_str!("markup_cases/abrupt_conversion.js");
     let expected = "TTT!MR!MRTRA<font size=\"0\">18446744073709551617</font>";
     check(source, &expected.encode_utf16().collect::<Vec<_>>());
 }

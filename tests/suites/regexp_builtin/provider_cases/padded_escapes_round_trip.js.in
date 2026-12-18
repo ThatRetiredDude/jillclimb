@@ -1,0 +1,5 @@
+var pattern = /{literal}/gu, alias = pattern;
+           var other = new RegExp(pattern.source, "v");
+           function resume() {{ return alias.exec("🐛🐛")[1]; }}
+           pattern.source.length === {} && other.source === pattern.source &&
+           other.test("🐛") && resume() === "🐛" && pattern.lastIndex === 2
