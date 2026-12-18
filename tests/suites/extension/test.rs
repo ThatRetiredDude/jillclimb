@@ -285,7 +285,10 @@ fn explicit_completions() {
             &heap,
             &integers,
             &mut buffers,
-            Some(ExtensionId::new(1)),
+            jillclimb_extension::Service {
+                id: Some(ExtensionId::new(1)),
+                roots: None
+            },
             construct
         ))
         .unwrap(),
@@ -298,7 +301,10 @@ fn explicit_completions() {
             &heap,
             &integers,
             &mut buffers,
-            None,
+            jillclimb_extension::Service {
+                id: None,
+                roots: None
+            },
             call
         )),
         Err(Fault::MissingCapability(Capability::Extension))
@@ -311,7 +317,10 @@ fn explicit_completions() {
             &heap,
             &integers,
             &mut buffers,
-            Some(ExtensionId::new(i)),
+            jillclimb_extension::Service {
+                id: Some(ExtensionId::new(i)),
+                roots: None,
+            },
             call,
         ))
     };
@@ -351,7 +360,10 @@ fn suspended_call() {
                 &heap,
                 &integers,
                 &mut buffers,
-                service,
+                jillclimb_extension::Service {
+                    id: service,
+                    roots: None
+                },
                 call
             ));
             assert!(future.as_mut().poll(&mut cx).is_pending());
@@ -392,7 +404,10 @@ fn validate_before_effects() {
             &heap,
             &integers,
             &mut buffers,
-            Some(ExtensionId::new(2)),
+            jillclimb_extension::Service {
+                id: Some(ExtensionId::new(2)),
+                roots: None,
+            },
             call,
         ))
         .unwrap_err();
@@ -481,7 +496,10 @@ fn snapshot_omits_authority() {
             &restored,
             &integers,
             &mut buffers,
-            unbound,
+            jillclimb_extension::Service {
+                id: unbound,
+                roots: None
+            },
             call
         )),
         Err(Fault::MissingCapability(Capability::Extension))
@@ -505,7 +523,10 @@ fn snapshot_omits_authority() {
             &restored,
             &integers,
             &mut buffers,
-            grant,
+            jillclimb_extension::Service {
+                id: grant,
+                roots: None
+            },
             call
         ))
         .unwrap(),

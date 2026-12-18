@@ -237,11 +237,12 @@ impl Session<'_> {
         let root = self.compile_detailed(source, options)?;
         let value = match loader.execute(&self.realm, root, &self.subject.policy) {
             Ok(Value::Object(promise)) => {
+                let root = self.object(promise)?;
                 self.jobs()?;
-                let settlement = self.outcome(self.realm.promise_result(promise));
+                let settlement = self.outcome(self.realm.promise_result(self.local(&root)?));
                 if let Err(Error::Throw(kind, value)) = settlement {
                     return Err(Error::ModuleRejection(ModuleRejection {
-                        promise: self.object(promise),
+                        promise: root,
                         kind,
                         value,
                     }));
@@ -416,21 +417,32 @@ impl Session<'_> {
                     words: words.to_vec(),
                 })
                 .map_err(inspect_error)?,
-            Value::Object(id) => Observed::Object(self.object(id)),
+            Value::Object(id) => Observed::Object(self.object(id)?),
             Value::Symbol(_) => Observed::Symbol,
         })
     }
 
-    fn object(&self, id: jillclimb::ObjectId) -> ObjectId {
-        ObjectId {
-            id,
+    /// Observations can outlive the realm. Keep their values for this
+    /// session and export only the scoped tokens.
+    fn object(&self, id: jillclimb::ObjectId) -> Result<ObjectId, Error> {
+        let root = self
+            .realm
+            .retain(Value::Object(id))
+            .map_err(inspect_error)?;
+        Ok(ObjectId {
+            id: root.persist().map_err(Fault::widen)?,
             scope: Arc::clone(&self.scope),
-        }
+        })
     }
 
     fn local(&self, object: &ObjectId) -> Result<jillclimb::ObjectId, Error> {
         if Arc::ptr_eq(&object.scope, &self.scope) {
-            Ok(object.id)
+            let root = self.realm.claim(object.id).map_err(inspect_error)?;
+            let Value::Object(id) = root.get().map_err(Fault::widen)? else {
+                return Err(Error::Fault(Fault::InvalidState));
+            };
+            root.persist().map_err(Fault::widen)?;
+            Ok(id)
         } else {
             Err(Error::Setup("object from a different session".into()))
         }
@@ -489,7 +501,7 @@ pub enum Observed {
 /// Retain only the session identity, never its heap or authority.
 #[derive(Clone, Debug)]
 pub struct ObjectId {
-    id: jillclimb::ObjectId,
+    id: jillclimb::HandleId,
     scope: Arc<()>,
 }
 

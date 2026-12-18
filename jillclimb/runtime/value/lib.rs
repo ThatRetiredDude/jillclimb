@@ -1,7 +1,8 @@
 //! Flat ECMAScript values. Numeric IDs name slots in one running instance.
 //!
 //! Guest IDs carry no owner or service grant. Keep them with the issuing
-//! instance. The VM uses borrowed object handles to authorize host services.
+//! instance. Collection can move or reuse a slot. Use owned handles to keep
+//! host references across executions and snapshots.
 #![no_std]
 
 use core::num::NonZeroU32;

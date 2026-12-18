@@ -10,6 +10,7 @@ use core::mem::{size_of_val, swap};
 use core::ops::Range;
 use core::pin::pin;
 
+use jillclimb_gc::{Gc, Result as GcResult, Space};
 use jillclimb_heap_storage::Storage;
 use jillclimb_policy::{
     Budget, Cancellation, Capability, Fault, Host, Reservation, Resource, Stop,
@@ -25,6 +26,8 @@ pub use jillclimb_shared_memory::{
     BindError, BindingError, Block, Resized, SharedError, SharedId, SharedMemory,
 };
 
+const HAS_CAPACITY: u64 = 1 << 63;
+const HAS_SERIALS: u64 = 1 << 62;
 const FIXED_SHARED: u8 = 2;
 const MIRRORED_SHARED: u8 = 4;
 
@@ -102,6 +105,7 @@ pub trait BufferHost: Host {
 pub struct Buffers<H: BufferHost> {
     slots: Storage<H::BufferSlots>,
     count: usize,
+    issued: u64,
 }
 
 impl<H: BufferHost> Buffers<H> {
@@ -109,7 +113,57 @@ impl<H: BufferHost> Buffers<H> {
         Self {
             slots: Storage::empty(),
             count: 0,
+            issued: 0,
         }
+    }
+
+    pub const fn gc_len(&self) -> GcResult<usize> {
+        Ok(self.count)
+    }
+
+    pub fn gc_visit(&mut self, id: u32, gc: &mut Gc<'_>) -> GcResult {
+        let index = BufferId(id).slot(self.count)?;
+        match &mut self.slots.write()?.get_mut(index).ok_or(Fault::Capacity)?.0 {
+            Slot::Fixed(base) => base.last.gc(gc),
+            Slot::Prefix { owner, .. } => owner.gc(gc),
+            Slot::Local(_) | Slot::Shared(_) => Ok(()),
+            Slot::Vacant | Slot::Escrow(_) => Err(Fault::InvalidState),
+        }
+    }
+
+    pub fn gc_compact(&mut self, gc: &mut Gc<'_>, budget: &mut Budget) -> GcResult {
+        let mut count = 0usize;
+        for index in 0..self.count {
+            gc.check()?;
+            let id = u32::try_from(index).map_err(|_| Fault::Overflow)?;
+            if gc.mapped(Space::Buffer, id)?.is_some() {
+                self.gc_visit(id, gc)?;
+                if count != index {
+                    let slots = self.slots.write()?;
+                    let slot = core::mem::take(slots.get_mut(index).ok_or(Fault::Capacity)?);
+                    *slots.get_mut(count).ok_or(Fault::Capacity)? = slot;
+                }
+                count = count.checked_add(1).ok_or(Fault::Overflow)?;
+            } else {
+                let slot = self.slots.write()?.get_mut(index).ok_or(Fault::Capacity)?;
+                let bytes = match &slot.0 {
+                    Slot::Local(entry) => entry.shape.byte_length(),
+                    Slot::Fixed(base) => base.length,
+                    Slot::Prefix { .. } => 0,
+                    Slot::Shared(grant) => grant.bytes(),
+                    Slot::Vacant | Slot::Escrow(_) => return Err(Fault::InvalidState),
+                };
+                slot.0 = Slot::Vacant;
+                budget.release(Resource::MemoryBytes, bytes)?;
+            }
+        }
+        self.count = count;
+        if count == 0 {
+            let bytes = size_of_val(self.slots.read()?);
+            self.slots = Storage::empty();
+            budget.release(Resource::MemoryBytes, bytes)?;
+        }
+        Ok(())
     }
 
     /// A growable block must be addressable up to its declared maximum.
@@ -490,6 +544,18 @@ impl<H: BufferHost> Buffers<H> {
         }
     }
 
+    /// A native memory retains its binding across JS collections. Use
+    /// birth order, never a slot which may move or be reused.
+    pub fn mirror_id(&self, id: BufferId) -> Result<MirrorId, Fault<H::Error>> {
+        let owner = self.owner(id)?;
+        let slots = self.slots.read()?;
+        let serial = |id: BufferId| {
+            let slot = slots.get(id.slot(self.count)?).ok_or(Fault::Capacity)?;
+            u32::try_from(slot.1).map_err(|_| Fault::<H::Error>::Overflow)
+        };
+        MirrorId::new(serial(owner)?, serial(id)?).ok_or(Fault::InvalidState)
+    }
+
     /// Only the current owner may release a protected block for detachment.
     pub fn release_mirror(
         &mut self,
@@ -585,9 +651,28 @@ impl<H: BufferHost> Buffers<H> {
         W: Writer,
     {
         out.begin("buffers")?;
-        out.named_size("count", self.count)?;
+        let count = u64::try_from(self.count).map_err(|_| Fault::Overflow)?;
+        // Buffer IDs are 32-bit. Flag a table with excess capacity after
+        // compaction so import can reproduce its exact growth schedule.
+        let excess = self.count != 0
+            && self.count.checked_next_power_of_two() != Some(self.slots.capacity());
+        let serials = self.issued != count;
+        let flags = if excess { HAS_CAPACITY } else { 0 } | if serials { HAS_SERIALS } else { 0 };
+        out.named_u64("count", count | flags)?;
+        if serials {
+            out.named_u64("issued", self.issued)?;
+        }
+        if excess {
+            out.named_size("capacity", self.slots.capacity())?;
+        }
         for index in 0..self.count {
             out.begin("buffer")?;
+            if serials {
+                out.named_u64(
+                    "serial",
+                    self.slots.read()?.get(index).ok_or(Fault::Capacity)?.1,
+                )?;
+            }
             let id = BufferId(u32::try_from(index).map_err(|_| Fault::Overflow)?);
             if let Slot::Shared(grant) = self.slot(id)? {
                 out.check()?;
@@ -665,21 +750,58 @@ impl<H: BufferHost> Buffers<H> {
         R: Reader,
     {
         input.begin("buffers")?;
-        let count = input.named_size("count")?;
-        let Some(last) = count.checked_sub(1) else {
-            input.end()?;
-            return Ok(Self::new());
-        };
-        if u32::try_from(last).is_err() {
+        let packed = input.named_u64("count")?;
+        let count = packed & !(HAS_CAPACITY | HAS_SERIALS);
+        let serials = packed & HAS_SERIALS != 0;
+        if input.legacy_gc() && packed != count {
             return Err(SnapshotError::Invalid);
         }
+        if u32::try_from(count.saturating_sub(1)).is_err() {
+            return Err(SnapshotError::Invalid);
+        }
+        let issued = if serials {
+            let n = input.named_u64("issued")?;
+            if n <= count {
+                return Err(SnapshotError::Invalid);
+            }
+            n
+        } else {
+            count
+        };
+        let count = usize::try_from(count).map_err(|_| SnapshotError::Invalid)?;
+        if count == 0 {
+            if packed & HAS_CAPACITY != 0 {
+                return Err(SnapshotError::Invalid);
+            }
+            input.end()?;
+            return Ok(Self {
+                issued,
+                ..Self::new()
+            });
+        }
+        let minimum = count.checked_next_power_of_two().ok_or(Fault::Overflow)?;
+        let capacity = if packed & HAS_CAPACITY == 0 {
+            minimum
+        } else {
+            let capacity = input.named_size("capacity")?;
+            if !capacity.is_power_of_two()
+                || capacity <= minimum
+                || u32::try_from(capacity.saturating_sub(1)).is_err()
+            {
+                return Err(SnapshotError::Invalid);
+            }
+            capacity
+        };
         let mut headers = count
             .checked_mul(Buffer::MIN_SNAPSHOT_BYTES)
             .ok_or(Fault::Overflow)?;
         input.require_remaining(headers)?;
-        let capacity = count.checked_next_power_of_two().ok_or(Fault::Overflow)?;
         if input.legacy_mirrors() {
             input.reprice_store::<Slot<H::BufferBytes, bool>, BufferSlot<H::BufferBytes>>(
+                budget, capacity,
+            )?;
+        } else if input.legacy_gc() {
+            input.reprice_store::<Slot<H::BufferBytes>, BufferSlot<H::BufferBytes>>(
                 budget, capacity,
             )?;
         } else {
@@ -691,9 +813,20 @@ impl<H: BufferHost> Buffers<H> {
         let mut slots = Storage::accepted(buffer, capacity);
         Self::initialize_slots(host, &mut memory, &mut slots)?;
         let mut incomplete = 0usize;
+        let mut minimum_serial = 0u64;
         for index in 0..count {
             input.begin("buffer")?;
             let id = BufferId(u32::try_from(index).map_err(|_| Fault::Overflow)?);
+            let serial = if serials {
+                input.named_u64("serial")?
+            } else {
+                u64::from(id.index())
+            };
+            if serial < minimum_serial || serial >= issued {
+                return Err(SnapshotError::Invalid);
+            }
+            minimum_serial = serial.checked_add(1).ok_or(Fault::Overflow)?;
+            slots.write()?.get_mut(index).ok_or(Fault::Capacity)?.1 = serial;
             let shape = Buffer::read_snapshot(input)?;
             if !Self::addressable(shape) {
                 memory.check(host)?;
@@ -826,7 +959,11 @@ impl<H: BufferHost> Buffers<H> {
         }
         memory.check(host)?;
         memory.keep();
-        Ok(Self { slots, count })
+        Ok(Self {
+            slots,
+            count,
+            issued,
+        })
     }
 
     /// Validate views against the saved length before contacting the host.
@@ -971,6 +1108,11 @@ impl BufferId {
         self.0
     }
 
+    pub fn gc(&mut self, gc: &mut Gc<'_>) -> GcResult {
+        self.0 = gc.index(Space::Buffer, self.0)?;
+        Ok(())
+    }
+
     fn slot<E>(self, count: usize) -> Result<usize, Fault<E>> {
         let index = usize::try_from(self.0).map_err(|_| Fault::Overflow)?;
         if index >= count {
@@ -1055,6 +1197,8 @@ impl<H: BufferHost> Prepared<'_, H> {
 
     fn publish(mut self, detach: Option<BufferId>) -> Result<BufferId, Fault<H::Error>> {
         let count = self.buffers.count.checked_add(1).ok_or(Fault::Overflow)?;
+        let serial = self.buffers.issued;
+        let issued = serial.checked_add(1).ok_or(Fault::Overflow)?;
         let old = self.buffers.slots.write()?;
         if let Some(mut replacement) = self.growth {
             let next = replacement
@@ -1072,7 +1216,7 @@ impl<H: BufferHost> Prepared<'_, H> {
                 }
                 self.memory.check(self.host)?;
                 self.entry
-                    .install(&mut self.memory, next, detach, size_of_val(old))
+                    .install(&mut self.memory, next, detach, size_of_val(old), serial)
             })();
             if let Err(error) = result {
                 for (before, after) in old.iter_mut().zip(next).take(moved) {
@@ -1084,20 +1228,22 @@ impl<H: BufferHost> Prepared<'_, H> {
         } else {
             let next = old.get_mut(..count).ok_or(Fault::Capacity)?;
             self.memory.check(self.host)?;
-            self.entry.install(&mut self.memory, next, detach, 0)?;
+            self.entry
+                .install(&mut self.memory, next, detach, 0, serial)?;
         }
         self.buffers.count = count;
+        self.buffers.issued = issued;
         self.memory.keep();
         Ok(self.id)
     }
 }
 
 /// Initialize host storage using `Default`. Slots cannot be cloned.
-pub struct BufferSlot<B>(Slot<B>);
+pub struct BufferSlot<B>(Slot<B>, u64);
 
 impl<B> Default for BufferSlot<B> {
     fn default() -> Self {
-        Self(Slot::Vacant)
+        Self(Slot::Vacant, 0)
     }
 }
 
@@ -1309,6 +1455,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Entry<B> {
         slots: &mut [BufferSlot<B>],
         detach: Option<BufferId>,
         old_table_bytes: usize,
+        serial: u64,
     ) -> Result<(), Fault<E>> {
         let (vacant, previous) = slots.split_last_mut().ok_or(Fault::Capacity)?;
         if let Some(id) = detach {
@@ -1320,7 +1467,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Entry<B> {
         } else {
             budget.release(Resource::MemoryBytes, old_table_bytes)?;
         }
-        vacant.0 = Slot::Local(self);
+        *vacant = BufferSlot(Slot::Local(self), serial);
         Ok(())
     }
 

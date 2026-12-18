@@ -89,6 +89,24 @@ impl Element {
         None
     }
 
+    pub fn gc(&mut self, gc: &mut jillclimb_gc::Gc<'_>) -> jillclimb_gc::Result {
+        self.id = gc.object(self.id)?;
+        match &mut self.link {
+            Link::Head(group) => {
+                group.callback = gc.object(group.callback)?;
+                group.last = gc.object(group.last)?;
+            }
+            Link::Following { first, previous } => {
+                *first = gc.object(*first)?;
+                *previous = gc.object(*previous)?;
+            }
+        }
+        if let Some(Ok(value) | Err(value)) = &mut self.result {
+            *value = gc.value(*value)?;
+        }
+        Ok(())
+    }
+
     pub fn write_snapshot<H, W>(
         &self,
         out: &mut Encoder<'_, H, W>,

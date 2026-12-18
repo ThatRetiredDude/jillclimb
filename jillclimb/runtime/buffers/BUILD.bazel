@@ -9,6 +9,7 @@ interpreter_library(
     ],
     deps = [
         "//jillclimb/runtime/builtins/typed_array",
+        "//jillclimb/runtime/gc",
         "//jillclimb/runtime/heap_storage",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/shared_lane",

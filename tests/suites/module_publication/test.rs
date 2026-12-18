@@ -333,7 +333,9 @@ fn inspection_after_restore() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Services::default();
         let realm = Realm::new(&host, &policy);
-        let [pending, success, rejected, ordinary] = scripts.each_ref().map(|p| object(&realm, p));
+        let roots = scripts
+            .each_ref()
+            .map(|p| run(realm.execute_object(p)).unwrap().unwrap());
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let mut image = Output::new(encoding);
             let checkpoint = realm.snapshot(&mut image).unwrap();
@@ -347,6 +349,9 @@ fn inspection_after_restore() {
                 &mut image.input()
             )))
             .unwrap();
+            let [pending, success, rejected, ordinary] = roots
+                .each_ref()
+                .map(|root| restored.trusted_restored_object(root.id()).unwrap());
             let check = || {
                 let mut after = Output::new(encoding);
                 let saved = restored.snapshot(&mut after).unwrap();
@@ -354,20 +359,23 @@ fn inspection_after_restore() {
                 assert_eq!(image.bytes(), after.bytes());
                 saved
             };
-            assert_eq!(restored.promise_result(pending).unwrap(), None);
+            assert_eq!(
+                restored.promise_result(pending.get().unwrap()).unwrap(),
+                None
+            );
             check();
             assert_eq!(
-                restored.promise_result(success).unwrap(),
+                restored.promise_result(success.get().unwrap()).unwrap(),
                 Some(Value::Number(9.0))
             );
             check();
             assert!(matches!(
-                restored.promise_result(rejected),
+                restored.promise_result(rejected.get().unwrap()),
                 Err(ExecutionError::Exception(Value::Number(v))) if v.to_bits() == (-0.0_f64).to_bits()
             ));
             check();
             assert!(matches!(
-                restored.promise_result(ordinary),
+                restored.promise_result(ordinary.get().unwrap()),
                 Err(ExecutionError::Fault(Fault::InvalidState))
             ));
             let saved = check();
@@ -378,8 +386,12 @@ fn inspection_after_restore() {
                 &mut image.input()
             )))
             .unwrap();
-            for r in [&restored, &again] {
-                assert_eq!(r.promise_result(success).unwrap(), Some(Value::Number(9.0)));
+            let copied = again.trusted_restored_object(success.id()).unwrap();
+            for (r, success) in [(&restored, &success), (&again, &copied)] {
+                assert_eq!(
+                    r.promise_result(success.get().unwrap()).unwrap(),
+                    Some(Value::Number(9.0))
+                );
                 assert!(r.pending_module(|_| ()).unwrap().is_some());
             }
         }

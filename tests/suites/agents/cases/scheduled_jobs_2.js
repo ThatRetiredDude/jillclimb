@@ -1,1 +1,1 @@
-events === "jabcd" && fired;
+events === "jabcd" && fired && count === 2;

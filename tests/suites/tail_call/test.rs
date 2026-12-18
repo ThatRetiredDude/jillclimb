@@ -239,17 +239,22 @@ fn handler_bound_survives_import_and_restore() {
             let code = caller(Target(end), later);
             assert_eq!(code.may_have_handler(Target(4)), end > 4 || later);
             let realm = Realm::new(&Local, &policy);
-            let Value::Object(f) = run(realm.execute(&code)).unwrap() else {
+            let Some(f) = run(realm.execute_object(&code)).unwrap() else {
                 panic!("expected a function");
             };
-            let args = [run(realm.execute(&thrower)).unwrap()];
+            let arg = run(realm.execute_object(&thrower)).unwrap().unwrap();
             for encoding in [Encoding::Fixed, Encoding::Varint] {
                 let mut out = Output::new(encoding);
                 let saved = realm.snapshot(&mut out).unwrap();
                 let restored =
                     run(Realm::restore(&Local, &policy, &saved, &mut out.input())).unwrap();
-                for current in [&realm, &restored] {
-                    let result = run(current.call(f, Value::Undefined, &args));
+                let restored_f = restored.trusted_restored_object(f.id()).unwrap();
+                let restored_arg = restored.trusted_restored_object(arg.id()).unwrap();
+                for (current, f, arg) in
+                    [(&realm, &f, &arg), (&restored, &restored_f, &restored_arg)]
+                {
+                    let args = [Value::Object(arg.get().unwrap())];
+                    let result = run(current.call_object(f, Value::Undefined, &args));
                     if end > 4 {
                         assert_eq!(result.unwrap(), Value::Number(17.0));
                     } else {
@@ -340,15 +345,16 @@ fn retained_lexicals_survive_private_tail_calls() {
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         let realm = Realm::new(&Local, &policy);
-        let Value::Object(f) = run(realm.execute(&program)).unwrap() else {
+        let Some(f) = run(realm.execute_object(&program)).unwrap() else {
             panic!("expected a function");
         };
         let mut out = Output::new(encoding);
         let saved = realm.snapshot(&mut out).unwrap();
         let restored = run(Realm::restore(&Local, &policy, &saved, &mut out.input())).unwrap();
-        for current in [&realm, &restored] {
+        let copy = restored.trusted_restored_object(f.id()).unwrap();
+        for (current, f) in [(&realm, &f), (&restored, &copy)] {
             assert_eq!(
-                run(current.call(f, Value::Undefined, &[])).unwrap(),
+                run(current.call_object(f, Value::Undefined, &[])).unwrap(),
                 Value::Boolean(true)
             );
         }
@@ -365,15 +371,16 @@ fn exposed_parameters_survive_later_calls() {
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         let realm = Realm::new(&Local, &policy);
-        let Value::Object(f) = run(realm.execute(&program)).unwrap() else {
+        let Some(f) = run(realm.execute_object(&program)).unwrap() else {
             panic!("expected a function");
         };
         let mut out = Output::new(encoding);
         let saved = realm.snapshot(&mut out).unwrap();
         let restored = run(Realm::restore(&Local, &policy, &saved, &mut out.input())).unwrap();
-        for current in [&realm, &restored] {
+        let copy = restored.trusted_restored_object(f.id()).unwrap();
+        for (current, f) in [(&realm, &f), (&restored, &copy)] {
             assert_eq!(
-                run(current.call(f, Value::Undefined, &[])).unwrap(),
+                run(current.call_object(f, Value::Undefined, &[])).unwrap(),
                 Value::Boolean(true)
             );
         }

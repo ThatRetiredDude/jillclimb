@@ -61,6 +61,9 @@ pub struct ForInKey {
 }
 
 impl ForInKey {
+    pub const fn relocate_owner(&mut self, owner: ForInId) {
+        self.owner = owner;
+    }
     /// Return the new node and any pending tail to link at publication.
     /// A visited node links backward without modifying its predecessor.
     pub const fn insert(

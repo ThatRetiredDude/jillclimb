@@ -16,8 +16,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use jillclimb::{
-    CompileError, ExecutionError, ExtensionHost, ExtensionId, Fault, HostCall, HostResult,
-    IsolatedShared, ObjectId, SharedArgument, SharedError, SharedId, SharedMemory, Value,
+    CompileError, ExecutionError, ExtensionHost, ExtensionId, Fault, HandleId, HostCall,
+    HostResult, IsolatedShared, SharedArgument, SharedError, SharedId, SharedMemory, Value,
     WaitQueue, WaitSignal, WaitSlot,
 };
 use jillclimb_host::Deadline;
@@ -277,7 +277,7 @@ impl<'a, 'b> Agent<'a, 'b> {
                 Value::Undefined
             }
             (Role::Parent(_), TIMER) => {
-                let Value::Object(callback) = first else {
+                let Value::Object(_) = first else {
                     return Err(AgentError::Protocol);
                 };
                 let delay = call
@@ -296,6 +296,11 @@ impl<'a, 'b> Agent<'a, 'b> {
                     return Err(AgentError::Limit);
                 }
                 timers.try_reserve(1)?;
+                let callback = call
+                    .retain(first)
+                    .map_err(AgentError::Fault)?
+                    .persist()
+                    .map_err(|err| AgentError::Fault(err.widen()))?;
                 timers.push(Timer { at, callback });
                 Value::Undefined
             }
@@ -452,14 +457,14 @@ impl<'a, 'b> Agent<'a, 'b> {
 }
 
 pub enum Task {
-    Ready(ObjectId),
+    Ready(HandleId),
     Pending,
     Idle,
 }
 
 struct Timer {
     at: Duration,
-    callback: ObjectId,
+    callback: HandleId,
 }
 
 #[derive(Clone, Copy)]

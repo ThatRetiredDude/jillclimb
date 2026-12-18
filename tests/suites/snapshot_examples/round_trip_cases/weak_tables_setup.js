@@ -1,0 +1,11 @@
+let first = new WeakMap(), second = new WeakMap(), both = new WeakSet();
+let key = Symbol("keep"), target = {};
+first.set(key, target);
+second.set(target, 42);
+both.add(target);
+target = null;
+let dead = new ArrayBuffer(65536), other = {};
+first.set(dead, other);
+second.set(other, dead);
+both.add(dead);
+dead = other = null;

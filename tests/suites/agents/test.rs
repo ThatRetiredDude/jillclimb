@@ -129,7 +129,8 @@ fn bounded_services() {
 }
 
 /// The original Atomics helper can opt into host timers. Equal delays use
-/// FIFO order, each callback runs once, and jobs drain between callbacks.
+/// FIFO order and jobs drain between callbacks. Each timer must retain its
+/// own reference through collection even if two timers share a callback.
 #[test]
 fn scheduled_jobs() {
     let policy = Policy::default();

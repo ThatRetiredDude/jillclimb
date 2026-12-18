@@ -59,7 +59,11 @@ fn starter_checkpoint() -> Vec<u8> {
 #[test]
 fn upgrade_starter_checkpoint() {
     let original = Repl::restore(&starter_checkpoint()).unwrap();
-    let upgraded = Repl::restore(&original.save().unwrap()).unwrap();
+    let before = original.variables().unwrap();
+    let saved = original.save().unwrap();
+    assert!(saved.starts_with(b"JILLWEB2"));
+    let upgraded = Repl::restore(&saved).unwrap();
+    assert_eq!(before, upgraded.variables().unwrap());
     assert_eq!(original.stats().unwrap().0, 2109);
     assert_eq!(upgraded.stats().unwrap(), original.stats().unwrap());
     let release_two = include_str!("cases/release_two.js");
@@ -80,13 +84,15 @@ fn branch_while_awaiting() {
     assert_eq!(setup["completion"], "true");
     let before = original.stats().unwrap();
     let saved = original.save().unwrap();
-    assert_eq!(original.stats().unwrap(), before);
+    let collected = original.stats().unwrap();
+    assert_eq!(collected.0, before.0);
+    assert!(collected.1 <= before.1);
     assert_eq!(
         original.run(include_str!("cases/release_two.js")).unwrap()["log"],
         "42\n"
     );
     let branch = Repl::restore(&saved).unwrap();
-    assert_eq!(branch.stats().unwrap(), before);
+    assert_eq!(branch.stats().unwrap(), collected);
     assert_eq!(
         branch.run(include_str!("cases/release_sixty.js")).unwrap()["log"],
         "100\n"

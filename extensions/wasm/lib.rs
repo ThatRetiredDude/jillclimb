@@ -76,7 +76,7 @@ pub struct Bridge<'a, H: Modules> {
     instance: Option<usize>,
     exception: Option<usize>,
     slot: Slot,
-    bound: Option<js::ObjectId>,
+    bound: Option<js::HandleId>,
 }
 
 impl<'a, H: Modules> Bridge<'a, H> {
@@ -163,7 +163,12 @@ impl<'a, H: Modules> Bridge<'a, H> {
                 let Some(&Js::Object(binding)) = call.arguments().get(1) else {
                     return Err(Error::InvalidState);
                 };
-                self.bound = Some(binding);
+                self.bound = Some(
+                    call.retain(Js::Object(binding))
+                        .map_err(|_| Error::InvalidState)?
+                        .persist()
+                        .map_err(|_| Error::InvalidState)?,
+                );
                 return Ok(HostResult::Return(Js::Number(Status::Success.code())));
             }
             Request::CallbackIntrinsic => {

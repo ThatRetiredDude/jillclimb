@@ -32,6 +32,8 @@ macro_rules! storage {
             buffer_bytes: Allocate<u8>,
             buffer_slots: Allocate<js::BufferSlot<Buffer<u8>>>,
             module_buffer: Allocate<js::ModuleSlot>,
+            gc: fn(usize)->Result<Buffer<js::GcSlot>, js::Fault<Error>>,
+            roots: fn(usize)->Result<Buffer<js::RootSlot>,js::Fault<Error>>,
             decision: fn() -> bool,
             refill: fn(js::Request, &mut Context<'_>) -> Poll<Result<NonZeroUsize, js::PumpError>>,
             clock: Response<Option<i64>>,
@@ -238,8 +240,19 @@ impl js::ModuleLoader for Callbacks {
     }
 }
 
-impl js::Runtime for Callbacks {
+impl js::RootHost for Callbacks {
     type Lock<T: Send> = Slot<T>;
+    type RootSlots = Buffer<js::RootSlot>;
+    fn root_slots(&self, len: usize) -> Result<Self::RootSlots, js::Fault<Error>> {
+        (self.roots)(len)
+    }
+}
+
+impl js::Runtime for Callbacks {
+    type GcSlots = Buffer<js::GcSlot>;
+    fn gc_slots(&self, len: usize) -> Result<Self::GcSlots, js::Fault<Error>> {
+        (self.gc)(len)
+    }
 }
 
 /// Keep lock operations opaque even when an extension constructs a realm
@@ -380,14 +393,23 @@ pub fn vm_root(
     ));
     expose(
         drive,
-        realm.install(inputs.parent, inputs.name, inputs.binding),
+        realm.install(inputs.parent.as_ref(), inputs.name, inputs.binding),
     );
-    let object = inputs.object;
+    let object = &inputs.object;
+    let Ok(slot) = object.get() else { return };
     observe(realm.bind_function(object, inputs.service));
     expose(drive, realm.bind_shared(object, inputs.shared));
     expose(drive, realm.execute(program));
+    expose(drive, realm.execute_owned(program));
+    if let Ok(value) = realm.retain(receiver) {
+        expose(drive, realm.call_owned(&value, Some(&value), &[&value]));
+        observe(value.try_clone());
+        if let Ok(id) = value.persist() {
+            observe(realm.claim(id));
+        }
+    }
     expose(drive, realm.execute_object(program));
-    expose(drive, realm.call(object.id(), receiver, args));
+    expose(drive, realm.call(slot, receiver, args));
     expose(drive, realm.call_object(object, receiver, args));
     expose(drive, realm.parse_json(bytes));
     expose(drive, realm.run_next_job());
@@ -397,20 +419,18 @@ pub fn vm_root(
     observe(realm.has_ready_job());
     observe(realm.has_unhandled_rejection());
     observe(realm.unhandled_rejections());
-    observe(realm.promise_result(object.id()));
+    observe(realm.promise_result(slot));
     observe(realm.error_kind(receiver));
-    observe(realm.inspect_ordinary(object.id(), inputs.key));
+    observe(realm.inspect_ordinary(slot, inputs.key));
     observe(realm.inspect_object(object, inputs.key));
     observe(realm.inspect_bindings(|name, kind, value| {
         observe((name, kind, value));
         core::ops::ControlFlow::Continue(())
     }));
-    observe(
-        realm.preview_object(object.id(), bytes.len(), |key, value| {
-            observe((key, value));
-            core::ops::ControlFlow::Continue(())
-        }),
-    );
+    observe(realm.preview_object(slot, bytes.len(), |key, value| {
+        observe((key, value));
+        core::ops::ControlFlow::Continue(())
+    }));
     observe(realm.with_string(inputs.string, |units| observe(units)));
     observe(realm.with_bigint(inputs.bigint, |sign, limbs| observe((sign, limbs))));
 }

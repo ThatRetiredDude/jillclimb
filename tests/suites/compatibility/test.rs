@@ -41,6 +41,7 @@ const REALMS: &[(u32, u32)] = &[
     (33, 24),
     (34, 24),
     (35, 25),
+    (36, 25),
 ];
 
 // Mutate logical fields, not byte offsets in a particular host encoding.
@@ -643,6 +644,40 @@ fn check_empty(version: u32) {
     }
 }
 
+/// Legacy slot authority expires at compaction even if the slot still
+/// holds an object. Only the upgraded identity can cross the next save.
+#[test]
+fn legacy_slot_authority() {
+    const GLOBAL: jillclimb::ObjectId = jillclimb::ObjectId::new(202);
+    let bytes = load("realm-35-25.textproto");
+    let (checkpoint, data) = fixture(&bytes);
+    let policy = Policy::permissive();
+    let realm = run(Realm::restore(
+        &Local,
+        &policy,
+        &checkpoint,
+        &mut Input::new(data),
+    ))
+    .unwrap();
+    let handle = realm.trusted_legacy_object(GLOBAL).unwrap();
+    let mut out = Output::new(Encoding::Fixed);
+    let current = realm.snapshot(&mut out).unwrap();
+    let copy = run(Realm::restore(&Local, &policy, &current, &mut out.input())).unwrap();
+    for target in [&realm, &copy] {
+        assert!(matches!(
+            target.trusted_legacy_object(GLOBAL),
+            Err(jillclimb::ExecutionError::Fault(Fault::InvalidState))
+        ));
+    }
+    assert_eq!(
+        copy.trusted_restored_object(handle.id())
+            .unwrap()
+            .get()
+            .unwrap(),
+        handle.get().unwrap()
+    );
+}
+
 /// Separate current round trips from migrations so they cannot inflate
 /// coverage of the historical reader.
 #[test]
@@ -804,7 +839,18 @@ fn restore_under_tighter_limits() {
 // The first retained program follows the realm flag, program count, capacity and origin.
 fn check_versions(mut input: impl SnapshotReader, (snapshot, bytecode): (u32, u32)) {
     assert_eq!(input.read().unwrap(), Some(Atom::U32(snapshot)));
-    for _ in 0..4 {
+    input.read().unwrap().unwrap(); // secondary realms
+    let Some(Atom::U32(count)) = input.read().unwrap() else {
+        panic!("missing program count")
+    };
+    if count == 0 {
+        // Pre-save collection can discard all code, e.g. temporary callbacks
+        // that built DurationFormat instances. There is no bytecode header.
+        assert!(snapshot >= 36);
+        assert_eq!(input.read().unwrap(), Some(Atom::U32(0)));
+        return;
+    }
+    for _ in 0..2 {
         input.read().unwrap().unwrap();
     }
     assert_eq!(input.read().unwrap(), Some(Atom::U32(bytecode)));

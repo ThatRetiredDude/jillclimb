@@ -9,7 +9,7 @@ use jillclimb_jobs::{
     Callback, Callbacks, Capture, Function, Job, JobContext, JobHost, Jobs, Promise, Reactions,
     RealmTarget, Restore, Settlement,
 };
-use jillclimb_policy::{Budget, Fault, Host};
+use jillclimb_policy::{Budget, Fault, Host, Resource};
 use jillclimb_programs::{CodeId, ScriptOrModule};
 use jillclimb_promise_elements::{Element, Kind};
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
@@ -285,7 +285,7 @@ where
         let Some(ObjectKind::Promise(promise)) = kind else {
             continue;
         };
-        if !promise.valid_idle(ObjectId::new(slot), slot_count) {
+        if !promise.valid_idle(ObjectId::new(slot), out.spent_fuel()) {
             return Err(SnapshotError::Invalid);
         }
         let mut dormant = promise.dormant();
@@ -372,7 +372,7 @@ where
                 if promise.unlinked_reaction() {
                     first_unlinked = first_unlinked.min(slot);
                     last_unlinked = slot;
-                } else if !promise.valid_idle(id, slot_count) {
+                } else if !promise.valid_idle(id, input.expected(Resource::Fuel)) {
                     return Err(SnapshotError::Invalid);
                 }
                 if let Some(Settlement::Fulfilled(value) | Settlement::Rejected(value)) =
@@ -437,7 +437,7 @@ where
             for slot in first_unlinked..=last_unlinked {
                 input.check()?;
                 if let Some(ObjectKind::Promise(promise)) = heap.object_at(slot)?
-                    && !promise.valid_idle(ObjectId::new(slot), slot_count)
+                    && !promise.valid_idle(ObjectId::new(slot), input.expected(Resource::Fuel))
                 {
                     return Err(SnapshotError::Invalid);
                 }

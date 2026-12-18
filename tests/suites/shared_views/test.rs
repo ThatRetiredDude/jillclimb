@@ -40,7 +40,7 @@ fn bind(realm: &Realm<'_, Probe<'_>>, name: &str, key: u64) {
     let Some(id) = run(realm.execute_object(&declaration)).unwrap() else {
         panic!("expected shared buffer")
     };
-    jillclimb_host::run(realm.bind_shared(id, SharedId::new(key))).unwrap();
+    jillclimb_host::run(realm.bind_shared(&id, SharedId::new(key))).unwrap();
 }
 
 fn check(realm: &Realm<'_, Probe<'_>>, source: &str) {

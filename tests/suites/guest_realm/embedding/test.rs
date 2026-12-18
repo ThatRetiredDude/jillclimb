@@ -1246,9 +1246,11 @@ fn iterator_disposal_reaction_at_limit() {
         for ready in [false, true] {
             for encoding in [None, Some(Encoding::Fixed), Some(Encoding::Varint)] {
                 let mut realm = Realm::new(&host, &policy);
-                let Value::Object(result) = run(realm.execute(&start)).unwrap() else {
-                    panic!("missing async result");
-                };
+                let result = run(realm.execute_object(&start))
+                    .unwrap()
+                    .expect("missing async result")
+                    .persist()
+                    .unwrap();
                 check(
                     &realm,
                     include_str!("cases/iterator_disposal_reaction_at_limit_5.js"),
@@ -1270,7 +1272,11 @@ fn iterator_disposal_reaction_at_limit() {
                 );
                 assert_eq!(drained, Value::Boolean(true));
                 assert!(!run(realm.run_next_job()).unwrap());
-                let outcome = realm.promise_result(result);
+                let result = realm.claim(result).unwrap();
+                let Value::Object(id) = result.get().unwrap() else {
+                    panic!("expected async result");
+                };
+                let outcome = realm.promise_result(id);
                 assert!(
                     matches!(
                         (success, &outcome),
@@ -1325,26 +1331,28 @@ fn iterator_disposal_snapshot_contents() {
     let host = Services::default();
     let policy = Policy::default();
     let realm = host.start(&policy);
-    let disposer = eval_object(
-        &realm,
-        include_str!("cases/iterator_disposal_snapshot_contents.js"),
-    );
+    let setup = program(include_str!("cases/iterator_disposal_snapshot_contents.js"));
+    let disposer = run(realm.execute_object(&setup)).unwrap().unwrap();
     let receiver = eval_object(
         &realm,
         include_str!("cases/iterator_disposal_snapshot_contents_2.js"),
     );
     let ignored = std::f64::consts::PI.recip();
-    let Value::Object(promise) =
-        run(realm.call(disposer, Value::Object(receiver), &[Value::Number(ignored)])).unwrap()
-    else {
-        panic!("expected promise");
-    };
+    let result = run(realm.call(
+        disposer.get().unwrap(),
+        Value::Object(receiver),
+        &[Value::Number(ignored)],
+    ))
+    .unwrap();
+    let promise = realm.retain(result).unwrap();
+    drop(disposer);
     let mut image = Output::new(Encoding::Fixed);
     let saved = realm.snapshot(&mut image).unwrap();
     let restored = run(Realm::restore(&host, &policy, &saved, &mut image.input())).unwrap();
     assert!(run(restored.run_next_job()).unwrap());
+    let promise = restored.trusted_restored_object(promise.id()).unwrap();
     assert_eq!(
-        restored.promise_result(promise).unwrap(),
+        restored.promise_result(promise.get().unwrap()).unwrap(),
         Some(Value::Undefined)
     );
 
@@ -1448,17 +1456,19 @@ fn direct_job_proxy_forwarding() {
     let host = Services::default();
     let policy = Policy::default();
     let realm = host.start(&policy);
-    let chained = eval_object(&realm, include_str!("cases/direct_job_proxy_forwarding.js"));
+    let setup = program(include_str!("cases/direct_job_proxy_forwarding.js"));
+    let chained = run(realm.execute_object(&setup)).unwrap().unwrap();
     // One slot remains above the script and drain().
     let limited = Services::with_call_limit(3);
     let realm = round_trip(&realm, &limited, &policy, Encoding::Fixed);
+    let chained = realm.trusted_restored_object(chained.id()).unwrap();
     install_drain(&realm);
     check(
         &realm,
         include_str!("cases/direct_job_proxy_forwarding_2.js"),
     );
     assert_eq!(
-        realm.promise_result(chained).unwrap(),
+        realm.promise_result(chained.get().unwrap()).unwrap(),
         Some(Value::Number(7.0))
     );
     check(

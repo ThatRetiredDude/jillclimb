@@ -41,7 +41,8 @@ fn bind<'a, 'b>(probe: &'a Probe<'b>, policy: &Policy, key: u64) -> Realm<'a, Pr
     let Some(object) = run(realm.execute_object(&script(SETUP))).unwrap() else {
         panic!("missing buffer");
     };
-    jillclimb_host::run(realm.bind_shared(object, SharedId::new(key))).unwrap();
+    jillclimb_host::run(realm.bind_shared(&object, SharedId::new(key))).unwrap();
+    drop(object);
     realm
 }
 

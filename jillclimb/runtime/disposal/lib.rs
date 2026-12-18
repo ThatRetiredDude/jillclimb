@@ -15,6 +15,20 @@ pub enum Stack {
 }
 
 impl Stack {
+    pub fn gc(&mut self, gc: &mut jillclimb_gc::Gc<'_>) -> jillclimb_gc::Result {
+        match self {
+            Self::Moved(root) => *root = gc.object(*root)?,
+            Self::Original(list) => {
+                if let Some(id) = &mut list.latest {
+                    *id = gc.object(*id)?;
+                }
+                if let Some(id) = &mut list.head {
+                    id.gc(gc)?;
+                }
+            }
+        }
+        Ok(())
+    }
     pub fn write<H, W>(
         self,
         out: &mut Encoder<'_, H, W>,
@@ -121,6 +135,10 @@ pub enum Mode {
 pub struct ResourceId(u32);
 
 impl ResourceId {
+    pub fn gc(&mut self, gc: &mut jillclimb_gc::Gc<'_>) -> jillclimb_gc::Result {
+        self.0 = gc.index(jillclimb_gc::Space::Heap, self.0)?;
+        Ok(())
+    }
     pub const fn index(self) -> u32 {
         self.0
     }

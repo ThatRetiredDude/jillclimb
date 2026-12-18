@@ -420,6 +420,7 @@ fn restored_grants(initial: i32, order: ResumeOrder) {
                 let Value::Object(callback) = immediate(&original, &setup).unwrap() else {
                     panic!("expected a callable")
                 };
+                let callback = original.retain(Value::Object(callback)).unwrap();
                 let mut image = Output::new(encoding);
                 let checkpoint = original.snapshot(&mut image).unwrap();
                 let restore = || {
@@ -440,9 +441,9 @@ fn restored_grants(initial: i32, order: ResumeOrder) {
                 ));
 
                 let restored = restore();
-                let restored_callback = restored.trusted_restored_object(callback).unwrap();
+                let restored_callback = restored.trusted_restored_object(callback.id()).unwrap();
                 restored
-                    .bind_function(restored_callback, Some(JOIN))
+                    .bind_function(&restored_callback, Some(JOIN))
                     .unwrap();
                 check(&restored, include_str!("cases/restored_grants_5.js"));
                 let pair = {
@@ -655,9 +656,11 @@ fn restored_module_needs_a_fresh_grant_and_remaining_fuel() {
             .unwrap() else {
                 panic!("expected the installed callback")
             };
+            let callback = original.retain(Value::Object(callback)).unwrap();
             let Value::Object(root) = immediate(&original, &code).unwrap() else {
                 panic!("expected a pending module")
             };
+            let promise = original.retain(Value::Object(root)).unwrap();
             let mut image = Output::new(encoding);
             let saved = original.snapshot(&mut image).unwrap();
             let restore = |limit: &Policy| {
@@ -683,17 +686,28 @@ fn restored_module_needs_a_fresh_grant_and_remaining_fuel() {
             let fuel = saved.budget().used(Resource::Fuel);
             limit.set(Resource::Fuel, Limit::Finite(fuel));
             let limited = restore(&limit);
-            let limited_callback = limited.trusted_restored_object(callback).unwrap();
-            limited.bind_function(limited_callback, Some(JOIN)).unwrap();
+            let limited_callback = limited.trusted_restored_object(callback.id()).unwrap();
+            limited
+                .bind_function(&limited_callback, Some(JOIN))
+                .unwrap();
             assert!(limited.has_ready_job().unwrap());
             assert!(jillclimb_host::poll(pin!(limited.run_next_job())).is_pending());
             check(&peer, UNCHANGED);
 
             let granted = restore(policy);
-            let granted_callback = granted.trusted_restored_object(callback).unwrap();
-            granted.bind_function(granted_callback, Some(JOIN)).unwrap();
-            for worker in [&original, &granted] {
-                assert_eq!(worker.promise_result(root).unwrap(), None);
+            let granted_callback = granted.trusted_restored_object(callback.id()).unwrap();
+            granted
+                .bind_function(&granted_callback, Some(JOIN))
+                .unwrap();
+            let resumed = granted.claim(promise.id()).unwrap();
+            for (worker, promise) in [(&original, &promise), (&granted, &resumed)] {
+                let result = || {
+                    let Value::Object(id) = promise.get().unwrap() else {
+                        panic!("expected a module promise")
+                    };
+                    worker.promise_result(id).unwrap()
+                };
+                assert_eq!(result(), None);
                 assert!(worker.has_ready_job().unwrap());
                 thread::scope(|s| {
                     s.spawn(|| {
@@ -714,7 +728,7 @@ fn restored_module_needs_a_fresh_grant_and_remaining_fuel() {
                 );
                 assert!(next_job(worker).unwrap());
                 assert!(!worker.has_ready_job().unwrap());
-                assert_eq!(worker.promise_result(root).unwrap(), Some(Value::Undefined));
+                assert_eq!(result(), Some(Value::Undefined));
                 // Missing escrow is final even when the caller is willing to wait.
                 assert!(matches!(
                     run(worker.wait_snapshot(&mut Output::new(encoding))),

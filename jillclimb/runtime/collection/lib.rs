@@ -8,6 +8,7 @@ use core::marker::PhantomData;
 use core::num::NonZeroU32;
 use core::pin::pin;
 
+use jillclimb_gc::{Gc, Result as GcResult, Space};
 use jillclimb_heap_storage::Storage;
 use jillclimb_policy::{Budget, Cancellation, Fault, Host, Reservation, Resource, Stop};
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
@@ -71,6 +72,110 @@ where
         }
     }
 
+    pub const fn gc_len(&self) -> GcResult<usize> {
+        Ok(self.used)
+    }
+
+    /// Mark only the current list. A live iterator also marks the position
+    /// it last visited, even when that entry has been deleted or cleared.
+    pub fn gc_visit(&mut self, index: u32, gc: &mut Gc<'_>) -> GcResult {
+        match self.slot(index)? {
+            Slot::Table(table) => {
+                gc.object(table.owner)?;
+                let mut next = table.first;
+                while let Some(id) = next {
+                    gc.check()?;
+                    let item = self.item(CollectionId(index), id)?;
+                    if item.value.is_some() {
+                        if table.kind.is_weak() {
+                            item.mark_weak(id, gc)?;
+                        } else {
+                            gc.index(Space::Collection, id.get())?;
+                        }
+                    }
+                    next = item.next;
+                    if next.is_some_and(|next| next <= id) {
+                        return Err(Fault::InvalidState);
+                    }
+                }
+            }
+            Slot::Item(item) => {
+                let table = self.table(item.owner)?;
+                if table.first.is_some_and(|first| index >= first.get()) {
+                    gc.value(item.key)?;
+                    if let Some(value) = item.value {
+                        gc.value(value)?;
+                    }
+                }
+            }
+            Slot::Cleared(_) => {}
+            Slot::Empty => return Err(Fault::InvalidState),
+        }
+        Ok(())
+    }
+
+    /// Rebuild in original insertion order. Relocated keys can have
+    /// different search paths, so copying tree links would corrupt lookups.
+    pub fn gc_compact(&mut self, gc: &mut Gc<'_>, budget: &mut Budget) -> GcResult {
+        let count = self.used;
+        // Cleared positions need only their owner. Classify them before
+        // replacing any old header with the compacted table.
+        for index in 0..count {
+            gc.check()?;
+            let id = u32::try_from(index).map_err(|_| Fault::Overflow)?;
+            if gc.mapped(Space::Collection, id)?.is_some()
+                && let Slot::Item(item) = self.slot(id)?
+                && self
+                    .table(item.owner)?
+                    .first
+                    .is_none_or(|first| id < first.get())
+            {
+                self.buffer
+                    .write()?
+                    .get_mut(index)
+                    .ok_or(Fault::Capacity)?
+                    .0 = Slot::Cleared(item.owner);
+            }
+        }
+        self.used = 0;
+        for index in 0..count {
+            gc.check()?;
+            let id = u32::try_from(index).map_err(|_| Fault::Overflow)?;
+            if gc.mapped(Space::Collection, id)?.is_none() {
+                continue;
+            }
+            let slot = self.buffer.read()?.get(index).ok_or(Fault::Capacity)?.0;
+            let next = match slot {
+                Slot::Table(table) => Slot::Table(Table::new(gc.object(table.owner)?, table.kind)),
+                Slot::Cleared(mut owner) => {
+                    owner.gc(gc)?;
+                    Slot::Cleared(owner)
+                }
+                Slot::Item(mut item) => {
+                    item.owner.gc(gc)?;
+                    let key = gc.value(item.key)?;
+                    let value = item.value.map(|v| gc.value(v)).transpose()?;
+                    let found = self.search(item.owner, key, || gc.check())?;
+                    self.append(|| gc.check(), item.owner, &found, key, value)?;
+                    continue;
+                }
+                Slot::Empty => return Err(Fault::InvalidState),
+            };
+            self.buffer
+                .write()?
+                .get_mut(self.used)
+                .ok_or(Fault::Capacity)?
+                .0 = next;
+            self.used = self.used.checked_add(1).ok_or(Fault::Overflow)?;
+        }
+        if self.used == 0 {
+            let bytes = core::mem::size_of_val(self.buffer.read()?);
+            self.buffer = Storage::empty();
+            budget.release(Resource::MemoryBytes, bytes)?;
+        }
+        Ok(())
+    }
+
     /// Tables and strong cursors address stable slots. After the last
     /// such slot, deleted weak entries can be discarded and live entries
     /// packed. Rebuild their search links in private storage before commit.
@@ -116,7 +221,13 @@ where
                     if index < pinned || item.value.is_some() {
                         let found = fresh.lookup(host, &mut guard, item.owner, item.key)?;
                         fresh
-                            .append(host, &mut guard, item.owner, &found, item.key, item.value)
+                            .append(
+                                || guard.poll(host).map_err(Stop::fault),
+                                item.owner,
+                                &found,
+                                item.key,
+                                item.value,
+                            )
                             .map_err(Fault::widen)?;
                     }
                     continue;
@@ -639,8 +750,14 @@ where
                     if found.value().is_some() {
                         return Err(SnapshotError::Invalid);
                     }
-                    self.append(cancel, budget, id, &found, key, value)
-                        .map_err(Fault::widen)?;
+                    self.append(
+                        || budget.poll(cancel).map_err(Stop::fault),
+                        id,
+                        &found,
+                        key,
+                        value,
+                    )
+                    .map_err(Fault::widen)?;
                     return Ok(());
                 }
             }
@@ -741,7 +858,7 @@ where
         Ok(table)
     }
 
-    fn item(&self, id: CollectionId, index: NonZeroU32) -> Result<Item, Fault<E>> {
+    fn item<F>(&self, id: CollectionId, index: NonZeroU32) -> Result<Item, Fault<F>> {
         let Slot::Item(item) = self.slot(index.get())? else {
             return Err(Fault::InvalidState);
         };
@@ -765,14 +882,14 @@ where
         })
     }
 
-    fn search<F>(
+    fn search<F, T>(
         &self,
         id: CollectionId,
         key: Value,
         mut charge: impl FnMut() -> Result<(), F>,
     ) -> Result<Search, F>
     where
-        F: From<Fault<E>>,
+        F: From<Fault<T>>,
     {
         charge()?;
         let mut index = self.table(id)?.root;
@@ -831,16 +948,21 @@ where
             entry.value = Some(value);
             return Ok(());
         }
-        self.append(cancel, budget, id, found, key, Some(value))
-            .map_err(Fault::widen)
+        self.append(
+            || budget.poll(cancel).map_err(Stop::fault),
+            id,
+            found,
+            key,
+            Some(value),
+        )
+        .map_err(Fault::widen)
     }
 
     /// Replacing a deleted key moves it to the end of the list while
     /// inheriting its former children in the lookup tree.
     fn append(
         &mut self,
-        cancel: &impl Cancellation,
-        budget: &mut Budget,
+        check: impl FnOnce() -> Result<(), Fault<Infallible>>,
         id: CollectionId,
         found: &Search,
         key: Value,
@@ -893,7 +1015,7 @@ where
                 .item
                 .map_or_else(Branches::default, |(_, item)| item.branches),
         };
-        budget.poll(cancel).map_err(Stop::fault)?;
+        check()?;
         slot.0 = Slot::Item(item);
         *tail.unwrap_or(&mut table.first) = Some(index);
         *parent.unwrap_or(&mut table.root) = Some(index);
@@ -917,6 +1039,11 @@ where
 pub struct CollectionId(u32);
 
 impl CollectionId {
+    pub fn gc(&mut self, gc: &mut Gc<'_>) -> GcResult {
+        self.0 = gc.index(Space::Collection, self.0)?;
+        Ok(())
+    }
+
     pub fn write_snapshot<H, W>(
         self,
         out: &mut Encoder<'_, H, W>,
@@ -1031,6 +1158,15 @@ impl CollectionIterator {
         })
     }
 
+    pub fn gc(&mut self, gc: &mut Gc<'_>) -> GcResult {
+        self.collection.gc(gc)?;
+        if let Cursor::After(id) = &mut self.cursor {
+            *id = NonZeroU32::new(gc.index(Space::Collection, id.get())?)
+                .ok_or(Fault::InvalidState)?;
+        }
+        Ok(())
+    }
+
     pub const fn collection(self) -> CollectionId {
         self.collection
     }
@@ -1121,6 +1257,28 @@ struct Item {
 }
 
 impl Item {
+    /// Only a reachable table registers this edge. If its key is not
+    /// marked yet, visiting the key later will enqueue the entry. Chains
+    /// through other weak tables need no repeated scans or recursion.
+    fn mark_weak(&self, id: NonZeroU32, gc: &mut Gc<'_>) -> GcResult {
+        let key = match self.key {
+            Value::Object(id) => id.index(),
+            Value::Symbol(id) => id.index(),
+            Value::Undefined
+            | Value::Null
+            | Value::Boolean(_)
+            | Value::Number(_)
+            | Value::String(_)
+            | Value::BigInt(_) => return Err(Fault::InvalidState),
+        };
+        if gc.mapped(Space::Heap, key)?.is_some() {
+            gc.index(Space::Collection, id.get())?;
+            Ok(())
+        } else {
+            gc.attach(Space::Collection, id.get(), Space::Heap, key)
+        }
+    }
+
     fn write_snapshot<H, W>(
         &self,
         out: &mut Encoder<'_, H, W>,

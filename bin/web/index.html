@@ -171,8 +171,8 @@
             <td>Yes<small>Instructions and built-ins</small></td>
             <td>Yes<small>Host refills the budget</small></td>
             <td>Live guest bytes<small>Refill on demand</small></td>
-            <td>Explicit compaction<small>Keeps published objects</small></td>
-            <td>Idle realm<small>Between turns</small></td>
+            <td>Mark and compact<small>Automatic under memory pressure</small></td>
+            <td>Idle realm<small>Full collection before each save</small></td>
             <td>Optional<small>willclimb</small></td>
             <td>Yes<small>This demo</small></td>
           </tr>
@@ -319,8 +319,12 @@
         Embedders can still use <code>unsafe</code> in their own code. The table describes implementation
         choices, not a security audit.</p>
       <p><strong>Tradeoffs.</strong> V8, JSC, SpiderMonkey and GraalJS can compile hot JS to machine code.
-        jillclimb always interprets it. Its collector frees spare capacity but keeps objects alive once
-        it issues a handle, even after a script drops its last reference.</p>
+        jillclimb always interprets it.</p>
+      <p><strong>Garbage collection.</strong> jillclimb pauses execution to trace live values and
+        reclaim unreachable objects, including cycles. If only the host holds an object, dropping
+        its last owned handle lets the collector reclaim it. Live weak references and finalization
+        registries still keep their targets alive. Each snapshot runs a full collection without
+        spending guest fuel.</p>
       <p><strong>GraalJS</strong> translates the parser’s tree into executable Truffle nodes.
         For example, <a href="https://github.com/oracle/graaljs/blob/graal-25.6.5.1/graal-js/src/com.oracle.truffle.js/src/com/oracle/truffle/js/nodes/binary/JSAddNode.java#L82-L159" target="_blank" rel="noopener"><code>+</code> can specialize</a>
         for numbers or strings. The JIT uses <a href="https://www.graalvm.org/jdk25.6/graalvm-as-a-platform/language-implementation-framework/PartialEvaluation/" target="_blank" rel="noopener">partial evaluation</a>

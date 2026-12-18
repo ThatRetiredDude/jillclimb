@@ -21,6 +21,7 @@ host_library(
     compile_data = [
         "cases/check_jobs.js",
         "cases/check_trace.js",
+        "cases/owned_roots.js",
         "fixtures/protected/realm-29-24.textproto",
         "resume.js",
         "setup.raw.js",

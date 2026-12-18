@@ -21,6 +21,7 @@ interpreter_library(
         "//jillclimb/runtime/builtins/typed_index",
         "//jillclimb/runtime/disposal",
         "//jillclimb/runtime/for_in",
+        "//jillclimb/runtime/gc",
         "//jillclimb/runtime/heap_record",
         "//jillclimb/runtime/heap_sequence",
         "//jillclimb/runtime/heap_storage",

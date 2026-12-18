@@ -3,8 +3,8 @@
 
 use jillclimb::bytecode::BYTECODE_VERSION;
 use jillclimb::{
-    Budget, Checkpoint, CompileOptions, Goal, Policy, Program, Realm, Resource, SNAPSHOT_VERSION,
-    Value, compile,
+    Budget, Checkpoint, CompileOptions, Goal, HandleId, Policy, Program, Realm, Resource,
+    SNAPSHOT_VERSION, Value, compile,
 };
 use jillclimb_fixture_text::Text;
 use jillclimb_host::{Local, run};
@@ -232,6 +232,12 @@ pub const HOST_CASES: &[HostCase] = &[
         record: jillclimb_imports::adapter_record,
         restore: jillclimb_imports::adapter_restore,
     },
+    HostCase {
+        name: "owned_roots",
+        first: (36, 25),
+        record: record_roots,
+        restore: restore_roots,
+    },
 ];
 
 pub struct HostCase {
@@ -366,4 +372,73 @@ pub fn fixture(bytes: &[u8]) -> (Checkpoint, &[u8]) {
     let checkpoint =
         Checkpoint::from_trusted_parts(&Local, &budget, extent.parse().unwrap()).unwrap();
     (checkpoint, body)
+}
+
+/// Keep a function reachable only through a host handle, with a mixture
+/// of live and transferred references in a partly occupied root table.
+fn record_roots() -> (Checkpoint, Text) {
+    let policy = Policy::permissive();
+    let realm = Realm::new(&Local, &policy);
+    let code = run(compile(
+        &Local,
+        include_str!("cases/owned_roots.js"),
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    let method = run(realm.execute_object(&code)).unwrap().unwrap();
+    let result = run(realm.call_owned(method.as_value(), None, &[])).unwrap();
+    assert_eq!(method.id(), HandleId::new(0));
+    assert_eq!(result.persist().unwrap(), HandleId::new(1));
+    let number = realm.retain(Value::Number(42.0)).unwrap();
+    assert_eq!(number.id(), HandleId::new(2));
+    let temporary = realm.retain(Value::Null).unwrap();
+    // Zero has no backing limbs. Leave a gap in the saved handle IDs.
+    let zero = realm
+        .retain(Value::BigInt(jillclimb::BigIntId::new(0)))
+        .unwrap();
+    assert_eq!(zero.id(), HandleId::new(4));
+    drop(temporary);
+    let mut output = Text::default();
+    let checkpoint = realm.snapshot(&mut output).unwrap();
+    (checkpoint, output)
+}
+
+/// Reclaim the saved identities, invoke the original closure and compare
+/// its result to a `BigInt` in the compacted store.
+fn restore_roots(checkpoint: &Checkpoint, data: &[u8]) {
+    let mut input = jillclimb_fixture_text::Input::new(data);
+    let realm = run(Realm::restore(
+        &Local,
+        &Policy::permissive(),
+        checkpoint,
+        &mut input,
+    ))
+    .unwrap();
+    let method = realm.trusted_restored_object(HandleId::new(0)).unwrap();
+    let expected = realm.claim(HandleId::new(1)).unwrap();
+    let number = realm.claim(HandleId::new(2)).unwrap();
+    assert_eq!(number.get().unwrap(), Value::Number(42.0));
+    assert!(matches!(
+        realm.claim(HandleId::new(3)),
+        Err(jillclimb::ExecutionError::Fault(
+            jillclimb::Fault::InvalidState
+        ))
+    ));
+    let zero = realm.claim(HandleId::new(4)).unwrap();
+    assert_eq!(
+        zero.get().unwrap(),
+        Value::BigInt(jillclimb::BigIntId::new(0))
+    );
+    let actual = run(realm.call_owned(method.as_value(), None, &[])).unwrap();
+    assert_eq!(actual, expected);
+    let Value::BigInt(id) = actual.get().unwrap() else {
+        panic!("expected a bigint")
+    };
+    realm
+        .with_bigint(id, |negative, limbs| {
+            assert!(!negative);
+            assert_eq!(limbs, &[42]);
+        })
+        .unwrap();
 }

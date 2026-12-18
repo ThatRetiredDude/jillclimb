@@ -1,0 +1,32 @@
+# proto-file: snapshot.proto
+# proto-message: jillclimb.fixture.Fixture
+checkpoint {
+  logical_bytes: 66
+}
+stream_sha256: "f8081fd3b992616e4b7a979c3faad76129e5ee6467d00fa9631ccaa32dfab4c9"
+
+realm {
+  version: 36
+  secondary_realms: false
+  programs {
+    count: 0
+    capacity: 0
+  }
+  bigints {
+    last_and_index_flag: 0
+    used: 0
+  }
+  buffers {
+    count: 0
+  }
+  has_heap: false
+  environments {
+    capacity: 0
+    count: 0
+  }
+  host_roots {
+    next_id: 0
+    capacity: 0
+    count: 0
+  }
+}

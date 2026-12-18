@@ -4,10 +4,10 @@
 
 use core::future::Future;
 use core::mem;
-use core::num::NonZeroU32;
 use core::pin::pin;
 
 use jillclimb_bytecode::{CodeHost, Constant, ConstantId, Function, FunctionId, Goal, Program};
+use jillclimb_gc::{Gc, Result as GcResult, Space};
 use jillclimb_heap_storage::Storage;
 use jillclimb_policy::{Budget, Fault, Host, Reservation, Resource};
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, SnapshotRecordError, Writer};
@@ -31,6 +31,7 @@ pub trait ProgramHost: Host + CodeHost<CodeError = <Self as Host>::Error> {
 pub struct Programs<H: ProgramHost> {
     slots: Storage<H::ProgramBuffer>,
     count: u32,
+    issued: u64,
 }
 
 impl<H: ProgramHost> Programs<H> {
@@ -38,12 +39,104 @@ impl<H: ProgramHost> Programs<H> {
         Self {
             slots: Storage::empty(),
             count: 0,
+            issued: 0,
         }
     }
 
     /// Hold one complete, verified image for all reads in a lookup.
     pub fn borrowed(&self, id: CodeId) -> Result<Program<&[u8]>, Fault<H::Error>> {
         self.slot(id)?.borrowed()
+    }
+
+    /// A loader may remember a source across collections. The ordinal
+    /// follows its program and is never reused in this running instance.
+    pub fn source_identity(&self, id: CodeId) -> Result<u64, Fault<H::Error>> {
+        Ok(self.slot(id)?.serial)
+    }
+
+    pub fn gc_len(&self) -> GcResult<usize> {
+        usize::try_from(self.count).map_err(|_| Fault::Overflow)
+    }
+
+    pub fn gc_borrowed(&self, id: CodeId) -> GcResult<Program<&[u8]>> {
+        self.slot(id)?.borrowed()
+    }
+
+    /// Reimport must find the same module, namespace and evaluation result.
+    pub fn gc_roots(&mut self, gc: &mut Gc<'_>) -> GcResult {
+        for id in 0..self.count {
+            gc.check()?;
+            if self.gc_borrowed(CodeId(id))?.options().goal == Goal::Module {
+                gc.index(Space::Program, id)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn gc_visit(&mut self, id: u32, gc: &mut Gc<'_>) -> GcResult {
+        let index = usize::try_from(id).map_err(|_| Fault::Overflow)?;
+        let slot = self
+            .slots
+            .write()?
+            .get_mut(index)
+            .ok_or(Fault::InvalidState)?;
+        if let Some(meta) = &mut slot.meta {
+            *meta = gc.object(*meta)?;
+        }
+        match &mut slot.record {
+            Recorded::Bare(Origin::Inherited(referrer)) => {
+                referrer.0 = gc.index(Space::Program, referrer.0)?;
+            }
+            Recorded::Shared(shared) => {
+                shared.namespace = gc.object(shared.namespace)?;
+                if let Some(Err(reason)) = &mut shared.completion {
+                    *reason = gc.value(*reason)?;
+                }
+            }
+            Recorded::Local(history) => {
+                history.referrer.0 = gc.index(Space::Program, history.referrer.0)?;
+                history.name.specifier = gc.string(history.name.specifier)?;
+                if let Some(ty) = &mut history.name.module_type {
+                    *ty = gc.string(*ty)?;
+                }
+                match &mut history.result {
+                    Ok(id) => *id = gc.object(*id)?,
+                    Err(reason) => *reason = gc.value(*reason)?,
+                }
+            }
+            Recorded::Bare(Origin::Source | Origin::Detached | Origin::Adapter) => {}
+        }
+        Ok(())
+    }
+
+    pub fn gc_compact(&mut self, gc: &mut Gc<'_>, budget: &mut Budget) -> GcResult {
+        let mut count = 0;
+        for id in 0..self.count {
+            gc.check()?;
+            let index = usize::try_from(id).map_err(|_| Fault::Overflow)?;
+            if let Some(target) = gc.mapped(Space::Program, id)? {
+                self.gc_visit(id, gc)?;
+                if target != id {
+                    let slots = self.slots.write()?;
+                    let slot = mem::take(slots.get_mut(index).ok_or(Fault::Capacity)?);
+                    let dest = usize::try_from(target).map_err(|_| Fault::Overflow)?;
+                    *slots.get_mut(dest).ok_or(Fault::Capacity)? = slot;
+                }
+                count = target.checked_add(1).ok_or(Fault::Overflow)?;
+            } else {
+                let slot = self.slots.write()?.get_mut(index).ok_or(Fault::Capacity)?;
+                let bytes = slot.code.as_ref().ok_or(Fault::InvalidState)?.byte_len();
+                *slot = ProgramSlot::default();
+                budget.release(Resource::MemoryBytes, bytes)?;
+            }
+        }
+        self.count = count;
+        if count == 0 {
+            let bytes = mem::size_of_val(self.slots.read()?);
+            self.slots = Storage::empty();
+            budget.release(Resource::MemoryBytes, bytes)?;
+        }
+        Ok(())
     }
 
     /// Read a module body and its optional load result from one storage view.
@@ -351,13 +444,15 @@ impl<H: ProgramHost> Programs<H> {
         origin: Origin,
     ) -> Result<CodeId, Fault<H::Error>> {
         let id = CodeId(self.count);
+        let issued = self.issued.checked_add(1).ok_or(Fault::Overflow)?;
         let count = self.count.checked_add(1).ok_or(Fault::Overflow)?;
         let size = usize::try_from(count).map_err(|_| Fault::Overflow)?;
         let index = usize::try_from(self.count).map_err(|_| Fault::Overflow)?;
         if size <= self.slots.capacity() {
             let target = self.slots.write()?.get_mut(index).ok_or(Fault::Capacity)?;
             budget.charge_fuel(host, 1).await?;
-            *target = ProgramSlot::new(code, origin);
+            *target = ProgramSlot::new(code, origin, self.issued);
+            self.issued = issued;
             self.count = count;
             return Ok(id);
         }
@@ -388,19 +483,20 @@ impl<H: ProgramHost> Programs<H> {
         } else {
             memory.check(host)?;
         }
-        *last = ProgramSlot::new(code, origin);
+        *last = ProgramSlot::new(code, origin, self.issued);
+        self.issued = issued;
         self.slots = slots;
         self.count = count;
         memory.keep();
         Ok(id)
     }
 
-    fn slot(&self, id: CodeId) -> Result<&ProgramSlot<H::BytecodeBuffer>, Fault<H::Error>> {
+    fn slot<E>(&self, id: CodeId) -> Result<&ProgramSlot<H::BytecodeBuffer>, Fault<E>> {
         let index = usize::try_from(id.0).map_err(|_| Fault::Overflow)?;
         self.occupied()?.get(index).ok_or(Fault::InvalidState)
     }
 
-    fn occupied(&self) -> Result<&[ProgramSlot<H::BytecodeBuffer>], Fault<H::Error>> {
+    fn occupied<E>(&self) -> Result<&[ProgramSlot<H::BytecodeBuffer>], Fault<E>> {
         let slots = self.slots.read()?;
         let count = usize::try_from(self.count).map_err(|_| Fault::Overflow)?;
         slots.get(..count).ok_or(Fault::Capacity)
@@ -574,9 +670,12 @@ impl<H: ProgramHost> Programs<H> {
         if expected > size {
             return Err(SnapshotRecordError::Usage(Resource::Modules).into());
         }
-        // Budget::growth can halve the spare slots (e.g. 3 → 5 instead of 6).
-        // A table with spare slots is at most twice an earlier full table.
-        if capacity < size || (capacity > size && capacity.div_ceil(2) >= size) {
+        // Collection can leave a partial prefix of any previously valid
+        // table. The checkpoint bounds the original reservation below.
+        if capacity < size
+            || (size == 0 && capacity != 0)
+            || (decoder.legacy_gc() && capacity > size && capacity.div_ceil(2) >= size)
+        {
             return Err(SnapshotError::Invalid);
         }
         if capacity == 0 {
@@ -673,7 +772,7 @@ impl<H: ProgramHost> Programs<H> {
                 code: Some(code),
                 meta,
                 record,
-                children: [None; 2],
+                serial: 0,
             };
         }
         decoder.end()?;
@@ -686,10 +785,20 @@ impl<H: ProgramHost> Programs<H> {
             })?;
             ProgramSlot::check_unique(occupied, decoder, |slot| slot.record.load_key())?;
         }
+        // Loader associations end on restore. Assign new identities only
+        // after uniqueness checks release their temporary search links.
+        for (id, slot) in (0..count).zip(occupied) {
+            decoder.check()?;
+            slot.serial = u64::from(id);
+        }
         memory.check(host)?;
         memory.keep();
         modules.keep();
-        Ok(Self { slots, count })
+        Ok(Self {
+            slots,
+            count,
+            issued: u64::from(count),
+        })
     }
 }
 
@@ -775,6 +884,11 @@ pub struct CodeId(pub u32);
 pub struct ScriptOrModule(CodeId);
 
 impl ScriptOrModule {
+    pub fn gc(&mut self, gc: &mut Gc<'_>) -> GcResult {
+        self.0 = CodeId(gc.index(Space::Program, self.code().0)?);
+        Ok(())
+    }
+
     pub const fn code(self) -> CodeId {
         self.0
     }
@@ -810,16 +924,16 @@ pub struct ProgramSlot<B> {
     code: Option<Program<B>>,
     meta: Option<ObjectId>,
     record: Recorded,
-    children: [Option<NonZeroU32>; 2],
+    serial: u64,
 }
 
 impl<B: AsRef<[u8]>> ProgramSlot<B> {
-    const fn new(code: Program<B>, origin: Origin) -> Self {
+    const fn new(code: Program<B>, origin: Origin, serial: u64) -> Self {
         Self {
             code: Some(code),
             meta: None,
             record: Recorded::Bare(origin),
-            children: [None; 2],
+            serial,
         }
     }
 
@@ -839,7 +953,7 @@ impl<B: AsRef<[u8]>> ProgramSlot<B> {
             input.check()?;
             let slot = slots.get_mut(index).ok_or(Fault::Capacity)?;
             let Some(value) = key(slot) else { continue };
-            slot.children = [None; 2];
+            slot.serial = 0;
             let Some(mut at) = root else {
                 root = Some(index);
                 continue;
@@ -851,21 +965,16 @@ impl<B: AsRef<[u8]>> ProgramSlot<B> {
                 if key(node) == Some(value) {
                     return Err(SnapshotError::Invalid);
                 }
-                let branch = node
-                    .children
-                    .get_mut(usize::from(path & 1 != 0))
-                    .ok_or(Fault::InvalidState)?;
-                let Some(child) = *branch else {
-                    // The root is the only node that can live at index zero.
-                    *branch = Some(
-                        u32::try_from(index)
-                            .ok()
-                            .and_then(NonZeroU32::new)
-                            .ok_or(SnapshotError::Invalid)?,
-                    );
+                // Each half of the unpublished serial holds one link.
+                // Index zero can only be the root, never a child.
+                let shift = if path & 1 == 0 { 0 } else { u32::BITS };
+                let child = (node.serial >> shift) & u64::from(u32::MAX);
+                if child == 0 {
+                    let index = u32::try_from(index).map_err(|_| SnapshotError::Invalid)?;
+                    node.serial |= u64::from(index) << shift;
                     continue 'insert;
-                };
-                at = usize::try_from(child.get()).map_err(|_| Fault::Overflow)?;
+                }
+                at = usize::try_from(child).map_err(|_| Fault::Overflow)?;
                 path >>= 1;
             }
             return Err(SnapshotError::Invalid);
@@ -901,7 +1010,7 @@ impl<B> Default for ProgramSlot<B> {
             code: None,
             meta: None,
             record: Recorded::Bare(Origin::Detached),
-            children: [None; 2],
+            serial: 0,
         }
     }
 }

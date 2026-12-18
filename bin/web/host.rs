@@ -31,12 +31,14 @@ const MAX_FIELDS: usize = 12;
 const MAX_PREVIEW: usize = 120;
 const MAX_BINDING_KEY: usize = 512;
 const LOG: ExtensionId = ExtensionId::new(1);
-const MAGIC: &[u8; 8] = b"JILLWEB1";
-const HEADER: usize = MAGIC.len() + 4 + 8 * (1 + Resource::ALL.len());
+const LEGACY_MAGIC: &[u8; 8] = b"JILLWEB1";
+const MAGIC: &[u8; 8] = b"JILLWEB2";
+const HEADER: usize =
+    MAGIC.len() + size_of::<u64>() + size_of::<usize>() * (1 + Resource::ALL.len());
 
 pub struct Repl {
     realm: Realm<'static, Browser>,
-    log: ObjectId,
+    log: jillclimb::HandleId,
 }
 
 impl Repl {
@@ -47,18 +49,26 @@ impl Repl {
             arity: 1,
             service: LOG,
         };
-        let log = drive(realm.install(Some(console), "log", binding))?.id();
+        let log = drive(realm.install(Some(&console), "log", binding))?
+            .persist()
+            .map_err(message)?;
+        drop(console);
         Ok(Self { realm, log })
     }
 
     /// Restore only trusted checkpoints. Any script on this origin can
-    /// replace the spent counters and console method ID in IndexedDB.
+    /// replace the spent counters and console method ID in `IndexedDB`.
     pub fn restore(mut bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() > MAX_SNAPSHOT || !bytes.starts_with(MAGIC) {
+        if bytes.len() > MAX_SNAPSHOT {
             return Err("invalid or incompatible browser checkpoint".into());
         }
-        bytes = &bytes[MAGIC.len()..];
-        let log = ObjectId::new(u32::from_le_bytes(take(&mut bytes)?));
+        let log = match &take(&mut bytes)? {
+            MAGIC => LogBinding::Handle(jillclimb::HandleId::new(u64::from_le_bytes(take(
+                &mut bytes,
+            )?))),
+            LEGACY_MAGIC => LogBinding::Slot(ObjectId::new(u32::from_le_bytes(take(&mut bytes)?))),
+            _ => return Err("invalid or incompatible browser checkpoint".into()),
+        };
         let extent = usize::from_le_bytes(take(&mut bytes)?);
         let policy = Policy::bounded();
         let mut budget = Budget::new(&policy);
@@ -72,8 +82,13 @@ impl Repl {
         let realm = drive(Realm::restore(&Browser, &policy, &checkpoint, &mut input))?;
         // The guest may have deleted console.log but retained its function
         // in a promise reaction. Rebind that identity, never a property lookup.
-        let method = realm.trusted_restored_object(log).map_err(message)?;
-        realm.bind_function(method, Some(LOG)).map_err(message)?;
+        let method = match log {
+            LogBinding::Handle(id) => realm.trusted_restored_object(id),
+            LogBinding::Slot(id) => realm.trusted_legacy_object(id),
+        }
+        .map_err(message)?;
+        realm.bind_function(&method, Some(LOG)).map_err(message)?;
+        let log = method.persist().map_err(message)?;
         Ok(Self { realm, log })
     }
 
@@ -109,22 +124,27 @@ impl Repl {
             Ok(program) => {
                 CONSOLE.with_borrow_mut(String::clear);
                 drive(async {
-                    let result = self.realm.execute(&program).await;
-                    if let Err(error @ (ExecutionError::Busy | ExecutionError::Fault(_))) = result {
-                        return Err(error);
-                    }
+                    let (value, thrown) = match self.realm.execute_owned(&program).await {
+                        Ok(value) => (value, false),
+                        Err(ExecutionError::Exception(value)) => (value, true),
+                        Err(ExecutionError::Busy) => return Err(ExecutionError::Busy),
+                        Err(ExecutionError::JobCallLimit) => {
+                            return Err(ExecutionError::JobCallLimit);
+                        }
+                        Err(ExecutionError::Fault(fault)) => {
+                            return Err(ExecutionError::Fault(fault));
+                        }
+                    };
                     while self.realm.run_next_job().await? {}
                     log = CONSOLE.take();
                     // A full console must never hide the script's outcome.
-                    match result {
-                        Ok(Value::Undefined) => {}
-                        Ok(value) => completion = Some(self.result_text(value)?),
-                        Err(ExecutionError::Exception(thrown)) => {
-                            diagnostic = Some(format!("uncaught {}", self.result_text(thrown)?));
-                        }
-                        Err(error) => return Err(error),
+                    let raw = value.get().map_err(jillclimb::Fault::widen)?;
+                    if thrown {
+                        diagnostic = Some(format!("uncaught {}", self.result_text(raw)?));
+                    } else if raw != Value::Undefined {
+                        completion = Some(self.result_text(raw)?);
                     }
-                    Ok(())
+                    Ok::<_, ExecutionError<io::Error>>(())
                 })?;
             }
         }
@@ -307,6 +327,11 @@ impl Repl {
             |id| self.realm.with_bigint(id, integer),
         )
     }
+}
+
+enum LogBinding {
+    Handle(jillclimb::HandleId),
+    Slot(ObjectId),
 }
 
 struct Browser;

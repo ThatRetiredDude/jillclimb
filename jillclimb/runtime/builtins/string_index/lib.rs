@@ -92,6 +92,19 @@ impl Index {
         self.hash
     }
 
+    /// A retained spelling is already unique. Its hash survives relocation,
+    /// even when its original prefix has been collected.
+    pub fn rebuild<'a>(
+        &self,
+        next: Option<StringId>,
+        read: impl Fn(StringId) -> Option<(&'a Self, &'a [u16])>,
+        work: impl FnMut() -> Result<(), Fault<Infallible>>,
+    ) -> Result<Self, Fault<Infallible>> {
+        Digest(self.hash)
+            .rebuild(&[], next, read, &mut 0, work)?
+            .ok_or(Fault::InvalidState)
+    }
+
     /// Follow a single path and construct the new root if absent. Links
     /// leading away from the path are inherited from the previous root
     /// of each subtree. Only an exact comparison establishes identity.

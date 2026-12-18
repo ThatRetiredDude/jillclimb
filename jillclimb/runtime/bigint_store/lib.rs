@@ -9,6 +9,7 @@ use core::pin::pin;
 use core::ptr;
 
 use jillclimb_bigint::{BigInt, Error, Work};
+use jillclimb_gc::{Gc, Result as GcResult, Space};
 use jillclimb_policy::{Budget, Fault, Host, Limit, Reservation, Resource, Stop};
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use jillclimb_value::BigIntId;
@@ -50,6 +51,7 @@ pub struct BigInts<H: BigIntHost> {
     last: u32,
     used: usize,
     indexed: bool,
+    spare: usize,
 }
 
 impl<H: BigIntHost> BigInts<H> {
@@ -59,7 +61,118 @@ impl<H: BigIntHost> BigInts<H> {
             last: 0,
             used: 0,
             indexed: false,
+            spare: 0,
         }
+    }
+
+    /// Include large magnitudes when estimating collection pressure.
+    pub fn gc_weight(&self) -> usize {
+        usize::try_from(self.last)
+            .unwrap_or(usize::MAX)
+            .saturating_add(self.used >> 5)
+    }
+
+    pub fn gc_len(&self) -> GcResult<usize> {
+        usize::try_from(self.last)
+            .map_err(|_| Fault::Overflow)?
+            .checked_add(1)
+            .ok_or(Fault::Overflow)
+    }
+
+    pub fn gc_roots(&mut self, gc: &mut Gc<'_>) -> GcResult {
+        // Check the host's storage witness before any store starts moving.
+        if let Some(words) = &mut self.words {
+            let size = Layout::new(self.last, self.used, self.indexed)?
+                .size
+                .checked_add(self.spare)
+                .ok_or(Fault::Overflow)?;
+            if words.read()?.len() != size {
+                return Err(Fault::Capacity);
+            }
+            words.write(size)?;
+        }
+        gc.index(Space::BigInt, 0)?;
+        Ok(())
+    }
+
+    /// Move limbs into the live prefix without allocating a second store.
+    /// Keep the full reservation until the host replaces the backing buffer.
+    pub fn gc_compact(&mut self, gc: &mut Gc<'_>, budget: &mut Budget) -> GcResult {
+        let Some(stored) = &mut self.words else {
+            return Ok(());
+        };
+        let old = Layout::new(self.last, self.used, self.indexed)?;
+        let capacity = old.size.checked_add(self.spare).ok_or(Fault::Overflow)?;
+        let words = stored.write(capacity)?;
+        if gc.mapped(Space::BigInt, self.last)? == Some(self.last) {
+            return Ok(());
+        }
+        let mut previous = old.start;
+        let mut dest = 0usize;
+        let mut used = 0usize;
+        for (id, pos) in (1..=self.last).zip(0..old.count) {
+            gc.check()?;
+            let word = *words.get(pos).ok_or(Fault::Capacity)?;
+            let end = old
+                .start
+                .checked_add(offset(word)?)
+                .ok_or(Fault::Overflow)?;
+            if gc.mapped(Space::BigInt, id)?.is_some() {
+                // Compact each region separately. Moving limbs into the old
+                // offset table now would overwrite unread descriptors.
+                for src in previous..end {
+                    gc.check()?;
+                    let target = old.start.checked_add(used).ok_or(Fault::Overflow)?;
+                    *words.get_mut(target).ok_or(Fault::Capacity)? =
+                        *words.get(src).ok_or(Fault::Capacity)?;
+                    used = used.checked_add(1).ok_or(Fault::Overflow)?;
+                }
+                *words.get_mut(dest).ok_or(Fault::Capacity)? = encode(used, word & 1 != 0)?;
+                dest = dest.checked_add(1).ok_or(Fault::Overflow)?;
+            }
+            previous = end;
+        }
+        let count = u32::try_from(dest).map_err(|_| Fault::Overflow)?;
+        if count == 0 {
+            let bytes = size_of_val(words);
+            *self = Self::new();
+            return budget.release(Resource::MemoryBytes, bytes);
+        }
+        let next = Layout::new(count, used, self.indexed && count > u32::BITS)?;
+        let spare = capacity.checked_sub(next.size).ok_or(Fault::Capacity)?;
+        if next.start != old.start {
+            for i in 0..used {
+                gc.check()?;
+                let source = old.start.checked_add(i).ok_or(Fault::Overflow)?;
+                let target = next.start.checked_add(i).ok_or(Fault::Overflow)?;
+                *words.get_mut(target).ok_or(Fault::Capacity)? =
+                    *words.get(source).ok_or(Fault::Capacity)?;
+            }
+        }
+        if next.indexed {
+            // A synchronous Work callback never suspends. Reuse the same
+            // bucket construction as insertion and snapshot import.
+            let parts = next.split(words.get_mut(..next.size).ok_or(Fault::Capacity)?)?;
+            let mut work = || gc.check();
+            let view = View {
+                ends: parts.ends,
+                limbs: parts.limbs,
+            };
+            let mut index = pin!(view.rebuild(parts.slots, &mut work));
+            let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+            match index.as_mut().poll(&mut cx) {
+                core::task::Poll::Ready(Ok(true)) => {}
+                core::task::Poll::Ready(Err(error)) => return Err(error),
+                core::task::Poll::Ready(Ok(false)) | core::task::Poll::Pending => {
+                    return Err(Fault::InvalidState);
+                }
+            }
+        }
+        self.last = count;
+        self.used = used;
+        self.indexed = next.indexed;
+        self.spare = spare;
+        Ok(())
     }
 
     pub const fn contains(&self, id: BigIntId) -> bool {
@@ -244,7 +357,7 @@ impl<H: BigIntHost> BigInts<H> {
             .ok_or(Fault::Overflow)?;
         let word = encode(used, value.negative())?;
         let mut next = Layout::new(last, used, last > u32::BITS)?;
-        if self.indexed && old.size == next.size {
+        if self.indexed && self.spare == 0 && old.size == next.size {
             let buffer = self.words.as_mut().ok_or(Fault::InvalidState)?;
             let mut pending = next.split(buffer.write(next.size)?)?;
             pin!(pending.append(word, value, &mut Fuel::new(host, budget))).await?;
@@ -292,12 +405,13 @@ impl<H: BigIntHost> BigInts<H> {
             return Err(Fault::Capacity);
         }
         guard.check(host)?;
+        let old_bytes = old.reserved(self.spare)?;
         Ok(Prepared {
             host,
             table: self,
             id: BigIntId::new(last),
             pending: Pending::Replace {
-                old_bytes: old.bytes()?,
+                old_bytes,
                 words: replacement,
                 used,
                 indexed: next.indexed,
@@ -315,14 +429,20 @@ impl<H: BigIntHost> BigInts<H> {
         W: Writer,
     {
         out.begin("bigints")?;
-        out.named_u32(
-            "last_and_index_flag",
-            if self.indexed {
-                self.last | INDEXED
-            } else {
-                self.last
-            },
-        )?;
+        let packed = if self.indexed {
+            self.last | INDEXED
+        } else {
+            self.last
+        };
+        // An indexed store cannot be empty. Use that otherwise invalid
+        // header to preserve a compacted store's excess reservation.
+        if self.spare != 0 {
+            out.named_u32("last_and_index_flag", INDEXED)?;
+            out.named_size("spare", self.spare)?;
+            out.named_u32("last_with_spare", packed)?;
+        } else {
+            out.named_u32("last_and_index_flag", packed)?;
+        }
         out.named_size("used", self.used)?;
         for index in 1..=self.last {
             let value = self.get(BigIntId::new(index))?;
@@ -349,7 +469,17 @@ impl<H: BigIntHost> BigInts<H> {
         R: Reader,
     {
         input.begin("bigints")?;
-        let packed = input.named_u32("last_and_index_flag")?;
+        let mut packed = input.named_u32("last_and_index_flag")?;
+        let spare = if packed == INDEXED && !input.legacy_gc() {
+            let spare = input.named_size("spare")?;
+            packed = input.named_u32("last_with_spare")?;
+            if spare == 0 || packed & !INDEXED == 0 {
+                return Err(SnapshotError::Invalid);
+            }
+            spare
+        } else {
+            0
+        };
         let last = packed & !INDEXED;
         let indexed = packed & INDEXED != 0;
         let count = usize::try_from(last).map_err(|_| SnapshotError::Invalid)?;
@@ -369,13 +499,13 @@ impl<H: BigIntHost> BigInts<H> {
         let payload = used.checked_mul(4).ok_or(Fault::Overflow)?;
         input.require_remaining(descriptors.checked_add(payload).ok_or(Fault::Overflow)?)?;
         let layout = Layout::new(last, used, indexed)?;
-        let size = layout.size;
-        input.require_memory(budget, layout.bytes()?)?;
+        let size = layout.size.checked_add(spare).ok_or(Fault::Overflow)?;
+        input.require_memory(budget, layout.reserved(spare)?)?;
         let (mut buffer, mut guard) = budget
             .storage(host, size, || host.bigint_buffer(size))
             .await?;
         let (location, payload) = Location::bind(&mut buffer, size)?;
-        let mut parts = layout.split(payload)?;
+        let mut parts = layout.split(payload.get_mut(..layout.size).ok_or(Fault::Capacity)?)?;
         let mut remaining = &mut *parts.limbs;
         for end in &mut *parts.ends {
             input.begin("bigint")?;
@@ -430,6 +560,7 @@ impl<H: BigIntHost> BigInts<H> {
             last,
             used,
             indexed,
+            spare,
         };
         store.view()?;
         guard.check(host)?;
@@ -453,12 +584,14 @@ impl<H: BigIntHost> BigInts<H> {
         } else {
             &[]
         };
-        if words.len() != layout.size {
+        if Some(words.len()) != layout.size.checked_add(self.spare) {
             return Err(Fault::Capacity);
         }
         let ends = words.get(..layout.count).ok_or(Fault::Capacity)?;
         let limbs = words.get(layout.start..layout.end).ok_or(Fault::Capacity)?;
-        let slots = words.get(layout.slots..).ok_or(Fault::Capacity)?;
+        let slots = words
+            .get(layout.slots..layout.size)
+            .ok_or(Fault::Capacity)?;
         Ok((View { ends, limbs }, slots))
     }
 }
@@ -523,6 +656,7 @@ impl<H: BigIntHost> Prepared<'_, H> {
                 self.table.last = self.id.index();
                 self.table.used = used;
                 self.table.indexed = indexed;
+                self.table.spare = 0;
                 drop(old);
                 self.guard.keep();
             }
@@ -832,7 +966,13 @@ impl Layout {
     }
 
     fn bytes<E>(self) -> Result<usize, Fault<E>> {
+        self.reserved(0)
+    }
+
+    fn reserved<E>(self, spare: usize) -> Result<usize, Fault<E>> {
         self.size
+            .checked_add(spare)
+            .ok_or(Fault::Overflow)?
             .checked_mul(size_of::<u32>())
             .ok_or(Fault::Overflow)
     }

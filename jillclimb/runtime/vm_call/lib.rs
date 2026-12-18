@@ -1007,6 +1007,7 @@ where
     pub integers: &'a mut BigInts<H>,
     pub buffers: &'a mut Buffers<H>,
     pub agent: Option<&'a Agent<'a>>,
+    pub roots: &'a dyn jillclimb_host_roots::Retain<H::Error>,
     pub collections: &'a mut Collections<H>,
     pub json: &'a mut jillclimb_json_builtin::Work<H>,
 }
@@ -1774,7 +1775,10 @@ where
                 self.heap,
                 self.integers,
                 self.buffers,
-                service,
+                jillclimb_extension::Service {
+                    id: service,
+                    roots: Some(self.roots)
+                },
                 call
             ))
             .await?;

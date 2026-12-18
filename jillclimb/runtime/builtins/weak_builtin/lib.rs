@@ -1,7 +1,7 @@
-//! ECMA-262 §26 weak references and finalization registries. The realm
-//! retains its heap until destruction, so every target remains available.
+//! ECMA-262 §26 weak references and finalization registries. The collector
+//! conservatively traces targets while their weak containers are live.
 //! TODO(anp) Clear unreachable targets, keep dereferenced targets until
-//! the end of a job and enqueue cleanup jobs when tracing is available.
+//! the end of a job and enqueue cleanup jobs.
 #![no_std]
 
 use core::pin::pin;

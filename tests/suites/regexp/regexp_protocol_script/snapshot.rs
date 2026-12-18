@@ -66,7 +66,7 @@ fn custom_matcher() {
     for policy in [Policy::default(), Policy::permissive()] {
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let original = Realm::new(&Local, &policy);
-            let Value::Object(step) = run(original.execute(&program)).unwrap() else {
+            let Some(step) = run(original.execute_object(&program)).unwrap() else {
                 panic!()
             };
             let mut saved = Output::new(encoding);
@@ -81,7 +81,8 @@ fn custom_matcher() {
                 &mut saved.input(),
             ))
             .unwrap();
-            assert!(poll(denied.call(step, Value::Undefined, &[])).is_pending());
+            let blocked = denied.trusted_restored_object(step.id()).unwrap();
+            assert!(poll(denied.call_object(&blocked, Value::Undefined, &[])).is_pending());
             let resumed = run(Realm::restore(
                 &Local,
                 &policy,
@@ -89,10 +90,11 @@ fn custom_matcher() {
                 &mut saved.input(),
             ))
             .unwrap();
-            for realm in [&original, &resumed] {
+            let resumed_step = resumed.trusted_restored_object(step.id()).unwrap();
+            for (realm, step) in [(&original, &step), (&resumed, &resumed_step)] {
                 for expected in [2220.0, 3221.0, 3221.0] {
                     assert_eq!(
-                        run(realm.call(step, Value::Undefined, &[])).unwrap(),
+                        run(realm.call_object(step, Value::Undefined, &[])).unwrap(),
                         Value::Number(expected)
                     );
                 }
@@ -138,7 +140,7 @@ fn restore_before_each_call(source: String) {
     for policy in [Policy::default(), Policy::permissive()] {
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let original = Realm::new(&Local, &policy);
-            let Value::Object(step) = run(original.execute(&program)).unwrap() else {
+            let Some(step) = run(original.execute_object(&program)).unwrap() else {
                 panic!("expected step closure")
             };
             for _ in 0..3 {
@@ -151,9 +153,10 @@ fn restore_before_each_call(source: String) {
                     &mut saved.input(),
                 ))
                 .unwrap();
-                for realm in [&original, &resumed] {
+                let resumed_step = resumed.trusted_restored_object(step.id()).unwrap();
+                for (realm, step) in [(&original, &step), (&resumed, &resumed_step)] {
                     assert_eq!(
-                        run(realm.call(step, Value::Undefined, &[])).unwrap(),
+                        run(realm.call_object(step, Value::Undefined, &[])).unwrap(),
                         Value::Boolean(true)
                     );
                 }

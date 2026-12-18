@@ -124,8 +124,30 @@ macro_rules! implement_storage {
         $crate::implement_storage!(@stack $host => $storage $($(; $service)+)?);
         $crate::implement_storage!(@callers $host => $storage $($(; $service)+)?);
 
-        impl jillclimb::Runtime for $host {
+        impl jillclimb::RootHost for $host {
             type Lock<T: Send> = $crate::RealmSlot<T>;
+            type RootSlots = Vec<jillclimb::RootSlot>;
+
+            fn root_slots(&self, len: usize) -> Result<Self::RootSlots, jillclimb::Fault<Self::Error>> {
+                $crate::storage(len).map_err(|_| jillclimb::Fault::Capacity)
+            }
+        }
+
+        $crate::implement_storage!(@runtime $host $($(; $service)+)?);
+    };
+
+    (@service runtime) => {};
+    (@runtime $host:ty; runtime $(; $rest:ident)*) => {};
+    (@runtime $host:ty; $skip:ident $(; $rest:ident)*) => {
+        $crate::implement_storage!(@runtime $host $(; $rest)*);
+    };
+    (@runtime $host:ty) => {
+        impl jillclimb::Runtime for $host {
+            type GcSlots = Vec<jillclimb::GcSlot>;
+
+            fn gc_slots(&self, len: usize) -> Result<Self::GcSlots, jillclimb::Fault<Self::Error>> {
+                $crate::storage(len).map_err(|_| jillclimb::Fault::Capacity)
+            }
         }
     };
 

@@ -83,7 +83,7 @@ fn suspended_trap() {
             assert!(evaluation.as_mut().poll(&mut cx).is_pending());
             assert_eq!(host.polls.load(Relaxed), 1);
             assert!(matches!(
-                realm.bind_function(id, None),
+                realm.bind_function(&id, None),
                 Err(ExecutionError::Busy)
             ));
             host.cancelled.store(cancel, Relaxed);
@@ -98,13 +98,13 @@ fn suspended_trap() {
                 assert_eq!(host.polls.load(Relaxed), 1);
                 host.cancelled.store(false, Relaxed);
                 assert!(matches!(
-                    realm.bind_function(id, None),
+                    realm.bind_function(&id, None),
                     Err(ExecutionError::Fault(Fault::InvalidState))
                 ));
             } else {
                 assert_eq!(result.unwrap(), Value::Boolean(true));
                 assert_eq!(host.polls.load(Relaxed), 2);
-                realm.bind_function(id, None).unwrap();
+                realm.bind_function(&id, None).unwrap();
             }
         }
     }

@@ -823,7 +823,11 @@ fn resume_jobs(
             &mut output.input(),
         ))
         .unwrap();
-        let result = denied.drive(unbound.call(probe.id(), Value::Undefined, &[]));
+        let result = denied.drive(unbound.call_object(
+            &unbound.trusted_restored_object(probe.id()).unwrap(),
+            Value::Undefined,
+            &[],
+        ));
         assert!(
             matches!(
                 result,
@@ -847,7 +851,7 @@ fn resume_jobs(
         ))
         .unwrap();
         let probe = restored.trusted_restored_object(probe.id()).unwrap();
-        restored.bind_function(probe, Some(PROBE)).unwrap();
+        restored.bind_function(&probe, Some(PROBE)).unwrap();
         assert_eq!(resumed.drain(&restored).unwrap(), jobs, "{source}");
         assert_eq!(
             resumed.trace.lock().unwrap().events.as_slice(),

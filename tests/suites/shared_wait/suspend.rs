@@ -218,7 +218,10 @@ fn setup<'a>(
         panic!("expected buffer");
     };
     if bind {
-        jillclimb_host::run(realm.bind_shared(id, SharedId::new(0))).unwrap();
+        jillclimb_host::run(realm.bind_shared(&id, SharedId::new(0))).unwrap();
+    }
+    drop(id);
+    if bind {
         realm.join_wait_queue(queue).unwrap();
     }
     realm

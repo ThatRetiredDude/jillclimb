@@ -1,1 +1,2 @@
-new ArrayBuffer(256).transfer(0);
+const old = new ArrayBuffer(256);
+old.transfer(0);

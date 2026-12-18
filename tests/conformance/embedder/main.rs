@@ -9,13 +9,14 @@ use std::ops::Deref;
 
 use jillclimb::bytecode::{Constant, FunctionId, Instruction, Target};
 use jillclimb::{
-    CompileError, CompileOptions, ErrorKind, ExecutionError, Fault, Goal, ModuleError, ObjectId,
-    Policy, Pristine, Program, Realm, UnhandledRejections, Value, compile, parse,
+    CompileError, CompileOptions, ErrorKind, ExecutionError, Fault, Goal, HandleId, ModuleError,
+    ObjectId, OwnedValue, Policy, Pristine, Program, Realm, UnhandledRejections, Value, compile,
+    parse,
 };
 use jillclimb_fixtures::Fixtures;
 use jillclimb_host::{Deadline, Local, conformance_policy, run};
 use jillclimb_services::{
-    AgentError, AgentGrant, HarnessError, Services, ShellGrant, Signal, with_agents,
+    AgentError, AgentGrant, HarnessError, Services, ShellGrant, Signal, object_id, with_agents,
 };
 
 /// Limit retained helper images across cases. A full cache still allows
@@ -219,9 +220,9 @@ impl fmt::Display for Reply {
 
 /// The evaluation promise belongs to the graph that returned it. In
 /// particular, an object returned by a script is never a module result.
-enum Observation {
+enum Observation<'r> {
     Immediate(Completion),
-    Module(ObjectId),
+    Module(OwnedValue<'r>),
 }
 
 /// Preserve an otherwise creditable subject observation while jobs drain.
@@ -629,6 +630,9 @@ fn rejection<'a, 'b, 'src, 'h>(
     ) {
         return Ok(raw);
     }
+    if services.collected() {
+        return Ok(raw);
+    }
     let id = match realm.unhandled_rejections() {
         Ok(UnhandledRejections::One(id)) => id,
         Ok(UnhandledRejections::None | UnhandledRejections::Multiple) => return Ok(raw),
@@ -678,7 +682,7 @@ fn verify_rejection<'a, 'b>(
     };
     // Both preludes intern the marker. Retaining a call result must
     // preserve its allocation ordinal. Never pass a value across realms.
-    if id.index() != original.index() {
+    if services.collected() || id.index() != original.index() {
         return Err(Reply::Failure);
     }
     match realm.unhandled_rejections().map_err(failure)? {
@@ -703,15 +707,19 @@ fn check_rejection<'a, 'b>(
         Err(error) => return Err(failure(error)),
         Ok(_) => return Err(Reply::Failure),
     }
+    let rejected = realm.retain(Value::Object(id)).map_err(failure)?;
     let Value::Object(observer) = expression(realm, services, policy, check)? else {
         return Err(Reply::Failure);
     };
+    let id = object_id(&rejected).map_err(failure)?;
     let result =
         run(realm.call(observer, Value::Undefined, &[Value::Object(id)])).map_err(failure)?;
     let Value::Object(verified) = result else {
         return Err(Reply::Failure);
     };
+    let saved = realm.retain(Value::Object(verified)).map_err(failure)?;
     services.drain(realm).map_err(failure)?;
+    let verified = object_id(&saved).map_err(failure)?;
     if !matches!(
         realm.promise_result(verified).map_err(failure)?,
         Some(Value::Boolean(true))
@@ -917,7 +925,7 @@ fn test262<'a, 'b, 'src, 'h>(
 fn evaluate<'a, 'b>(
     services: &Services<'a, 'b>,
     realm: &Realm<'_, Services<'a, 'b>>,
-    global: ObjectId,
+    global: HandleId,
     policy: &Policy,
     helpers: &mut Helpers,
     case: Prepared<'_>,
@@ -980,7 +988,10 @@ fn evaluate<'a, 'b>(
         }
     };
     let observation = match result {
-        Ok(Value::Object(id)) if subject.goal == Goal::Module => Observation::Module(id),
+        Ok(root @ Value::Object(_)) if subject.goal == Goal::Module => match realm.retain(root) {
+            Ok(saved) => Observation::Module(saved),
+            Err(error) => return Ok(Reply::execution(realm, Err(error)).setup()),
+        },
         Ok(Value::Undefined) => Observation::Immediate(Completion::Normal),
         Ok(_) if subject.goal == Goal::Script => Observation::Immediate(Completion::Normal),
         Ok(_) => return Ok(Reply::Terminal(Fault::InvalidState)),
@@ -1013,15 +1024,21 @@ fn evaluate<'a, 'b>(
     // An async completion signal cannot settle a pending evaluation.
     let (completion, rejected_root) = match observation {
         Observation::Immediate(completion) => (completion, None),
-        Observation::Module(root) => match realm.promise_result(root) {
-            Ok(Some(Value::Undefined)) => (Completion::Normal, None),
-            Ok(None) => return Ok(Reply::PendingModule),
-            Ok(Some(_)) => return Ok(Reply::Terminal(Fault::InvalidState)),
-            Err(error) => match capture(error) {
-                Ok(completion) => (completion, Some(root)),
-                Err(reply) => return Ok(reply),
-            },
-        },
+        Observation::Module(saved) => {
+            let root = match object_id(&saved) {
+                Ok(id) => id,
+                Err(error) => return Ok(Reply::execution(realm, Err(error)).setup()),
+            };
+            match realm.promise_result(root) {
+                Ok(Some(Value::Undefined)) => (Completion::Normal, None),
+                Ok(None) => return Ok(Reply::PendingModule),
+                Ok(Some(_)) => return Ok(Reply::Terminal(Fault::InvalidState)),
+                Err(error) => match capture(error) {
+                    Ok(completion) => (completion, Some(root)),
+                    Err(reply) => return Ok(reply),
+                },
+            }
+        }
     };
     let reply = completion.finish(realm, services, subject.asynchronous, rejected_root);
     let Some(check) = postlude.filter(|_| matches!(reply, Reply::Ok)) else {

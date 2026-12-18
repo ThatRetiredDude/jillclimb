@@ -5,6 +5,7 @@ interpreter_library(
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
+        "//jillclimb/runtime/gc",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/snapshot",
         "//jillclimb/runtime/value",

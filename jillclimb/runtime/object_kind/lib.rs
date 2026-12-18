@@ -3,6 +3,7 @@
 
 use jillclimb_buffers::BufferId;
 use jillclimb_collection::{CollectionId, CollectionIterator};
+use jillclimb_gc::{Gc, Space};
 use jillclimb_intrinsic::Builtin;
 use jillclimb_jobs::{Callbacks, Function, Promise, Requests};
 use jillclimb_typed_array::{DataView, TypedArray};
@@ -163,6 +164,140 @@ pub enum ObjectKind {
 }
 
 impl ObjectKind {
+    /// Trace semantic references. Adjacent captures are owned by the heap.
+    pub fn gc(&mut self, gc: &mut Gc<'_>) -> jillclimb_gc::Result {
+        match self {
+            Self::ModuleNamespace { program, exports } => {
+                *program = gc.index(Space::Program, *program)?;
+                if let Some(id) = exports {
+                    *id = gc.index(Space::Heap, *id)?;
+                }
+            }
+            Self::ArrayIterator { array: target, .. }
+            | Self::ProxyRevoker(target)
+            | Self::Collator { bound: target, .. } => optional(gc, target)?,
+            Self::AsyncFromSync { iterator, next } | Self::WrappedIterator { iterator, next } => {
+                *iterator = gc.object(*iterator)?;
+                optional(gc, next)?;
+            }
+            Self::IteratorHelper(state) => trace_helper(gc, state)?,
+            Self::JointIterator(joint) => {
+                if let JointKind::Concat(Some(active)) = &mut joint.kind {
+                    active.iterator = gc.object(active.iterator)?;
+                    optional(gc, &mut active.next)?;
+                }
+            }
+            Self::Function {
+                program,
+                environment,
+                home,
+                ..
+            } => {
+                *program = gc.index(Space::Program, *program)?;
+                *environment = gc.index(Space::Environment, *environment)?;
+                optional(gc, home)?;
+            }
+            Self::IteratorReject(id)
+            | Self::BoundFunction { target: id, .. }
+            | Self::TypedArray { buffer: id, .. }
+            | Self::DataView { buffer: id, .. }
+            | Self::FormatFunction(id)
+            | Self::SegmentIterator { segments: id, .. } => *id = gc.object(*id)?,
+            Self::Proxy { slots, .. } => {
+                if let Some(slots) = slots {
+                    slots.target = gc.object(slots.target)?;
+                    slots.handler = gc.object(slots.handler)?;
+                }
+            }
+            Self::BigInt(id) => *id = gc.bigint(*id)?,
+            Self::String(id) | Self::StringIterator { string: id, .. } | Self::Locale(id) => {
+                *id = gc.string(*id)?
+            }
+            Self::Symbol(id) | Self::Intl { fallback: id } => *id = gc.symbol(*id)?,
+            Self::DisposableStack(stack) => stack.gc(gc)?,
+            Self::RegExp {
+                source: a,
+                flags: b,
+                ..
+            }
+            | Self::Segmenter {
+                granularity: a,
+                locale: b,
+            } => {
+                *a = gc.string(*a)?;
+                *b = gc.string(*b)?;
+            }
+            Self::RegExpStringIterator {
+                regexp: id, input, ..
+            }
+            | Self::Segments {
+                segmenter: id,
+                input,
+            } => {
+                *id = gc.object(*id)?;
+                *input = gc.string(*input)?;
+            }
+            Self::Collection(id) => id.gc(gc)?,
+            Self::CollectionIterator(cursor) => cursor.gc(gc)?,
+            Self::WeakRef(target) => target.gc(gc)?,
+            Self::FinalizationRegistry { cleanup, last } => {
+                *cleanup = gc.object(*cleanup)?;
+                if let Some(id) = last {
+                    *id = gc.index(Space::Heap, *id)?;
+                }
+            }
+            Self::ArrayBuffer(id) => id.gc(gc)?,
+            Self::DateTimeFormat { locale, bound, .. }
+            | Self::NumberFormat { locale, bound, .. } => {
+                *locale = gc.string(*locale)?;
+                optional(gc, bound)?;
+            }
+            Self::Await {
+                source,
+                peer,
+                output,
+                ..
+            } => {
+                *source = gc.object(*source)?;
+                *peer = gc.object(*peer)?;
+                if let Some(callbacks) = output {
+                    callbacks.gc(gc)?;
+                }
+            }
+            Self::AsyncGenerator(
+                AsyncGenerator::Executing(queue) | AsyncGenerator::Draining(queue),
+            ) => queue.gc(gc)?,
+            Self::Promise(promise) => promise.gc(gc)?,
+            Self::PromiseFunction(function) => function.gc(gc)?,
+            Self::Ordinary
+            | Self::Arguments { .. }
+            | Self::Array { .. }
+            | Self::Builtin(_)
+            | Self::HostFunction(_)
+            | Self::HtmlDda(_)
+            | Self::IteratorUnwrap(_)
+            | Self::Boolean(_)
+            | Self::Number(_)
+            | Self::Date(_)
+            | Self::Temporal(_)
+            | Self::Duration(_)
+            | Self::DurationFormat(_)
+            | Self::DisplayNames(_)
+            | Self::PluralRules(_)
+            | Self::RelativeTimeFormat(_)
+            | Self::ListFormat(_)
+            | Self::RawJson
+            | Self::Error
+            | Self::Generator(_)
+            | Self::AsyncGenerator(
+                AsyncGenerator::SuspendedStart
+                | AsyncGenerator::SuspendedYield
+                | AsyncGenerator::Completed,
+            ) => {}
+        }
+        Ok(())
+    }
+
     pub const fn is_callable(self) -> bool {
         matches!(
             self,
@@ -274,4 +409,51 @@ pub enum ZipMode {
     Shortest,
     Longest,
     Strict,
+}
+
+fn optional(gc: &mut Gc<'_>, target: &mut Option<ObjectId>) -> jillclimb_gc::Result {
+    if let Some(id) = target {
+        *id = gc.object(*id)?;
+    }
+    Ok(())
+}
+
+fn trace_helper(
+    gc: &mut Gc<'_>,
+    state: &mut jillclimb_iterator_state::State,
+) -> jillclimb_gc::Result {
+    use jillclimb_iterator_state::{BufferKind, Operation, State};
+    match state {
+        State::Suspended(cursor) => {
+            cursor.iterator = gc.object(cursor.iterator)?;
+            optional(gc, &mut cursor.next)?;
+            match &mut cursor.operation {
+                Operation::Take | Operation::Drop => {}
+                Operation::Map(id) | Operation::FlatMap(id) | Operation::Filter(id) => {
+                    *id = gc.object(*id)?
+                }
+                Operation::Inner {
+                    mapper,
+                    iterator,
+                    next,
+                } => {
+                    *mapper = gc.object(*mapper)?;
+                    *iterator = gc.object(*iterator)?;
+                    *next = gc.object(*next)?;
+                }
+            }
+        }
+        State::Buffered(cursor) => {
+            cursor.iterator = gc.object(cursor.iterator)?;
+            optional(gc, &mut cursor.next)?;
+            if let BufferKind::Sliding { full, tail } = &mut cursor.kind {
+                *full = gc.index(Space::Heap, *full)?;
+                if let Some(id) = tail {
+                    *id = gc.index(Space::Heap, *id)?;
+                }
+            }
+        }
+        State::Executing | State::Completed => {}
+    }
+    Ok(())
 }

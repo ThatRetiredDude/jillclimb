@@ -114,7 +114,7 @@ fn host_trap_requires_rebinding() {
                 },
             ))
             .unwrap();
-            let Value::Object(proxy) = run(original.execute(&setup)).unwrap() else {
+            let Some(proxy) = run(original.execute_object(&setup)).unwrap() else {
                 panic!("missing trap")
             };
             let mut output = Output::new(encoding);
@@ -138,13 +138,13 @@ fn host_trap_requires_rebinding() {
             ));
             let allowed = restore();
             let service = Some(ExtensionId::new(13));
-            let proxy = allowed.trusted_restored_object(proxy).unwrap();
+            let proxy = allowed.trusted_restored_object(proxy.id()).unwrap();
             let function = allowed.trusted_restored_object(function.id()).unwrap();
             assert!(matches!(
-                allowed.bind_function(proxy, service),
+                allowed.bind_function(&proxy, service),
                 Err(ExecutionError::Fault(Fault::InvalidState))
             ));
-            allowed.bind_function(function, service).unwrap();
+            allowed.bind_function(&function, service).unwrap();
             assert_eq!(run(allowed.execute(&call)).unwrap(), Value::Number(13.0));
         }
     }
@@ -164,11 +164,12 @@ fn malformed_links() {
     .unwrap();
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         let realm = Realm::new(&Local, &policy);
-        let Value::Object(proxy) = run(realm.execute(&setup)).unwrap() else {
+        let Some(proxy) = run(realm.execute_object(&setup)).unwrap() else {
             panic!("missing proxy")
         };
         let mut output = Output::new(encoding);
         let checkpoint = realm.snapshot(&mut output).unwrap();
+        let proxy = proxy.get().unwrap();
         let mut atoms = Vec::new();
         let mut input = output.input();
         while let Some(atom) = input.read().unwrap() {

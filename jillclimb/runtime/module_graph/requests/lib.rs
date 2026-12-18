@@ -130,7 +130,7 @@ impl<'a> DynamicRequest<'a> {
 /// This identifies guest data. It authenticates no source and grants no
 /// authority. Discard associations on restore or when changing registries.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ReferrerId(u32);
+pub struct ReferrerId(u64);
 
 /// Read-only decoded names. Attribute keys are sorted by UTF-16 code units.
 pub struct ModuleRequest<'a> {
@@ -426,9 +426,9 @@ impl Traversal {
     }
 }
 
-/// Attach the source index used by the instance's loaded-module table.
-pub const fn identify_referrer(request: &mut DynamicRequest<'_>, index: u32) {
-    request.referrer_id = Some(ReferrerId(index));
+/// Attach the source identity for this running instance.
+pub const fn identify_referrer(request: &mut DynamicRequest<'_>, serial: u64) {
+    request.referrer_id = Some(ReferrerId(serial));
 }
 
 /// Inspect a static request when preparing a registry. Non-request rows

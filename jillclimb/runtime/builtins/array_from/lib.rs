@@ -501,11 +501,10 @@ impl Parked {
                 record.next_method()?;
                 // At the safe-integer ceiling the next iteration can
                 // only close with a TypeError.
-                if self.index == Length::MAX
-                    && !matches!(
-                        self.point,
-                        AwaitPoint::Iterator(_, Await::Close(TYPE_ERROR))
-                    )
+                if !matches!(
+                    self.point,
+                    AwaitPoint::Iterator(_, Await::Close(TYPE_ERROR))
+                ) && self.index == Length::MAX
                 {
                     return None;
                 }

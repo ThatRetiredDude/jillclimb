@@ -189,6 +189,15 @@ pub struct Head {
 }
 
 impl Head {
+    pub fn gc(&mut self, gc: &mut jillclimb_gc::Gc<'_>) -> jillclimb_gc::Result {
+        if let Some(Subject::String(id)) = &mut self.subject {
+            *id = gc.string(*id)?;
+        }
+        if let Some(id) = &mut self.input {
+            *id = gc.string(*id)?;
+        }
+        Ok(())
+    }
     pub fn write<H, W>(
         &self,
         out: &mut Encoder<'_, H, W>,

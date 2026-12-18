@@ -1,4 +1,4 @@
 let n = 42n;
 let box = { n: n };
-Promise.resolve(n);
+let pending = Promise.resolve(n);
 n;

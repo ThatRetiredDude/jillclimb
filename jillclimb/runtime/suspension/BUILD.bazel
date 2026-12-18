@@ -10,6 +10,7 @@ interpreter_library(
     ],
     deps = [
         "//jillclimb/runtime/frames",
+        "//jillclimb/runtime/gc",
         "//jillclimb/runtime/heap_storage",
         "//jillclimb/runtime/index_sort",
         "//jillclimb/runtime/policy",

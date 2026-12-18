@@ -418,6 +418,8 @@ fn json_numbers() {
 /// refills even when every individual token is short.
 #[test]
 fn json_containers() {
+    // Keep one tree alive so parsing stays below the next collection.
+    // The separate collection test measures admission for a heap scan.
     resume_bounded(
         include_str!("guest_work_cases/json_containers_setup.js"),
         include_str!("guest_work_cases/json_containers_check.js"),
@@ -680,5 +682,60 @@ fn mapped_arguments() {
             include_str!("guest_work_cases/mapped_arguments_check.js.in"),
             "7,".repeat(128)
         ),
+    );
+}
+
+/// A large scan gets fuel before it starts. Resuming the metered trace
+/// yields the same charges and effects as a single unrestricted poll.
+#[test]
+fn automatic_collection_admits_scans() {
+    let host = Metered::default();
+    let mut policy = Policy::default();
+    let script = |source| run(compile(&host, source, CompileOptions::default(), &policy)).unwrap();
+    let setup = script(include_str!(
+        "guest_work_cases/automatic_collection_setup.js"
+    ));
+    let churn = script(include_str!(
+        "guest_work_cases/automatic_collection_churn.js"
+    ));
+    let reference = Realm::new(&host, &policy);
+    run(reference.execute(&setup)).unwrap();
+    let mut out = Output::new(Encoding::Fixed);
+    let saved = reference.snapshot(&mut out).unwrap();
+    assert_eq!(
+        run(reference.execute(&churn)).unwrap(),
+        Value::Number(4096.0)
+    );
+    policy.set(
+        Resource::Fuel,
+        Limit::Finite(saved.budget().used(Resource::Fuel)),
+    );
+    let limited = run(Realm::restore(&host, &policy, &saved, &mut out.input())).unwrap();
+    let mut scanned = false;
+    {
+        let mut task = pin!(limited.execute(&churn));
+        let mut granted = 0;
+        loop {
+            host.checks.store(0, Relaxed);
+            let result = poll(task.as_mut());
+            if host.checks.load(Relaxed) > 32_768 {
+                assert!(granted >= 8192);
+                scanned = true;
+            }
+            if let Poll::Ready(done) = result {
+                assert_eq!(done.unwrap(), Value::Number(4096.0));
+                break;
+            }
+            let ticket = host.pump.request().unwrap();
+            let request = ticket.request();
+            assert_eq!(request.resource, Resource::Fuel);
+            granted = request.minimum.get().max(128);
+            ticket.grant(NonZeroUsize::new(granted).unwrap()).unwrap();
+        }
+    }
+    assert!(scanned);
+    assert_eq!(
+        limited.used(Resource::Fuel).unwrap(),
+        reference.used(Resource::Fuel).unwrap()
     );
 }

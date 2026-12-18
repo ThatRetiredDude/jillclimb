@@ -10,6 +10,7 @@ use core::num::{NonZeroU8, NonZeroU32};
 use core::ops::ControlFlow;
 use core::pin::pin;
 
+use jillclimb_gc::{Gc, Result as GcResult, Space};
 use jillclimb_heap_storage::Storage;
 use jillclimb_policy::{Budget, Cancellation, Fault, Host, Resource, Stop};
 use jillclimb_realm_permission::SecondaryRealmHost;
@@ -1449,6 +1450,147 @@ where
         Ok((index, len))
     }
 
+    /// Environment zero is the primary global and has no arena slot.
+    pub fn gc_len(&self) -> GcResult<usize> {
+        self.len.checked_add(1).ok_or(Fault::Overflow)
+    }
+
+    pub fn gc_roots(&mut self, gc: &mut Gc<'_>) -> GcResult {
+        gc.index(Space::Environment, 0)?;
+        let slots = self.slots.read()?.get(..self.len).ok_or(Fault::Capacity)?;
+        for (index, slot) in (1..=u32::MAX).zip(slots) {
+            gc.check()?;
+            if slot.module().is_some() {
+                gc.index(Space::Environment, index)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn gc_visit(&mut self, id: u32, gc: &mut Gc<'_>) -> GcResult {
+        if id == 0 {
+            return self.global.gc(gc);
+        }
+        let index = self.position(id)?;
+        let record = &mut self.slots.write()?.get_mut(index).ok_or(Fault::Capacity)?.0;
+        match record {
+            Record::Scope(scope) => scope.gc(gc)?,
+            Record::Binding(b) => {
+                b.owner.gc(gc)?;
+                b.name = gc.string(b.name)?;
+                if let Some(id) = &mut b.previous {
+                    id.gc(gc)?;
+                }
+                if let BindingKind::Import(id) = &mut b.kind {
+                    id.gc(gc)?;
+                }
+                if let BindingValue::Live(Some(value)) = &mut b.value {
+                    *value = gc.value(*value)?;
+                }
+                match &mut b.shared {
+                    Some(Shared::Export(id)) => {
+                        *id = ExportId::new(gc.index(Space::Heap, id.index())?)
+                            .ok_or(Fault::InvalidState)?;
+                    }
+                    Some(Shared::Parameter(id)) => {
+                        *id = ParameterId::new(gc.index(Space::Heap, id.index())?)
+                            .ok_or(Fault::InvalidState)?;
+                    }
+                    None => {}
+                }
+            }
+            Record::Private(key) => {
+                key.owner.gc(gc)?;
+                key.id = gc_private(gc, key.id)?;
+                key.name = gc.string(key.name)?;
+                key.largest = gc.string(StringId::new(key.largest))?.index();
+                if let Some(previous) = &mut key.previous {
+                    *previous = gc_private(gc, *previous)?;
+                }
+            }
+            Record::Vacant => return Err(Fault::InvalidState),
+        }
+        Ok(())
+    }
+
+    pub fn gc_compact(&mut self, gc: &mut Gc<'_>, budget: &mut Budget) -> GcResult {
+        self.gc_visit(0, gc)?;
+        let mut len = 0;
+        self.parameters = 0;
+        for id in 1..=u32::try_from(self.len).map_err(|_| Fault::Overflow)? {
+            gc.check()?;
+            let Some(target) = gc.mapped(Space::Environment, id)? else {
+                continue;
+            };
+            self.gc_visit(id, gc)?;
+            let index = self.position(id)?;
+            let slots = self.slots.write()?;
+            let record = slots.get(index).ok_or(Fault::Capacity)?.0;
+            slots.get_mut(len).ok_or(Fault::Capacity)?.0 = record;
+            len = usize::try_from(target).map_err(|_| Fault::Overflow)?;
+        }
+        self.len = len;
+        self.gc_reindex(gc)?;
+        self.retain_scopes();
+        if len == 0 {
+            let bytes = core::mem::size_of_val(self.slots.read()?);
+            self.slots = Storage::empty();
+            budget.release(Resource::MemoryBytes, bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Relocation changes the bits of name and program IDs. Replay
+    /// insertions over the compacted prefix so lookups take the same
+    /// paths and spend the same fuel as after a snapshot import.
+    fn gc_reindex(&mut self, gc: &mut Gc<'_>) -> GcResult {
+        let slots = self
+            .slots
+            .write()?
+            .get_mut(..self.len)
+            .ok_or(Fault::Capacity)?;
+        let mut prefix = EnvironmentArena::<_, Infallible>::new();
+        prefix.slots = Storage::accepted(slots, self.len);
+        prefix.global = self.global;
+        prefix.global.head = None;
+        prefix.global.root = None;
+        for index in 0..self.len {
+            gc.check()?;
+            match *Record::at(prefix.slots.read()?, index)? {
+                Record::Scope(Scope {
+                    kind: ScopeKind::Module(m),
+                    ..
+                }) => {
+                    prefix
+                        .push_module(ModuleBinding::new(m.program, m.evaluation), || gc.check())?;
+                }
+                Record::Scope(mut scope) => {
+                    scope.head = None;
+                    scope.root = None;
+                    prefix.len = prefix.stage(Record::Scope(scope))?.1;
+                }
+                Record::Binding(b) => {
+                    let chain = prefix.chain(b.owner)?;
+                    let position = prefix.name_position(chain, b.name, || gc.check())?;
+                    let mut batch = prefix.declarations(b.owner)?;
+                    let id = batch.append(b.name, b.kind, b.value(), position)?;
+                    batch.commit_with(|| gc.check())?;
+                    prefix.binding_mut(id)?.shared = b.shared;
+                    if matches!(b.shared, Some(Shared::Parameter(_))) {
+                        self.parameters = self.parameters.checked_add(1).ok_or(Fault::Overflow)?;
+                    }
+                }
+                Record::Private(_) => {
+                    prefix.len = index.checked_add(1).ok_or(Fault::Overflow)?;
+                }
+                Record::Vacant => return Err(Fault::InvalidState),
+            }
+        }
+        self.global = prefix.global;
+        self.module_root = prefix.module_root;
+        Ok(())
+    }
+
     fn position<F>(&self, index: u32) -> Result<usize, Fault<F>> {
         let offset = usize::try_from(index).map_err(|_| Fault::Overflow)?;
         if offset > self.len {
@@ -2613,6 +2755,11 @@ impl EnvironmentId {
     pub const fn index(self) -> u32 {
         self.0
     }
+
+    pub fn gc(&mut self, gc: &mut Gc<'_>) -> GcResult {
+        self.0 = gc.index(Space::Environment, self.0)?;
+        Ok(())
+    }
 }
 
 /// Scope coordinates from the outgoing frame. Only the live arena can
@@ -2680,6 +2827,12 @@ pub struct BindingId(NonZeroU32);
 impl BindingId {
     pub const fn index(self) -> u32 {
         self.0.get()
+    }
+
+    pub fn gc(&mut self, gc: &mut Gc<'_>) -> GcResult {
+        self.0 = NonZeroU32::new(gc.index(Space::Environment, self.index())?)
+            .ok_or(Fault::InvalidState)?;
+        Ok(())
     }
 }
 
@@ -2818,6 +2971,47 @@ impl Scope {
             Some(parent) => Some(EnvironmentId(parent.get().saturating_sub(1))),
             None => None,
         }
+    }
+
+    fn gc(&mut self, gc: &mut Gc<'_>) -> GcResult {
+        if self.realm != RealmId::PRIMARY {
+            self.realm = RealmId::new(gc.index(Space::Heap, self.realm.index())?);
+        }
+        if let Some(mut id) = self.outer() {
+            id.gc(gc)?;
+            self.outer = Some(
+                id.index()
+                    .checked_add(1)
+                    .and_then(NonZeroU32::new)
+                    .ok_or(Fault::Overflow)?,
+            );
+        }
+        if let Some(id) = &mut self.head {
+            id.gc(gc)?;
+        }
+        match &mut self.kind {
+            ScopeKind::Lexical | ScopeKind::Catch => {}
+            ScopeKind::Module(module) => {
+                module.program = gc.index(Space::Program, module.program)?;
+                if let Some(id) = &mut module.evaluation {
+                    *id = gc.object(*id)?;
+                }
+            }
+            ScopeKind::Class(id) => *id = gc_private(gc, *id)?,
+            ScopeKind::With(id) => *id = gc.object(*id)?,
+            ScopeKind::Function(f) => {
+                if let Some(value) = &mut f.this {
+                    *value = gc.value(*value)?;
+                }
+                if let Some(id) = &mut f.callee {
+                    *id = gc.object(*id)?;
+                }
+                if let Some(id) = &mut f.new_target {
+                    *id = gc.object(*id)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     const fn plain_call(&self) -> bool {
@@ -3096,4 +3290,8 @@ enum NamePosition {
     Present(BindingId),
     Vacant(BindingId, usize),
     Deleted(BindingId),
+}
+
+fn gc_private(gc: &mut Gc<'_>, id: PrivateId) -> GcResult<PrivateId> {
+    PrivateId::new(gc.index(Space::Environment, id.index())?).ok_or(Fault::InvalidState)
 }

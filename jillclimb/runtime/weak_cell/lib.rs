@@ -13,6 +13,14 @@ pub enum Target {
 }
 
 impl Target {
+    /// Keep the current conservative policy for weak references.
+    pub fn gc(&mut self, gc: &mut jillclimb_gc::Gc<'_>) -> jillclimb_gc::Result {
+        match self {
+            Self::Object(id) => *id = gc.object(*id)?,
+            Self::Symbol(id) => *id = gc.symbol(*id)?,
+        }
+        Ok(())
+    }
     pub const fn value(self) -> Value {
         match self {
             Self::Object(id) => Value::Object(id),

@@ -10,6 +10,7 @@ use jillclimb_buffers::{
 };
 use jillclimb_call::{Call, ErrorKind};
 use jillclimb_heap::{Batch, Heap, HeapHost, ObjectKind};
+use jillclimb_host_roots::{HandleId, OwnedValue, Retain};
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_policy::{Budget, Capability, Fault, Host, Resource};
 use jillclimb_property::{Descriptor, Kind};
@@ -276,6 +277,11 @@ impl RealmSetup {
 
 type Bindings = &'static [(&'static str, HostBinding)];
 
+pub struct Service<'a, E> {
+    pub id: Option<ExtensionId>,
+    pub roots: Option<&'a dyn Retain<E>>,
+}
+
 /// Scoped access during a host call. Retained handles are valid only
 /// in the originating realm. The host must bound its own external work.
 pub struct HostCall<'a, H: ExtensionHost> {
@@ -284,11 +290,30 @@ pub struct HostCall<'a, H: ExtensionHost> {
     host: &'a H,
     buffers: &'a mut Buffers<H>,
     pending: &'a mut Option<SharedRequest>,
+    roots: Option<&'a dyn Retain<H::Error>>,
+    room: &'a mut usize,
     receiver: Value,
     args: &'a [Value],
 }
 
 impl<H: ExtensionHost> HostCall<'_, H> {
+    /// Keep a callback argument or receiver. Persist the returned handle
+    /// to hold it beyond this callback, then claim it on the issuing realm.
+    pub fn retain(&mut self, value: Value) -> Result<OwnedValue<'_>, Fault<H::Error>> {
+        check_value(self.heap, self.integers, value)?;
+        let (root, delta) = self
+            .roots
+            .ok_or(Fault::InvalidState)?
+            .retain(value, *self.room)?;
+        *self.room = self.room.checked_sub(delta).ok_or(Fault::InvalidState)?;
+        Ok(root)
+    }
+
+    /// Resolve a host-held identity without re-entering the running realm.
+    pub fn resolve(&self, id: HandleId) -> Result<Value, Fault<H::Error>> {
+        self.roots.ok_or(Fault::InvalidState)?.resolve(id)
+    }
+
     pub const fn receiver(&self) -> Value {
         self.receiver
     }
@@ -373,8 +398,7 @@ impl<H: ExtensionHost> HostCall<'_, H> {
     /// Return the storage identity and current argument identity without
     /// invoking guest code. Shared prefixes retain the original owner.
     pub fn mirror_id(&self, index: usize) -> Result<MirrorId, Fault<H::Error>> {
-        let id = self.buffer_id(index)?;
-        MirrorId::new(self.buffers.owner(id)?.index(), id.index()).ok_or(Fault::InvalidState)
+        self.buffers.mirror_id(self.buffer_id(index)?)
     }
 
     /// Release the detach key only for this memory's private buffer.
@@ -683,7 +707,7 @@ pub async fn invoke<H>(
     heap: &Heap<H>,
     integers: &BigInts<H>,
     buffers: &mut Buffers<H>,
-    service: Option<ExtensionId>,
+    service: Service<'_, H::Error>,
     call: Call<'_>,
 ) -> Result<HostResult, Fault<H::Error>>
 where
@@ -693,11 +717,18 @@ where
     if call.new_target.is_some() {
         return Ok(HostResult::Error(ErrorKind::Type));
     }
-    let service = service.ok_or(Fault::MissingCapability(Capability::Extension))?;
+    let roots = service.roots;
+    let service = service
+        .id
+        .ok_or(Fault::MissingCapability(Capability::Extension))?;
     check_inputs(host, budget, heap, integers, call.receiver, call.args)?;
     let check_value = |value| check_value(heap, integers, value);
     let mut pending = None;
+    let available = jillclimb_host_roots::room(budget);
+    let mut room = available;
     let view = HostCall {
+        room: &mut room,
+        roots,
         heap,
         integers,
         host,
@@ -706,9 +737,15 @@ where
         receiver: call.receiver,
         args: call.args,
     };
-    let result = pin!(budget.host_call(host, || host.extension(service, view)))
-        .await?
-        .ok_or(Fault::MissingCapability(Capability::Extension))?;
+    let result = pin!(budget.host_call(host, || host.extension(service, view))).await?;
+    if room != available {
+        budget.charge(
+            host,
+            Resource::MemoryBytes,
+            available.checked_sub(room).ok_or(Fault::InvalidState)?,
+        )?;
+    }
+    let result = result.ok_or(Fault::MissingCapability(Capability::Extension))?;
     match result {
         HostResult::Return(value) | HostResult::Throw(value) => check_value(value)?,
         HostResult::FunctionIntrinsic {

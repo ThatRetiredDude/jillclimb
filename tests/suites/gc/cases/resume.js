@@ -1,0 +1,1 @@
+live.next(total).value;

@@ -125,7 +125,7 @@ fn setup(realm: &Realm<'_, Probe<'_>>) {
         let Some(id) = drive(pin!(realm.execute_object(&script(source)))).unwrap() else {
             panic!("expected buffer")
         };
-        jillclimb_host::run(realm.bind_shared(id, SharedId::new(key))).unwrap();
+        jillclimb_host::run(realm.bind_shared(&id, SharedId::new(key))).unwrap();
     }
 }
 
@@ -207,11 +207,12 @@ fn exercise_witness(stack: usize) {
             };
             let mut snapshot = Output::new(encoding);
             let cp = sender.snapshot(&mut snapshot).unwrap();
-            jillclimb_host::run(sender.bind_shared(id, SharedId::new(0))).unwrap();
+            jillclimb_host::run(sender.bind_shared(&id, SharedId::new(0))).unwrap();
             let restore = |key| {
                 let realm = restore_realm(&host, &policy, &cp, &snapshot);
                 let buffer = realm.trusted_restored_object(id.id()).unwrap();
-                jillclimb_host::run(realm.bind_shared(buffer, SharedId::new(key))).unwrap();
+                jillclimb_host::run(realm.bind_shared(&buffer, SharedId::new(key))).unwrap();
+                drop(buffer);
                 realm
             };
             let denied = restore(1);
@@ -676,7 +677,7 @@ fn restored_import_waits_on_its_own_grant() {
                     ),
                     Value::Boolean(true)
                 );
-                jillclimb_host::run(realm.bind_shared(buffer, SharedId::new(0))).unwrap();
+                jillclimb_host::run(realm.bind_shared(&buffer, SharedId::new(0))).unwrap();
             }
             for realm in [&mut live, &mut restored] {
                 realm.join_wait_queue(&queue).unwrap();

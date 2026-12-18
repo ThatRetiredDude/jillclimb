@@ -305,7 +305,9 @@ impl Formatter {
                 _ => {}
             }
         }
-        if parent == "Slot" && name == "string_end" && matches!(self.slot_kind, 1 | 106) {
+        // A span can cross the frontier or skip units held by later views.
+        // Emit all newly covered units here so the pool stays in order.
+        if parent == "Slot" && name == "string_end" && matches!(self.slot_kind, 1 | 106 | 109) {
             let end = value as usize;
             let units = &self.pool[self.cursor..end];
             if let Ok(text) = String::from_utf16(units) {

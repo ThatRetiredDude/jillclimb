@@ -7,6 +7,7 @@ use core::num::NonZeroU64;
 use core::pin::pin;
 
 use jillclimb_date::Time;
+use jillclimb_gc::{Gc, Space};
 use jillclimb_heap_storage::Storage;
 use jillclimb_policy::{Budget, Fault, Host, Resource};
 use jillclimb_programs::ScriptOrModule;
@@ -106,6 +107,55 @@ impl<H: JobHost> Jobs<H> {
 
     pub const fn ready_jobs(&self) -> Ready {
         Ready(Records(self.ready))
+    }
+
+    pub const fn gc_len(&self) -> jillclimb_gc::Result<usize> {
+        Ok(self.capacity())
+    }
+
+    /// Only runnable jobs are roots. Dormant lists belong to promises
+    /// and pending generator requests belong to the generator.
+    pub fn gc_roots(&mut self, gc: &mut Gc<'_>) -> jillclimb_gc::Result {
+        if let Some(pending) = &mut self.pending {
+            pending.gc(gc)?;
+        }
+        self.ready.gc(gc)
+    }
+
+    pub fn gc_trace(&mut self, id: u32, gc: &mut Gc<'_>) -> jillclimb_gc::Result {
+        self.slots
+            .write()?
+            .get_mut(index(id)?)
+            .ok_or(Fault::Capacity)?
+            .gc(gc)
+    }
+
+    pub fn gc_compact(&mut self, gc: &mut Gc<'_>, budget: &mut Budget) -> jillclimb_gc::Result {
+        self.gc_roots(gc)?;
+        let slots = self.slots.write()?;
+        let mut len = 0usize;
+        for old in 0..slots.len() {
+            gc.check()?;
+            let id = u32::try_from(old).map_err(|_| Fault::Overflow)?;
+            let mut slot = *slots.get(old).ok_or(Fault::Capacity)?;
+            if gc.mapped(Space::Job, id)?.is_some() {
+                slot.gc(gc)?;
+                *slots.get_mut(len).ok_or(Fault::Capacity)? = slot;
+                len = len.checked_add(1).ok_or(Fault::Overflow)?;
+            } else if matches!(slot.payload, Some(Payload::Request(..))) {
+                budget.release(Resource::Jobs, 1)?;
+            }
+        }
+        self.free = None;
+        for i in (len..slots.len()).rev() {
+            gc.check()?;
+            *slots.get_mut(i).ok_or(Fault::Capacity)? = JobSlot {
+                payload: None,
+                next: self.free,
+            };
+            self.free = Some(u32::try_from(i).map_err(|_| Fault::Overflow)?);
+        }
+        Ok(())
     }
 
     /// Check forward references in ready and dormant jobs, charging
@@ -840,6 +890,28 @@ impl Promise {
         true
     }
 
+    pub fn gc(&mut self, gc: &mut Gc<'_>) -> jillclimb_gc::Result {
+        self.pair.promise = gc.object(self.pair.promise)?;
+        match &mut self.state {
+            State::Waiting {
+                waiter, reactions, ..
+            } => {
+                waiter.buffer = gc.object(waiter.buffer)?;
+                waiter.resolve = gc.object(waiter.resolve)?;
+                reactions.gc(gc)
+            }
+            State::Pending {
+                reactions, phase, ..
+            } => {
+                if let Phase::Queued(Owner::Disposal(source)) = phase {
+                    *source = gc.object(*source)?;
+                }
+                reactions.gc(gc)
+            }
+            State::Settled { result, .. } => result.gc(gc),
+        }
+    }
+
     /// The job stream separately encodes the reactions in registration
     /// order. No list indices or spare slot contents enter the snapshot.
     pub fn write_snapshot<H, W>(
@@ -976,9 +1048,10 @@ impl Promise {
 
     /// Every queued pair must have been linked and no getter may
     /// still be active at a checkpoint.
-    pub fn valid_idle(self, id: ObjectId, slot_count: u32) -> bool {
-        // Every completed adoption issued two heap objects in this append-only heap.
-        if self.pair.round > slot_count {
+    pub fn valid_idle(self, id: ObjectId, spent_fuel: usize) -> bool {
+        // Retired resolver pairs need not remain on the heap. Each completed
+        // round popped one job, and one queued round can still await its pop.
+        if self.pair.round.saturating_sub(1) > u32::try_from(spent_fuel).unwrap_or(u32::MAX) {
             return false;
         }
         self.pair.promise == id
@@ -1153,6 +1226,12 @@ impl Settlement {
             Self::Rejected(reason) => (rejected, reason),
         }
     }
+
+    fn gc(&mut self, gc: &mut Gc<'_>) -> jillclimb_gc::Result {
+        let (Self::Fulfilled(value) | Self::Rejected(value)) = self;
+        *value = gc.value(*value)?;
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1174,6 +1253,26 @@ pub enum Function {
 }
 
 impl Function {
+    pub fn gc(&mut self, gc: &mut Gc<'_>) -> jillclimb_gc::Result {
+        match self {
+            Self::Resolve(pair) | Self::Reject(pair) => pair.promise = gc.object(pair.promise)?,
+            Self::Executor { id, capture } => {
+                *id = gc.object(*id)?;
+                if let Capture::Ready(callbacks) = capture {
+                    callbacks.gc(gc)?;
+                }
+            }
+            Self::Finally { ctor, callback, .. } => {
+                *ctor = gc.object(*ctor)?;
+                *callback = gc.object(*callback)?;
+            }
+            Self::Thunk(result) => result.gc(gc)?,
+            Self::Element(element) => element.gc(gc)?,
+            Self::RejectElement(id) => *id = gc.object(*id)?,
+        }
+        Ok(())
+    }
+
     pub fn write_snapshot<H, W>(
         &self,
         out: &mut Encoder<'_, H, W>,
@@ -1419,6 +1518,47 @@ pub enum Job {
     ImportReaction(ImportReaction),
 }
 
+impl Job {
+    fn gc(&mut self, gc: &mut Gc<'_>) -> jillclimb_gc::Result {
+        match self {
+            Self::Reaction { promise, reactions } => {
+                *promise = gc.object(*promise)?;
+                reactions.gc(gc)?;
+            }
+            Self::Thenable {
+                resolver,
+                thenable,
+                then,
+            } => {
+                resolver.promise = gc.object(resolver.promise)?;
+                *thenable = gc.object(*thenable)?;
+                *then = gc.object(*then)?;
+            }
+            Self::Import(request) => {
+                request.promise = gc.object(request.promise)?;
+                request.referrer = gc.index(Space::Program, request.referrer)?;
+                request.name.specifier = gc.string(request.name.specifier)?;
+                if let Some(id) = &mut request.name.module_type {
+                    *id = gc.string(*id)?;
+                }
+            }
+            Self::Imported { promise, result } => {
+                *promise = gc.object(*promise)?;
+                match result {
+                    Ok(id) => *id = gc.object(*id)?,
+                    Err(v) => *v = gc.value(*v)?,
+                }
+            }
+            Self::ImportReaction(reaction) => {
+                reaction.promise = gc.object(reaction.promise)?;
+                reaction.evaluation = gc.object(reaction.evaluation)?;
+                reaction.namespace = gc.object(reaction.namespace)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// `HostEnqueuePromiseJob` fixes two independent identities. A null source
 /// ends the search for a referrer, including at a nested checkpoint.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1507,6 +1647,32 @@ pub enum Reactions {
 }
 
 impl Reactions {
+    fn gc(&mut self, gc: &mut Gc<'_>) -> jillclimb_gc::Result {
+        match self {
+            Self::Dispose(disposal) => {
+                disposal.output = gc.object(disposal.output)?;
+            }
+            Self::Then {
+                fulfilled,
+                rejected,
+                capability,
+            } => {
+                for id in [fulfilled, rejected].into_iter().flatten() {
+                    *id = gc.object(*id)?;
+                }
+                capability.gc(gc)?;
+            }
+            Self::Await {
+                fulfilled,
+                rejected,
+            } => {
+                *fulfilled = gc.object(*fulfilled)?;
+                *rejected = gc.object(*rejected)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Enqueue, restore and dispatch must agree on the function to call.
     pub const fn selected(self, result: Settlement) -> Reaction {
         match self {
@@ -1576,6 +1742,12 @@ pub struct Callbacks {
 }
 
 impl Callbacks {
+    pub fn gc(&mut self, gc: &mut Gc<'_>) -> jillclimb_gc::Result {
+        self.resolve = gc.object(self.resolve)?;
+        self.reject = gc.object(self.reject)?;
+        Ok(())
+    }
+
     pub const fn selected(self, result: Settlement) -> (ObjectId, Value) {
         result.select(self.resolve, self.reject)
     }
@@ -1847,6 +2019,10 @@ impl<H: JobHost> Restore<'_, H> {
 pub struct Requests(List);
 
 impl Requests {
+    pub fn gc(&mut self, gc: &mut Gc<'_>) -> jillclimb_gc::Result {
+        self.0.gc(gc)
+    }
+
     pub const EMPTY: Self = Self(List::EMPTY);
 
     pub const fn count(self) -> u32 {
@@ -1905,6 +2081,32 @@ pub struct JobSlot {
     next: Option<u32>,
 }
 
+impl JobSlot {
+    fn gc(&mut self, gc: &mut Gc<'_>) -> jillclimb_gc::Result {
+        if let Some(next) = &mut self.next {
+            *next = gc.index(Space::Job, *next)?;
+        }
+        match self.payload.as_mut().ok_or(Fault::InvalidState)? {
+            Payload::Request(owner, request) => {
+                *owner = gc.object(*owner)?;
+                request.callbacks.gc(gc)?;
+                let (Resumption::Next(v) | Resumption::Throw(v) | Resumption::Return(v)) =
+                    &mut request.completion;
+                *v = gc.value(*v)?;
+            }
+            Payload::Job(queued) => {
+                let context = &mut queued.context;
+                context.realm = RealmId::new(gc.index(Space::Heap, context.realm.index())?);
+                if let Some(source) = &mut context.source {
+                    source.gc(gc)?;
+                }
+                queued.job.gc(gc)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 // Through v32 a queued job retained only its realm, not the script or
 // module that scheduled it. The checkpoint charged for every slot.
 type LegacyJobSlot = (Option<Payload<(Job, RealmId)>>, Option<u32>);
@@ -1948,6 +2150,14 @@ impl List {
         last: 0,
         count: 0,
     };
+
+    fn gc(&mut self, gc: &mut Gc<'_>) -> jillclimb_gc::Result {
+        if self.count != 0 {
+            self.first = gc.index(Space::Job, self.first)?;
+            self.last = gc.index(Space::Job, self.last)?;
+        }
+        Ok(())
+    }
 
     fn next<H, T>(
         &mut self,

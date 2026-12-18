@@ -228,7 +228,7 @@ fn reentrant_class_fields() {
     });
 }
 
-/// An early break leaves the rest of the ordered pending list in the heap.
+/// A suspended generator retains the rest of the ordered pending list.
 #[test]
 fn unfinished_enumeration() {
     growth(256, |n| {
@@ -500,8 +500,7 @@ fn colliding_string_views() {
                 ),
                 &format!(
                     include_str!("cases/colliding_string_views_check.js.in"),
-                    2 * n - 2,
-                    4 * n - 2,
+                    n = n,
                     count = count
                 ),
             )

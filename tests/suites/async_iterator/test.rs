@@ -78,16 +78,15 @@ fn restore_between_nested_disposals() {
                     include_str!("cases/restore_between_nested_disposals.js.in"),
                     inner_first = inner_first
                 );
-                let Value::Object(outer) = eval(&realm, &setup) else {
-                    panic!("missing result")
-                };
-                let Value::Object(inner) = eval(
-                    &realm,
-                    include_str!("cases/restore_between_nested_disposals_2.js"),
-                ) else {
-                    panic!("missing inner result")
-                };
-                assert_ne!(inner, outer);
+                let outer = realm.retain(eval(&realm, &setup)).unwrap();
+                let inner = realm
+                    .retain(eval(
+                        &realm,
+                        include_str!("cases/restore_between_nested_disposals_2.js"),
+                    ))
+                    .unwrap();
+                assert_ne!(inner.get().unwrap(), outer.get().unwrap());
+                let results = [inner.persist().unwrap(), outer.persist().unwrap()];
                 let restore = |realm: &Realm<'_, Local>| {
                     let mut image = Output::new(encoding);
                     let saved = realm.snapshot(&mut image).unwrap();
@@ -99,6 +98,7 @@ fn restore_between_nested_disposals() {
                     &realm,
                     include_str!("cases/restore_between_nested_disposals_3.js"),
                 );
+                let reason = realm.retain(reason).unwrap().persist().unwrap();
                 eval(
                     &realm,
                     if fail {
@@ -107,13 +107,18 @@ fn restore_between_nested_disposals() {
                         include_str!("cases/restore_between_nested_disposals_5.js")
                     },
                 );
-                for next in [inner, outer] {
+                for next in results {
                     realm = restore(&realm);
-                    assert_eq!(realm.promise_result(next).unwrap(), None);
+                    let next = realm.trusted_restored_object(next).unwrap();
+                    assert_eq!(realm.promise_result(next.get().unwrap()).unwrap(), None);
                     assert!(run(realm.run_next_job()).unwrap());
-                    let result = realm.promise_result(next);
+                    let result = realm.promise_result(next.get().unwrap());
                     if fail {
-                        assert!(matches!(result, Err(ExecutionError::Exception(e)) if e == reason));
+                        let expected = realm.claim(reason).unwrap();
+                        assert!(
+                            matches!(result, Err(ExecutionError::Exception(e)) if e == expected.get().unwrap())
+                        );
+                        expected.persist().unwrap();
                     } else {
                         assert_eq!(result.unwrap(), Some(Value::Undefined));
                     }

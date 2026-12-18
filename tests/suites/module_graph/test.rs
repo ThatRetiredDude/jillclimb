@@ -610,13 +610,11 @@ fn queued_module_completion() {
             let programs = registry(&[include_str!("cases/queued_module_completion.js")]);
             for policy in [Policy::default(), Policy::permissive()] {
                 let realm = Realm::new(&Local, &policy);
-                let Value::Object(promise) = run(realm.execute(&programs[0])).unwrap() else {
-                    panic!("missing evaluation promise");
-                };
+                let promise = run(realm.execute_object(&programs[0])).unwrap().unwrap();
                 for _ in 0..128 {
                     assert!(run(realm.run_next_job()).unwrap());
                 }
-                assert_eq!(realm.promise_result(promise).unwrap(), None);
+                assert_eq!(realm.promise_result(promise.get().unwrap()).unwrap(), None);
                 for encoding in [Encoding::Fixed, Encoding::Varint] {
                     let mut output = Output::new(encoding);
                     let checkpoint = realm.snapshot(&mut output).unwrap();
@@ -627,17 +625,18 @@ fn queued_module_completion() {
                         &mut output.input(),
                     ))
                     .unwrap();
-                    assert_eq!(copy.promise_result(promise).unwrap(), None);
+                    let restored = copy.trusted_restored_object(promise.id()).unwrap();
+                    assert_eq!(copy.promise_result(restored.get().unwrap()).unwrap(), None);
                     assert!(run(copy.run_next_job()).unwrap());
                     assert!(!run(copy.run_next_job()).unwrap());
                     assert_eq!(
-                        copy.promise_result(promise).unwrap(),
+                        copy.promise_result(restored.get().unwrap()).unwrap(),
                         Some(Value::Undefined)
                     );
                 }
                 assert!(run(realm.run_next_job()).unwrap());
                 assert_eq!(
-                    realm.promise_result(promise).unwrap(),
+                    realm.promise_result(promise.get().unwrap()).unwrap(),
                     Some(Value::Undefined)
                 );
             }
@@ -663,6 +662,7 @@ fn restored_module_awaits() {
             else {
                 panic!("missing evaluation promise");
             };
+            let root = realm.retain(Value::Object(promise)).unwrap();
             for n in [40.0, 41.0, 42.0, 42.0] {
                 let mut out = Output::new(encoding);
                 let checkpoint = realm.snapshot(&mut out).unwrap();
@@ -673,8 +673,9 @@ fn restored_module_awaits() {
                     &mut out.input(),
                 ))
                 .unwrap();
-                for instance in [&realm, &copy] {
-                    assert_eq!(instance.promise_result(promise).unwrap(), None);
+                let restored_root = copy.claim(root.id()).unwrap();
+                for (instance, root) in [(&realm, &root), (&copy, &restored_root)] {
+                    assert_eq!(instance.promise_result(object_id(root)).unwrap(), None);
                     assert_eq!(
                         script(instance, include_str!("cases/asynchronous_root_4.js")),
                         Value::Number(n)
@@ -694,7 +695,7 @@ fn restored_module_awaits() {
                 }
             }
             assert_eq!(
-                realm.promise_result(promise).unwrap(),
+                realm.promise_result(object_id(&root)).unwrap(),
                 Some(Value::Undefined)
             );
             assert!(!run(realm.run_next_job()).unwrap());
@@ -1584,11 +1585,13 @@ fn asynchronous_parents_survive_each_job() {
                     fail = fail
                 ),
             );
+            let token = live.retain(token).unwrap();
             let Value::Object(id) =
                 run(live.execute_module(ModuleKey(0), &programs, &Loader::default())).unwrap()
             else {
                 panic!("missing graph promise")
             };
+            let graph = live.retain(Value::Object(id)).unwrap();
             assert_eq!(live.promise_result(id).unwrap(), None);
             assert_eq!(
                 script(
@@ -1617,7 +1620,14 @@ fn asynchronous_parents_survive_each_job() {
                     break;
                 }
             }
-            for r in [&live, &copy] {
+            let copied_graph = copy.claim(graph.id()).unwrap();
+            let copied_token = copy.claim(token.id()).unwrap();
+            for (r, graph, token) in [
+                (&live, &graph, &token),
+                (&copy, &copied_graph, &copied_token),
+            ] {
+                let id = object_id(graph);
+                let token = token.get().unwrap();
                 if fail {
                     assert!(
                         matches!(r.promise_result(id),Err(ExecutionError::Exception(v)) if v==token)
@@ -1680,16 +1690,20 @@ fn failed_cycles_keep_only_started_or_ready_bodies() {
             &realm,
             include_str!("cases/failed_cycles_keep_only_started_or_ready_bodies_11.js"),
         );
+        let root = realm.retain(token).unwrap();
         let evaluation =
             match run(realm.execute_module(ModuleKey(0), &programs, &Loader::default())) {
                 Err(ModuleError::Execution(ExecutionError::Exception(v)))
-                    if synchronous && v == token =>
+                    if synchronous && v == root.get().unwrap() =>
                 {
                     None
                 }
-                Ok(Value::Object(id)) if !synchronous => Some(id),
+                Ok(value @ Value::Object(_)) if !synchronous => {
+                    Some(realm.retain(value).unwrap().persist().unwrap())
+                }
                 other => panic!("unexpected evaluation {other:?}"),
             };
+        let token = root.persist().unwrap();
         loop {
             let mut out = Output::new(Encoding::Varint);
             let saved = realm.snapshot(&mut out).unwrap();
@@ -1699,6 +1713,9 @@ fn failed_cycles_keep_only_started_or_ready_bodies() {
             }
         }
         if let Some(id) = evaluation {
+            let promise = realm.claim(id).unwrap();
+            let id = object_id(&promise);
+            let token = realm.claim(token).unwrap().get().unwrap();
             assert!(
                 matches!(realm.promise_result(id), Err(ExecutionError::Exception(v)) if v == token)
             );
@@ -1734,10 +1751,11 @@ fn reenter_unvisited_cycle() {
     for codec in [Encoding::Fixed, Encoding::Varint] {
         let live = Realm::new(&Local, &policy);
         let marker = script(&live, include_str!("cases/reenter_unvisited_cycle_5.js"));
+        let marker = live.retain(marker).unwrap();
         for _ in 0..2 {
             assert!(matches!(
                 run(live.execute_module(ModuleKey(0), &modules, &loader)),
-                Err(ModuleError::Execution(ExecutionError::Exception(e))) if e == marker
+                Err(ModuleError::Execution(ExecutionError::Exception(e))) if e == marker.get().unwrap()
             ));
             assert_eq!(
                 script(&live, include_str!("cases/reenter_unvisited_cycle_6.js")),
@@ -1749,9 +1767,7 @@ fn reenter_unvisited_cycle() {
         let copy = run(Realm::restore(&Local, &policy, &saved, &mut out.input())).unwrap();
         for realm in [&live, &copy] {
             let top = run(realm.execute_module(ModuleKey(3), &modules, &loader)).unwrap();
-            let Value::Object(p) = top else {
-                panic!("expected graph promise")
-            };
+            let top = realm.retain(top).unwrap();
             assert_eq!(
                 script(realm, include_str!("cases/reenter_unvisited_cycle_7.js")),
                 Value::Boolean(true)
@@ -1759,22 +1775,26 @@ fn reenter_unvisited_cycle() {
             // Both entry points return the same pending top-level capability.
             assert_eq!(
                 run(realm.execute_module(ModuleKey(2), &modules, &loader)).unwrap(),
-                top
+                top.get().unwrap()
             );
             let mut out = Output::new(codec);
             let saved = realm.snapshot(&mut out).unwrap();
             let pending = run(Realm::restore(&Local, &policy, &saved, &mut out.input())).unwrap();
-            for r in [realm, &pending] {
+            let restored = pending.claim(top.id()).unwrap();
+            for (r, p) in [(realm, &top), (&pending, &restored)] {
                 // Resuming the child queues its completion reaction.
                 assert!(run(r.run_next_job()).unwrap());
                 assert_eq!(
                     script(r, include_str!("cases/reenter_unvisited_cycle_8.js")),
                     Value::Boolean(true)
                 );
-                assert_eq!(r.promise_result(p).unwrap(), None);
+                assert_eq!(r.promise_result(object_id(p)).unwrap(), None);
                 assert!(run(r.run_next_job()).unwrap());
                 assert!(!run(r.run_next_job()).unwrap());
-                assert_eq!(r.promise_result(p).unwrap(), Some(Value::Undefined));
+                assert_eq!(
+                    r.promise_result(object_id(p)).unwrap(),
+                    Some(Value::Undefined)
+                );
                 assert_eq!(
                     script(r, include_str!("cases/reenter_unvisited_cycle_9.js")),
                     Value::Boolean(true)
@@ -1849,27 +1869,32 @@ fn competing_cycle_rejections() {
         &realm,
         include_str!("cases/competing_cycle_rejections_6.js"),
     );
+    let first = realm.retain(first).unwrap();
     let second = script(
         &realm,
         include_str!("cases/competing_cycle_rejections_7.js"),
     );
+    let second = realm.retain(second).unwrap();
     let top = run(realm.execute_module(ModuleKey(0), &modules, &loader)).unwrap();
-    let Value::Object(p) = top else {
-        panic!("expected cycle promise")
-    };
+    let top = realm.retain(top).unwrap();
     for _ in 0..8 {
         let mut out = Output::new(Encoding::Varint);
         let saved = realm.snapshot(&mut out).unwrap();
         let copy = run(Realm::restore(&Local, &policy, &saved, &mut out.input())).unwrap();
+        let p = copy.trusted_restored_object(top.id()).unwrap();
+        let first = copy.claim(first.id()).unwrap();
+        let second = copy.claim(second.id()).unwrap();
         while run(copy.run_next_job()).unwrap() {}
         assert_eq!(
             run(copy.execute_module(ModuleKey(2), &modules, &loader)).unwrap(),
-            top
+            Value::Object(p.get().unwrap())
         );
-        assert!(matches!(copy.promise_result(p), Err(ExecutionError::Exception(e)) if e == first));
+        assert!(
+            matches!(copy.promise_result(p.get().unwrap()), Err(ExecutionError::Exception(e)) if e == first.get().unwrap())
+        );
         assert!(matches!(
             run(copy.execute_module(ModuleKey(4), &modules, &loader)),
-            Err(ModuleError::Execution(ExecutionError::Exception(e))) if e == second
+            Err(ModuleError::Execution(ExecutionError::Exception(e))) if e == second.get().unwrap()
         ));
         assert_eq!(
             script(
@@ -2158,4 +2183,11 @@ fn check_pending_records(loader: &Loader) {
         let copy = run(Realm::restore(&Local, &policy, &saved, &mut out.input())).unwrap();
         assert!(run(copy.run_next_job()).unwrap());
     }
+}
+
+fn object_id(root: &jillclimb::OwnedValue<'_>) -> jillclimb::ObjectId {
+    let Value::Object(id) = root.get().unwrap() else {
+        panic!("expected object")
+    };
+    id
 }

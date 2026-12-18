@@ -80,7 +80,7 @@ fn only_explicit_compatible_grants_replace_storage() {
         ] {
             let id = object(&realm, setup);
             assert!(matches!(
-                jillclimb_host::run(realm.bind_shared(id, KEY)),
+                jillclimb_host::run(realm.bind_shared(&id, KEY)),
                 Err(BindError::WrongKind)
             ));
         }
@@ -91,7 +91,7 @@ fn only_explicit_compatible_grants_replace_storage() {
         ] {
             let id = object(&realm, setup);
             assert!(matches!(
-                jillclimb_host::run(realm.bind_shared(id, KEY)),
+                jillclimb_host::run(realm.bind_shared(&id, KEY)),
                 Err(BindError::Incompatible)
             ));
         }
@@ -99,7 +99,7 @@ fn only_explicit_compatible_grants_replace_storage() {
             &realm,
             include_str!("cases/only_explicit_compatible_grants_replace_storage_6.js"),
         );
-        let denied = jillclimb_host::run(realm.bind_shared(id, SharedId::new(7))).unwrap_err();
+        let denied = jillclimb_host::run(realm.bind_shared(&id, SharedId::new(7))).unwrap_err();
         assert!(matches!(
             denied,
             BindError::Fault(Fault::MissingCapability(Capability::SharedMemory))
@@ -112,9 +112,9 @@ fn only_explicit_compatible_grants_replace_storage() {
             ),
             Value::Number(71.0)
         );
-        jillclimb_host::run(realm.bind_shared(id, KEY)).unwrap();
+        jillclimb_host::run(realm.bind_shared(&id, KEY)).unwrap();
         assert!(matches!(
-            jillclimb_host::run(realm.bind_shared(id, KEY)),
+            jillclimb_host::run(realm.bind_shared(&id, KEY)),
             Err(BindError::AlreadyBound)
         ));
         assert_eq!(
@@ -159,7 +159,7 @@ fn colliding_buffers_require_independent_grants() {
     });
     assert_eq!(first.id(), second.id());
     assert!(matches!(
-        jillclimb_host::run(b.bind_shared(first, KEY)),
+        jillclimb_host::run(b.bind_shared(&first, KEY)),
         Err(BindError::Fault(Fault::InvalidState))
     ));
     assert_eq!(
@@ -169,7 +169,7 @@ fn colliding_buffers_require_independent_grants() {
         ),
         Value::Number(7.0)
     );
-    jillclimb_host::run(b.bind_shared(second, KEY)).unwrap();
+    jillclimb_host::run(b.bind_shared(&second, KEY)).unwrap();
     assert_eq!(
         eval(
             &b,
@@ -199,7 +199,7 @@ fn registration_cannot_be_orphaned_by_a_grant() {
         include_str!("cases/registration_cannot_be_orphaned_by_a_grant.js"),
     );
     assert!(matches!(
-        jillclimb_host::run(realm.bind_shared(id, KEY)),
+        jillclimb_host::run(realm.bind_shared(&id, KEY)),
         Err(BindError::PendingWait)
     ));
     assert_eq!(
@@ -209,7 +209,7 @@ fn registration_cannot_be_orphaned_by_a_grant() {
         ),
         Value::Number(1.0)
     );
-    jillclimb_host::run(realm.bind_shared(id, KEY)).unwrap();
+    jillclimb_host::run(realm.bind_shared(&id, KEY)).unwrap();
 }
 
 /// Revoking a key or silently retargeting it to a same-shaped block
@@ -231,7 +231,7 @@ fn changing_registry_cannot_redirect_existing_authority() {
             let services = Probe::new(&original, &second);
             let realm = Realm::new(&services, &policy);
             let id = run(pin!(realm.execute_object(&setup))).unwrap().unwrap();
-            jillclimb_host::run(realm.bind_shared(id, KEY)).unwrap();
+            jillclimb_host::run(realm.bind_shared(&id, KEY)).unwrap();
             assert_eq!(
                 eval(
                     &realm,
@@ -250,6 +250,7 @@ fn changing_registry_cannot_redirect_existing_authority() {
                     Capability::SharedMemory
                 )))
             ));
+            drop(id);
             drop(realm);
             assert_eq!(one[0].load(SeqCst), 11);
             assert_eq!(two[0].load(SeqCst), 0);
@@ -272,14 +273,15 @@ fn cancellation_at_grant_admission_is_terminal() {
         );
         services.cancel_lookup();
         assert!(matches!(
-            jillclimb_host::run(realm.bind_shared(id, KEY)),
+            jillclimb_host::run(realm.bind_shared(&id, KEY)),
             Err(BindError::Fault(Fault::Cancelled))
         ));
         services.reset_cancellation();
         assert!(matches!(
-            jillclimb_host::run(realm.bind_shared(id, KEY)),
+            jillclimb_host::run(realm.bind_shared(&id, KEY)),
             Err(BindError::Fault(Fault::Cancelled))
         ));
+        drop(id);
         drop(realm);
         assert_eq!(words[0].load(SeqCst), 0);
     }
@@ -316,7 +318,7 @@ fn check_binding_peak(setup: &Program<Vec<u8>>, block: &SharedMemory<'_>, bytes:
             let initial = Realm::new(&Local, &policy);
             let id = run(pin!(initial.execute_object(setup))).unwrap().unwrap();
             assert!(matches!(
-                jillclimb_host::run(initial.bind_shared(id, KEY)),
+                jillclimb_host::run(initial.bind_shared(&id, KEY)),
                 Err(BindError::Fault(Fault::MissingCapability(
                     Capability::SharedMemory
                 )))
@@ -337,7 +339,7 @@ fn check_binding_peak(setup: &Program<Vec<u8>>, block: &SharedMemory<'_>, bytes:
                 ))
                 .unwrap();
                 let buffer = restored.trusted_restored_object(id.id()).unwrap();
-                let grant = restored.bind_shared(buffer, KEY);
+                let grant = restored.bind_shared(&buffer, KEY);
                 if limit == peak {
                     run(grant).unwrap();
                 } else {
@@ -372,11 +374,11 @@ fn paused_evaluation_excludes_shared_binding() {
                 let mut context = Context::from_waker(Waker::noop());
                 assert!(matches!(task.as_mut().poll(&mut context), Poll::Pending));
                 assert!(matches!(
-                    jillclimb_host::run(realm.bind_shared(id, KEY)),
+                    jillclimb_host::run(realm.bind_shared(&id, KEY)),
                     Err(BindError::Busy)
                 ));
                 assert_eq!(run(task).unwrap(), Value::Number(7.0));
-                jillclimb_host::run(realm.bind_shared(id, KEY)).unwrap();
+                jillclimb_host::run(realm.bind_shared(&id, KEY)).unwrap();
                 assert_eq!(
                     eval(
                         &realm,
@@ -411,7 +413,7 @@ fn shared_words_do_not_grant_scheduling() {
         ] {
             let realm = Realm::new(&services, &policy);
             let id = run(pin!(realm.execute_object(&setup))).unwrap().unwrap();
-            jillclimb_host::run(realm.bind_shared(id, KEY)).unwrap();
+            jillclimb_host::run(realm.bind_shared(&id, KEY)).unwrap();
             assert_eq!(
                 run(pin!(realm.execute(&immediate))).unwrap(),
                 Value::Boolean(true)
@@ -447,8 +449,8 @@ fn shared_wait_samples_after_conversion() {
             &realm,
             include_str!("cases/shared_wait_samples_after_conversion_3.js"),
         );
-        jillclimb_host::run(realm.bind_shared(a, KEY)).unwrap();
-        jillclimb_host::run(realm.bind_shared(b, SharedId::new(1))).unwrap();
+        jillclimb_host::run(realm.bind_shared(&a, KEY)).unwrap();
+        jillclimb_host::run(realm.bind_shared(&b, SharedId::new(1))).unwrap();
         assert_eq!(
             run(pin!(realm.execute(&source))).unwrap(),
             Value::Boolean(true)
@@ -488,13 +490,13 @@ fn restore_reconnects_shared_views() {
         let peer = Realm::new(&host, &policy);
         let setup = include_str!("cases/restore_reconnects_shared_views_setup.js");
         for realm in [&original, &peer] {
-            run(realm.bind_shared(object(realm, setup), SharedId::new(1))).unwrap();
+            run(realm.bind_shared(&object(realm, setup), SharedId::new(1))).unwrap();
         }
         let alias = object(
             &original,
             include_str!("cases/restore_reconnects_shared_views.js"),
         );
-        run(original.bind_shared(alias, KEY)).unwrap();
+        run(original.bind_shared(&alias, KEY)).unwrap();
         eval(
             &original,
             include_str!("cases/restore_reconnects_shared_views_2.js"),
@@ -508,6 +510,7 @@ fn restore_reconnects_shared_views() {
         let mut later = Output::new(encoding);
         original.snapshot(&mut later).unwrap();
         assert_eq!(data.bytes(), later.bytes());
+        drop(alias);
         drop(original);
 
         eval(
@@ -564,7 +567,7 @@ fn restore_requires_fresh_compatible_authority() {
         &realm,
         include_str!("cases/restore_requires_fresh_compatible_authority.js"),
     );
-    run(realm.bind_shared(id, KEY)).unwrap();
+    run(realm.bind_shared(&id, KEY)).unwrap();
     eval(
         &realm,
         include_str!("cases/changing_registry_cannot_redirect_existing_authority_3.js"),
@@ -638,6 +641,7 @@ fn restore_requires_fresh_compatible_authority() {
         Value::Number(11.0)
     );
     drop(recovered);
+    drop(id);
     drop(realm);
     assert_eq!(spare[0].load(SeqCst), 0);
     assert_eq!(wider[0].load(SeqCst), 0);
@@ -654,7 +658,7 @@ fn with_fueled_writer(test: impl FnOnce(&Probe<'_>, &Realm<'_, Probe<'_>>, &Real
         &peer,
         &format!(include_str!("cases/fueled_writer_setup.js.in"), SIZE = SIZE),
     );
-    run(peer.bind_shared(buffer, KEY)).unwrap();
+    run(peer.bind_shared(&buffer, KEY)).unwrap();
     let mut out = Output::new(Encoding::Fixed);
     let saved = peer.snapshot(&mut out).unwrap();
     let mut limited = policy.clone();
@@ -830,7 +834,7 @@ fn shared_authorization_cannot_revive_child() {
             },
         ))
         .unwrap();
-        run(realm.bind_shared(object(&realm, setup), KEY)).unwrap();
+        run(realm.bind_shared(&object(&realm, setup), KEY)).unwrap();
         eval(&realm, include_str!("cases/queue_child_write.js"));
         let mut image = Output::new(encoding);
         let saved = realm.snapshot(&mut image).unwrap();
@@ -840,7 +844,7 @@ fn shared_authorization_cannot_revive_child() {
         let block = SharedMemory::new(&mut fresh, 4, None).unwrap();
         let observer = Probe::new(&block, &block);
         let peer = Realm::new(&observer, &policy);
-        run(peer.bind_shared(object(&peer, setup), KEY)).unwrap();
+        run(peer.bind_shared(&object(&peer, setup), KEY)).unwrap();
         let observe = include_str!("cases/paused_evaluation_excludes_shared_binding_3.js");
         eval(&peer, include_str!("cases/set_peer_word.js"));
         let receiver = Probe::new(&block, &block)

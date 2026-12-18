@@ -23,6 +23,7 @@ host_test(
         "//jillclimb/runtime/call",
         "//jillclimb/runtime/disposal",
         "//jillclimb/runtime/enumerate",
+        "//jillclimb/runtime/gc",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/heap_record",
         "//jillclimb/runtime/intrinsic",

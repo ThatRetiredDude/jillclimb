@@ -7,7 +7,6 @@ use jillclimb::{
     compile,
 };
 use jillclimb_host::{Local, run};
-use jillclimb_snapshot_examples::{Encoding, Output};
 
 fn cases(programs: &[&str]) {
     for policy in [Policy::default(), Policy::permissive()] {
@@ -71,10 +70,6 @@ fn conversion_fuel() {
             };
             (realm, method)
         };
-        let spent = |realm: &Realm<'_, Local>| {
-            let checkpoint = realm.snapshot(&mut Output::new(Encoding::Varint)).unwrap();
-            checkpoint.budget().used(Resource::Fuel)
-        };
         let type_error = |realm: &Realm<'_, Local>, method| {
             let result = run(realm.call(method, Value::Undefined, &[]));
             let Err(ExecutionError::Exception(error)) = result else {
@@ -83,9 +78,9 @@ fn conversion_fuel() {
             assert_eq!(realm.error_kind(error).unwrap(), Some(ErrorKind::Type));
         };
         let (live, method) = prepare(&policy);
-        let before = spent(&live);
+        let before = live.used(Resource::Fuel).unwrap();
         type_error(&live, method);
-        let after = spent(&live);
+        let after = live.used(Resource::Fuel).unwrap();
         assert!(after > before);
         let mut restricted = policy.clone();
         for limit in before..after {

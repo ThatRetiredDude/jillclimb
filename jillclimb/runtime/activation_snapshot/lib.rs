@@ -8,6 +8,7 @@ use jillclimb_bigint_store::{BigIntHost, BigInts};
 use jillclimb_bytecode::{FunctionId, Program, Target, VerificationSlot};
 use jillclimb_cursor::{AsyncBody, Cursor, Origin};
 use jillclimb_environment::{EnvironmentArena, ScopeBuffer, ScopeKind};
+use jillclimb_gc::{Gc, Space};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_jobs::{Job, JobHost, Jobs, Reactions};
 use jillclimb_parked_owner::Role;
@@ -575,4 +576,139 @@ where
         }
         Ok(context)
     }
+}
+
+/// A suspended frame is live through its generator or await handler.
+/// An executing async generator and its handler can both lead here.
+pub fn gc_roots<V, S>(
+    frames: &ParkedFrames<Activation, V, S>,
+    gc: &mut Gc<'_>,
+) -> jillclimb_gc::Result
+where
+    V: AsRef<[Value]>,
+    S: AsRef<[Slot<Activation, V>]>,
+{
+    for i in 0..frames.len() {
+        gc.check()?;
+        let frame = frames.entry(i)?;
+        let id = u32::try_from(i).map_err(|_| Fault::Overflow)?;
+        gc.link(Space::Heap, frame.owner.index(), Space::Suspension, id)?;
+        if let Some(other) = jillclimb_parked_owner::generator(&frame.context)
+            && other != frame.owner
+        {
+            gc.link(Space::Heap, other.index(), Space::Suspension, id)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn gc_trace<H>(
+    frames: &mut Suspensions<H, Activation>,
+    id: u32,
+    programs: &Programs<H>,
+    gc: &mut Gc<'_>,
+) -> jillclimb_gc::Result
+where
+    H: ProgramHost + SuspensionAccess<Activation>,
+{
+    frames.gc_frame(id, gc, |context, registers, gc| match context {
+        Activation::Guest(cursor) => {
+            let image = programs.gc_borrowed(cursor.code.ok_or(Fault::InvalidState)?)?;
+            gc_guest(cursor, registers, &image, gc)
+        }
+        Activation::Native(native) => {
+            let realm =
+                jillclimb_value::RealmId::new(gc.index(Space::Heap, native.realm().index())?);
+            if let Some(owner) = native.draining() {
+                *native = Native::awaiting_return(realm, gc.object(owner)?);
+                Ok(())
+            } else {
+                jillclimb_array_await::gc_native(native, realm, gc)
+            }
+        }
+    })
+}
+
+pub fn gc_compact<H>(
+    frames: &mut Suspensions<H, Activation>,
+    programs: &Programs<H>,
+    gc: &mut Gc<'_>,
+    budget: &mut Budget,
+) -> jillclimb_gc::Result
+where
+    H: ProgramHost + SuspensionAccess<Activation>,
+{
+    for i in 0..frames.len() {
+        gc.check()?;
+        let id = u32::try_from(i).map_err(|_| Fault::Overflow)?;
+        if gc.mapped(Space::Suspension, id)?.is_some() {
+            gc_trace(frames, id, programs, gc)?;
+        }
+    }
+    frames.gc_compact(gc, budget)
+}
+
+/// Only collect at a guest instruction boundary with no native callers.
+pub fn gc_stack<H>(
+    stack: &mut jillclimb_frames::Stack<'_, H, Activation>,
+    programs: &Programs<H>,
+    root: Option<&Program<&[u8]>>,
+    gc: &mut Gc<'_>,
+) -> jillclimb_gc::Result
+where
+    H: ProgramHost + jillclimb_frames::StackHost<Activation>,
+{
+    stack.gc_frames(|context, args, regs| {
+        gc.check()?;
+        for value in args {
+            gc.check()?;
+            *value = gc.value(*value)?;
+        }
+        let Activation::Guest(cursor) = context else {
+            return Err(Fault::Unsupported);
+        };
+        if let Some(code) = cursor.code {
+            let image = programs.gc_borrowed(code)?;
+            gc_guest(cursor, regs, &image, gc)
+        } else {
+            gc_guest(cursor, regs, root.ok_or(Fault::InvalidState)?, gc)
+        }
+    })
+}
+
+fn gc_guest(
+    cursor: &mut Cursor,
+    registers: &mut [Value],
+    image: &Program<&[u8]>,
+    gc: &mut Gc<'_>,
+) -> jillclimb_gc::Result {
+    jillclimb_parked_registers::gc_registers(image, cursor.function, registers, gc)?;
+    cursor.base.gc(gc)?;
+    cursor.current.gc(gc)?;
+    cursor.variable_scope.gc(gc)?;
+    if let Some(id) = &mut cursor.code {
+        id.0 = gc.index(Space::Program, id.0)?;
+    }
+    if let Origin::Adapter { replaced: Some(id) } = &mut cursor.origin {
+        id.0 = gc.index(Space::Program, id.0)?;
+    }
+    if let Some(id) = &mut cursor.callee {
+        *id = gc.object(*id)?;
+    }
+    if let Some(id) = &mut cursor.generator {
+        *id = gc.object(*id)?;
+    }
+    if let Some(jillclimb_cursor::Receiver::Base(id)) = &mut cursor.construct {
+        *id = gc.object(*id)?;
+    }
+    if let Some(id) = &mut cursor.resumer {
+        *id = jillclimb_value::RealmId::new(gc.index(Space::Heap, id.index())?);
+    }
+    if let Some(body) = &mut cursor.async_body {
+        body.callbacks.gc(gc)?;
+        if let Some(id) = &mut body.promise {
+            *id = gc.object(*id)?;
+        }
+    }
+    Ok(())
 }

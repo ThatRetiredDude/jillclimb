@@ -1,7 +1,8 @@
+const classes = [];
 function make(i) {{
-                   return class {{
-                     [(i && make(i - 1), 'first')] = i;
-                     second = this.first + 1;
-                   }};
-                 }}
-                 const Outer = make({n});
+  classes.push(class {{
+    [(i && make(i - 1), "first")] = i;
+    second = this.first + 1;
+  }});
+}}
+make({n});

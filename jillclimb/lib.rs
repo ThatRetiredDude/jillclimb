@@ -42,7 +42,9 @@ pub use jillclimb_extension::{
 pub use jillclimb_frames::{
     Frame, FrameHost, RegisterAccess, RegisterBuffer, RegisterHost, StackHost,
 };
+pub use jillclimb_gc::GcSlot;
 pub use jillclimb_heap::{HeapHost, HeapSlot};
+pub use jillclimb_host_roots::{HandleId, OwnedValue, RootHost, RootSlot};
 pub use jillclimb_import_permission::{ImportHost, ImportPermission, NoImports};
 pub use jillclimb_jobs::{JobHost, JobSlot};
 pub use jillclimb_json_module::{JsonModule, JsonModuleError, JsonModuleSlot, JsonModuleStorage};

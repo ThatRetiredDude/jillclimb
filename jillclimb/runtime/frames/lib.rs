@@ -482,6 +482,31 @@ where
         })
     }
 
+    /// A borrowed argument window aliases a caller's registers or arguments.
+    /// Rewrite only the storage added by each frame to avoid mapping twice.
+    pub fn gc_frames(
+        &mut self,
+        mut visit: impl FnMut(&mut C, &mut [Value], &mut [Value]) -> Result<(), Fault<Infallible>>,
+    ) -> Result<(), Fault<Infallible>> {
+        let saved = self.depth.checked_sub(1).ok_or(Fault::InvalidState)?;
+        let callers = self
+            .saved
+            .slots_mut()?
+            .get_mut(..saved)
+            .ok_or(Fault::Capacity)?;
+        let values = self.values.slots_mut()?;
+        let mut end = 0;
+        for frame in callers.iter_mut().chain(core::iter::once(&mut self.active)) {
+            let context = frame.context.as_mut().ok_or(Fault::InvalidState)?;
+            let [arguments, registers] = values
+                .get_disjoint_mut([end..frame.start, frame.start..frame.end])
+                .map_err(|_| Fault::Capacity)?;
+            visit(context, arguments, registers)?;
+            end = frame.end;
+        }
+        Ok(())
+    }
+
     /// Find an execution context through intervening native continuations.
     /// Visit only live frames, from the active one back toward the caller.
     pub fn nearest(

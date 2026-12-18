@@ -87,7 +87,7 @@ where
         }
         request = request.with_type(heap.string(id)?);
     }
-    jillclimb_module_graph::identify_referrer(&mut request, id.0);
+    jillclimb_module_graph::identify_referrer(&mut request, programs.source_identity(id)?);
     Ok(request)
 }
 

@@ -266,6 +266,41 @@ where
     Ok(())
 }
 
+/// Numeric values in the verified private suffix represent scope IDs.
+/// An identical number in a public register must stay unchanged.
+pub fn gc_registers<B>(
+    code: &Program<B>,
+    function: Option<FunctionId>,
+    registers: &mut [Value],
+    gc: &mut jillclimb_gc::Gc<'_>,
+) -> jillclimb_gc::Result
+where
+    B: AsRef<[u8]>,
+{
+    let region = Region::new(code, function)?;
+    let mut first = region.count;
+    for pc in region.pcs.clone() {
+        gc.check()?;
+        let instruction = code.instruction(Target(pc)).ok_or(Fault::InvalidState)?;
+        if let Some(access) = region.access(instruction)? {
+            first = first.min(access.at);
+        }
+    }
+    let first = usize::try_from(first).map_err(|_| Fault::Overflow)?;
+    for (i, value) in registers.iter_mut().enumerate() {
+        gc.check()?;
+        if i >= first
+            && let Value::Number(n) = value
+        {
+            let id = jillclimb_reference_slot::scope_index(*n).ok_or(Fault::InvalidState)?;
+            *n = f64::from(gc.index(jillclimb_gc::Space::Environment, id)?);
+        } else {
+            *value = gc.value(*value)?;
+        }
+    }
+    Ok(())
+}
+
 /// Verify the private suffix and return only guest-accessible registers.
 /// The bytecode verifier guarantees every guest operand and call window is
 /// below every private producer. Unwritten registers start as undefined.

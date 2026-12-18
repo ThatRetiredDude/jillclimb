@@ -8,6 +8,7 @@ use core::pin::pin;
 
 use jillclimb_bytecode::{ModuleEntry, ModuleEntryId};
 use jillclimb_environment::{EnvironmentAccess, Environments};
+use jillclimb_gc::{Gc, Result as GcResult, Space};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_heap_storage::Storage;
 use jillclimb_intrinsic::Intrinsic;
@@ -60,6 +61,33 @@ impl<H: ModuleStateHost> Modules<H> {
         } else {
             None
         }
+    }
+
+    /// The module graph preserves resolution and evaluation order for later imports.
+    pub fn gc_roots(&mut self, gc: &mut Gc<'_>) -> GcResult {
+        for slot in self
+            .slots
+            .write()?
+            .get_mut(..self.len)
+            .ok_or(Fault::Capacity)?
+        {
+            gc.check()?;
+            match &mut slot.record {
+                Record::Empty => return Err(Fault::InvalidState),
+                Record::Edge { code, target, .. } => {
+                    code.0 = gc.index(Space::Program, code.0)?;
+                    target.0 = gc.index(Space::Program, target.0)?;
+                }
+                Record::Module(node) => {
+                    node.code.0 = gc.index(Space::Program, node.code.0)?;
+                    node.cycle.0 = gc.index(Space::Program, node.cycle.0)?;
+                    if let Stage::Failed(reason) = &mut node.stage {
+                        *reason = gc.value(*reason)?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Keep edges for dynamic imports, shared instances and async dependencies.

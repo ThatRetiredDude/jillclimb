@@ -10,6 +10,7 @@ use core::pin::pin;
 use jillclimb_disposal::{Action, List, Mode, ResourceId, Stack};
 use jillclimb_duration::Duration;
 use jillclimb_for_in::Replay;
+use jillclimb_gc::{Gc, Result as GcResult, Space};
 use jillclimb_heap_record::{KeyRole, Parameter, Record};
 use jillclimb_heap_storage::Storage;
 use jillclimb_intrinsic::{Builtin, Intrinsic, IteratorField, WellKnownSymbol};
@@ -3605,6 +3606,214 @@ impl<H: HeapHost> Heap<H> {
 }
 
 impl<H: HeapHost> Heap<H> {
+    /// Count occupied slots and pages of UTF-16 for the collection threshold.
+    /// Spare arena capacity can be reused and should not raise the threshold.
+    pub const fn gc_weight(&self) -> usize {
+        self.cursor.slots.saturating_add(self.cursor.units >> 6)
+    }
+
+    /// Intrinsics and registries have realm lifetime. Field definitions and
+    /// properties live with their owners, regardless of insertion order.
+    pub fn gc_roots(&mut self, gc: &mut Gc<'_>) -> GcResult {
+        if self.has_work() || self.floor.is_some() || self.cursor.replacements != 0 {
+            return Err(Fault::InvalidState);
+        }
+        // Intercepted iterator reads require these spellings even if no
+        // ordinary property holds the name. Restore checks the same set.
+        if matches!(
+            self.slots()?.first(),
+            Some(HeapSlot(Entry::Root(_) | Entry::CompactRoots(_)))
+        ) {
+            let strings = self.string_view()?;
+            for field in IteratorField::METHODS
+                .into_iter()
+                .chain(IteratorField::RESULTS)
+            {
+                let Placement::Existing(id) =
+                    strings.find_by(None, field.units(), |_| gc.check())?
+                else {
+                    return Err(Fault::InvalidState);
+                };
+                gc.string(id)?;
+            }
+        }
+        for (i, slot) in self.slots()?.iter().enumerate() {
+            gc.check()?;
+            let id = encode(i)?;
+            match slot.0 {
+                Entry::Root(_)
+                | Entry::CompactRoots(_)
+                | Entry::Realm(_)
+                | Entry::RegisteredSymbol(..)
+                | Entry::RegExpHead(_)
+                | Entry::RegExpTail(_) => {
+                    gc.index(Space::Heap, id)?;
+                }
+                Entry::Template { site, .. } => {
+                    gc.attach(Space::Heap, id, Space::Program, site.program)?
+                }
+                Entry::Property(p) if p.descriptor.is_some() => {
+                    gc.attach(Space::Heap, id, Space::Heap, p.owner.index())?;
+                }
+                Entry::ClassField(link) => {
+                    gc.attach(Space::Heap, id, Space::Heap, link.field.class.index())?
+                }
+                Entry::Object(object) => {
+                    if let ObjectKind::ArrayBuffer(buffer) = object.kind {
+                        gc.link(Space::Buffer, buffer.index(), Space::Heap, id)?;
+                    } else if let ObjectKind::PromiseFunction(
+                        jillclimb_jobs::Function::RejectElement(primary),
+                    ) = object.kind
+                    {
+                        gc.link(Space::Heap, primary.index(), Space::Heap, id)?;
+                    } else if let ObjectKind::Promise(p) = object.kind
+                        && (p.waiter().is_some()
+                            || (!p.handled()
+                                && matches!(
+                                    p.result(),
+                                    Some(jillclimb_jobs::Settlement::Rejected(_))
+                                )))
+                    {
+                        gc.index(Space::Heap, id)?;
+                    }
+                }
+                Entry::Empty
+                | Entry::Pending(..)
+                | Entry::Ranked(_)
+                | Entry::Indexed { .. }
+                | Entry::Visits(_)
+                | Entry::Unindexed(_)
+                | Entry::BoundReceiver { .. }
+                | Entry::BoundArgument(_)
+                | Entry::JointItem(..)
+                | Entry::Argument { .. }
+                | Entry::DurationTail(_)
+                | Entry::FinalizationCell { .. }
+                | Entry::String { .. }
+                | Entry::Symbol(_)
+                | Entry::Resource { .. }
+                | Entry::Property(_)
+                | Entry::Namespace(_)
+                | Entry::Parameter(..)
+                | Entry::Private(..)
+                | Entry::Export { .. }
+                | Entry::ForIn(..)
+                | Entry::ForInKey(..) => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub fn gc_visit(&mut self, id: u32, gc: &mut Gc<'_>) -> GcResult {
+        let mut entry = self.slot(id)?;
+        if let Entry::Property(property) = &mut entry {
+            property.materialize(self.slots()?)?;
+        }
+        entry.trace(id, gc)
+    }
+
+    /// Rebuild lookup chains in allocation order. A detached parameter can
+    /// keep its deleted property alive, but ordinary tombstones are omitted.
+    pub fn gc_compact(&mut self, gc: &mut Gc<'_>, _budget: &mut Budget) -> GcResult {
+        let mut cursor = self.cursor;
+        cursor.slots = 0;
+        cursor.parameters = 0;
+        cursor.last_string = None;
+        cursor.last_template = None;
+        cursor.last_field = None;
+        if cursor.realm != RealmId::PRIMARY {
+            cursor.realm = RealmId::new(gc.index(Space::Heap, cursor.realm.index())?);
+        }
+        if let Some(scope) = &mut cursor.last_global {
+            trace_nonzero(gc, Space::Environment, scope)?;
+        }
+        let slots = self
+            .slots
+            .write()?
+            .get_mut(..self.cursor.slots)
+            .ok_or(Fault::Capacity)?;
+        for old in 0..slots.len() {
+            gc.check()?;
+            let id = encode(old)?;
+            let Some(dest) = gc.mapped(Space::Heap, id)? else {
+                continue;
+            };
+            if offset::<Infallible>(dest)? != cursor.slots {
+                return Err(Fault::InvalidState);
+            }
+            let mut entry = slots.get(old).ok_or(Fault::Capacity)?.0;
+            // An attached parameter follows its property and still
+            // contains the current guest value at its original index.
+            if let Entry::Property(property) = &mut entry {
+                property.materialize(slots)?;
+            }
+            entry.trace(id, gc)?;
+            match &mut entry {
+                Entry::Object(object) => object.last = None,
+                Entry::Property(property) => {
+                    let slot = slots
+                        .get_mut(offset(property.owner.index())?)
+                        .ok_or(Fault::InvalidState)?;
+                    let Entry::Object(owner) = &mut slot.0 else {
+                        return Err(Fault::InvalidState);
+                    };
+                    property.previous = owner.last.replace(dest);
+                    property.links = Property::links(
+                        slots,
+                        property.owner,
+                        property.previous,
+                        property.key,
+                        || gc.check(),
+                    )?;
+                }
+                Entry::ClassField(link) => link.previous = cursor.last_field.replace(dest),
+                Entry::Template { previous, .. } => *previous = cursor.last_template.replace(dest),
+                Entry::Parameter(..) => {
+                    cursor.parameters = cursor.parameters.checked_add(1).ok_or(Fault::Overflow)?
+                }
+                Entry::Empty
+                | Entry::Pending(..)
+                | Entry::Ranked(_)
+                | Entry::Indexed { .. }
+                | Entry::Visits(_)
+                | Entry::Unindexed(_)
+                | Entry::Root(_)
+                | Entry::CompactRoots(_)
+                | Entry::Realm(_)
+                | Entry::BoundReceiver { .. }
+                | Entry::BoundArgument(_)
+                | Entry::JointItem(..)
+                | Entry::Argument { .. }
+                | Entry::RegExpHead(_)
+                | Entry::RegExpTail(_)
+                | Entry::DurationTail(_)
+                | Entry::FinalizationCell { .. }
+                | Entry::String { .. }
+                | Entry::Symbol(_)
+                | Entry::RegisteredSymbol(..)
+                | Entry::Resource { .. }
+                | Entry::Namespace(_)
+                | Entry::Private(..)
+                | Entry::Export { .. }
+                | Entry::ForIn(..)
+                | Entry::ForInKey(..) => {}
+            }
+            slots.get_mut(cursor.slots).ok_or(Fault::Capacity)?.0 = entry;
+            cursor.slots = cursor.slots.checked_add(1).ok_or(Fault::Overflow)?;
+        }
+        let live = slots.get_mut(..cursor.slots).ok_or(Fault::Capacity)?;
+        let units = self
+            .units
+            .write()?
+            .get_mut(..cursor.units)
+            .ok_or(Fault::Capacity)?;
+        compact_strings(live, units, &mut cursor, gc)?;
+        self.cursor = cursor;
+        Ok(())
+    }
+}
+
+impl<H: HeapHost> Heap<H> {
     /// Retain allocation sizes for identical future growth and metering, but
     /// never export unpublished slots, units, or internal chain links.
     pub fn write_snapshot<W>(
@@ -3630,6 +3839,7 @@ impl<H: HeapHost> Heap<H> {
             out.named_u16("utf16_unit", unit)?;
         }
         let mut last_end = 0;
+        let mut prefix = None;
         let slots = self.slots()?;
         for (index, slot) in slots.iter().enumerate() {
             let record = match slot.0 {
@@ -3695,17 +3905,19 @@ impl<H: HeapHost> Heap<H> {
                 Entry::RegExpTail(tail) => Record::RegExpTail(tail),
                 Entry::DurationTail(fields) => Record::DurationTail(fields),
                 Entry::JointItem(item, _) => Record::JointItem(item),
-                Entry::String { start, end, .. } if start < last_end && end <= last_end => {
-                    Record::StringView { start, end }
-                }
                 Entry::String { start, end, .. } => {
-                    let append = start < last_end;
-                    last_end = end;
-                    if append {
+                    let record = if start == last_end {
+                        Record::String { end }
+                    } else if end <= last_end {
+                        Record::StringView { start, end }
+                    } else if prefix == Some((start, last_end)) {
                         Record::StringAppend { end }
                     } else {
-                        Record::String { end }
-                    }
+                        Record::StringSpan { start, end }
+                    };
+                    prefix = Some((start, end));
+                    last_end = last_end.max(end);
+                    record
                 }
                 Entry::Symbol(id) => Record::Symbol(id),
                 Entry::RegisteredSymbol(name, _) => Record::RegisteredSymbol(name),
@@ -3963,7 +4175,28 @@ impl<H: HeapHost> Heap<H> {
                     }
                     // Later appends may inherit this view’s digest. Compute
                     // all those ranges together once the slots are known.
-                    first_view.get_or_insert(slot);
+                    first_view.get_or_insert((slot, self.cursor.units));
+                    self.cursor.last_string = Some(StringId::new(slot));
+                    Entry::Unindexed(PendingString::new(start, end))
+                }
+                Record::StringSpan { start, end } => {
+                    let frontier = offset(end)?;
+                    if frontier <= self.cursor.units
+                        || frontier > unit_count
+                        || end.saturating_sub(start) <= 1
+                        || offset(start)? == self.cursor.units
+                    {
+                        return Err(SnapshotError::Invalid);
+                    }
+                    if let Some(id) = self.cursor.last_string
+                        && let Entry::Unindexed(prefix) = self.slot(id.index())?
+                        && prefix.start == start
+                        && offset(prefix.end)? == self.cursor.units
+                    {
+                        return Err(SnapshotError::Invalid);
+                    }
+                    first_view.get_or_insert((slot, self.cursor.units));
+                    self.cursor.units = frontier;
                     self.cursor.last_string = Some(StringId::new(slot));
                     Entry::Unindexed(PendingString::new(start, end))
                 }
@@ -4238,12 +4471,12 @@ impl<H: HeapHost> Heap<H> {
     fn index_ranges<R>(
         &mut self,
         input: &mut Decoder<'_, H, R>,
-        first_view: Option<u32>,
+        first_view: Option<(u32, usize)>,
     ) -> Result<Option<usize>, SnapshotError<H::Error, R::Error>>
     where
         R: Reader,
     {
-        if let Some(first) = first_view {
+        if let Some((first, covered)) = first_view {
             let slots = self
                 .slots
                 .write()?
@@ -4254,8 +4487,8 @@ impl<H: HeapHost> Heap<H> {
                 .read()?
                 .get(..self.cursor.units)
                 .ok_or(Fault::Capacity)?;
-            PendingString::hash_boundaries(slots, units, input, false)?;
-            PendingString::hash_boundaries(slots, units, input, true)?;
+            PendingString::hash_boundaries(slots, units, input, Some(covered))?;
+            PendingString::hash_boundaries(slots, units, input, None)?;
         }
         // Pay once for each radix level plus one scan of the physical
         // store. Excessive collisions switch to deterministic range ranks.
@@ -5820,7 +6053,7 @@ impl<H: HeapHost> Heap<H> {
         // still pass the descriptor and integrity checks above.
         // Single units are immediate handles, not heap slots.
         let stored = text.index() < jillclimb_string_unit::BASE;
-        if stored && self.validation(text)?.raw_json {
+        if stored && self.validation(text)?.scratch & Validation::RAW_JSON != 0 {
             return Ok(());
         }
         jillclimb_json::raw(self.string(text)?, || input.check()).map_err(|e| match e {
@@ -5830,7 +6063,7 @@ impl<H: HeapHost> Heap<H> {
             jillclimb_json::ParseError::Overflow => SnapshotError::from(Fault::Overflow),
         })?;
         if stored {
-            self.validation(text)?.raw_json = true;
+            self.validation(text)?.scratch |= Validation::RAW_JSON;
         }
         Ok(())
     }
@@ -5846,13 +6079,15 @@ impl<H: HeapHost> Heap<H> {
         if source.index() >= jillclimb_string_unit::BASE {
             return Ok(true);
         }
-        let word = self
-            .validation(source)?
-            .patterns
-            .get_mut(mode)
+        let validated = self.validation(source)?;
+        let mut bytes = validated.scratch.to_le_bytes();
+        let word = bytes
+            .get_mut(..Validation::PATTERN_MODES)
+            .and_then(|modes| modes.get_mut(mode))
             .ok_or(Fault::InvalidState)?;
         let first = *word & bit == 0;
         *word |= bit;
+        validated.scratch = u32::from_le_bytes(bytes);
         Ok(first)
     }
 
@@ -7971,12 +8206,13 @@ impl PendingString {
         slots: &mut [HeapSlot],
         units: &[u16],
         input: &mut Decoder<'_, H, R>,
-        ends: bool,
+        mut covered: Option<usize>,
     ) -> Result<(), SnapshotError<H::Error, R::Error>>
     where
         H: Host,
         R: Reader,
     {
+        let ends = covered.is_none();
         let position = |s: &Self| if ends { s.end } else { s.start };
         let mut next = jillclimb_index_sort::linked(
             slots,
@@ -8002,6 +8238,14 @@ impl PendingString {
                 return Err(SnapshotError::Invalid);
             };
             let stop = offset(position(span))?;
+            // Before the first view, every string extends the covered prefix.
+            // In start order no later span can fill a gap to its left.
+            if let Some(frontier) = &mut covered {
+                if stop > *frontier {
+                    return Err(SnapshotError::Invalid);
+                }
+                *frontier = (*frontier).max(offset(span.end)?);
+            }
             for chunk in units
                 .get(cursor..stop)
                 .ok_or(SnapshotError::Invalid)?
@@ -8148,12 +8392,16 @@ impl<'a> Ranks<'a> {
     }
 }
 
-// Restore scratch in the unpublished string slot. Never serialized:
-// each restore must prove the syntax again from the incoming units.
+// Restore finishes checking syntax before the collector sorts string spans.
+// Share one word to preserve the heap slot size charged by older writers.
 #[derive(Clone, Copy, Default)]
 struct Validation {
-    raw_json: bool,
-    patterns: [u8; 3],
+    scratch: u32,
+}
+
+impl Validation {
+    const PATTERN_MODES: usize = 3;
+    const RAW_JSON: u32 = 1 << 24;
 }
 
 // A digital search tree over exact record identities. Nodes live in
@@ -8314,6 +8562,219 @@ enum Entry {
     },
     ForIn(ForIn, Option<ForInKeyId>, bool),
     ForInKey(ForInKey, Proof),
+}
+
+impl Entry {
+    fn trace(&mut self, id: u32, gc: &mut Gc<'_>) -> GcResult {
+        match self {
+            Self::Empty
+            | Self::Pending(..)
+            | Self::Indexed { .. }
+            | Self::Visits(_)
+            | Self::Ranked(_)
+            | Self::Unindexed(_) => {
+                return Err(Fault::InvalidState);
+            }
+            Self::Root(link) => trace_slot(gc, link)?,
+            Self::CompactRoots(links) => {
+                for link in links {
+                    trace_slot(gc, link)?;
+                }
+            }
+            Self::Realm(scope) => trace_nonzero(gc, Space::Environment, scope)?,
+            Self::BoundArgument(value) => *value = gc.value(*value)?,
+            Self::BoundReceiver { receiver, base } => {
+                *receiver = gc.value(*receiver)?;
+                *base = gc.object(*base)?;
+            }
+            Self::JointItem(item, _) => {
+                item.object = gc.object(item.object)?;
+                trace_object(gc, &mut item.method)?;
+                if let Some(key) = &mut item.key {
+                    *key = gc.key(*key)?;
+                }
+                item.padding = gc.value(item.padding)?;
+            }
+            Self::Argument { item, .. } => {
+                if let Some((list, value)) = item {
+                    list.0 = gc.index(Space::Heap, list.0)?;
+                    *value = gc.value(*value)?;
+                }
+            }
+            Self::RegExpHead(head) => head.gc(gc)?,
+            Self::RegExpTail(_)
+            | Self::DurationTail(_)
+            | Self::String { .. }
+            | Self::Symbol(None) => {}
+            Self::FinalizationCell {
+                owner,
+                previous,
+                cell,
+            } => {
+                *owner = gc.object(*owner)?;
+                trace_slot(gc, previous)?;
+                match cell {
+                    Cell::Registered {
+                        target,
+                        held,
+                        token,
+                    } => {
+                        target.gc(gc)?;
+                        *held = gc.value(*held)?;
+                        if let Some(token) = token {
+                            token.gc(gc)?;
+                        }
+                    }
+                    Cell::Removed(token) => token.gc(gc)?,
+                }
+            }
+            Self::Symbol(Some(name)) | Self::RegisteredSymbol(name, _) => {
+                *name = gc.string(*name)?
+            }
+            Self::Resource {
+                root,
+                previous,
+                action,
+            } => {
+                *root = gc.object(*root)?;
+                if let Some(id) = previous {
+                    id.gc(gc)?;
+                }
+                match action {
+                    Action::Use {
+                        method, receiver, ..
+                    } => {
+                        *method = gc.object(*method)?;
+                        *receiver = gc.object(*receiver)?;
+                    }
+                    Action::Adopt {
+                        realm,
+                        method,
+                        value,
+                    } => {
+                        if *realm != RealmId::PRIMARY {
+                            *realm = RealmId::new(gc.index(Space::Heap, realm.index())?);
+                        }
+                        *method = gc.object(*method)?;
+                        *value = gc.value(*value)?;
+                    }
+                    Action::Defer(method) => *method = gc.object(*method)?,
+                    Action::Empty => {}
+                }
+            }
+            Self::Template { site, value, .. } => {
+                site.program = gc.index(Space::Program, site.program)?;
+                *value = gc.object(*value)?;
+            }
+            Self::Object(object) => {
+                let following = if let ObjectKind::BoundFunction { count, .. } = object.kind {
+                    count.checked_add(1).ok_or(Fault::Overflow)?
+                } else if let ObjectKind::JointIterator(joint) = object.kind {
+                    joint.count
+                } else {
+                    u32::from(matches!(object.kind, ObjectKind::Duration(_)))
+                };
+                for i in 1..=following {
+                    gc.index(Space::Heap, id.checked_add(i).ok_or(Fault::Overflow)?)?;
+                }
+                object.kind.gc(gc)?;
+                if object.realm != RealmId::PRIMARY {
+                    object.realm = RealmId::new(gc.index(Space::Heap, object.realm.index())?);
+                }
+                // Only restore uses this cache to link jobs. Tracing it
+                // would charge a different number of edges after restore.
+                object.restore_link = object.realm.index();
+                trace_object(gc, &mut object.prototype)?;
+                if let Some(link) = &mut object.private {
+                    trace_nonzero(gc, Space::Heap, link)?;
+                }
+            }
+            Self::Property(p) => {
+                p.owner = gc.object(p.owner)?;
+                p.key = gc.key(p.key)?;
+                if let Some(param) = &mut p.parameter {
+                    *param = ParameterId::new(gc.index(Space::Heap, param.index())?)
+                        .ok_or(Fault::InvalidState)?;
+                }
+                if let Some(desc) = &mut p.descriptor {
+                    match &mut desc.kind {
+                        Kind::Data { value, .. } => *value = gc.value(*value)?,
+                        Kind::Accessor { get, set } => {
+                            trace_object(gc, get)?;
+                            trace_object(gc, set)?;
+                        }
+                    }
+                }
+            }
+            Self::Namespace(row) => {
+                row.owner = gc.object(row.owner)?;
+                row.name = gc.string(row.name)?;
+                trace_slot(gc, &mut row.next)?;
+                match &mut row.target {
+                    NamespaceTarget::Cell(id) => {
+                        *id = ExportId::new(gc.index(Space::Heap, id.index())?)
+                            .ok_or(Fault::InvalidState)?
+                    }
+                    NamespaceTarget::Namespace(id) => *id = gc.object(*id)?,
+                }
+            }
+            Self::Parameter(param, _) => {
+                param.property = gc.index(Space::Heap, param.property)?;
+                param.scope = gc.index(Space::Environment, param.scope)?;
+                param.value = gc.value(param.value)?;
+            }
+            Self::ClassField(link) => {
+                link.field.class = gc.object(link.field.class)?;
+                link.field.key = gc.key(link.field.key)?;
+                link.field.initializer = gc.object(link.field.initializer)?;
+            }
+            Self::Private(link, _) => {
+                link.owner = gc.object(link.owner)?;
+                link.name = PrivateId::new(gc.index(Space::Environment, link.name.index())?)
+                    .ok_or(Fault::InvalidState)?;
+                if let Some(prev) = &mut link.previous {
+                    trace_nonzero(gc, Space::Heap, prev)?;
+                }
+                match &mut link.member {
+                    Member::Instance(definition) => trace_nonzero(gc, Space::Heap, definition)?,
+                    Member::Own(element) | Member::Definition(element) => match element {
+                        PrivateElement::Field(value) => *value = gc.value(*value)?,
+                        PrivateElement::Method(method) => *method = gc.object(*method)?,
+                        PrivateElement::Accessor { get, set } => {
+                            trace_object(gc, get)?;
+                            trace_object(gc, set)?;
+                        }
+                    },
+                }
+            }
+            Self::Export { owner, value } => {
+                *owner = gc.index(Space::Environment, *owner)?;
+                if let Some(value) = value {
+                    *value = gc.value(*value)?;
+                }
+            }
+            Self::ForIn(state, tail, _) => {
+                trace_object(gc, &mut state.object)?;
+                // read_for_in_key uses the tail only while linking the
+                // restored queue. It can name a since-consumed key.
+                *tail = None;
+                for key in [&mut state.pending, &mut state.visited]
+                    .into_iter()
+                    .flatten()
+                {
+                    key.0 = gc.index(Space::Heap, key.0)?;
+                }
+            }
+            Self::ForInKey(key, _) => {
+                key.relocate_owner(ForInId(gc.index(Space::Heap, key.owner().0)?));
+                key.name = gc.string(key.name)?;
+                if let Some(next) = &mut key.next {
+                    next.0 = gc.index(Space::Heap, next.0)?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -8881,6 +9342,132 @@ impl Property {
         }
         Ok(self.previous)
     }
+}
+
+fn trace_object(gc: &mut Gc<'_>, id: &mut Option<ObjectId>) -> GcResult {
+    if let Some(id) = id {
+        *id = gc.object(*id)?;
+    }
+    Ok(())
+}
+
+fn trace_slot(gc: &mut Gc<'_>, id: &mut Option<u32>) -> GcResult {
+    if let Some(id) = id {
+        *id = gc.index(Space::Heap, *id)?;
+    }
+    Ok(())
+}
+
+fn trace_nonzero(gc: &mut Gc<'_>, space: Space, id: &mut NonZeroU32) -> GcResult {
+    *id = NonZeroU32::new(gc.index(space, id.get())?).ok_or(Fault::InvalidState)?;
+    Ok(())
+}
+
+/// String IDs follow insertion order, but substrings may share arbitrary
+/// ranges. Pack the union in physical order so the copy never overwrites a
+/// future source and shared prefixes never need extra space.
+fn compact_strings(
+    slots: &mut [HeapSlot],
+    units: &mut [u16],
+    cursor: &mut Cursor,
+    gc: &mut Gc<'_>,
+) -> GcResult {
+    let mut next = sorted_spans(slots, || gc.check())?;
+    let mut read = 0u32;
+    let mut written = 0u32;
+    while next != u32::MAX {
+        gc.check()?;
+        let Entry::String {
+            start,
+            end,
+            validated,
+            ..
+        } = &mut slots.get_mut(offset(next)?).ok_or(Fault::Capacity)?.0
+        else {
+            return Err(Fault::InvalidState);
+        };
+        next = core::mem::take(&mut validated.scratch);
+        read = read.max(*start);
+        let removed = read.checked_sub(written).ok_or(Fault::InvalidState)?;
+        if removed == 0 {
+            read = read.max(*end);
+            written = read;
+            continue;
+        }
+        while read < *end {
+            gc.check()?;
+            let value = *units.get(offset(read)?).ok_or(Fault::InvalidState)?;
+            *units.get_mut(offset(written)?).ok_or(Fault::InvalidState)? = value;
+            read = read.checked_add(1).ok_or(Fault::Overflow)?;
+            written = written.checked_add(1).ok_or(Fault::Overflow)?;
+        }
+        *start = start.checked_sub(removed).ok_or(Fault::InvalidState)?;
+        *end = end.checked_sub(removed).ok_or(Fault::InvalidState)?;
+    }
+    cursor.units = offset(written)?;
+    let mut frontier = 0;
+    for i in 0..slots.len() {
+        gc.check()?;
+        let (prefix, rest) = slots.split_at_mut_checked(i).ok_or(Fault::Capacity)?;
+        let Some(HeapSlot(Entry::String {
+            start, end, index, ..
+        })) = rest.first_mut()
+        else {
+            continue;
+        };
+        if start == end {
+            *start = frontier;
+            *end = frontier;
+        }
+        frontier = frontier.max(*end);
+        let strings = Strings {
+            slots: prefix,
+            units,
+            last: cursor.last_string,
+        };
+        *index = index.rebuild(strings.last, |id| strings.indexed(id), || gc.check())?;
+        cursor.last_string = Some(StringId::new(encode(i)?));
+    }
+    Ok(())
+}
+
+/// Ordinary strings and prefix extensions already follow physical order.
+/// For overlapping views, sort by start using only the slots' own links.
+fn sorted_spans(slots: &mut [HeapSlot], mut check: impl FnMut() -> GcResult) -> GcResult<u32> {
+    let mut head = u32::MAX;
+    let mut start_after = u32::MAX;
+    let mut ordered = true;
+    for (i, slot) in slots.iter_mut().enumerate().rev() {
+        check()?;
+        if let Entry::String {
+            start, validated, ..
+        } = &mut slot.0
+        {
+            validated.scratch = head;
+            head = encode(i)?;
+            ordered &= *start <= start_after;
+            start_after = *start;
+        }
+    }
+    if ordered {
+        return Ok(head);
+    }
+    jillclimb_index_sort::linked(
+        slots,
+        |slot| {
+            let Entry::String { validated, .. } = &mut slot.0 else {
+                return None;
+            };
+            Some(&mut validated.scratch)
+        },
+        |rows, at| {
+            let Some(HeapSlot(Entry::String { start, .. })) = rows.get(offset(at)?) else {
+                return Err(Fault::InvalidState);
+            };
+            Ok(*start)
+        },
+        check,
+    )
 }
 
 fn parameter<E>(slots: &[HeapSlot], id: ParameterId) -> Result<Value, Fault<E>> {

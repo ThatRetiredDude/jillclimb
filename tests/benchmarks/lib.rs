@@ -407,7 +407,10 @@ fn execute<'h, 'w>(
     program: &Program<Vec<u8>>,
 ) -> Result<(Realm<'h, Javascript<'w>>, Value), String> {
     let value = run(realm.execute(program)).map_err(|e| describe(&realm, e))?;
+    let result = realm.retain(value).map_err(execution_error)?;
     while run(realm.run_next_job()).map_err(|e| describe(&realm, e))? {}
+    let value = result.get().map_err(|e| format!("{e:?}"))?;
+    drop(result);
     Ok((realm, value))
 }
 

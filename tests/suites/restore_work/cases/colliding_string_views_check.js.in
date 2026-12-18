@@ -1,1 +1,2 @@
-last === ({count} ? text.slice({}, {}) : text)
+views.length === {count}
+  && views.every((s, i) => s.length === 2 * {n} && s.charCodeAt(2 * ({n} - 1 - i)) === 0);

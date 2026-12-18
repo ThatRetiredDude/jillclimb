@@ -1,6 +1,7 @@
-let first = {{}}, tail = first;
+let first = {{}}, tail = first, all = [first];
              for (let i = 0; i < {N}; ++i) {{
                  const next = {{}};
+                 all.push(next);
                  Object.setPrototypeOf(tail, {linked} ? next : null);
                  tail = next;
              }}

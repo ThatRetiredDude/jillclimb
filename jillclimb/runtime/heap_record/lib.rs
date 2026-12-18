@@ -30,6 +30,7 @@ pub use jillclimb_private_element::Member as PrivateMember;
 const STRING: u8 = 1;
 const STRING_APPEND: u8 = 106;
 const STRING_VIEW: u8 = 107;
+const STRING_SPAN: u8 = 109;
 const COLLATOR_LOCALE: u8 = 0x80;
 
 // English retains the original kind and style tokens. Only other locales
@@ -65,6 +66,12 @@ pub enum Record {
     },
     /// Reuse published units without advancing the physical cursor.
     StringView {
+        start: u32,
+        end: u32,
+    },
+    /// Surviving views can publish overlapping or out-of-order storage
+    /// after their backing string has been reclaimed.
+    StringSpan {
         start: u32,
         end: u32,
     },
@@ -201,6 +208,11 @@ impl Record {
             Self::JointItem(item) => item.write(out),
             Self::String { end } => write_words(out, STRING, [("string_end", end)]),
             Self::StringAppend { end } => write_words(out, STRING_APPEND, [("string_end", end)]),
+            Self::StringSpan { start, end } => write_words(
+                out,
+                STRING_SPAN,
+                [("string_start", start), ("string_end", end)],
+            ),
             Self::StringView { start, end } => write_words(
                 out,
                 STRING_VIEW,
@@ -314,6 +326,12 @@ impl Record {
                 input,
                 |input| input.named_u32("string_end"),
                 |end| Self::StringAppend { end },
+            ),
+            STRING_SPAN if !input.legacy_gc() => read_pair(
+                input,
+                "string_start",
+                |input| input.named_u32("string_end"),
+                |start, end| Self::StringSpan { start, end },
             ),
             STRING_VIEW => read_pair(
                 input,

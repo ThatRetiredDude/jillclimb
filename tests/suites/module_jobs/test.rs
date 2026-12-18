@@ -297,9 +297,10 @@ async fn pause(once: &AtomicBool) {
     .await;
 }
 
+// A debug build reserves stack space for each pinned future in the
+// caller, even across disjoint branches. Poll one job per frame.
 fn drain(realm: &Realm<'_, Services>, programs: &[Program<Vec<u8>>], loader: &Loader) {
     for _ in 0..32 {
-        // Separate calls keep the two pinned futures off the same native frame.
         if !run_load(realm, programs, loader).unwrap() && !run_job(realm).unwrap() {
             return;
         }
@@ -377,8 +378,8 @@ fn pending_request_is_lazy_and_owned() {
     }
 }
 
-/// Identical module images have distinct referrers. Each repeated job
-/// presents the inspected identity again when asking for a fresh grant.
+/// Identical module images have distinct referrers. Even after collection
+/// moves the source, each job presents the inspected identity for a fresh grant.
 #[test]
 fn referrer_identity() {
     let imports = include_str!("cases/referrer_identity.js");
@@ -393,12 +394,20 @@ fn referrer_identity() {
         let loader = Loader::default();
         let mut previous = None;
         for key in [ModuleKey(1), ModuleKey(2)] {
+            let closure = realm
+                .retain(script(
+                    &realm,
+                    include_str!("cases/referrer_identity_closure.js"),
+                ))
+                .unwrap();
             run(pin!(realm.execute_module(key, &registry, &loader))).unwrap();
             let id = realm
                 .pending_module(|request| request.referrer_id().unwrap())
                 .unwrap()
                 .unwrap();
             assert_ne!(Some(id), previous);
+            drop(closure);
+            realm.snapshot(&mut Output::new(Encoding::Fixed)).unwrap();
             for _ in 0..2 {
                 assert!(run(pin!(realm.run_next_module_job(&registry, &loader))).unwrap());
                 assert_eq!(*loader.referrer.lock().unwrap(), Some(id));
@@ -595,7 +604,7 @@ fn generated_referrers() {
                             .unwrap(),
                             Some(())
                         );
-                        assert!(run(pin!(r.run_next_module_job(registry, &loader))).unwrap());
+                        assert!(run_load(r, registry, &loader).unwrap());
                     }
                     drain(r, &[], &loader);
                     assert_eq!(loader.calls.load(Relaxed), 4);
@@ -979,7 +988,7 @@ fn repeated_loads_share_live_bindings() {
         );
         loader.deny.store(true, Relaxed);
         assert!(matches!(
-            run(pin!(realm.run_next_module_job(&programs, &loader))),
+            run_load(&realm, &programs, &loader),
             Err(ExecutionError::Fault(Fault::MissingCapability(
                 Capability::ModuleLoader
             )))
@@ -990,7 +999,7 @@ fn repeated_loads_share_live_bindings() {
             include_str!("cases/repeated_loads_share_live_bindings_6.js"),
         )];
         assert!(matches!(
-            run(pin!(realm.run_next_module_job(&changed, &loader))),
+            run_load(&realm, &changed, &loader),
             Err(ExecutionError::Fault(Fault::InvalidState))
         ));
         drain(&realm, &programs, &loader);
@@ -2177,18 +2186,13 @@ fn asynchronous_import_link_validation() {
     let loader = Loader::default();
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&host, &policy);
-        let Value::Object(a) = script(
-            &realm,
-            include_str!("cases/restore_requires_a_fresh_grant.js"),
-        ) else {
-            panic!("missing import")
+        let request = |source| {
+            run(pin!(realm.execute_object(&program(Goal::Script, source))))
+                .unwrap()
+                .unwrap()
         };
-        let Value::Object(b) = script(
-            &realm,
-            include_str!("cases/asynchronous_import_link_validation.js"),
-        ) else {
-            panic!("missing import")
-        };
+        let a = request(include_str!("cases/restore_requires_a_fresh_grant.js"));
+        let b = request(include_str!("cases/asynchronous_import_link_validation.js"));
         for source in [
             include_str!("cases/asynchronous_import_link_validation_2.js"),
             include_str!("cases/asynchronous_import_link_validation_3.js"),
@@ -2230,8 +2234,8 @@ fn asynchronous_import_link_validation() {
                             + 1
                     }
                 };
-                let p = owner(a.index());
-                let q = owner(b.index());
+                let p = owner(a.get().unwrap().index());
+                let q = owner(b.get().unwrap().index());
                 assert_ne!(tape[p + 1], tape[q + 1]);
                 let mut changes = vec![
                     (p, tape[q]),
@@ -2275,9 +2279,11 @@ fn asynchronous_import_link_validation() {
                     &mut out.input()
                 )))
                 .unwrap();
+                let a = restored.trusted_restored_object(a.id()).unwrap();
+                let b = restored.trusted_restored_object(b.id()).unwrap();
                 drain(&restored, &[], &loader);
-                let first = restored.promise_result(a).unwrap().unwrap();
-                let second = restored.promise_result(b).unwrap().unwrap();
+                let first = restored.promise_result(a.get().unwrap()).unwrap().unwrap();
+                let second = restored.promise_result(b.get().unwrap()).unwrap().unwrap();
                 assert_ne!(first, second);
             }
         }
@@ -2369,7 +2375,7 @@ fn restored_evaluations_reuse_namespaces_and_thrown_values() {
             let initial = Realm::new(&host, &policy);
             script(&initial, setup);
             let loader = Loader::default();
-            assert!(run(pin!(initial.run_next_module_job(&registry, &loader))).unwrap());
+            assert!(run_load(&initial, &registry, &loader).unwrap());
             let mut limited = policy.clone();
             limited.set(Resource::Modules, Limit::Finite(1));
             for settled in [false, true] {
@@ -2397,7 +2403,7 @@ fn restored_evaluations_reuse_namespaces_and_thrown_values() {
                     );
                     fresh.deny.store(true, Relaxed);
                     assert!(matches!(
-                        run(pin!(restored.run_next_module_job(&registry, &fresh))),
+                        run_load(&restored, &registry, &fresh),
                         Err(ExecutionError::Fault(Fault::MissingCapability(
                             Capability::ModuleLoader
                         )))
@@ -2754,9 +2760,10 @@ fn failed_shared_modules_keep_the_reason() {
         &realm,
         include_str!("cases/failed_shared_modules_keep_the_reason_3.js"),
     );
+    let token = realm.retain(token).unwrap();
     assert!(
         matches!(run(pin!(realm.execute_module(ModuleKey(1), &registry, &loader))),
-        Err(jillclimb::ModuleError::Execution(ExecutionError::Exception(v))) if v == token)
+        Err(jillclimb::ModuleError::Execution(ExecutionError::Exception(v))) if v == token.get().unwrap())
     );
     let mut image = Output::new(Encoding::Fixed);
     let checkpoint = realm.snapshot(&mut image).unwrap();
@@ -2767,7 +2774,8 @@ fn failed_shared_modules_keep_the_reason() {
         &mut image.input()
     )))
     .unwrap();
-    for r in [&realm, &copy] {
+    let saved_token = copy.claim(token.id()).unwrap();
+    for (r, token) in [(&realm, &token), (&copy, &saved_token)] {
         script(
             r,
             include_str!("cases/failed_shared_modules_keep_the_reason_4.js"),
@@ -2775,7 +2783,7 @@ fn failed_shared_modules_keep_the_reason() {
         drain(r, &registry, &loader);
         assert!(
             matches!(run(pin!(r.execute_module(ModuleKey(1), &registry, &loader))),
-            Err(jillclimb::ModuleError::Execution(ExecutionError::Exception(v))) if v == token)
+            Err(jillclimb::ModuleError::Execution(ExecutionError::Exception(v))) if v == token.get().unwrap())
         );
         assert_eq!(
             script(
@@ -2816,6 +2824,7 @@ fn rejected_async_dependency_precedes_later_siblings() {
         &realm,
         include_str!("cases/failed_shared_modules_keep_the_reason_3.js"),
     );
+    let token = realm.retain(token).unwrap();
     script(
         &realm,
         include_str!("cases/rejected_async_dependency_precedes_later_siblings_4.js"),
@@ -2830,10 +2839,11 @@ fn rejected_async_dependency_precedes_later_siblings() {
         &mut image.input()
     )))
     .unwrap();
-    for r in [&realm, &copy] {
+    let saved_token = copy.claim(token.id()).unwrap();
+    for (r, token) in [(&realm, &token), (&copy, &saved_token)] {
         assert!(matches!(
             run(pin!(r.execute_module(ModuleKey(2), &registry, &loader))),
-            Err(jillclimb::ModuleError::Execution(ExecutionError::Exception(v))) if v == token
+            Err(jillclimb::ModuleError::Execution(ExecutionError::Exception(v))) if v == token.get().unwrap()
         ));
         assert_eq!(
             script(

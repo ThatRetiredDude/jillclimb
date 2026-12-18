@@ -474,7 +474,8 @@ pub fn record_growth() -> (Checkpoint, Text) {
     run(realm.execute(&script(include_str!("cases/growth_d.raw.js")))).unwrap();
     assert_eq!(host.capacity.load(Relaxed), 5);
     let mut out = Text::default();
-    let checkpoint = realm.snapshot(&mut out).unwrap();
+    // The tight execution grant leaves no headroom for tracing.
+    let checkpoint = run(realm.wait_snapshot(&mut out)).unwrap();
     (checkpoint, out)
 }
 
@@ -585,7 +586,7 @@ fn freeze(host: &Services<'_>, source: &str, legacy: bool) -> (Checkpoint, Text)
         .unwrap();
     }
     let buffer = run(realm.execute_object(&script(source))).unwrap().unwrap();
-    run(realm.bind_shared(buffer, KEY)).unwrap();
+    run(realm.bind_shared(&buffer, KEY)).unwrap();
     let mut out = Text::default();
     let checkpoint = realm.snapshot(&mut out).unwrap();
     (checkpoint, out)

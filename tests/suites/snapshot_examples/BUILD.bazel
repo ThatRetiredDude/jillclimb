@@ -50,3 +50,14 @@ host_test(
         "//tests/conformance/host",
     ],
 )
+
+host_test(
+    name = "handles",
+    src = "handles.rs",
+    compile_data = glob(["handles_cases/*.js"]),
+    deps = [
+        ":snapshot_examples",
+        "//jillclimb",
+        "//tests/conformance/host",
+    ],
+)

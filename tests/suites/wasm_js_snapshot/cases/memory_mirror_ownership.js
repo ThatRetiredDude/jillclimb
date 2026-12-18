@@ -1,4 +1,8 @@
+// The module byte buffer died at collection. Reusing a slot must not
+// let a fresh buffer take the native writes meant for primary.
+const fresh = new ArrayBuffer(PAGE);
 const errors = [
+  probe(OUT, m, fresh, PAGE) !== REJECT,
   probe(OUT, m, other, PAGE) !== REJECT,
   probe(IN, m, other, PAGE) !== REJECT,
   probe(OUT, n, primary, PAGE) !== REJECT,

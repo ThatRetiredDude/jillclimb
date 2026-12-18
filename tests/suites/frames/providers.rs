@@ -535,13 +535,12 @@ fn forwarded_arguments_peak_and_release() {
             .unwrap();
         assert_eq!(host.stack.callers.accesses.load(Relaxed), 1);
         assert_eq!(host.stack.registers.accesses.load(Relaxed), 2);
-        let saved = realm.snapshot(&mut Output::new(Encoding::Varint)).unwrap();
-        let spent = saved.budget();
-        assert_eq!(spent.used(Resource::Frames), 0);
-
+        // Measure only execution. Snapshot collection needs its own
+        // temporary space after the frame windows have been freed.
+        assert_eq!(realm.used(Resource::Frames).unwrap(), 0);
         (
-            spent.used(Resource::MemoryBytes),
-            spent.used(Resource::Fuel),
+            realm.used(Resource::MemoryBytes).unwrap(),
+            realm.used(Resource::Fuel).unwrap(),
         )
     };
     let caller = usize::try_from(program.layout().registers).unwrap();

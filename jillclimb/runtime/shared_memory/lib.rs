@@ -128,6 +128,7 @@ impl<'a> SharedMemory<'a> {
 pub struct Grant {
     key: SharedId,
     identity: usize,
+    bytes: usize,
 }
 
 impl Grant {
@@ -152,12 +153,18 @@ impl Grant {
         let grant = Self {
             key,
             identity: ptr::from_ref(memory).addr(),
+            bytes,
         };
         Ok((grant, bytes))
     }
 
     pub const fn key(&self) -> SharedId {
         self.key
+    }
+
+    /// Releasing a dead block must work even after revocation.
+    pub const fn bytes(&self) -> usize {
+        self.bytes
     }
 
     pub fn resolve<'h, E>(

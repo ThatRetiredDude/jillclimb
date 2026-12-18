@@ -12,6 +12,7 @@ use core::pin::pin;
 use jillclimb_frames::{
     Frame, FrameStack, RegisterAccess, RegisterBuffer, RegisterHost, Stack, StackHost,
 };
+use jillclimb_gc::{Gc, Space};
 use jillclimb_heap_storage::Storage;
 use jillclimb_policy::{Budget, Cancellation, Fault, Host, Reservation, Resource, Stop};
 use jillclimb_registers::WindowLayout;
@@ -571,6 +572,66 @@ where
     V: AsRef<[Value]> + AsMut<[Value]>,
     S: AsRef<[Slot<C, V>]> + AsMut<[Slot<C, V>]>,
 {
+    /// The VM knows which registers hold private indices. Only the
+    /// arguments are unconditionally guest values.
+    pub fn gc_frame(
+        &mut self,
+        id: u32,
+        gc: &mut Gc<'_>,
+        trace: impl FnOnce(&mut C, &mut [Value], &mut Gc<'_>) -> jillclimb_gc::Result,
+    ) -> jillclimb_gc::Result {
+        let i = usize::try_from(id).map_err(|_| Fault::Overflow)?;
+        let frame = self
+            .slots
+            .write()?
+            .get_mut(i)
+            .and_then(|slot| slot.0.as_mut())
+            .ok_or(Fault::InvalidState)?;
+        frame.owner = gc.object(frame.owner)?;
+        let (args, regs) = frame
+            .window
+            .split_mut(frame.values.as_mut())
+            .ok_or(Fault::Capacity)?;
+        for value in args {
+            gc.check()?;
+            *value = gc.value(*value)?;
+        }
+        trace(&mut frame.context, regs, gc)
+    }
+
+    pub fn gc_compact(&mut self, gc: &mut Gc<'_>, budget: &mut Budget) -> jillclimb_gc::Result {
+        let mut len = 0usize;
+        let slots = self.slots.write()?;
+        for i in 0..self.len {
+            gc.check()?;
+            let id = u32::try_from(i).map_err(|_| Fault::Overflow)?;
+            let frame = slots
+                .get_mut(i)
+                .and_then(|slot| slot.0.take())
+                .ok_or(Fault::InvalidState)?;
+            if gc.mapped(Space::Suspension, id)?.is_some() {
+                slots.get_mut(len).ok_or(Fault::Capacity)?.0 = Some(frame);
+                len = len.checked_add(1).ok_or(Fault::Overflow)?;
+            } else {
+                let bytes = frame
+                    .window
+                    .slots()
+                    .checked_mul(size_of::<Value>())
+                    .ok_or(Fault::Overflow)?;
+                drop(frame);
+                budget.release(Resource::Frames, 1)?;
+                budget.release(Resource::MemoryBytes, bytes)?;
+            }
+        }
+        if len == 0 {
+            let bytes = size_of_val(slots);
+            self.slots = Storage::empty();
+            budget.release(Resource::MemoryBytes, bytes)?;
+        }
+        self.len = len;
+        Ok(())
+    }
+
     /// Reuse the owner index for each independent identity domain.
     /// Rows stay in snapshot order and none of these links are serialized.
     pub fn check_unique<H, R>(

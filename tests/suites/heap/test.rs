@@ -5591,6 +5591,67 @@ fn restore_colliding_views() {
     check_image(&records, &units, false);
 }
 
+/// Compaction can leave out-of-order spans. Only accept canonical
+/// records with complete coverage and unique spellings.
+#[test]
+fn restore_compacted_spans() {
+    let span = |start, end| Record::StringSpan { start, end };
+    let view = |start, end| Record::StringView { start, end };
+    let units = [65, 0xd800, 0xdc00, 66, 67, 68];
+    check_image(&[span(2, 6), view(0, 4)], &units, true);
+    check_image(&[Record::String { end: 3 }, span(2, 6)], &units, true);
+    check_image(&[span(2, 6), view(1, 4)], &units, false);
+    check_image(&[span(2, 6)], &units, false);
+    check_image(&[span(0, 6)], &units, false);
+    check_image(&[Record::String { end: 3 }, span(0, 6)], &units, false);
+    check_image(&[span(3, 6), view(0, 3)], &[1, 2, 3, 1, 2, 3], false);
+}
+
+/// Keep only overlapping slices, with a gap and reversed physical
+/// order. All live spellings survive relocation, interning and restore.
+#[test]
+fn collect_shared_string_views() {
+    use jillclimb_gc::{Gc, GcSlot, Space};
+
+    let host = Provider::default();
+    let policy = Policy::permissive();
+    let mut budget = Budget::new(&policy);
+    let mut heap = Heap::new();
+    let units = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    finish(heap.reserve(&host, &mut budget, 5, units.len())).unwrap();
+    let source = heap.intern(&host, &mut budget, &units).unwrap();
+    let ranges = [8..11, 1..4, 3..6, 0..0];
+    let views = ranges
+        .clone()
+        .map(|range| finish(heap.intern_slice(&host, &mut budget, source, range)).unwrap());
+    let mut scratch = [GcSlot::default(); 5];
+    let mut gc = Gc::new(&mut scratch, [5, 0, 0, 0, 0, 0, 0, 0], &|| false).unwrap();
+    heap.gc_roots(&mut gc).unwrap();
+    for view in views {
+        gc.string(view).unwrap();
+    }
+    while let Some((space, id)) = gc.pop().unwrap() {
+        assert!(space == Space::Heap);
+        heap.gc_visit(id, &mut gc).unwrap();
+    }
+    gc.plan().unwrap();
+    heap.gc_compact(&mut gc, &mut budget).unwrap();
+    assert_eq!(heap.slot_count(), Ok(4));
+    let (mut data, checkpoint) = Packet::capture(&host, &budget, &heap);
+    let (mut input, mut resumed) = Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+    let restored = finish(Heap::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+    input.finish().unwrap();
+    for (view, range) in views.into_iter().zip(ranges) {
+        let id = gc.string(view).unwrap();
+        let text = &units[range];
+        assert_eq!(heap.string(id).unwrap(), text);
+        assert_eq!(restored.string(id).unwrap(), text);
+        assert_eq!(heap.find(&host, &mut budget, text), Ok(Some(id)));
+        assert_eq!(restored.find(&host, &mut resumed, text), Ok(Some(id)));
+    }
+    assert_eq!(budget.used(Resource::Fuel), resumed.used(Resource::Fuel));
+}
+
 /// Nested slices share storage, preserve UTF-16 boundaries and intern by
 /// content. An interrupted slice cannot publish an index entry.
 #[test]

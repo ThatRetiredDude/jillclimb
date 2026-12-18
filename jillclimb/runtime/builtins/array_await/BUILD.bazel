@@ -17,6 +17,7 @@ interpreter_library(
         "//jillclimb/runtime/builtins/iterator_record",
         "//jillclimb/runtime/call",
         "//jillclimb/runtime/constructors",
+        "//jillclimb/runtime/gc",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/jobs",

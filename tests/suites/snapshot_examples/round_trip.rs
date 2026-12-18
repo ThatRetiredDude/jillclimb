@@ -104,6 +104,67 @@ fn snapshots_resume_in_isolation() {
     }
 }
 
+/// Dropping earlier slots preserves mapped parameters, byte views, iterator
+/// positions and interned integers across a collection and a second save.
+#[test]
+fn compacted_stores_resume_identically() {
+    let policy = Policy::default();
+    let script = |text| run(compile(&Local, text, CompileOptions::default(), &policy)).unwrap();
+    let setup = script(include_str!("round_trip_cases/compacted_stores_setup.js"));
+    let step = script(include_str!("round_trip_cases/compacted_stores_step.js"));
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let original = Realm::new(&Local, &policy);
+        run(original.execute(&setup)).unwrap();
+        let fuel = original.used(Resource::Fuel).unwrap();
+        let mut output = Output::new(encoding);
+        let checkpoint = original.snapshot(&mut output).unwrap();
+        assert_eq!(checkpoint.budget().used(Resource::Fuel), fuel);
+        let restored = run(Realm::restore(
+            &Local,
+            &policy,
+            &checkpoint,
+            &mut output.input(),
+        ))
+        .unwrap();
+        let [a, b] = [&original, &restored].map(|instance| {
+            assert_eq!(run(instance.execute(&step)).unwrap(), Value::Boolean(true));
+            let mut output = Output::new(encoding);
+            let checkpoint = instance.snapshot(&mut output).unwrap();
+            (checkpoint, output)
+        });
+        assert_eq!(a.1.bytes(), b.1.bytes());
+        for &resource in Resource::ALL {
+            assert_eq!(a.0.budget().used(resource), b.0.budget().used(resource));
+        }
+    }
+}
+
+/// A weak key reached through another weak map keeps its value. A cycle
+/// reachable only through the keys must release its backing bytes.
+#[test]
+fn weak_tables_trace_only_reachable_keys() {
+    let policy = Policy::default();
+    let script = |text| run(compile(&Local, text, CompileOptions::default(), &policy)).unwrap();
+    let setup = script(include_str!("round_trip_cases/weak_tables_setup.js"));
+    let check = script(include_str!("round_trip_cases/weak_tables_check.js"));
+    let realm = Realm::new(&Local, &policy);
+    run(realm.execute(&setup)).unwrap();
+    let before = realm.used(Resource::MemoryBytes).unwrap();
+    let mut output = Output::new(Encoding::Fixed);
+    let checkpoint = realm.snapshot(&mut output).unwrap();
+    assert!(before >= checkpoint.budget().used(Resource::MemoryBytes) + 65536);
+    let restored = run(Realm::restore(
+        &Local,
+        &policy,
+        &checkpoint,
+        &mut output.input(),
+    ))
+    .unwrap();
+    for instance in [&realm, &restored] {
+        assert_eq!(run(instance.execute(&check)).unwrap(), Value::Boolean(true));
+    }
+}
+
 /// Interleaved generated suffixes do not alias their copied prefixes. Both
 /// codecs restore the original property keys, characters and spent fuel.
 #[test]
@@ -259,6 +320,7 @@ fn initialized_heap() {
                 ));
             })
             .unwrap();
+        let saved = realm.retain(Value::String(id)).unwrap();
         let checkpoint = realm.snapshot(&mut data).unwrap();
         let host = Local;
         let restored = run(Realm::restore(
@@ -268,8 +330,13 @@ fn initialized_heap() {
             &mut data.input(),
         ))
         .unwrap();
-        for instance in [&realm, &restored] {
-            assert_eq!(run(instance.execute(&program)).unwrap(), Value::String(id));
+        let copy = restored.claim(saved.id()).unwrap();
+        for (instance, handle) in [(&realm, &saved), (&restored, &copy)] {
+            let result = run(instance.execute(&program)).unwrap();
+            assert_eq!(result, handle.get().unwrap());
+            let Value::String(id) = result else {
+                panic!("expected guest string")
+            };
             instance
                 .with_string(id, |units| assert_eq!(units, [0xd800, 116, 101, 115, 116]))
                 .unwrap();
@@ -304,6 +371,8 @@ fn restore_on_small_stack() {
     let Value::String(id) = run(realm.execute(&program)).unwrap() else {
         panic!("expected string");
     };
+    let saved = realm.retain(Value::String(id)).unwrap();
+    let token = saved.id();
     let mut output = Output::new(Encoding::Varint);
     let checkpoint = realm.snapshot(&mut output).unwrap();
     std::thread::Builder::new()
@@ -316,6 +385,10 @@ fn restore_on_small_stack() {
                 &mut output.input(),
             ))
             .unwrap();
+            let captured = restored.claim(token).unwrap();
+            let Value::String(id) = captured.get().unwrap() else {
+                panic!("expected string")
+            };
             restored
                 .with_string(id, |units| {
                     assert!(units.iter().copied().eq("restored".encode_utf16()))
@@ -615,6 +688,7 @@ fn invalid_closure_references() {
     let Value::Object(id) = run(original.execute(&program)).unwrap() else {
         panic!("expected closure")
     };
+    let saved = original.retain(Value::Object(id)).unwrap();
     let mut output = Output::new(Encoding::Fixed);
     let checkpoint = original.snapshot(&mut output).unwrap();
     let mut input = output.input();
@@ -671,8 +745,9 @@ fn invalid_closure_references() {
         &mut output.input(),
     ))
     .unwrap();
+    let copy = valid.trusted_restored_object(saved.id()).unwrap();
     assert_eq!(
-        run(valid.call(id, Value::Undefined, &[Value::Number(2.0)])).unwrap(),
+        run(valid.call_object(&copy, Value::Undefined, &[Value::Number(2.0)])).unwrap(),
         Value::Number(3.0)
     );
 }
@@ -766,6 +841,7 @@ fn bigint_references() {
         let Value::BigInt(id) = run(original.execute(&setup)).unwrap() else {
             panic!("expected integer")
         };
+        let saved = original.retain(Value::BigInt(id)).unwrap();
         let mut output = Output::new(encoding);
         let checkpoint = original.snapshot(&mut output).unwrap();
         let host = Local;
@@ -776,7 +852,11 @@ fn bigint_references() {
             &mut output.input(),
         ))
         .unwrap();
-        for instance in [&original, &restored] {
+        let copied = restored.claim(saved.id()).unwrap();
+        for (instance, handle) in [(&original, &saved), (&restored, &copied)] {
+            let Value::BigInt(id) = handle.get().unwrap() else {
+                panic!("expected integer")
+            };
             instance
                 .with_bigint(id, |negative, limbs| {
                     assert!(negative);
@@ -818,11 +898,19 @@ fn invalid_bigint_references() {
     ))
     .unwrap();
     let realm = Realm::new(&Local, &policy);
-    let Value::BigInt(id) = run(realm.execute(&program)).unwrap() else {
-        panic!("expected integer")
-    };
+    run(realm.execute(&program)).unwrap();
     let mut output = Output::new(Encoding::Fixed);
     let checkpoint = realm.snapshot(&mut output).unwrap();
+    let read = run(compile(
+        &Local,
+        include_str!("round_trip_cases/read_n.js"),
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    let Value::BigInt(id) = run(realm.execute(&read)).unwrap() else {
+        panic!("expected integer")
+    };
     let mut input = output.input();
     let mut data = Vec::new();
     while let Some(atom) = input.read().unwrap() {
@@ -862,6 +950,9 @@ fn invalid_bigint_references() {
         &mut output.input(),
     ))
     .unwrap();
+    let Value::BigInt(id) = run(restored.execute(&read)).unwrap() else {
+        panic!("expected integer")
+    };
     restored
         .with_bigint(id, |negative, words| {
             assert!(!negative);
@@ -887,11 +978,19 @@ fn restored_function_scope() {
     let Value::Object(callee) = run(original.execute(&program)).unwrap() else {
         panic!("expected function");
     };
+    let saved_callee = original.retain(Value::Object(callee)).unwrap();
     let Value::Object(arrow) = run(original.call(callee, Value::Undefined, &[])).unwrap() else {
         panic!("expected arrow");
     };
+    let saved_arrow = original.retain(Value::Object(arrow)).unwrap();
     let mut output = Output::new(Encoding::Fixed);
     let checkpoint = original.snapshot(&mut output).unwrap();
+    let Value::Object(callee) = saved_callee.get().unwrap() else {
+        panic!("expected function")
+    };
+    let Value::Object(arrow) = saved_arrow.get().unwrap() else {
+        panic!("expected arrow")
+    };
     let mut input = output.input();
     let mut records = Vec::new();
     while let Some(record) = input.read().unwrap() {
@@ -937,9 +1036,11 @@ fn restored_function_scope() {
         &mut output.input(),
     ))
     .unwrap();
+    let callee = copy.trusted_restored_object(saved_callee.id()).unwrap();
+    let arrow = copy.claim(saved_arrow.id()).unwrap();
     assert_eq!(
-        run(copy.call(callee, Value::Undefined, &[])).unwrap(),
-        Value::Object(arrow)
+        run(copy.call_object(&callee, Value::Undefined, &[])).unwrap(),
+        arrow.get().unwrap()
     );
 }
 
@@ -957,9 +1058,7 @@ fn strict_receiver() {
     .unwrap();
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         let realm = Realm::new(&Local, &policy);
-        let Value::Object(arrow) = run(realm.execute(&program)).unwrap() else {
-            panic!("expected arrow");
-        };
+        let arrow = run(realm.execute_object(&program)).unwrap().unwrap();
         let mut output = Output::new(encoding);
         let checkpoint = realm.snapshot(&mut output).unwrap();
         let copy = run(Realm::restore(
@@ -969,9 +1068,10 @@ fn strict_receiver() {
             &mut output.input(),
         ))
         .unwrap();
-        for target in [&realm, &copy] {
+        let restored = copy.trusted_restored_object(arrow.id()).unwrap();
+        for (target, function) in [(&realm, &arrow), (&copy, &restored)] {
             assert_eq!(
-                run(target.call(arrow, Value::Null, &[])).unwrap(),
+                run(target.call_object(function, Value::Null, &[])).unwrap(),
                 Value::Number(7.0)
             );
         }
@@ -986,21 +1086,17 @@ fn constructor_scope_and_wrong_target() {
     let original = Realm::new(&Local, &policy);
     let eval = |src: &str| {
         let code = run(compile(&Local, src, CompileOptions::default(), &policy)).unwrap();
-        run(original.execute(&code)).unwrap()
+        original
+            .retain(run(original.execute(&code)).unwrap())
+            .unwrap()
     };
-    let Value::Object(class) = eval(include_str!(
+    let class = eval(include_str!(
         "round_trip_cases/constructor_scope_and_wrong_target.js"
-    )) else {
-        panic!()
-    };
-    let Value::Object(arrow) = eval(include_str!("round_trip_cases/read_obj_show.js")) else {
-        panic!()
-    };
-    let Value::String(string) = eval(include_str!(
+    ));
+    let arrow = eval(include_str!("round_trip_cases/read_obj_show.js"));
+    let string = eval(include_str!(
         "round_trip_cases/constructor_scope_and_wrong_target_2.js"
-    )) else {
-        panic!()
-    };
+    ));
     let object = eval(include_str!("round_trip_cases/read_obj.js"));
     for format in [Encoding::Fixed, Encoding::Varint] {
         let mut data = Output::new(format);
@@ -1012,10 +1108,21 @@ fn constructor_scope_and_wrong_target() {
             &mut data.input(),
         ))
         .unwrap();
+        let copied = copy.trusted_restored_object(arrow.id()).unwrap();
+        let receiver = copy.claim(object.id()).unwrap();
         assert_eq!(
-            run(copy.call(arrow, Value::Undefined, &[])).unwrap(),
-            object
+            run(copy.call_object(&copied, Value::Undefined, &[])).unwrap(),
+            receiver.get().unwrap()
         );
+        let Value::Object(class) = class.get().unwrap() else {
+            panic!()
+        };
+        let Value::Object(arrow) = arrow.get().unwrap() else {
+            panic!()
+        };
+        let Value::String(string) = string.get().unwrap() else {
+            panic!()
+        };
         let mut input = data.input();
         let mut records = Vec::new();
         while let Some(atom) = input.read().unwrap() {

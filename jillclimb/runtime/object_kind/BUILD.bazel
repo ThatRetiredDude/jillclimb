@@ -18,6 +18,7 @@ interpreter_library(
         "//jillclimb/runtime/builtins/typed_array",
         "//jillclimb/runtime/collection",
         "//jillclimb/runtime/disposal",
+        "//jillclimb/runtime/gc",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/jobs",
         "//jillclimb/runtime/value",

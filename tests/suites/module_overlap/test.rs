@@ -56,13 +56,14 @@ fn repeated_roots() {
                         panic!("missing evaluation promise");
                     };
                     assert_eq!(realm.promise_result(id).unwrap(), None);
+                    let promise = realm.retain(Value::Object(id)).unwrap().persist().unwrap();
                     let token = run(pin!(realm.execute(&script(&format!(
                         include_str!("cases/repeated_roots.js.in"),
                         i = i
                     )))))
                     .unwrap();
                     assert!(matches!(token, Value::Object(_)));
-                    (id, token)
+                    (promise, realm.retain(token).unwrap().persist().unwrap())
                 });
                 assert!(!run(pin!(realm.run_next_job())).unwrap());
                 roots
@@ -100,6 +101,12 @@ fn repeated_roots() {
                     run(pin!(realm.execute(&check))).unwrap(),
                     Value::Boolean(true)
                 );
+                let roots = roots.map(|(id, token)| {
+                    let Value::Object(id) = realm.claim(id).unwrap().get().unwrap() else {
+                        panic!("expected promise")
+                    };
+                    (id, realm.claim(token).unwrap().get().unwrap())
+                });
                 assert_eq!(
                     realm.promise_result(roots[1].0).unwrap(),
                     Some(Value::Undefined)

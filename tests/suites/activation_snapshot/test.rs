@@ -153,13 +153,17 @@ fn module_handlers_keep_result_identity() {
             let setup = include_str!("cases/module_handlers_keep_result_identity_setup.js");
             let reason = execute(&live, setup);
             assert!(matches!(reason, Value::Object(_)));
-            let start = || run(pin!(live.execute(&module))).unwrap();
-            let (Value::Object(a), Value::Object(b)) = (start(), start()) else {
-                panic!("missing evaluation promises");
+            let reason = live.retain(reason).unwrap().persist().unwrap();
+            let start = || {
+                let value = run(pin!(live.execute(&module))).unwrap();
+                let Value::Object(id) = value else {
+                    panic!("missing evaluation promise");
+                };
+                assert_eq!(live.promise_result(id).unwrap(), None);
+                live.retain(value).unwrap().persist().unwrap()
             };
+            let (a, b) = (start(), start());
             assert_ne!(a, b);
-            assert_eq!(live.promise_result(a).unwrap(), None);
-            assert_eq!(live.promise_result(b).unwrap(), None);
             let mut stream = Output::new(codecs[0]);
             let mut saved = live.snapshot(&mut stream).unwrap();
             // Keep the restore and two job futures out of the frame that owns
@@ -176,6 +180,14 @@ fn module_handlers_keep_result_identity() {
                 assert_eq!(next(&copy), ready);
                 if !ready {
                     for realm in [&live, &copy] {
+                        let reason = realm.claim(reason).unwrap().get().unwrap();
+                        let Value::Object(a) = realm.claim(a).unwrap().get().unwrap() else {
+                            panic!("missing first promise");
+                        };
+                        let Value::Object(b) = realm.claim(b).unwrap().get().unwrap() else {
+                            panic!("missing second promise");
+                        };
+                        assert_ne!(a, b);
                         assert_eq!(realm.promise_result(a).unwrap(), Some(Value::Undefined));
                         assert!(matches!(realm.promise_result(b),
                             Err(ExecutionError::Exception(value)) if value == reason));
@@ -221,11 +233,12 @@ fn reject_crossed_module_frames() {
             &policy,
         ))
         .unwrap();
-        let a = run(realm.execute(&code)).unwrap();
-        let b = run(realm.execute(&code)).unwrap();
-        let (Value::Object(a), Value::Object(b)) = (a, b) else {
-            panic!("missing evaluation promises");
+        let start = || {
+            let value = run(realm.execute(&code)).unwrap();
+            realm.retain(value).unwrap().persist().unwrap()
         };
+        let a = start();
+        let b = start();
         let mut stream = Stream::default();
         let checkpoint = realm.snapshot(&mut stream).unwrap();
         let frames: Vec<_> = stream
@@ -288,7 +301,10 @@ fn reject_crossed_module_frames() {
                 assert!(run(instance.run_next_job()).unwrap());
             }
             assert!(!run(instance.run_next_job()).unwrap());
-            for id in [a, b] {
+            for handle in [a, b] {
+                let Value::Object(id) = instance.claim(handle).unwrap().get().unwrap() else {
+                    panic!("missing evaluation promise");
+                };
                 assert!(matches!(
                     instance.promise_result(id),
                     Err(ExecutionError::Exception(Value::Number(42.0)))

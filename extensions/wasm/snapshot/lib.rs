@@ -6,14 +6,14 @@
 use core::mem::size_of;
 use core::pin::pin;
 
-use jillclimb::{ExecutionError, ExtensionId, ObjectId, Realm, Runtime};
+use jillclimb::{ExecutionError, ExtensionId, HandleId, Realm, Runtime};
 use willclimb::{
     self as wasm, Buffer, Error, Host, Limit, Limits, Module, ParseError, Policy, Record, Resource,
     SnapshotError, SnapshotReader, SnapshotWriter, Store, Value, module,
 };
 
-// Version 8 binds shared aliasing and detachment to a native memory.
-pub const SNAPSHOT_VERSION: u32 = 8;
+// Version 9 records the persistent host handle of the bridge binding.
+pub const SNAPSHOT_VERSION: u32 = 9;
 
 /// Fallible, in-memory storage for immutable modules. References must
 /// remain stable until the store is dropped. No I/O.
@@ -28,7 +28,7 @@ pub trait Modules: Host + Sized {
 pub struct Checkpoint {
     pub version: u32,
     pub store: wasm::Checkpoint,
-    pub binding: ObjectId,
+    pub binding: HandleId,
     pub limits: Limits,
     pub capacity: usize,
     pub modules: usize,
@@ -46,7 +46,10 @@ impl Checkpoint {
     where
         J: Runtime,
     {
-        realm.bind_function(realm.trusted_restored_object(self.binding)?, Some(service))
+        let binding = realm.trusted_restored_object(self.binding)?;
+        realm.bind_function(&binding, Some(service))?;
+        binding.persist().map_err(jillclimb::Fault::widen)?;
+        Ok(())
     }
 }
 
@@ -73,7 +76,7 @@ pub struct Restored<'a, H: Modules> {
 pub fn save<H>(
     store: &Store<'_, H>,
     modules: &[&Module<H>],
-    binding: ObjectId,
+    binding: HandleId,
     capacity: usize,
     limits: Limits,
     writer: &mut impl SnapshotWriter,

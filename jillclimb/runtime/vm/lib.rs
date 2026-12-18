@@ -20,10 +20,12 @@ use jillclimb_collection::{CollectionAccess, Collections};
 use jillclimb_cursor::Cursor;
 use jillclimb_environment::{BindingKind, EnvironmentAccess, Environments, SnapshotLink};
 use jillclimb_extension::{ExtensionHost, ExtensionId, HostBinding, OrdinaryProperty, OwnValue};
-use jillclimb_frames::{Arguments, Stack, StackHost, View};
+use jillclimb_frames::{Arguments, RegisterHost, Stack, StackHost, View};
 use jillclimb_functions::Invocation;
+use jillclimb_gc::{Gc, Space};
 use jillclimb_handler::Handler;
 use jillclimb_heap::{Heap, ObjectKind, ProxyKind};
+use jillclimb_host_roots::{HandleId, OwnedValue, Retain, RootHost, Roots};
 use jillclimb_import_permission::{ImportHost, ImportPermission};
 use jillclimb_intrinsic::{Builtin, Intrinsic, JsonMethod};
 use jillclimb_jobs::{Function as PromiseFunction, Job, JobHost, Jobs, Settlement};
@@ -53,10 +55,15 @@ use jillclimb_vm_step::Action;
 
 pub use jillclimb_realm_lease::Lock;
 
+// Amortize full tracing across allocations. Count both arena slots
+// and storage owned outside the arena, such as ArrayBuffer bytes.
+const MIN_GC_PRESSURE: usize = 8192;
+
 /// Execution services. Compiled programs never contain these capabilities.
 pub trait Runtime:
     BuiltinHost
     + ExtensionHost
+    + RootHost
     + EnvironmentAccess<EnvironmentError = <Self as Host>::Error>
     + ClockHost<<Self as Host>::Error>
     + EntropyHost<<Self as Host>::Error>
@@ -72,7 +79,9 @@ pub trait Runtime:
     + SecondaryRealmHost
     + CollectionAccess<CollectionError = <Self as Host>::Error>
 {
-    type Lock<T: Send>: Lock<T> + Send + Sync;
+    type GcSlots: AsMut<[jillclimb_gc::GcSlot]>;
+    /// Local scratch only. No I/O, callbacks or re-entry.
+    fn gc_slots(&self, len: usize) -> Result<Self::GcSlots, Fault<Self::Error>>;
 }
 
 /// One isolated guest instance. Cumulative execution charges survive calls.
@@ -81,14 +90,15 @@ pub trait Runtime:
 ///
 /// Host service grants require an `ObjectHandle` from this instance.
 /// Guest values, including thrown values and promise results, use numeric
-/// slots. Calls and inspection check slot contents but cannot detect equal
-/// slots from different instances. Keep these values with their issuer.
+/// slots. They expire when execution resumes or a snapshot starts.
+/// Use owned handles across these boundaries. Raw slot checks cannot
+/// distinguish a recycled slot or a different instance.
 pub struct Realm<'h, H: Runtime> {
     host: &'h H,
     imports: bool,
     agent: Option<Agent<'h>>,
     template: Option<&'h Pristine<H>>,
-    restored_slots: u32,
+    roots: Roots<'h, H>,
     state: H::Lock<Slot<State<H>>>,
 }
 
@@ -104,7 +114,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
             imports: host.imports().granted(),
             template: None,
             agent: None,
-            restored_slots: 0,
+            roots: Roots::new(host),
             state: H::Lock::occupied(Slot::new(state)),
         }
     }
@@ -117,8 +127,8 @@ impl<'h, H: Runtime> Realm<'h, H> {
         realm
     }
 
-    /// Export an idle realm. Store the returned checkpoint separately from
-    /// untrusted guest data. Discard partial output after any error.
+    /// Collect and export under one exclusive lease. Store the checkpoint
+    /// separately from untrusted guest data. Discard partial output on error.
     pub fn snapshot<W>(
         &self,
         writer: &mut W,
@@ -133,7 +143,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
         match self.snapshot_blocker(state)? {
             Some(SnapshotBlocker::ExternalWait) => Err(SnapshotError::Busy),
             Some(SnapshotBlocker::Disposal) => Err(Fault::Unsupported.into()),
-            None => self.export(state, writer),
+            None => self.export(lease.into_write(self), writer),
         }
     }
 
@@ -141,7 +151,8 @@ impl<'h, H: Runtime> Realm<'h, H> {
     /// can be serialized. Keep polling and funding the active operation,
     /// drive async disposal jobs and deliver or expire external atomic waits.
     /// The waiter runs no guest code and leaves the writer untouched while
-    /// waiting. A wake requests a recheck without reserving the next turn.
+    /// waiting. Once the realm is idle, request any missing memory credit
+    /// for the trace without charging guest fuel.
     ///
     /// Only one waiter can register. A second returns `Busy`. Dropping
     /// the future withdraws the request. Permanent errors are returned
@@ -154,7 +165,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
         W: Writer + Send,
     {
         let wait = SnapshotWait::new(&self.state).ok_or(SnapshotError::Busy)?;
-        poll_fn(|cx| {
+        let mut lease = poll_fn(|cx| {
             let lease = wait.acquire(cx.waker());
             if self.host.cancelled() {
                 return Poll::Ready(Err(Fault::Cancelled.into()));
@@ -166,9 +177,22 @@ impl<'h, H: Runtime> Realm<'h, H> {
             if self.snapshot_blocker(state)?.is_some() {
                 return Poll::Pending;
             }
-            Poll::Ready(self.export(state, writer))
+            Poll::Ready(Ok::<_, SnapshotError<H::Error, W::Error>>(
+                lease.into_write(self),
+            ))
         })
-        .await
+        .await?;
+        let (state, _) = lease.edit().ok_or(Fault::InvalidState)?;
+        let (stores, budget) = state.collector();
+        let (_, count, bytes) = stores.size().map_err(Fault::widen)?;
+        if !stores.empty(self, count) {
+            // A tighter fuel limit must not block a checkpoint.
+            let mut setup = budget.host_setup();
+            pin!(setup.budget().memory(self.host, bytes))
+                .await
+                .map_err(jillclimb_policy::Stop::fault)?;
+        }
+        self.export(lease, writer)
     }
 
     /// After publishing host cancellation, wake a parked snapshot waiter.
@@ -201,13 +225,17 @@ impl<'h, H: Runtime> Realm<'h, H> {
 
     fn export<W>(
         &self,
-        state: &State<H>,
+        mut lease: WriteLease<'_, State<H>, H::Lock<Slot<State<H>>>>,
         writer: &mut W,
     ) -> Result<Checkpoint, SnapshotError<H::Error, W::Error>>
     where
         W: Writer,
     {
+        let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
+        state.collect(self, changes)?;
+        let state = &*state;
         let State {
+            gc_threshold: _,
             budget,
             heap,
             environments,
@@ -249,6 +277,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
             }
             .write(&mut out, suspensions)?;
         }
+        self.roots.write(&mut out)?;
         out.finish()
     }
 
@@ -281,46 +310,74 @@ impl<'h, H: Runtime> Realm<'h, H> {
         R: Reader,
     {
         let mut state = State::new(policy);
-        pin!(state.restore(host, policy, checkpoint, reader)).await?;
-        let restored_slots = match &state.heap {
-            Some(heap) => heap.slot_count()?,
-            None => 0,
-        };
+        let roots = Roots::new(host);
+        pin!(state.restore(host, policy, checkpoint, reader, &roots)).await?;
         let mut realm = Self::with_state(host, state);
-        realm.restored_slots = restored_slots;
+        realm.roots = roots;
         Ok(realm)
     }
 
-    /// Recover an identity saved by the host alongside this exact snapshot.
-    /// The caller must authenticate the slot and snapshot together. Never
-    /// import a slot selected by guest code or by an untrusted reader.
+    /// Recover a host identity authenticated alongside this exact snapshot.
+    /// Never take an ID from guest code or an untrusted reader.
     pub fn trusted_restored_object(
+        &self,
+        id: HandleId,
+    ) -> Result<ObjectHandle<'_>, ExecutionError<H::Error>> {
+        let lease = ReadLease::new(&self.state).ok_or(ExecutionError::Busy)?;
+        lease.state().ok_or(Fault::InvalidState)?;
+        Ok(ObjectHandle(
+            self.roots.claim(id, true).map_err(Fault::widen)?,
+        ))
+    }
+
+    /// Upgrade a slot authenticated alongside a pre-v36 checkpoint.
+    /// Call immediately after restore. The first compaction invalidates
+    /// all legacy slots, and current checkpoints accept only handle IDs.
+    pub fn trusted_legacy_object(
         &self,
         id: ObjectId,
     ) -> Result<ObjectHandle<'_>, ExecutionError<H::Error>> {
-        if id.index() >= self.restored_slots {
+        let mut lease = WriteLease::new(&self.state, self).ok_or(ExecutionError::Busy)?;
+        let (state, _) = lease.edit().ok_or(Fault::InvalidState)?;
+        if !self.roots.legacy(id) {
             return Err(Fault::InvalidState.into());
         }
-        let Some(lease) = ReadLease::new(&self.state) else {
-            return Err(ExecutionError::Busy);
-        };
-        let state = lease.state().ok_or(Fault::InvalidState)?;
         state.heap.as_ref().ok_or(Fault::InvalidState)?.kind(id)?;
-        Ok(self.object_handle(id))
+        Ok(ObjectHandle(
+            self.own(&mut state.budget, Value::Object(id))?,
+        ))
     }
 
-    const fn object_handle(&self, id: ObjectId) -> ObjectHandle<'_> {
-        ObjectHandle {
-            owner: &self.restored_slots,
-            id,
-        }
+    /// Claim a value persisted by the host or carried over a restore.
+    /// Dropping the returned handle releases this reservation.
+    pub fn claim(&self, id: HandleId) -> Result<OwnedValue<'_>, ExecutionError<H::Error>> {
+        let lease = ReadLease::new(&self.state).ok_or(ExecutionError::Busy)?;
+        lease.state().ok_or(Fault::InvalidState)?;
+        Ok(self.roots.claim(id, false).map_err(Fault::widen)?)
     }
 
-    fn local_object(&self, object: ObjectHandle<'_>) -> Result<ObjectId, Fault<H::Error>> {
-        if !core::ptr::eq(object.owner, &raw const self.restored_slots) {
+    /// Keep a current value across execution and snapshots. Raw slots are
+    /// temporary. The caller must exclude intervening realm operations.
+    pub fn retain(&self, value: Value) -> Result<OwnedValue<'_>, ExecutionError<H::Error>> {
+        let mut lease = WriteLease::new(&self.state, self).ok_or(ExecutionError::Busy)?;
+        let (state, _) = lease.edit().ok_or(Fault::InvalidState)?;
+        validate_root(state.heap.as_ref(), &state.integers, value)?;
+        Ok(self.own(&mut state.budget, value)?)
+    }
+
+    fn own(&self, budget: &mut Budget, value: Value) -> Result<OwnedValue<'_>, Fault<H::Error>> {
+        let (owned, delta) = self
+            .roots
+            .retain(value, jillclimb_host_roots::room(budget))?;
+        budget.charge(self.host, Resource::MemoryBytes, delta)?;
+        Ok(owned)
+    }
+
+    fn local_object(&self, object: &ObjectHandle<'_>) -> Result<ObjectId, Fault<Infallible>> {
+        let Value::Object(id) = self.roots.local(&object.0)? else {
             return Err(Fault::InvalidState);
-        }
-        Ok(object.id)
+        };
+        Ok(id)
     }
 
     /// Read an idle realm's current charge without spending fuel. Live
@@ -353,14 +410,17 @@ impl<'h, H: Runtime> Realm<'h, H> {
     /// from this realm. Existing own properties cannot be replaced.
     pub async fn install(
         &self,
-        parent: Option<ObjectHandle<'_>>,
+        parent: Option<&ObjectHandle<'_>>,
         name: &str,
         binding: HostBinding,
     ) -> Result<ObjectHandle<'_>, ExecutionError<H::Error>> {
-        let parent = parent.map(|handle| self.local_object(handle)).transpose()?;
         let Some(mut lease) = WriteLease::new(&self.state, self) else {
             return Err(ExecutionError::Busy);
         };
+        let parent = parent
+            .map(|handle| self.local_object(handle))
+            .transpose()
+            .map_err(Fault::widen)?;
         let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
         let heap = pin!(self.heap(&mut state.budget, &mut state.heap)).await?;
         let mut setup = state.budget.host_setup();
@@ -375,7 +435,9 @@ impl<'h, H: Runtime> Realm<'h, H> {
         .await?;
         changes.mark();
         changes.publish(self.host, setup.budget())?;
-        Ok(self.object_handle(object))
+        Ok(ObjectHandle(
+            self.own(setup.budget(), Value::Object(object))?,
+        ))
     }
 
     /// Explicitly bind a host function or revoke all its aliases with
@@ -383,13 +445,13 @@ impl<'h, H: Runtime> Realm<'h, H> {
     /// the service or the identity to authorize from an untrusted snapshot.
     pub fn bind_function(
         &self,
-        object: ObjectHandle<'_>,
+        object: &ObjectHandle<'_>,
         service: Option<ExtensionId>,
     ) -> Result<(), ExecutionError<H::Error>> {
-        let object = self.local_object(object)?;
         let Some(mut lease) = WriteLease::new(&self.state, self) else {
             return Err(ExecutionError::Busy);
         };
+        let object = self.local_object(object).map_err(Fault::widen)?;
         let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
         let heap = state.heap.as_mut().ok_or(Fault::InvalidState)?;
         state.budget.check(self.host)?;
@@ -411,10 +473,9 @@ impl<'h, H: Runtime> Realm<'h, H> {
     /// known objects from this instance. This is a one-time operation.
     pub async fn bind_shared(
         &self,
-        object: ObjectHandle<'_>,
+        object: &ObjectHandle<'_>,
         key: SharedId,
     ) -> Result<(), BindError<H::Error>> {
-        let object = self.local_object(object)?;
         self.bind_shared_inner(object, key)
             .await
             .map_err(|e| e.map_fault(Fault::widen))
@@ -422,12 +483,13 @@ impl<'h, H: Runtime> Realm<'h, H> {
 
     async fn bind_shared_inner(
         &self,
-        object: ObjectId,
+        object: &ObjectHandle<'_>,
         key: SharedId,
     ) -> Result<(), BindError<Infallible>> {
         let Some(mut lease) = WriteLease::new(&self.state, self) else {
             return Err(BindError::Busy);
         };
+        let object = self.local_object(object)?;
         let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
         let heap = state.heap.as_ref().ok_or(BindError::WrongKind)?;
         let mut setup = state.budget.host_setup();
@@ -540,10 +602,10 @@ impl<'h, H: Runtime> Realm<'h, H> {
     /// Any guest slots in the result belong to this instance.
     pub fn inspect_object(
         &self,
-        object: ObjectHandle<'_>,
+        object: &ObjectHandle<'_>,
         key: &[u16],
     ) -> Result<Option<OrdinaryProperty>, ExecutionError<H::Error>> {
-        self.inspect_ordinary(self.local_object(object)?, key)
+        self.inspect_inner(|| self.local_object(object).map_err(Fault::widen), key)
     }
 
     /// Inspect a realm-local ordinary object, error or guest function under the
@@ -554,9 +616,17 @@ impl<'h, H: Runtime> Realm<'h, H> {
         object: ObjectId,
         key: &[u16],
     ) -> Result<Option<OrdinaryProperty>, ExecutionError<H::Error>> {
+        self.inspect_inner(|| Ok(object), key)
+    }
+    fn inspect_inner(
+        &self,
+        resolve: impl FnOnce() -> Result<ObjectId, Fault<H::Error>>,
+        key: &[u16],
+    ) -> Result<Option<OrdinaryProperty>, ExecutionError<H::Error>> {
         let Some(mut lease) = WriteLease::new(&self.state, self) else {
             return Err(ExecutionError::Busy);
         };
+        let object = resolve()?;
         let (state, _) = lease.edit().ok_or(Fault::InvalidState)?;
         let heap = state.heap.as_ref().ok_or(Fault::InvalidState)?;
         state.budget.check(self.host)?;
@@ -818,9 +888,8 @@ impl<'h, H: Runtime> Realm<'h, H> {
                 Err(ExecutionError::Exception(value))
             }
         };
-        frame.charge_fuel(host, 0).await?;
-        changes.publish(host, &mut frame)?;
-        result
+        drop(frame);
+        state.finish(self, changes, result).await
     }
 
     /// Install a trusted host API implemented in JavaScript. Its frames
@@ -847,31 +916,83 @@ impl<'h, H: Runtime> Realm<'h, H> {
         .await?;
         changes.mark();
         let result = pin!(self.drive(state, Entry::Adapter(adapter), changes)).await;
-        state.finish(self.host, changes, result).await.map(|_| ())
+        state.finish(self, changes, result).await.map(|_| ())
     }
 
     /// Run a program and identify its result for a possible host grant.
     /// A primitive result yields `None`. Check that the program selects the
     /// intended object before authorizing any service or shared block.
-    pub async fn execute_object<B>(
+    pub fn execute_object<B>(
         &self,
         program: &Program<B>,
-    ) -> Result<Option<ObjectHandle<'_>>, ExecutionError<H::Error>>
+    ) -> impl Future<Output = Result<Option<ObjectHandle<'_>>, ExecutionError<H::Error>>> + Send
     where
         B: AsRef<[u8]> + Sync,
     {
-        let value = pin!(self.execute(program)).await?;
-        if let Value::Object(id) = value {
-            Ok(Some(self.object_handle(id)))
-        } else {
-            Ok(None)
+        self.evaluate(program, move |budget, result| {
+            let value = result?;
+            if matches!(value, Value::Object(_)) {
+                Ok(Some(ObjectHandle(self.own(budget, value)?)))
+            } else {
+                Ok(None)
+            }
+        })
+    }
+
+    /// Root either completion before releasing the execution lease.
+    pub fn execute_owned<B>(
+        &self,
+        program: &Program<B>,
+    ) -> impl Future<Output = Result<OwnedValue<'_>, ExecutionError<H::Error, OwnedValue<'_>>>> + Send
+    where
+        B: AsRef<[u8]> + Sync,
+    {
+        self.evaluate(program, move |budget, result| {
+            self.own_result(budget, result)
+        })
+    }
+
+    fn own_result(
+        &self,
+        budget: &mut Budget,
+        result: Result<Value, ExecutionError<H::Error>>,
+    ) -> Result<OwnedValue<'_>, ExecutionError<H::Error, OwnedValue<'_>>> {
+        match result {
+            Ok(value) => Ok(self.own(budget, value)?),
+            Err(ExecutionError::Exception(value)) => {
+                Err(ExecutionError::Exception(self.own(budget, value)?))
+            }
+            Err(ExecutionError::Busy) => Err(ExecutionError::Busy),
+            Err(ExecutionError::JobCallLimit) => Err(ExecutionError::JobCallLimit),
+            Err(ExecutionError::Fault(error)) => Err(ExecutionError::Fault(error)),
         }
     }
 
     /// Run verified instructions without consuming or reparsing the program.
     /// Concurrent or recursive calls on this realm fail immediately.
-    /// For modules the result follows `execute_module`.
-    pub async fn execute<B>(&self, program: &Program<B>) -> Result<Value, ExecutionError<H::Error>>
+    /// For modules the result follows `execute_module`. Use `execute_owned`
+    /// to keep a result or exception across another execution or snapshot.
+    pub fn execute<B>(
+        &self,
+        program: &Program<B>,
+    ) -> impl Future<Output = Result<Value, ExecutionError<H::Error>>> + Send
+    where
+        B: AsRef<[u8]> + Sync,
+    {
+        self.evaluate(program, |_, result| result)
+    }
+
+    // Finish within the same lease. Returning this future directly also
+    // avoids copying a large interpreter future onto the native stack.
+    async fn evaluate<B, T, V>(
+        &self,
+        program: &Program<B>,
+        complete: impl FnOnce(
+            &mut Budget,
+            Result<Value, ExecutionError<H::Error>>,
+        ) -> Result<T, ExecutionError<H::Error, V>>
+        + Send,
+    ) -> Result<T, ExecutionError<H::Error, V>>
     where
         B: AsRef<[u8]> + Sync,
     {
@@ -885,31 +1006,40 @@ impl<'h, H: Runtime> Realm<'h, H> {
         let entry = match root.options().goal {
             Goal::Eval => return Err(Fault::InvalidState.into()),
             Goal::Script => Entry::Script(&root),
-            Goal::Module => {
-                jillclimb_modules::standalone(self.host, &mut state.budget, &root)?;
-                let code = pin!(jillclimb_modules::retain(
-                    self.host,
-                    &mut state.budget,
-                    &mut state.programs,
-                    &root
-                ))
-                .await?;
-                changes.mark();
-                let heap = pin!(self.heap(&mut state.budget, &mut state.heap)).await?;
-                let instance = pin!(Instance::instantiate(
-                    self.host,
-                    &mut state.budget,
-                    heap,
-                    &mut state.environments,
-                    &state.programs,
-                    code,
-                ))
-                .await?;
-                Entry::Module(instance)
-            }
+            Goal::Module => Entry::Module(pin!(self.standalone(state, &root, changes)).await?),
         };
         let result = pin!(self.drive(state, entry, changes)).await;
-        state.finish(self.host, changes, result).await
+        let result = pin!(state.finish(self, changes, result)).await;
+        complete(&mut state.budget, result)
+    }
+
+    // Keep module setup temporaries off the native script execution stack.
+    async fn standalone(
+        &self,
+        state: &mut State<H>,
+        root: &Program<&[u8]>,
+        changes: &mut Changes,
+    ) -> Result<Instance, Fault<H::Error>> {
+        jillclimb_modules::standalone(self.host, &mut state.budget, root)?;
+        let code = pin!(jillclimb_modules::retain(
+            self.host,
+            &mut state.budget,
+            &mut state.programs,
+            root
+        ))
+        .await?;
+        changes.mark();
+        let heap = pin!(self.heap(&mut state.budget, &mut state.heap)).await?;
+        let instance = pin!(Instance::instantiate(
+            self.host,
+            &mut state.budget,
+            heap,
+            &mut state.environments,
+            &state.programs,
+            code,
+        ))
+        .await?;
+        Ok(instance)
     }
 
     /// Link an explicitly authorized graph of source-text modules. Bindings
@@ -945,7 +1075,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
             Err(LinkError::Fault(error)) => return Err(error.into()),
         };
         let result = pin!(self.evaluate_modules(state, modules, changes)).await;
-        Ok(state.finish(host, changes, result).await?)
+        Ok(state.finish(self, changes, result).await?)
     }
 
     /// Both entry points use the same postorder, including abrupt completion
@@ -1254,12 +1384,61 @@ impl<'h, H: Runtime> Realm<'h, H> {
     /// arguments and result use guest values local to this instance.
     pub async fn call_object(
         &self,
-        callee: ObjectHandle<'_>,
+        callee: &ObjectHandle<'_>,
         receiver: Value,
         args: &[Value],
     ) -> Result<Value, ExecutionError<H::Error>> {
-        let callee = self.local_object(callee)?;
-        pin!(self.call(callee, receiver, args)).await
+        let mut lease = WriteLease::new(&self.state, self).ok_or(ExecutionError::Busy)?;
+        let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
+        let callee = self.local_object(callee).map_err(Fault::widen)?;
+        pin!(self.invoke(state, changes, callee, receiver, args)).await
+    }
+
+    /// Resolve all owned inputs under the execution lease and retain either
+    /// completion before another operation can move the heap.
+    pub async fn call_owned(
+        &self,
+        callee: &OwnedValue<'_>,
+        receiver: Option<&OwnedValue<'_>>,
+        args: &[&OwnedValue<'_>],
+    ) -> Result<OwnedValue<'_>, ExecutionError<H::Error, OwnedValue<'_>>> {
+        let mut lease = WriteLease::new(&self.state, self).ok_or(ExecutionError::Busy)?;
+        let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
+        let Value::Object(callee) = self.roots.local(callee).map_err(Fault::widen)? else {
+            return Err(Fault::InvalidState.into());
+        };
+        let receiver = receiver
+            .map(|v| self.roots.local(v))
+            .transpose()
+            .map_err(Fault::widen)?
+            .unwrap_or(Value::Undefined);
+        let bytes = args
+            .len()
+            .checked_mul(size_of::<Value>())
+            .ok_or(Fault::Overflow)?;
+        let mut inputs = None;
+        if !args.is_empty() {
+            let (mut buffer, guard) = pin!(state.budget.storage(self.host, args.len(), || {
+                self.host.register_provider().registers(args.len())
+            }))
+            .await
+            .map_err(|e| e.map_host(Into::into))?;
+            for (i, v) in args.iter().enumerate() {
+                *buffer.as_mut().get_mut(i).ok_or(Fault::Capacity)? =
+                    self.roots.local(v).map_err(Fault::widen)?;
+            }
+            inputs = Some(buffer);
+            guard.keep();
+            changes.mark();
+        }
+        let values = inputs.as_ref().map_or(&[][..], AsRef::as_ref);
+        if values.len() != args.len() {
+            return Err(Fault::Capacity.into());
+        }
+        let result = pin!(self.invoke(state, changes, callee, receiver, values)).await;
+        drop(inputs);
+        state.budget.release(Resource::MemoryBytes, bytes)?;
+        self.own_result(&mut state.budget, result)
     }
 
     /// Invoke a guest function by slot. The caller must ensure the callee,
@@ -1275,6 +1454,17 @@ impl<'h, H: Runtime> Realm<'h, H> {
             return Err(ExecutionError::Busy);
         };
         let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
+        pin!(self.invoke(state, changes, callee, receiver, args)).await
+    }
+
+    async fn invoke(
+        &self,
+        state: &mut State<H>,
+        changes: &mut Changes,
+        callee: ObjectId,
+        receiver: Value,
+        args: &[Value],
+    ) -> Result<Value, ExecutionError<H::Error>> {
         state.budget.enter(self.host).await?;
         let host = self.host;
         state.budget.check(host)?;
@@ -1295,7 +1485,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
             destination: None,
         };
         let result = pin!(self.drive(state, Entry::Call(call, args), changes)).await;
-        state.finish(host, changes, result).await
+        state.finish(self, changes, result).await
     }
 
     /// Poll the earliest atomic timeout once, using the executing host's
@@ -1374,7 +1564,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
         if result != Value::Undefined {
             return Err(Fault::InvalidState.into());
         }
-        state.finish(host, changes, Ok(result)).await.map(|_| true)
+        state.finish(self, changes, Ok(result)).await.map(|_| true)
     }
 
     /// Inspect a dynamic load only if it is at the head of the job queue.
@@ -1522,9 +1712,10 @@ impl<'h, H: Runtime> Realm<'h, H> {
             result
         ))
         .await?;
-        state.budget.charge_fuel(host, 0).await?;
-        changes.publish(host, &mut state.budget)?;
-        Ok(true)
+        state
+            .finish(self, changes, Ok(Value::Undefined))
+            .await
+            .map(|_| true)
     }
 
     /// Observe a realm-local Promise without invoking guest methods or
@@ -1593,7 +1784,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
         if result.is_ok() {
             pin!(self.advance_modules(state, changes)).await?;
         }
-        state.finish(self.host, changes, result).await.map(|_| true)
+        state.finish(self, changes, result).await.map(|_| true)
     }
 
     async fn drive(
@@ -1617,6 +1808,9 @@ impl<'h, H: Runtime> Realm<'h, H> {
         let (budget, work) = json.split();
         let mut capturing = state.jobs.capture()?;
         let mut stores = Stores {
+            roots: &self.roots,
+            gc_threshold: &mut state.gc_threshold,
+            suspensions: &mut state.suspensions,
             heap: &mut state.heap,
             environments: &mut state.environments,
             programs: &mut state.programs,
@@ -1641,6 +1835,21 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     return Err(ExecutionError::Fault(fault));
                 }
             }
+            // Collect before capturing a source that may move with its program.
+            let mut can_collect = matches!(flow, Flow::Run) && root.is_some() && staged.is_empty();
+            if let Some(script) = root
+                && can_collect
+                && stores.collection_due(stack.budget())?
+            {
+                can_collect = pin!(stores.collect_script(
+                    self,
+                    &mut stack,
+                    script,
+                    &mut state.modules,
+                    changes
+                ))
+                .await?;
+            }
             // Dispatch and suspension can pop the issuing frame. Transparent
             // native calls leave their defining caller on the stack.
             let source = if stack.is_empty() {
@@ -1651,7 +1860,9 @@ impl<'h, H: Runtime> Realm<'h, H> {
             // One pending dispatch result avoids duplicating large temporaries
             // for each handler in an unoptimized native frame.
             let next = match flow {
-                Flow::Run => pin!(self.guest(&mut stack, root, &mut stores, changes)).await,
+                Flow::Run => {
+                    pin!(self.guest(&mut stack, root, &mut stores, changes, can_collect)).await
+                }
                 Flow::Call(action) => {
                     pin!(stores.call(host, &mut stack, &state.modules, changes, action)).await
                 }
@@ -1662,7 +1873,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
                         heap: stores.heap.as_mut().ok_or(Fault::InvalidState)?,
                         jobs: stores.jobs,
                         programs: stores.programs,
-                        suspensions: &mut state.suspensions,
+                        suspensions: stores.suspensions,
                     };
                     pin!(functions.run(&mut stack, action)).await
                 }
@@ -1672,7 +1883,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
                         host,
                         heap: stores.heap.as_mut().ok_or(Fault::InvalidState)?,
                         programs: stores.programs,
-                        suspensions: &mut state.suspensions,
+                        suspensions: stores.suspensions,
                     };
                     pin!(generators.run(&mut stack, action)).await
                 }
@@ -1744,21 +1955,26 @@ impl<'h, H: Runtime> Realm<'h, H> {
         root: Option<&Program<&[u8]>>,
         stores: &mut Stores<'_, H>,
         changes: &mut Changes,
+        can_collect: bool,
     ) -> Result<Flow, Fault<H::Error>> {
         let host = self.host;
-        let Stores {
-            programs,
-            heap,
-            environments,
-            integers,
-            buffers,
-            jobs,
-            ..
-        } = stores;
-        if let Some(heap) = heap.as_mut() {
-            stack.top()?.context.activate(heap, environments)?;
+        if let Some(heap) = stores.heap.as_mut() {
+            stack.top()?.context.activate(heap, stores.environments)?;
         }
         loop {
+            // Return to dispatch with no instruction or native temporaries.
+            if can_collect && stores.collection_due(stack.budget())? {
+                return Ok(Flow::Run);
+            }
+            let Stores {
+                programs,
+                heap,
+                environments,
+                integers,
+                buffers,
+                jobs,
+                ..
+            } = stores;
             let View {
                 budget,
                 context,
@@ -1915,26 +2131,30 @@ pub enum UnhandledRejections {
     Multiple,
 }
 
-/// A live object identity for authorizing host services. Borrowing a
-/// nonzero-sized field prevents the instance from moving or its address
-/// from being reused while a handle is live, even across different hosts.
-#[derive(Clone, Copy, Debug, Eq)]
-pub struct ObjectHandle<'r> {
-    owner: &'r u32,
-    id: ObjectId,
-}
+/// An owned root with realm-local authority to bind a service.
+#[derive(Debug, Eq, PartialEq)]
+pub struct ObjectHandle<'r>(OwnedValue<'r>);
 
-impl ObjectHandle<'_> {
-    /// Raw guest slot, with no owner information. To recover this identity
-    /// after restore, authenticate the slot alongside its snapshot.
-    pub const fn id(self) -> ObjectId {
-        self.id
+impl<'r> ObjectHandle<'r> {
+    pub const fn as_value(&self) -> &OwnedValue<'r> {
+        &self.0
     }
-}
 
-impl PartialEq for ObjectHandle<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        core::ptr::eq(self.owner, other.owner) && self.id == other.id
+    pub const fn id(&self) -> HandleId {
+        self.0.id()
+    }
+    /// Temporary raw slot. It can move during execution or a snapshot.
+    pub fn get(&self) -> Result<ObjectId, Fault<Infallible>> {
+        let Value::Object(id) = self.0.get()? else {
+            return Err(Fault::InvalidState);
+        };
+        Ok(id)
+    }
+    pub fn try_clone(&self) -> Result<Self, Fault<Infallible>> {
+        Ok(Self(self.0.try_clone()?))
+    }
+    pub fn persist(self) -> Result<HandleId, Fault<Infallible>> {
+        self.0.persist()
     }
 }
 
@@ -2077,6 +2297,7 @@ impl<H: Runtime> Retirement<State<H>> for Realm<'_, H> {
 }
 
 struct State<H: Runtime> {
+    gc_threshold: usize,
     budget: Budget,
     heap: Option<Heap<H>>,
     environments: Environments<H>,
@@ -2093,6 +2314,7 @@ impl<H: Runtime> State<H> {
     fn new(policy: &Policy) -> Self {
         Self {
             budget: Budget::new(policy),
+            gc_threshold: MIN_GC_PRESSURE,
             heap: None,
             environments: Environments::<H>::new(),
             programs: Programs::new(),
@@ -2139,6 +2361,7 @@ impl<H: Runtime> State<H> {
         policy: &Policy,
         checkpoint: &Checkpoint,
         reader: &mut R,
+        roots: &Roots<'_, H>,
     ) -> Result<(), SnapshotError<H::Error, R::Error>>
     where
         R: Reader,
@@ -2154,6 +2377,15 @@ impl<H: Runtime> State<H> {
             return Err(SnapshotRecordError::RealmFlag.into());
         }
         pin!(self.restore_links(host, &mut input)).await?;
+        if input.legacy_gc() {
+            if let Some(heap) = &self.heap {
+                roots.restore_legacy(heap.slot_count()?);
+            }
+        } else {
+            roots.restore(&mut input, &mut self.budget, |v| {
+                validate_root(self.heap.as_ref(), &self.integers, v)
+            })?;
+        }
         self.finish_restore(host, input, secondary)
     }
 
@@ -2167,6 +2399,14 @@ impl<H: Runtime> State<H> {
     where
         R: Reader,
     {
+        self.gc_threshold = gc_limit(
+            self.heap.as_ref(),
+            &self.integers,
+            &self.environments,
+            &self.collections,
+            &self.budget,
+        )
+        .map_err(Fault::widen)?;
         input.reconcile(&self.budget)?;
         input.finish()?;
         if secondary {
@@ -2627,12 +2867,59 @@ impl<H: Runtime> State<H> {
         Ok(())
     }
 
+    const fn collector(&mut self) -> (Collector<'_, H>, &mut Budget) {
+        (
+            Collector {
+                heap: &mut self.heap,
+                programs: &mut self.programs,
+                environments: &mut self.environments,
+                jobs: &mut self.jobs,
+                integers: &mut self.integers,
+                buffers: &mut self.buffers,
+                collections: &mut self.collections,
+                suspensions: &mut self.suspensions,
+                modules: &mut self.modules,
+                threshold: &mut self.gc_threshold,
+            },
+            &mut self.budget,
+        )
+    }
+
+    /// Snapshot work is bounded by storage and cancellation, without
+    /// consuming the guest's fuel or requesting a new host grant.
+    fn collect(
+        &mut self,
+        realm: &Realm<'_, H>,
+        changes: &mut Changes,
+    ) -> Result<(), Fault<H::Error>> {
+        let (mut stores, budget) = self.collector();
+        let mut output = Value::Undefined;
+        stores.collect(realm, &mut Boundary::Idle(budget, &mut output), changes)?;
+        changes.publish(realm.host, budget)
+    }
+
     async fn finish(
         &mut self,
-        host: &H,
+        realm: &Realm<'_, H>,
         changes: &mut Changes,
-        result: Result<Value, ExecutionError<H::Error>>,
+        mut result: Result<Value, ExecutionError<H::Error>>,
     ) -> Result<Value, ExecutionError<H::Error>> {
+        let host = realm.host;
+        if let Ok(value) | Err(ExecutionError::Exception(value)) = &mut result
+            && gc_pressure(
+                self.heap.as_ref(),
+                &self.integers,
+                &self.environments,
+                &self.collections,
+                &self.budget,
+            )
+            .map_err(Fault::widen)?
+                >= self.gc_threshold
+            && realm.snapshot_blocker(self)?.is_none()
+        {
+            let (mut stores, budget) = self.collector();
+            pin!(stores.automatic(realm, Boundary::Idle(budget, value), changes)).await?;
+        }
         // Destruction of any temporary host-owned buffers may signal
         // cancellation. Check once more before exposing guest state.
         if matches!(result, Ok(_) | Err(ExecutionError::Exception(_))) {
@@ -2643,9 +2930,215 @@ impl<H: Runtime> State<H> {
     }
 }
 
+enum Boundary<'a, 'b, H: Runtime> {
+    Idle(&'a mut Budget, &'a mut Value),
+    Script(&'a mut Stack<'b, H, Activation>, &'a Program<&'a [u8]>),
+}
+
+impl<H: Runtime> Boundary<'_, '_, H> {
+    const fn budget(&mut self) -> &mut Budget {
+        match self {
+            Self::Idle(budget, _) => budget,
+            Self::Script(stack, _) => stack.budget(),
+        }
+    }
+
+    fn trace(&mut self, programs: &Programs<H>, gc: &mut Gc<'_>) -> jillclimb_gc::Result {
+        match self {
+            Self::Idle(_, value) => {
+                **value = gc.value(**value)?;
+                Ok(())
+            }
+            Self::Script(stack, root) => {
+                jillclimb_activation_snapshot::gc_stack(stack, programs, Some(root), gc)
+            }
+        }
+    }
+}
+
+struct Collector<'a, H: Runtime> {
+    heap: &'a mut Option<Heap<H>>,
+    environments: &'a mut Environments<H>,
+    programs: &'a mut Programs<H>,
+    jobs: &'a mut Jobs<H>,
+    integers: &'a mut BigInts<H>,
+    buffers: &'a mut Buffers<H>,
+    collections: &'a mut Collections<H>,
+    suspensions: &'a mut Suspensions<H, Activation>,
+    modules: &'a mut Modules<H>,
+    threshold: &'a mut usize,
+}
+
+impl<H: Runtime> Collector<'_, H> {
+    fn size(&self) -> jillclimb_gc::Result<([usize; 8], usize, usize)> {
+        let heap = self
+            .heap
+            .as_ref()
+            .map(Heap::slot_count_compact)
+            .transpose()?
+            .unwrap_or(0);
+        let lengths = [
+            usize::try_from(heap).map_err(|_| Fault::Overflow)?,
+            self.environments.gc_len()?,
+            self.programs.gc_len()?,
+            self.buffers.gc_len()?,
+            self.collections.gc_len()?,
+            self.integers.gc_len()?,
+            self.jobs.gc_len()?,
+            self.suspensions.len(),
+        ];
+        let count = lengths
+            .into_iter()
+            .try_fold(0usize, usize::checked_add)
+            .ok_or(Fault::Overflow)?;
+        let bytes = count
+            .checked_mul(size_of::<jillclimb_gc::GcSlot>())
+            .ok_or(Fault::Overflow)?;
+        Ok((lengths, count, bytes))
+    }
+
+    // The empty global environment and integer zero need no scratch.
+    fn empty(&self, realm: &Realm<'_, H>, count: usize) -> bool {
+        count == 2 && self.heap.is_none() && realm.roots.is_empty()
+    }
+
+    async fn automatic(
+        &mut self,
+        realm: &Realm<'_, H>,
+        mut boundary: Boundary<'_, '_, H>,
+        changes: &mut Changes,
+    ) -> Result<(), Fault<H::Error>> {
+        let (_, count, bytes) = self.size().map_err(Fault::widen)?;
+        // Scratch initialization and dense numbering each visit every
+        // slot. Obtain credit for both scans before starting a trace.
+        // Actual edge visits are known only after the synchronous rewrite.
+        let scans = count.checked_mul(2).ok_or(Fault::Overflow)?;
+        pin!(boundary.budget().admit_fuel(realm.host, scans))
+            .await
+            .map_err(jillclimb_policy::Stop::fault)?;
+        pin!(boundary.budget().memory(realm.host, bytes))
+            .await
+            .map_err(jillclimb_policy::Stop::fault)?;
+        let work = self.collect(realm, &mut boundary, changes)?;
+        pin!(boundary.budget().charge_fuel(realm.host, work)).await
+    }
+
+    fn collect(
+        &mut self,
+        realm: &Realm<'_, H>,
+        boundary: &mut Boundary<'_, '_, H>,
+        changes: &mut Changes,
+    ) -> Result<usize, Fault<H::Error>> {
+        let (lengths, count, bytes) = self.size().map_err(Fault::widen)?;
+        if self.empty(realm, count) {
+            *self.threshold = gc_limit(
+                self.heap.as_ref(),
+                self.integers,
+                self.environments,
+                self.collections,
+                boundary.budget(),
+            )
+            .map_err(Fault::widen)?;
+            return Ok(0);
+        }
+        let budget = boundary.budget();
+        let peak = budget
+            .used(Resource::MemoryBytes)
+            .checked_add(bytes)
+            .ok_or(Fault::Overflow)?;
+        if let jillclimb_policy::Limit::Finite(limit) = budget.policy().limit(Resource::MemoryBytes)
+            && peak > limit
+        {
+            return Err(Fault::Exhausted(Resource::MemoryBytes));
+        }
+        let guard = budget.reserve(realm.host, Resource::MemoryBytes, bytes)?;
+        let mut slots = realm.host.gc_slots(count)?;
+        let cancelled = || realm.host.cancelled();
+        let mut gc = Gc::new(slots.as_mut(), lengths, &cancelled).map_err(Fault::widen)?;
+        guard.keep();
+        let result = self.trace(realm, boundary, &mut gc, changes);
+        let work = gc.work();
+        drop(slots);
+        boundary.budget().release(Resource::MemoryBytes, bytes)?;
+        result.map_err(Fault::widen)?;
+        *self.threshold = gc_limit(
+            self.heap.as_ref(),
+            self.integers,
+            self.environments,
+            self.collections,
+            boundary.budget(),
+        )
+        .map_err(Fault::widen)?;
+        Ok(work)
+    }
+
+    fn trace(
+        &mut self,
+        realm: &Realm<'_, H>,
+        boundary: &mut Boundary<'_, '_, H>,
+        gc: &mut Gc<'_>,
+        changes: &mut Changes,
+    ) -> jillclimb_gc::Result {
+        realm.roots.trace(gc)?;
+        boundary.trace(self.programs, gc)?;
+        if let Some(heap) = self.heap.as_mut() {
+            heap.gc_roots(gc)?;
+        }
+        self.environments.gc_roots(gc)?;
+        self.modules.gc_roots(gc)?;
+        self.programs.gc_roots(gc)?;
+        self.integers.gc_roots(gc)?;
+        self.jobs.gc_roots(gc)?;
+        jillclimb_activation_snapshot::gc_roots(self.suspensions, gc)?;
+        while let Some((space, id)) = gc.pop()? {
+            match space {
+                Space::Heap => self
+                    .heap
+                    .as_mut()
+                    .ok_or(Fault::InvalidState)?
+                    .gc_visit(id, gc)?,
+                Space::Environment => self.environments.gc_visit(id, gc)?,
+                Space::Program => self.programs.gc_visit(id, gc)?,
+                Space::Buffer => self.buffers.gc_visit(id, gc)?,
+                Space::Collection => self.collections.gc_visit(id, gc)?,
+                Space::BigInt => {}
+                Space::Job => self.jobs.gc_trace(id, gc)?,
+                Space::Suspension => jillclimb_activation_snapshot::gc_trace(
+                    self.suspensions,
+                    id,
+                    self.programs,
+                    gc,
+                )?,
+            }
+        }
+        gc.plan()?;
+        // From here a failed rewrite retires the realm under the write lease.
+        // Decode private frame slots against the original program indices.
+        changes.mark();
+        realm.roots.trace(gc)?;
+        boundary.trace(self.programs, gc)?;
+        let budget = boundary.budget();
+        jillclimb_activation_snapshot::gc_compact(self.suspensions, self.programs, gc, budget)?;
+        self.modules.gc_roots(gc)?;
+        self.jobs.gc_compact(gc, budget)?;
+        self.environments.gc_compact(gc, budget)?;
+        self.programs.gc_compact(gc, budget)?;
+        self.buffers.gc_compact(gc, budget)?;
+        self.collections.gc_compact(gc, budget)?;
+        self.integers.gc_compact(gc, budget)?;
+        if let Some(heap) = self.heap.as_mut() {
+            heap.gc_compact(gc, budget)?;
+        }
+        Ok(())
+    }
+}
+
 /// The frame stack owns the budget during execution. All entries and
 /// callbacks share these same stores, with lazy heap initialization.
 struct Stores<'a, H: Runtime> {
+    roots: &'a dyn Retain<H::Error>,
+    gc_threshold: &'a mut usize,
+    suspensions: &'a mut Suspensions<H, Activation>,
     heap: &'a mut Option<Heap<H>>,
     environments: &'a mut Environments<H>,
     programs: &'a mut Programs<H>,
@@ -2680,6 +3173,56 @@ impl<H: Runtime> Stores<'_, H> {
         } else {
             Ok(Flow::Run)
         }
+    }
+
+    fn collection_due(&self, budget: &Budget) -> Result<bool, Fault<H::Error>> {
+        Ok(gc_pressure(
+            self.heap.as_ref(),
+            self.integers,
+            self.environments,
+            self.collections,
+            budget,
+        )
+        .map_err(Fault::widen)?
+            >= *self.gc_threshold)
+    }
+
+    async fn collect_script(
+        &mut self,
+        realm: &Realm<'_, H>,
+        stack: &mut Stack<'_, H, Activation>,
+        script: &Program<&[u8]>,
+        modules: &mut Modules<H>,
+        changes: &mut Changes,
+    ) -> Result<bool, Fault<H::Error>> {
+        // A native caller or pending operation may retain indices outside
+        // the guest stack. Retry after the next dispatch in that case.
+        if self.agent.is_some_and(Agent::occupied)
+            || self.json.end() != 0
+            || self.heap.as_ref().is_some_and(Heap::has_work)
+            || self
+                .suspensions
+                .any_context(realm.host, Activation::disposing)?
+            || stack
+                .nearest(realm.host, |c| matches!(c, Activation::Native(_)))?
+                .is_some()
+        {
+            return Ok(false);
+        }
+        let mut collector = Collector {
+            heap: self.heap,
+            programs: self.programs,
+            environments: self.environments,
+            jobs: self.jobs,
+            integers: self.integers,
+            buffers: self.buffers,
+            collections: self.collections,
+            suspensions: self.suspensions,
+            modules,
+            threshold: self.gc_threshold,
+        };
+        pin!(collector.automatic(realm, Boundary::Script(stack, script), changes)).await?;
+        Ok(true)
     }
 
     /// Advance a suspended instruction or transfer to its handler. An
@@ -2746,6 +3289,7 @@ impl<H: Runtime> Stores<'_, H> {
 
     fn calls<'a>(&'a mut self, host: &'a H) -> Result<Calls<'a, H>, Fault<H::Error>> {
         Ok(Calls {
+            roots: self.roots,
             host,
             heap: self.heap.as_mut().ok_or(Fault::InvalidState)?,
             environments: self.environments,
@@ -2845,22 +3389,22 @@ pub enum ObjectPreview {
 }
 
 #[derive(Debug)]
-pub enum ExecutionError<E> {
+pub enum ExecutionError<E, V = Value> {
     Busy,
     /// `Realm::run_next_job` could not reserve a language call slot.
     /// Retry when the host can admit the queued job.
     JobCallLimit,
-    Exception(Value),
+    Exception(V),
     Fault(Fault<E>),
 }
 
-impl<E> From<Fault<E>> for ExecutionError<E> {
+impl<E, V> From<Fault<E>> for ExecutionError<E, V> {
     fn from(error: Fault<E>) -> Self {
         Self::Fault(error)
     }
 }
 
-impl<E: fmt::Display> fmt::Display for ExecutionError<E> {
+impl<E: fmt::Display, V> fmt::Display for ExecutionError<E, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Busy => f.write_str("realm already in use"),
@@ -2871,13 +3415,69 @@ impl<E: fmt::Display> fmt::Display for ExecutionError<E> {
     }
 }
 
-impl<E: Error + 'static> Error for ExecutionError<E> {
+impl<E: Error + 'static, V: fmt::Debug> Error for ExecutionError<E, V> {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Fault(error) => Some(error),
             Self::Busy | Self::JobCallLimit | Self::Exception(_) => None,
         }
     }
+}
+
+fn validate_root<H>(
+    heap: Option<&Heap<H>>,
+    integers: &BigInts<H>,
+    value: Value,
+) -> Result<(), Fault<H::Error>>
+where
+    H: Runtime,
+{
+    match value {
+        Value::Undefined | Value::Null | Value::Number(_) | Value::Boolean(_) => Ok(()),
+        Value::BigInt(id) => integers.get(id).map(|_| ()),
+        Value::Object(_) | Value::String(_) | Value::Symbol(_) => {
+            heap.ok_or(Fault::InvalidState)?.check_value(value)
+        }
+    }
+}
+
+fn gc_pressure<H>(
+    heap: Option<&Heap<H>>,
+    integers: &BigInts<H>,
+    environments: &Environments<H>,
+    collections: &Collections<H>,
+    budget: &Budget,
+) -> jillclimb_gc::Result<usize>
+where
+    H: Runtime,
+{
+    let slots = heap.map_or(0, Heap::gc_weight);
+    let bytes = budget
+        .used(Resource::MemoryBytes)
+        .checked_shr(12)
+        .ok_or(Fault::Overflow)?;
+    Ok(slots
+        .saturating_add(integers.gc_weight())
+        .saturating_add(environments.gc_len()?)
+        .saturating_add(collections.gc_len()?)
+        .saturating_add(bytes))
+}
+
+fn gc_limit<H>(
+    heap: Option<&Heap<H>>,
+    integers: &BigInts<H>,
+    environments: &Environments<H>,
+    collections: &Collections<H>,
+    budget: &Budget,
+) -> jillclimb_gc::Result<usize>
+where
+    H: Runtime,
+{
+    Ok(
+        gc_pressure(heap, integers, environments, collections, budget)?
+            .saturating_mul(2)
+            .max(MIN_GC_PRESSURE),
+    )
 }
 
 fn current<'a, H>(

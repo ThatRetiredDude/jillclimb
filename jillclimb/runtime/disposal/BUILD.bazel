@@ -9,6 +9,7 @@ interpreter_library(
         "//tests/suites/heap:__pkg__",
     ],
     deps = [
+        "//jillclimb/runtime/gc",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/snapshot",
         "//jillclimb/runtime/value",

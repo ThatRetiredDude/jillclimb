@@ -145,7 +145,7 @@ fn race(case: &Case, policy: &Policy, second_key: u64) -> History {
         let Some(buffer) = run(realms[i].execute_object(&setup)).unwrap() else {
             panic!("expected shared buffer")
         };
-        jillclimb_host::run(realms[i].bind_shared(buffer, SharedId::new(key))).unwrap();
+        jillclimb_host::run(realms[i].bind_shared(&buffer, SharedId::new(key))).unwrap();
         run(realms[i].execute(&init)).unwrap();
         hosts[i].arm(Purpose::BigInt, Action::Pause);
     }

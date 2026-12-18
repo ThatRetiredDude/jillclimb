@@ -122,7 +122,7 @@ fn realm_local_bindings() {
     let policy = Policy::default();
     let realm = Realm::new(&Local, &policy);
     let object = run(realm.install(None, "service", HostBinding::Object)).unwrap();
-    let global = run(realm.install(Some(object), "global", HostBinding::Global)).unwrap();
+    let global = run(realm.install(Some(&object), "global", HostBinding::Global)).unwrap();
     let binding = HostBinding::Function {
         arity: 0,
         service: ExtensionId::new(0),
@@ -137,10 +137,10 @@ fn realm_local_bindings() {
     ))
     .unwrap();
     for grant in [None, Some(ExtensionId::new(1))] {
-        realm.bind_function(id, grant).unwrap();
+        realm.bind_function(&id, grant).unwrap();
         assert_eq!(
             run(realm.execute(&program)).unwrap(),
-            Value::Object(id.id())
+            Value::Object(id.get().unwrap())
         );
     }
     let alias = run(compile(
@@ -152,11 +152,11 @@ fn realm_local_bindings() {
     .unwrap();
     assert_eq!(
         run(realm.execute(&alias)).unwrap(),
-        Value::Object(global.id())
+        Value::Object(global.get().unwrap())
     );
     let other = Realm::new(&Local, &policy);
     assert!(matches!(
-        other.bind_function(id, Some(ExtensionId::new(0))),
+        other.bind_function(&id, Some(ExtensionId::new(0))),
         Err(ExecutionError::Fault(Fault::InvalidState))
     ));
     assert!(matches!(
@@ -184,7 +184,7 @@ fn startup_without_execution_credit() {
         Realm::from_template(&Local, &policy, &pristine),
     ] {
         let parent = run(realm.install(None, "api", HostBinding::Object)).unwrap();
-        run(realm.install(Some(parent), "method", METHOD)).unwrap();
+        run(realm.install(Some(&parent), "method", METHOD)).unwrap();
         let saved = realm.snapshot(&mut Output::new(Encoding::Fixed)).unwrap();
         assert_eq!(saved.budget().used(Resource::Fuel), 0);
         assert!(saved.budget().used(Resource::MemoryBytes) > 0);
@@ -206,26 +206,26 @@ fn colliding_slots_do_not_share_authority() {
     let b = Realm::new(&host, &policy);
     let [(parent, method), (other, target)] = [&a, &b].map(|realm| {
         let parent = run(realm.install(None, "api", HostBinding::Object)).unwrap();
-        let method = run(realm.install(Some(parent), "read", METHOD)).unwrap();
+        let method = run(realm.install(Some(&parent), "read", METHOD)).unwrap();
         (parent, method)
     });
     assert_eq!(parent.id(), other.id());
     assert_eq!(method.id(), target.id());
     assert_ne!(method, target);
     assert!(matches!(
-        run(b.call_object(method, Value::Undefined, &[])),
+        run(b.call_object(&method, Value::Undefined, &[])),
         Err(ExecutionError::Fault(Fault::InvalidState))
     ));
     assert!(matches!(
-        b.inspect_object(parent, &[]),
+        b.inspect_object(&parent, &[]),
         Err(ExecutionError::Fault(Fault::InvalidState))
     ));
     assert!(matches!(
-        run(b.install(Some(parent), "leak", METHOD)),
+        run(b.install(Some(&parent), "leak", METHOD)),
         Err(ExecutionError::Fault(Fault::InvalidState))
     ));
     assert!(matches!(
-        b.bind_function(method, None),
+        b.bind_function(&method, None),
         Err(ExecutionError::Fault(Fault::InvalidState))
     ));
     assert!(matches!(
@@ -239,7 +239,10 @@ fn colliding_slots_do_not_share_authority() {
         &policy,
     ))
     .unwrap();
-    assert_eq!(run(b.execute_object(&code)).unwrap(), Some(target));
+    assert_eq!(
+        run(b.execute_object(&code)).unwrap().as_ref(),
+        Some(&target)
+    );
 
     let mut saved = Output::new(Encoding::Fixed);
     let checkpoint = b.snapshot(&mut saved).unwrap();
@@ -252,11 +255,11 @@ fn colliding_slots_do_not_share_authority() {
     .unwrap();
     let grant = Some(ExtensionId::new(1));
     assert!(matches!(
-        resumed.bind_function(target, grant),
+        resumed.bind_function(&target, grant),
         Err(ExecutionError::Fault(Fault::InvalidState))
     ));
     let imported = resumed.trusted_restored_object(target.id()).unwrap();
-    resumed.bind_function(imported, grant).unwrap();
+    resumed.bind_function(&imported, grant).unwrap();
     assert_eq!(run(resumed.execute_object(&code)).unwrap(), Some(imported));
     let fresh = run(resumed.install(None, "later", METHOD)).unwrap();
     assert!(matches!(
@@ -326,17 +329,17 @@ fn rejected_binding_never_publishes() {
         let [Some(fixed), Some(wrapper)] = parents else {
             panic!("expected objects");
         };
-        for parent in [fixed, wrapper] {
+        for parent in [&fixed, &wrapper] {
             assert!(matches!(
                 run(realm.install(Some(parent), "read", METHOD)),
                 Err(ExecutionError::Fault(Fault::InvalidState))
             ));
         }
         let key = b"read".map(u16::from);
-        let property = realm.inspect_object(fixed, &key).unwrap().unwrap();
+        let property = realm.inspect_object(&fixed, &key).unwrap().unwrap();
         assert_eq!(property.value(), OwnValue::Absent);
         assert_eq!(property.prototype(), None);
-        assert!(realm.inspect_object(wrapper, &key).unwrap().is_none());
+        assert!(realm.inspect_object(&wrapper, &key).unwrap().is_none());
         run(realm.install(None, "read", METHOD)).unwrap();
         assert_eq!(run(realm.execute(&check)).unwrap(), Value::Boolean(true));
     }
@@ -367,23 +370,23 @@ fn execute_across_services() {
             };
             let realm = Realm::new(&host, &policy);
             let sensor = run(realm.install(None, "sensor", HostBinding::Object)).unwrap();
-            let method = run(realm.install(Some(sensor), "read", METHOD)).unwrap();
+            let method = run(realm.install(Some(&sensor), "read", METHOD)).unwrap();
             assert_eq!(
                 run(realm.execute(program)).unwrap(),
                 Value::Number(f64::from(40 + offset))
             );
             assert_eq!(
                 *host.receiver.lock().unwrap(),
-                Some(Value::Object(sensor.id()))
+                Some(Value::Object(sensor.get().unwrap()))
             );
             realm
-                .bind_function(method, Some(ExtensionId::new(2)))
+                .bind_function(&method, Some(ExtensionId::new(2)))
                 .unwrap();
             assert!(matches!(
                 run(realm.execute(program)),
                 Err(ExecutionError::Exception(Value::Number(40.0)))
             ));
-            realm.bind_function(method, None).unwrap();
+            realm.bind_function(&method, None).unwrap();
             assert!(matches!(
                 run(realm.execute(program)),
                 Err(ExecutionError::Fault(Fault::MissingCapability(
@@ -397,7 +400,7 @@ fn execute_across_services() {
         let host = Services::default();
         let realm = Realm::new(&host, &policy);
         let sensor = run(realm.install(None, "sensor", HostBinding::Object)).unwrap();
-        run(realm.install(Some(sensor), "read", METHOD)).unwrap();
+        run(realm.install(Some(&sensor), "read", METHOD)).unwrap();
         assert!(matches!(
             run(realm.execute(program)),
             Err(ExecutionError::Fault(Fault::Exhausted(Resource::Frames)))
@@ -413,12 +416,15 @@ fn abstract_module_source() {
     let policy = Policy::default();
     let realm = Realm::new(&Local, &policy);
     let target = run(realm.install(None, "api", HostBinding::Object)).unwrap();
-    let a = run(realm.install(Some(target), "source", HostBinding::AbstractModuleSource)).unwrap();
-    let b = run(realm.install(Some(target), "alias", HostBinding::AbstractModuleSource)).unwrap();
+    let a = run(realm.install(Some(&target), "source", HostBinding::AbstractModuleSource)).unwrap();
+    let b = run(realm.install(Some(&target), "alias", HostBinding::AbstractModuleSource)).unwrap();
     assert_eq!(a, b);
     let source = include_str!("cases/abstract_module_source.js");
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
-    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Object(a.id()));
+    assert_eq!(
+        run(realm.execute(&program)).unwrap(),
+        Value::Object(a.get().unwrap())
+    );
 }
 
 /// Annex B changes only truthiness, loose nullish equality and typeof.
@@ -435,7 +441,7 @@ fn web_callable() {
     };
     let id = run(realm.install(None, "legacy", binding)).unwrap();
     assert_eq!(run(realm.execute(&program)).unwrap(), Value::Number(7.0));
-    realm.bind_function(id, None).unwrap();
+    realm.bind_function(&id, None).unwrap();
     let call = run(compile(
         &Local,
         include_str!("cases/web_callable_2.js"),
@@ -475,11 +481,11 @@ fn suspended_call_excludes_reentry() {
                 assert!(request.as_mut().poll(&mut cx).is_pending());
                 assert!(request.as_mut().poll(&mut cx).is_pending());
                 assert!(matches!(
-                    realm.bind_function(id, None),
+                    realm.bind_function(&id, None),
                     Err(ExecutionError::Busy)
                 ));
                 assert!(matches!(
-                    realm.inspect_object(id, &[]),
+                    realm.inspect_object(&id, &[]),
                     Err(ExecutionError::Busy)
                 ));
                 assert!(matches!(
@@ -506,14 +512,14 @@ fn suspended_call_excludes_reentry() {
             }
             assert_eq!(host.requests.load(Relaxed), 1);
             match finish {
-                Finish::Resume => realm.bind_function(id, None).unwrap(),
+                Finish::Resume => realm.bind_function(&id, None).unwrap(),
                 Finish::Cancel | Finish::Drop => {
                     assert!(matches!(
-                        realm.inspect_object(id, &[]),
+                        realm.inspect_object(&id, &[]),
                         Err(ExecutionError::Fault(Fault::InvalidState))
                     ));
                     assert!(matches!(
-                        realm.bind_function(id, None),
+                        realm.bind_function(&id, None),
                         Err(ExecutionError::Fault(Fault::InvalidState))
                     ));
                 }
@@ -546,16 +552,16 @@ fn integer_callbacks() {
         };
         let id = run(realm.install(None, "read", method)).unwrap();
         assert_eq!(run(realm.execute(&echo)).unwrap(), Value::Boolean(true));
-        realm.bind_function(id, Some(ExtensionId::new(2))).unwrap();
+        realm.bind_function(&id, Some(ExtensionId::new(2))).unwrap();
         assert_eq!(run(realm.execute(&caught)).unwrap(), Value::Boolean(true));
-        realm.bind_function(id, Some(ExtensionId::new(4))).unwrap();
+        realm.bind_function(&id, Some(ExtensionId::new(4))).unwrap();
         assert!(matches!(
             run(realm.execute(&caught)),
             Err(ExecutionError::Fault(Fault::InvalidState))
         ));
         assert_eq!(host.requests.load(Relaxed), 4);
         assert!(matches!(
-            realm.bind_function(id, None),
+            realm.bind_function(&id, None),
             Err(ExecutionError::Fault(Fault::InvalidState))
         ));
     }
@@ -585,7 +591,7 @@ fn detach_buffer_from_callback() {
         let id = run(realm.install(None, "detach", binding)).unwrap();
         assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
         assert_eq!(host.requests.load(Relaxed), 6);
-        realm.bind_function(id, Some(ExtensionId::new(6))).unwrap();
+        realm.bind_function(&id, Some(ExtensionId::new(6))).unwrap();
         assert!(matches!(
             run(realm.execute(&invalid)),
             Err(ExecutionError::Fault(Fault::InvalidState))
@@ -656,7 +662,7 @@ fn script_from_callback() {
         let value =
             run(realm.execute(&code(include_str!("cases/script_from_callback_4.js")))).unwrap();
         assert_eq!(
-            run(realm.call_object(id, Value::Undefined, &[value])).unwrap(),
+            run(realm.call_object(&id, Value::Undefined, &[value])).unwrap(),
             Value::Number(41.0)
         );
         run(realm.execute(&pending)).unwrap();
@@ -718,7 +724,7 @@ fn requested_script_requires_current_authority() {
         let invalid = Realm::new(&host, &policy);
         let id = run(invalid.install(None, "script", SCRIPT)).unwrap();
         invalid
-            .bind_function(id, Some(ExtensionId::new(8)))
+            .bind_function(&id, Some(ExtensionId::new(8)))
             .unwrap();
         assert!(matches!(
             run(invalid.execute(&code)),
@@ -890,7 +896,7 @@ fn call_checks_receiver_then_arguments() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Services::default();
         let realm = Realm::new(&host, &policy);
-        let id = run(realm.install(None, "read", METHOD)).unwrap().id();
+        let function = run(realm.install(None, "read", METHOD)).unwrap();
         let fuel = || {
             realm
                 .snapshot(&mut Output::new(Encoding::Fixed))
@@ -898,6 +904,8 @@ fn call_checks_receiver_then_arguments() {
                 .budget()
                 .used(Resource::Fuel)
         };
+        let mut expected = fuel();
+        let id = function.get().unwrap();
         let valid = [
             Value::BigInt(BigIntId::new(0)),
             Value::Number(42.0),
@@ -909,7 +917,6 @@ fn call_checks_receiver_then_arguments() {
             Value::Symbol(SymbolId::new(id.index())),
             Value::BigInt(BigIntId::new(1)),
         ];
-        let mut expected = fuel();
         for position in 0..valid.len() {
             for value in invalid {
                 let mut inputs = valid;

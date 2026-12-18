@@ -258,6 +258,34 @@ fn handlerless_reaction_realms() {
     );
 }
 
+/// Linking a ready job caches the foreign target realm of a local proxy.
+/// That restore-only cache must not change the cost of automatic collection.
+#[test]
+fn restored_proxy_collection_fuel() {
+    let policy = Policy::permissive();
+    let host = Services::default();
+    let original = host.start(&policy);
+    let setup = include_str!("cases/restored_proxy_collection_setup.js");
+    let proxy = original.retain(eval(&original, setup).unwrap()).unwrap();
+    let mut out = Output::new(Encoding::Fixed);
+    let saved = original.snapshot(&mut out).unwrap();
+    let restored = run(Realm::restore(&host, &policy, &saved, &mut out.input())).unwrap();
+    let copy = restored.claim(proxy.id()).unwrap();
+    for (realm, handle) in [(&original, &proxy), (&restored, &copy)] {
+        let before = handle.get().unwrap();
+        let churn = include_str!("cases/restored_proxy_collection_churn.js");
+        let after = eval(realm, churn).unwrap();
+        // Reclaiming the earlier object moves the proxy on both branches.
+        assert_ne!(before, after);
+        assert_eq!(handle.get().unwrap(), after);
+        assert!(realm.has_ready_job().unwrap());
+    }
+    assert_eq!(
+        original.used(Resource::Fuel).unwrap(),
+        restored.used(Resource::Fuel).unwrap()
+    );
+}
+
 /// Queued jobs retain aliased views and the callee realm across both codecs.
 /// Resizing in a conversion changes live bounds without shifting a negative offset.
 #[test]
@@ -363,6 +391,7 @@ fn authority_at_admission_and_publication() {
     .unwrap() else {
         panic!("expected child service");
     };
+    let service = realm.retain(Value::Object(id)).unwrap();
     let mut out = Output::new(Encoding::Fixed);
     let checkpoint = realm.snapshot(&mut out).unwrap();
     let other = Services::default();
@@ -406,8 +435,8 @@ fn authority_at_admission_and_publication() {
         &mut out.input(),
     ))
     .unwrap();
-    let id = allowed.trusted_restored_object(id).unwrap();
-    allowed.bind_function(id, Some(SIGNAL)).unwrap();
+    let id = allowed.trusted_restored_object(service.id()).unwrap();
+    allowed.bind_function(&id, Some(SIGNAL)).unwrap();
     assert_eq!(
         eval(
             &allowed,
@@ -790,13 +819,14 @@ fn reciprocal_realm_links() {
     let policy = Policy::default();
     let host = Services::default();
     let live = host.start(&policy);
-    let Value::Object(first) = eval(&live, setup).unwrap() else {
-        panic!("expected the first realm's closure");
-    };
+    let first = live.retain(eval(&live, setup).unwrap()).unwrap();
     assert_eq!(eval(&live, inspect).unwrap(), Value::Boolean(true));
 
     let mut out = Output::new(Encoding::Fixed);
     let checkpoint = live.snapshot(&mut out).unwrap();
+    let Value::Object(first) = first.get().unwrap() else {
+        panic!("expected the first realm's closure");
+    };
     let mut fields = atoms(&out);
     let mut tables = Vec::new();
     let mut functions = Vec::new();

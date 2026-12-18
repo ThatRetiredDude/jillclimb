@@ -49,8 +49,8 @@ impl Case {
         realm
     }
 
-    /// Compare an uninterrupted execution with an independently restored one.
-    /// Keep the observer out of the queue until the original reactions drain.
+    /// Compact both realms on the same schedule so their metered scans
+    /// visit the same slots. Only the second realm goes through restore.
     fn replay(
         &self,
         live: &Realm<'_, Local>,
@@ -62,12 +62,14 @@ impl Case {
             assert!(run(pin!(live.run_next_job())).unwrap(), "{}", self.name);
             assert!(run(pin!(resumed.run_next_job())).unwrap(), "{}", self.name);
             codec = alternate(codec);
+            live.snapshot(&mut Output::new(codec)).unwrap();
             resumed = restart(&resumed, policy, codec);
         }
         for realm in [live, &resumed] {
             assert!(!run(pin!(realm.run_next_job())).unwrap(), "{}", self.name);
             evaluate(realm, OBSERVE, policy);
         }
+        live.snapshot(&mut Output::new(alternate(codec))).unwrap();
         resumed = restart(&resumed, policy, alternate(codec));
         self.observe(live, policy);
         self.observe(&resumed, policy);

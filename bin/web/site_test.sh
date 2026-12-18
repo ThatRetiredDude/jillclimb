@@ -26,6 +26,8 @@ grep -Fq 'As of <time datetime=' index.html
 grep -Fq '<th scope="col">Engine / version</th>' index.html
 grep -Fq '<th scope="col">Language / memory safety</th>' index.html
 grep -Eq 'jillclimb<small>Commit <code>([0-9a-f]{8}|unknown)</code>' index.html
+grep -Fq 'Mark and compact<small>Automatic under memory pressure</small>' index.html
+grep -Fq 'Idle realm<small>Full collection before each save</small>' index.html
 test ! -e stable-status.txt
 grep -Fq '<th scope="col">Guest Wasm</th>' index.html
 grep -Fq '<th scope="col">Engine as Wasm</th>' index.html

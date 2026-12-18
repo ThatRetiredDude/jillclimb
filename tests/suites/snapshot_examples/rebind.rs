@@ -94,7 +94,7 @@ fn check_rebinding(source: &str, parked: usize) {
             let id = run(original.install(None, "record", method)).unwrap();
             assert_eq!(
                 run(original.execute(&setup)).unwrap(),
-                Value::Object(id.id())
+                Value::Object(id.get().unwrap())
             );
             let mut saved = Output::new(encoding);
             let checkpoint = original.snapshot(&mut saved).unwrap();
@@ -128,7 +128,7 @@ fn check_rebinding(source: &str, parked: usize) {
             .unwrap();
             let restored_id = resumed.trusted_restored_object(id.id()).unwrap();
             for (realm, service, id) in [(&original, &old, id), (&resumed, &new, restored_id)] {
-                realm.bind_function(id, Some(service.service)).unwrap();
+                realm.bind_function(&id, Some(service.service)).unwrap();
                 assert!(run(realm.run_next_job()).unwrap());
                 assert_eq!(*service.digits.lock().unwrap(), 3.0);
                 assert!(run(realm.run_next_job()).unwrap());
@@ -193,7 +193,7 @@ fn rebind_web_callable() {
         assert_eq!(*host.digits.lock().unwrap(), 0.0);
         let resumed = restore();
         let id = resumed.trusted_restored_object(id.id()).unwrap();
-        resumed.bind_function(id, Some(host.service)).unwrap();
+        resumed.bind_function(&id, Some(host.service)).unwrap();
         for realm in [&original, &resumed] {
             assert_eq!(run(realm.execute(&shape)).unwrap(), Value::Boolean(true));
             assert_eq!(run(realm.execute(&call)).unwrap(), Value::Number(5.0));
@@ -240,7 +240,7 @@ fn collection_capabilities() {
             assert_eq!(*host.digits.lock().unwrap(), 0.0);
             let resumed = restore();
             let id = resumed.trusted_restored_object(id.id()).unwrap();
-            resumed.bind_function(id, Some(host.service)).unwrap();
+            resumed.bind_function(&id, Some(host.service)).unwrap();
             for inst in [&realm, &resumed] {
                 assert_eq!(run(inst.execute(&check)).unwrap(), Value::Boolean(true));
                 assert!(run(inst.run_next_job()).unwrap());

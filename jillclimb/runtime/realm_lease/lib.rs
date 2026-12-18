@@ -109,6 +109,15 @@ impl<'a, T, L: Lock<Slot<T>>> ReadLease<'a, T, L> {
         })
     }
 
+    /// Transfer exclusive access without exposing a boundary to another turn.
+    pub fn into_write(self, retirement: &'a dyn Retirement<T>) -> WriteLease<'a, T, L> {
+        WriteLease {
+            slot: self,
+            changes: Changes { pending: false },
+            retirement,
+        }
+    }
+
     pub const fn state(&self) -> Option<&T> {
         self.owned.as_ref()
     }

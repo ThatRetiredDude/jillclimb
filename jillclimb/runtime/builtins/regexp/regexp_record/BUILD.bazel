@@ -12,6 +12,7 @@ interpreter_library(
         "//tests/suites/regexp/regexp_history:__pkg__",
     ],
     deps = [
+        "//jillclimb/runtime/gc",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/snapshot",
         "//jillclimb/runtime/value",

@@ -47,6 +47,20 @@ message Realm {
   optional Environments environments = 10;
   optional Modules modules = 11;
   optional Suspensions suspensions = 12;
+  optional HostRoots host_roots = 13;
+}
+
+message HostRoots {
+  optional uint64 next_id = 1;
+  optional uint64 capacity = 2;
+  optional uint64 count = 3;
+  repeated HostRoot root = 4;
+}
+
+message HostRoot {
+  optional uint64 id = 1;
+  optional uint64 claims = 2;
+  optional Value value = 3;
 }
 
 message Programs {
@@ -90,12 +104,16 @@ message Program {
 
 message Bigints {
   optional uint32 last_and_index_flag = 1;
+  optional uint64 spare = 4;
+  optional uint32 last_with_spare = 5;
   optional uint64 used = 2;
   repeated Bigint bigint = 3;
 }
 
 message Buffers {
   optional uint64 count = 1;
+  optional uint64 issued = 4;
+  optional uint64 capacity = 3;
   repeated Buffer buffer = 2;
 }
 
@@ -475,6 +493,7 @@ message Frame {
 }
 
 message Buffer {
+  optional uint64 serial = 15;
   optional Buffer_BufferKind buffer_kind = 1;
   optional uint64 byte_length = 2;
   optional bool has_maximum = 3;
@@ -668,6 +687,7 @@ enum Slot_Kind {
   SLOT_STRING_APPEND = 106;
   SLOT_STRING_VIEW = 107;
   SLOT_COMPACT_ROOT = 108;
+  SLOT_STRING_SPAN = 109;
 }
 
 enum Slot_SubjectKind {

@@ -205,20 +205,24 @@ fn invalid_metadata() {
     let realm = Realm::new(&Local, &policy);
     script(&realm, include_str!("cases/invalid_metadata_2.js"));
     run(realm.execute(&module)).unwrap();
-    let index = |s| {
-        let Value::Object(id) = script(&realm, s) else {
-            panic!("expected object")
-        };
-        id.index()
+    let capture = |s| {
+        run(realm.execute_object(&program(s, Goal::Script)))
+            .unwrap()
+            .unwrap()
     };
-    let previous = index("first");
+    let previous = capture("first");
     run(realm.execute(&module)).unwrap();
-    let current = index("first");
-    let invalid = [previous, index("globalThis"), index("access"), u32::MAX];
+    let current = capture("first");
+    let invalid = [previous, capture("globalThis"), capture("access")];
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         let mut output = Output::new(encoding);
         let checkpoint = realm.snapshot(&mut output).unwrap();
-        for target in invalid {
+        let current = current.get().unwrap().index();
+        for target in invalid
+            .iter()
+            .map(|root| root.get().unwrap().index())
+            .chain([u32::MAX])
+        {
             let mut input = output.input();
             let mut broken = Output::new(encoding);
             let mut replaced = false;

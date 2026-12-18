@@ -1,0 +1,2 @@
+({});
+throw "held by host";

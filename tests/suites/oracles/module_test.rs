@@ -438,7 +438,7 @@ fn seed() -> u32 {
     }
 }
 
-fn relay_job(realm: &Realm<'_, Relay>, relay: ObjectHandle<'_>) {
+fn relay_job(realm: &Realm<'_, Relay>, relay: &ObjectHandle<'_>) {
     let mut job = pin!(realm.run_next_job());
     let mut cx = Context::from_waker(Waker::noop());
     assert!(job.as_mut().poll(&mut cx).is_pending());
@@ -486,16 +486,15 @@ fn replay_relay(
     ))
     .unwrap();
     run(realm.execute_module(ModuleKey(0), programs, &Loader(2))).unwrap();
-    let namespace = run(realm.execute(&scope)).unwrap();
-    assert!(matches!(namespace, Value::Object(_)));
-    *host.namespace.lock().unwrap() = Some(namespace);
+    let namespace = run(realm.execute_object(&scope)).unwrap().unwrap();
+    *host.namespace.lock().unwrap() = Some(Value::Object(namespace.get().unwrap()));
     for _ in 0..prefix {
-        relay_job(&realm, relay);
+        relay_job(&realm, &relay);
     }
     let images =
         [Encoding::Fixed, Encoding::Varint].map(|encoding| Image::capture(&realm, encoding));
     let before = host.effects.lock().unwrap().clone();
-    let complete = |host: &Relay, realm: &Realm<'_, Relay>, relay: ObjectHandle<'_>| {
+    let complete = |host: &Relay, realm: &Realm<'_, Relay>, relay: &ObjectHandle<'_>| {
         realm.bind_function(relay, Some(service)).unwrap();
         for _ in prefix..2 {
             relay_job(realm, relay);
@@ -507,18 +506,18 @@ fn replay_relay(
         let trace = realm.with_string(id, String::from_utf16).unwrap().unwrap();
         format!("{trace}|{}", *host.effects.lock().unwrap())
     };
-    let expected = complete(&host, &realm, relay);
+    *host.namespace.lock().unwrap() = Some(Value::Object(namespace.get().unwrap()));
+    let expected = complete(&host, &realm, &relay);
     let end = Image::capture(&realm, Encoding::Fixed);
     for image in images {
         assert_eq!(image.checkpoint.budget().used(Resource::Jobs), 2 - prefix);
         let target = Relay::default();
-        *target.namespace.lock().unwrap() = Some(namespace);
         for revoke in [false, true] {
             let denied = image.restore(&target, policy);
             if revoke {
                 let relay = denied.trusted_restored_object(relay.id()).unwrap();
-                denied.bind_function(relay, Some(service)).unwrap();
-                denied.bind_function(relay, None).unwrap();
+                denied.bind_function(&relay, Some(service)).unwrap();
+                denied.bind_function(&relay, None).unwrap();
             }
             assert!(matches!(
                 run(denied.run_next_job()),
@@ -530,14 +529,10 @@ fn replay_relay(
         }
         let restored = image.restore(&target, policy);
         *target.effects.lock().unwrap() = before.clone();
-        assert_eq!(
-            complete(
-                &target,
-                &restored,
-                restored.trusted_restored_object(relay.id()).unwrap()
-            ),
-            expected
-        );
+        let rebound = restored.trusted_restored_object(relay.id()).unwrap();
+        let local = restored.claim(namespace.id()).unwrap();
+        *target.namespace.lock().unwrap() = Some(local.get().unwrap());
+        assert_eq!(complete(&target, &restored, &rebound), expected);
         end.check_final(&restored, &expected);
     }
     expected

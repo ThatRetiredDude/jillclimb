@@ -26,6 +26,41 @@ const CLOSE_TYPE: u8 = 4;
 const CLOSE_THROW: u8 = 5;
 const CLOSE_REFERENCE: u8 = 6;
 
+/// Rebuild only the already captured state, without another guest call.
+pub fn gc_native(
+    native: &mut Native,
+    realm: jillclimb_value::RealmId,
+    gc: &mut jillclimb_gc::Gc<'_>,
+) -> jillclimb_gc::Result {
+    let (callee, receiver, next) = native.parked_array().ok_or(Fault::Unsupported)?;
+    let mut cap = next.capability();
+    let mut parked = next.parked().ok_or(Fault::InvalidState)?;
+    cap.promise = gc.object(cap.promise)?;
+    cap.callbacks.gc(gc)?;
+    parked.target = gc.object(parked.target)?;
+    match &mut parked.point {
+        AwaitPoint::Indexed { source, .. } => {
+            *source = Receiver::new(gc.value(source.value())?).ok_or(Fault::InvalidState)?;
+        }
+        AwaitPoint::Mapped(record) | AwaitPoint::Iterator(record, _) => {
+            *record = Record::captured(
+                gc.object(record.iterator())?,
+                Some(gc.object(record.next_method().ok_or(Fault::InvalidState)?)?),
+            );
+        }
+    }
+    if let AwaitPoint::Iterator(_, Await::Close(BuiltinStep::Throw(reason))) = &mut parked.point {
+        *reason = gc.value(*reason)?;
+    }
+    *native = Native::awaiting_array(
+        realm,
+        gc.object(callee)?,
+        gc.value(receiver)?,
+        Resume::restore(cap, parked).ok_or(Fault::InvalidState)?,
+    );
+    Ok(())
+}
+
 /// The surrounding context tag, await handler and arguments belong to
 /// the VM. The builtin has no destination or live register window.
 pub fn write<H, W>(

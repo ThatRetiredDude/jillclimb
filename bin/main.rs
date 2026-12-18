@@ -181,7 +181,7 @@ impl Shell {
         };
         realm.install(None, "print", print).await?;
         let console = realm.install(None, "console", HostBinding::Object).await?;
-        realm.install(Some(console), "log", print).await?;
+        realm.install(Some(&console), "log", print).await?;
 
         let source = match input {
             Input::Code(source) => {
@@ -293,20 +293,24 @@ impl Shell {
 
     async fn evaluate(&self, realm: &Realm<'_, Self>, source: &str) -> Result<Value> {
         let program = pin!(compile(self, source, self.options, &self.policy)).await?;
-        let result = pin!(realm.execute(&program)).await;
-        if let Err(error @ (ExecutionError::Fault(_) | ExecutionError::Busy)) = result {
+        let (result, thrown) = match pin!(realm.execute_owned(&program)).await {
+            Ok(value) => (value, false),
+            Err(ExecutionError::Exception(value)) => (value, true),
+            Err(ExecutionError::Busy) => return Err(ExecutionError::<io::Error>::Busy.into()),
+            Err(ExecutionError::JobCallLimit) => {
+                return Err(ExecutionError::<io::Error>::JobCallLimit.into());
+            }
+            Err(ExecutionError::Fault(error)) => return Err(error.into()),
+        };
+        while pin!(realm.run_next_job()).await? {}
+        let value = result.get()?;
+        if thrown {
+            let error = ExecutionError::<io::Error>::Exception(value);
+            if let Some(kind) = realm.error_kind(value)? {
+                return Err(anyhow::Error::new(error).context(format!("uncaught {kind}")));
+            }
             return Err(error.into());
         }
-        while pin!(realm.run_next_job()).await? {}
-        let value = match result {
-            Err(error @ ExecutionError::Exception(thrown)) => {
-                if let Some(kind) = realm.error_kind(thrown)? {
-                    return Err(anyhow::Error::new(error).context(format!("uncaught {kind}")));
-                }
-                return Err(error.into());
-            }
-            other => other?,
-        };
         match (self.options.goal, value) {
             (Goal::Module, Value::Object(promise)) => realm
                 .promise_result(promise)?

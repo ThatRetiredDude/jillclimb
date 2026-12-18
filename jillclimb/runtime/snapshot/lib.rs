@@ -73,7 +73,7 @@ macro_rules! snapshot_field {
 }
 
 /// New snapshots always use the current realm format.
-pub const SNAPSHOT_VERSION: u32 = 35;
+pub const SNAPSHOT_VERSION: u32 = 36;
 /// First realm format with a migration path to the current writer.
 pub const OLDEST_SNAPSHOT_VERSION: u32 = 26;
 
@@ -90,6 +90,7 @@ const UPGRADES: Chain<Step> = jillclimb_migration::chain!(
         Step::JobSources,
         Step::ProtectedLocal,
         Step::SafeMigration,
+        Step::OwnedRoots,
     ]
 );
 
@@ -312,6 +313,10 @@ impl<'a, H: Host, W: Writer> Encoder<'a, H, W> {
         Self::start(host, writer, live, SNAPSHOT_VERSION, parked, "realm")
     }
 
+    pub const fn spent_fuel(&self) -> usize {
+        self.live.used(Resource::Fuel)
+    }
+
     pub fn finish(mut self) -> Result<Checkpoint, SnapshotError<H::Error, W::Error>> {
         self.check()?;
         self.end()?;
@@ -489,6 +494,10 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
 
     pub fn requires_mirror_owner(&self) -> bool {
         self.upgrades.contains(&Step::ProtectedLocal)
+    }
+
+    pub fn legacy_gc(&self) -> bool {
+        self.upgrades.contains(&Step::OwnedRoots)
     }
 
     pub fn supports_compact_roots(&self) -> bool {
@@ -753,6 +762,8 @@ enum Step {
     // Older migrations could relabel legacy Wasm adapter code as guest
     // source, even in streams that support explicit adapter origins.
     SafeMigration,
+    // Older writers had stable heap slots and no table of owned host roots.
+    OwnedRoots,
 }
 
 /// A single synchronous read borrows the framed stream and its cancellation state.
