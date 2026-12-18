@@ -99,6 +99,73 @@ pub enum Operand {
     CallbackResult(usize),
 }
 
+/// Raw globals always carry the declared value type in the importing module.
+#[derive(Clone, Copy)]
+enum Binding {
+    External(Extern),
+    Immutable(Value),
+    Wrapped(Reference),
+}
+
+/// A private, ordered collection. Borrowing the store prevents another
+/// instantiation from replacing its scratch list before linking.
+pub struct ImportBuilder<'s, 'a, H: Host> {
+    store: &'s mut Store<'a, H>,
+    module: &'a Module<H>,
+}
+
+impl<'s, 'a, H: Host> ImportBuilder<'s, 'a, H> {
+    pub fn external(&mut self, external: Extern) -> Result<(), Error> {
+        self.push(Binding::External(external))
+    }
+
+    pub fn immutable(&mut self, value: Value) -> Result<(), Error> {
+        self.push(Binding::Immutable(value))
+    }
+
+    pub fn wrapped(&mut self, reference: Reference) -> Result<(), Error> {
+        self.push(Binding::Wrapped(reference))
+    }
+
+    fn push(&mut self, binding: Binding) -> Result<(), Error> {
+        if self.store.imports.count() >= self.module.view().imports.len() {
+            return Err(Error::Unlinkable);
+        }
+        self.store.imports.put(binding)
+    }
+
+    pub fn finish(self) -> Result<CollectedImports<'s, 'a, H>, Error> {
+        if self.store.imports.count() != self.module.view().imports.len() {
+            return Err(Error::Unlinkable);
+        }
+        Ok(CollectedImports(self))
+    }
+}
+
+/// All entries have been supplied. Their compatibility is a link-time check.
+pub struct CollectedImports<'s, 'a, H: Host>(ImportBuilder<'s, 'a, H>);
+
+impl<H: Host> CollectedImports<'_, '_, H> {
+    /// Link once, then run the start function up to the first host call.
+    pub async fn link(self) -> Result<Step, Error> {
+        let ImportBuilder { store, module } = self.0;
+        let mut ordinals = 0..store.imports.count();
+        pin!(store.link(
+            module,
+            move |s, _, _| s.imports.read().get(ordinals.next()?).copied(),
+            HostCalls::Suspend,
+        ))
+        .await
+    }
+}
+
+/// An unpublished suffix of the identity list. No group-tree edge points
+/// into this suffix. A new registration invalidates every provisional ID.
+struct ImportTypes<'a> {
+    source: &'a [u8],
+    base: usize,
+}
+
 /// The store retains instances, objects and exceptions until dropped.
 /// Shared memories and atomics work within one agent. Blocking waits trap.
 ///
@@ -127,6 +194,8 @@ pub struct Store<'a, H: Host> {
     exceptions: List<H, Exception>,
     payloads: List<H, Value>,
     stack: Stack<H>,
+    imports: List<H, Binding>,
+    import_types: Option<ImportTypes<'a>>,
 }
 impl<'a, H: Host> Store<'a, H> {
     pub fn new(host: &'a H, policy: Policy) -> Self {
@@ -153,6 +222,8 @@ impl<'a, H: Host> Store<'a, H> {
             wrapped: List::new(host),
             exceptions: List::new(host),
             payloads: List::new(host),
+            imports: List::new(host),
+            import_types: None,
         }
     }
 
@@ -304,7 +375,14 @@ impl<'a, H: Host> Store<'a, H> {
                     Extern::Table(addr)
                 }
                 Item::Tag(_) => Extern::Tag(addr),
-                Item::Global(_) => Extern::Global(addr),
+                Item::Global(_) => {
+                    let var = self.globals.get(addr)?;
+                    if var.owner == owner {
+                        out.put(Record::Value(var.value))?;
+                        continue;
+                    }
+                    Extern::Global(addr)
+                }
             };
             out.put(Record::Binding(binding))?;
         }
@@ -443,6 +521,7 @@ impl<'a, H: Host> Store<'a, H> {
         stack.frames,
         stack.labels,
         suspended,
+        imports,
     );
 
     async fn read_instance(
@@ -475,8 +554,29 @@ impl<'a, H: Host> Store<'a, H> {
         }
         self.install(&linked, true).await?;
         self.publish_source(registration)?;
+        let globals = self.globals.count();
         for imp in v.imports {
-            let mut binding = input.binding()?;
+            let mut binding = match input.take()? {
+                Record::Binding(Extern::Global(addr)) if addr >= globals => {
+                    return Err(SnapshotError::Identity);
+                }
+                Record::Binding(e) => e,
+                Record::Value(value) => {
+                    let Item::Global(i) = imp.item else {
+                        return Err(SnapshotError::Identity);
+                    };
+                    let ty = get(v.globals, i)?;
+                    if ty.mutable {
+                        return Err(SnapshotError::Identity);
+                    }
+                    // References can point into the heap that follows these records.
+                    // Check every global together once all objects are available.
+                    self.bind(owner, imp.item, self.globals.count())?;
+                    self.globals.put(Variable { owner, ty, value })?;
+                    continue;
+                }
+                Record::Count(_) | Record::Bytes(_) => return Err(SnapshotError::Identity),
+            };
             if let Extern::Host(key) = binding {
                 let source = self.modules.at(owner)?.source;
                 let (namespace, name) =
@@ -1221,9 +1321,15 @@ impl<'a, H: Host> Store<'a, H> {
     pub async fn instantiate(
         &mut self,
         module: &'a Module<H>,
-        resolve: impl FnMut(&Self, &str, &str) -> Option<Extern> + Send,
+        mut resolve: impl FnMut(&Self, &str, &str) -> Option<Extern> + Send,
     ) -> Result<Instance, Error> {
-        let Step::Instance(i) = pin!(self.link(module, resolve, HostCalls::Direct)).await? else {
+        let Step::Instance(i) = pin!(self.link(
+            module,
+            |s, m, n| resolve(s, m, n).map(Binding::External),
+            HostCalls::Direct
+        ))
+        .await?
+        else {
             return Err(Error::InvalidState);
         };
         Ok(i)
@@ -1233,9 +1339,104 @@ impl<'a, H: Host> Store<'a, H> {
     pub async fn begin_instantiate(
         &mut self,
         module: &'a Module<H>,
-        resolve: impl FnMut(&Self, &str, &str) -> Option<Extern> + Send,
+        mut resolve: impl FnMut(&Self, &str, &str) -> Option<Extern> + Send,
     ) -> Result<Step, Error> {
-        pin!(self.link(module, resolve, HostCalls::Suspend)).await
+        pin!(self.link(
+            module,
+            |s, m, n| resolve(s, m, n).map(Binding::External),
+            HostCalls::Suspend
+        ))
+        .await
+    }
+
+    /// Begin collecting converted imports for an adapter. The store reuses
+    /// the charged capacity at the next entry, including nested entries.
+    pub async fn imports(
+        &mut self,
+        module: &'a Module<H>,
+    ) -> Result<ImportBuilder<'_, 'a, H>, Error> {
+        self.check()?;
+        let count = module.view().imports.len();
+        self.task.charge(count).await?;
+        self.imports.truncate(0);
+        self.imports.room(&mut self.task, count).await?;
+        Ok(ImportBuilder {
+            store: self,
+            module,
+        })
+    }
+
+    /// Scope provisional type identities to a single import collection.
+    /// A getter can abandon a collection or start another one. Begin cold
+    /// so scratch left by a failed getter never affects later fuel or restore.
+    pub fn begin_import_checks(&mut self, module: &'a Module<H>) -> usize {
+        self.discard_import_types();
+        module.view().imports.len()
+    }
+
+    fn committed_types(&self) -> usize {
+        self.import_types
+            .as_ref()
+            .map_or_else(|| self.identities.count(), |t| t.base)
+    }
+
+    fn discard_import_types(&mut self) {
+        if let Some(types) = self.import_types.take() {
+            self.identities.truncate(types.base);
+        }
+    }
+
+    /// Check a concrete reference during JS conversion, before another
+    /// import getter can run. Never publish a provisional type or instance.
+    /// Start each list with [`Self::begin_import_checks`]. A snapshot saves
+    /// committed instances and capacity only. Restart any pending import
+    /// checks after a snapshot boundary, even when continuing on the live store.
+    pub async fn check_import_global(
+        &mut self,
+        module: &'a Module<H>,
+        ordinal: usize,
+        value: Value,
+    ) -> Result<(), Error> {
+        self.check()?;
+        let v = module.view();
+        let Item::Global(i) = v.imports.get(ordinal).ok_or(Error::Argument)?.item else {
+            return Err(Error::Argument);
+        };
+        let ty = get(v.globals, i)?.ty;
+        let (registration, linked) = self.registration(module)?;
+        let owner = registration.owner;
+        let accepted = if linked.source < owner {
+            self.accept(linked.source, value, ty).await?
+        } else {
+            if self
+                .import_types
+                .as_ref()
+                .is_some_and(|t| !core::ptr::eq(t.source, v.bytes))
+            {
+                self.discard_import_types();
+            }
+            self.ready = false;
+            self.modules.push(&mut self.task, linked).await?;
+            if self.import_types.is_none() {
+                self.task.charge(v.types.len()).await?;
+                self.identify(owner, false).await?;
+                self.import_types = Some(ImportTypes {
+                    source: v.bytes,
+                    base: linked.types,
+                });
+            }
+            let accepted = self.accept(owner, value, ty).await?;
+            // Reuse type IDs for the next conversion. Never leave a source
+            // or instance installed while an import getter runs.
+            self.modules.truncate(owner);
+            self.ready = true;
+            accepted
+        };
+        if accepted {
+            Ok(())
+        } else {
+            Err(Error::Argument)
+        }
     }
 
     /// Check hard bounds before changing the store. Adapters can report
@@ -1261,7 +1462,7 @@ impl<'a, H: Host> Store<'a, H> {
     async fn link(
         &mut self,
         module: &'a Module<H>,
-        resolve: impl FnMut(&Self, &str, &str) -> Option<Extern> + Send,
+        resolve: impl FnMut(&Self, &str, &str) -> Option<Binding> + Send,
         calls: HostCalls,
     ) -> Result<Step, Error> {
         self.check()?;
@@ -1316,12 +1517,14 @@ impl<'a, H: Host> Store<'a, H> {
     async fn create(
         &mut self,
         module: &'a Module<H>,
-        mut resolve: impl FnMut(&Self, &str, &str) -> Option<Extern> + Send,
+        mut resolve: impl FnMut(&Self, &str, &str) -> Option<Binding> + Send,
         calls: HostCalls,
     ) -> Result<Step, Error> {
         let base = self.addresses.count();
-        let types = self.identities.count();
+        let types = self.committed_types();
         let funcs = self.functions.count();
+        let globals = self.globals.count();
+        let wrapped = self.wrapped.count();
         let registration = self.register(module).await?;
         let owner = registration.owner;
         let v = self.view(owner)?;
@@ -1329,14 +1532,28 @@ impl<'a, H: Host> Store<'a, H> {
             self.task.check()?;
             let external = resolve(self, v.name(import.module)?, v.name(import.name)?);
             self.task.check()?;
-            let addr = if let Some(external) = external {
-                self.resolve(owner, import.item, external).await?
-            } else {
-                None
+            let addr = match external {
+                Some(Binding::External(Extern::Global(addr))) if addr >= globals => None,
+                Some(Binding::External(e)) => self.resolve(owner, import.item, e).await?,
+                Some(Binding::Immutable(value)) => {
+                    self.import_global(owner, import.item, value).await?
+                }
+                Some(Binding::Wrapped(r)) => {
+                    let eq = ValType::reference(false, HeapType::Eq);
+                    if self.accept(owner, Value::Ref(r), eq).await? {
+                        let value = Value::Ref(self.wrap(r).await?);
+                        self.import_global(owner, import.item, value).await?
+                    } else {
+                        None
+                    }
+                }
+                None => None,
             };
             let Some(addr) = addr else {
                 self.modules.truncate(owner);
                 self.functions.truncate(funcs);
+                self.globals.truncate(globals);
+                self.wrapped.truncate(wrapped);
                 self.identities.truncate(types);
                 self.addresses.truncate(base);
                 return Err(Error::Unlinkable);
@@ -1384,6 +1601,7 @@ impl<'a, H: Host> Store<'a, H> {
     }
 
     async fn register(&mut self, module: &'a Module<H>) -> Result<Registration, Error> {
+        self.discard_import_types();
         let (registration, linked) = self.registration(module)?;
         self.task.charge(linked.view.bytes.len()).await?;
         self.install(&linked, linked.view.imports.is_empty())
@@ -1397,7 +1615,7 @@ impl<'a, H: Host> Store<'a, H> {
         let (source, edge) = self.source(v.bytes)?;
         let base = self.addresses.count();
         let types = if source == owner {
-            self.identities.count()
+            self.committed_types()
         } else {
             self.modules.at(source)?.types
         };
@@ -1425,6 +1643,26 @@ impl<'a, H: Host> Store<'a, H> {
         }
         Ok(())
     }
+    async fn import_global(
+        &mut self,
+        owner: usize,
+        item: Item,
+        value: Value,
+    ) -> Result<Option<usize>, Error> {
+        let Item::Global(i) = item else {
+            return Ok(None);
+        };
+        let ty = get(self.view(owner)?.globals, i)?;
+        if ty.mutable || !self.accept(owner, value, ty.ty).await? {
+            return Ok(None);
+        }
+        let addr = self.globals.count();
+        self.globals
+            .push(&mut self.task, Variable { owner, ty, value })
+            .await?;
+        Ok(Some(addr))
+    }
+
     async fn resolve(
         &mut self,
         owner: usize,

@@ -37,6 +37,120 @@ fn capture(host: &Javascript<'_>) -> (Checkpoint, Stream) {
     (checkpoint, stream)
 }
 
+/// Link failures retain no JS reference keys. Successful imports share
+/// identity, including a value first interned by a nested instantiation.
+#[test]
+fn external_import_keys() {
+    let policy = conformance_policy();
+    let wasm = Wasm::default();
+    let js = Javascript::new(&wasm, policy.clone(), Limits::default());
+    let realm = run(jillclimb_extension_wasm::realm(&js, &policy, SERVICE)).unwrap();
+    let bytes = wat(r#"(module
+        (import "" "x" (global externref))
+        (import "" "y" (global externref))
+        (export "x" (global 0)) (export "y" (global 1)))"#);
+    let code = format!(
+        r#"
+        var W = WebAssembly, mod = new W.Module(new Uint8Array({bytes:?}));
+        function make(imports) {{ return new W.Instance(mod, {{"":imports}}).exports; }}
+        try {{ make({{x: {{}}, y: new W.Global({{value: "i32"}})}}); }}
+        catch (e) {{ if (!(e instanceof W.LinkError)) throw e; }}
+        var x = {{}}, y = {{}}, inside;
+        var outside = make({{x, get y() {{
+            inside = make({{x, y:x}});
+            return y;
+        }} }});
+        inside.x.value === x && inside.y.value === x &&
+            outside.x.value === x && outside.y.value === y
+        "#
+    );
+    let program = run(compile(&Local, &code, CompileOptions::default(), &policy)).unwrap();
+    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    let (_, stream) = capture(&js);
+    let keys: Vec<_> = stream
+        .0
+        .iter()
+        .filter_map(|record| match record {
+            Saved::Value(willclimb::Value::Ref(willclimb::Reference::Extern(key))) => Some(*key),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(keys, [0, 0, 0, 1]);
+}
+
+/// Failed import reads and failed links consume no callback keys. A successful
+/// instance created by a getter keeps its own callback and global across restore.
+#[test]
+fn failed_imports_leave_nested_callbacks_intact() {
+    let policy = conformance_policy();
+    let limits = Limits::default();
+    let wasm = Wasm::default();
+    let js = Javascript::new(&wasm, policy.clone(), limits);
+    let realm = run(jillclimb_extension_wasm::realm(&js, &policy, SERVICE)).unwrap();
+    let bytes = wat(r#"(module
+        (import "js" "f" (func $f (param i32) (result i32)))
+        (import "js" "g" (global $g i32))
+        (func (export "read") (result i32) (call $f (global.get $g))))"#);
+    let setup = format!(
+        r#"
+        var W = WebAssembly, mod = new W.Module(new Uint8Array({bytes:?}));
+        function make(js) {{ return new W.Instance(mod, {{js}}).exports.read; }}
+        var first = make({{f: x => x + 1, g: 10}}), nested, marker = {{}};
+        try {{
+            make({{f: () => -1, get g() {{
+                nested = make({{f: x => x + 2, g: 20}});
+                throw marker;
+            }}}});
+            throw new Error("expected a getter exception");
+        }} catch (e) {{ if (e !== marker) throw e; }}
+        var wrong = new W.Global({{value: "i32", mutable: true}}, 0);
+        try {{
+            make({{f: () => -2, g: wrong}});
+            throw new Error("expected a link error");
+        }} catch (e) {{ if (!(e instanceof W.LinkError)) throw e; }}
+        var last = make({{f: x => x + 3, g: 30}});
+    "#
+    );
+    let code = run(compile(&Local, &setup, CompileOptions::default(), &policy)).unwrap();
+    run(realm.execute(&code)).unwrap();
+    let mut output = Output::new(Encoding::Fixed);
+    let js_saved = realm.snapshot(&mut output).unwrap();
+    let (saved, stream) = capture(&js);
+    let keys: Vec<_> = stream
+        .0
+        .iter()
+        .filter_map(|record| match record {
+            Saved::Binding(willclimb::Extern::Host(key)) => Some(*key),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(keys, [keys[0], keys[0] + 1, keys[0] + 2]);
+
+    let fresh = Wasm::default();
+    let host = Javascript::new(&fresh, policy.clone(), limits);
+    let bridge = run(Bridge::restore(
+        &fresh,
+        policy.clone(),
+        limits,
+        &saved,
+        &mut Reader(&stream.0),
+    ))
+    .unwrap();
+    *host.bridge.lock().unwrap() = Some(bridge);
+    let resumed = run(Realm::restore(
+        &host,
+        &policy,
+        &js_saved,
+        &mut output.input(),
+    ))
+    .unwrap();
+    saved.trusted_rebind(&resumed, SERVICE).unwrap();
+    let read = "if (first() !== 11 || nested() !== 22 || last() !== 33) throw 1;";
+    let check = run(compile(&Local, read, CompileOptions::default(), &policy)).unwrap();
+    run(realm.execute(&check)).unwrap();
+    run(resumed.execute(&check)).unwrap();
+}
+
 /// Restoring code never reruns start, and keeps the JS callback, externref
 /// identity, uninstantiated code, pending writes and shared waiters intact.
 /// Further growth preserves old shared prefixes and detaches private views.

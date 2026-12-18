@@ -1028,6 +1028,91 @@ fn concrete_refs(script: &str) {
     assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
 }
 
+/// Mutable globals reject raw values during linking, after import getters have run.
+#[test]
+fn import_global_mutability() {
+    let bytes = wat(r#"(module (import "m" "g" (global (mut i32)))
+                                  (import "m" "next" (func)))"#);
+    let result = construct_in_realms(&format!(
+        r#"
+        const W = WebAssembly, mod = new W.Module(new Uint8Array({bytes:?}));
+        const stop = {{}};
+        let calls = 0;
+        function attempt(g, fail) {{
+            try {{
+                new W.Instance(mod, {{m: {{g, get next() {{
+                    calls++;
+                    if (fail) throw stop;
+                    return () => {{}};
+                }} }} }});
+            }} catch (e) {{ return e; }}
+        }}
+        attempt(1, true) === stop && calls === 1 &&
+        attempt(1, false) instanceof W.LinkError && calls === 2 &&
+        attempt(1n, true) instanceof W.LinkError && calls === 2 &&
+        attempt(new W.Global({{value: "i32", mutable: true}})) === undefined && calls === 3
+        "#
+    ));
+    assert_eq!(result, Value::Boolean(true));
+}
+
+/// Convert raw references against the importing module before reading the next property.
+#[test]
+fn import_global_concrete_reference() {
+    let bytes = wat(r#"(module (type $f (func))
+                                  (import "m" "g" (global (ref null $f)))
+                                  (import "m" "next" (func))
+                                  (export "g" (global 0)))"#);
+    concrete_refs(&format!(
+        r#"
+        const use = new WebAssembly.Module(new Uint8Array({bytes:?}));
+        function read(g) {{
+            return new WebAssembly.Instance(use,
+                {{m: {{g, get next() {{ count++; return good; }} }} }}).exports.g.value;
+        }}
+        rejects(() => read(bad), WebAssembly.LinkError) && count === 0 &&
+            read(good) === good && read(null) === null && count === 2
+        "#
+    ));
+}
+
+/// An imported externref can wrap an integer even in the first instance.
+#[test]
+fn import_global_externref() {
+    let bytes = wat(r#"(module (import "m" "g" (global externref)) (export "g" (global 0)))"#);
+    let result = construct_in_realms(&format!(
+        r#"
+        const W = WebAssembly, mod = new W.Module(new Uint8Array({bytes:?}));
+        new W.Instance(mod, {{m: {{g: 42}}}}).exports.g.value === 42
+        "#
+    ));
+    assert_eq!(result, Value::Boolean(true));
+}
+
+/// Active segments can expose a callback even if the start function traps.
+#[test]
+fn callbacks_survive_start_trap() {
+    let bytes = wat(r#"(module
+        (import "m" "t" (table 1 funcref))
+        (import "m" "f" (func $f (result i32)))
+        (elem (i32.const 0) $f)
+        (func $start unreachable)
+        (start $start))"#);
+    let result = construct_in_realms(&format!(
+        r#"
+        const W = WebAssembly, mod = new W.Module(new Uint8Array({bytes:?}));
+        const t = new W.Table({{element: "anyfunc", initial: 1}});
+        function attempt(n) {{
+            try {{ new W.Instance(mod, {{m: {{t, f: () => n}}}}); }}
+            catch (e) {{ if (e instanceof W.RuntimeError) return t.get(0); }}
+        }}
+        const first = attempt(1), second = attempt(2);
+        first() === 1 && second() === 2
+        "#
+    ));
+    assert_eq!(result, Value::Boolean(true));
+}
+
 /// A mismatched function signature blocks subsequent argument conversions.
 #[test]
 fn concrete_argument() {

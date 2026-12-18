@@ -276,6 +276,86 @@ fn restore_heap() {
     );
 }
 
+/// Import checks share provisional types. After an abandoned collection,
+/// another instance and its snapshot use only committed identities.
+#[test]
+fn concrete_import_collection() {
+    let host = Local::default();
+    let source = parse(
+        &host,
+        &wat(r#"(module (func (export "f")))"#),
+        Limits::default(),
+    )
+    .unwrap();
+    let target = parse(
+        &host,
+        &wat(r#"(module
+        (type $unit (func))
+        (import "" "a" (global (ref $unit)))
+        (import "" "b" (global (ref $unit)))
+        (export "g" (global 1)))"#),
+        Limits::default(),
+    )
+    .unwrap();
+    let mut store = Store::new(&host, Policy::default());
+    let i = run(store.instantiate(&source, |_, _, _| None)).unwrap();
+    let Extern::Func(f) = store.export(i, "f").unwrap() else {
+        panic!("function")
+    };
+    let value = Value::Ref(Reference::Func(f));
+    assert_eq!(store.begin_import_checks(&target), 2);
+    let start = store.spent();
+    run(store.check_import_global(&target, 0, value)).unwrap();
+    let mid = store.spent();
+    run(store.check_import_global(&target, 1, value)).unwrap();
+    assert!(store.spent() - mid < mid - start);
+    assert_eq!(store.sources().len(), 1);
+
+    let (checkpoint, stream) = snapshot(&store);
+    let mut cloned = run(Store::restore(
+        &host,
+        Policy::default(),
+        &checkpoint,
+        &[&source],
+        &mut Reader(&stream.0),
+        |_, _, _, _| None,
+    ))
+    .unwrap();
+    for s in [&mut store, &mut cloned] {
+        assert_eq!(s.begin_import_checks(&target), 2);
+        run(s.check_import_global(&target, 0, value)).unwrap();
+        // Reentry can register types between consecutive import getters.
+        run(s.instantiate(&source, |_, _, _| None)).unwrap();
+        run(s.check_import_global(&target, 1, value)).unwrap();
+        let mut partial = run(s.imports(&target)).unwrap();
+        partial.immutable(value).unwrap();
+        assert_eq!(partial.finish().err(), Some(Error::Unlinkable));
+
+        let mut imports = run(s.imports(&target)).unwrap();
+        imports.immutable(value).unwrap();
+        imports.immutable(value).unwrap();
+        assert_eq!(imports.immutable(value), Err(Error::Unlinkable));
+        let willclimb::Step::Instance(i) = run(imports.finish().unwrap().link()).unwrap() else {
+            panic!("instance")
+        };
+        let g = s.export(i, "g").unwrap();
+        assert_eq!(s.global(g).unwrap(), value);
+        let (checkpoint, stream) = snapshot(s);
+        let restored = run(Store::restore(
+            &host,
+            Policy::default(),
+            &checkpoint,
+            &[&source, &source, &target],
+            &mut Reader(&stream.0),
+            |_, _, _, _| None,
+        ))
+        .unwrap();
+        assert_eq!(restored.global(g).unwrap(), value);
+    }
+    assert_eq!(store.spent(), cloned.spent());
+    assert_eq!(store.live(), cloned.live());
+}
+
 /// Unknown versions, mismatched binaries, every truncation, wrong record
 /// types, invalid handles and trailing records fail before publication.
 #[test]

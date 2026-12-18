@@ -14,7 +14,7 @@ use jillclimb_extension_operands::{
     Decoded, Field, OPERAND_WORDS, TypeUse, address, at, bind, grown, integer, number, pack,
     signature, ty, unpack,
 };
-use willclimb::module::ValType;
+use willclimb::module::{Item, ValType};
 use willclimb::{
     Buffer, Error, Extern, Limits, Module, Operand, ParseError, Policy, Reference, Resource,
     SnapshotReader, SnapshotWriter, Step, Store, Value,
@@ -371,14 +371,28 @@ impl<'a, H: Modules> Bridge<'a, H> {
                     at(args, 4)?,
                 )
             }
+            Command::BeginImportChecks => {
+                let module = self.module(at(args, 1)?)?;
+                number(self.store.begin_import_checks(module))
+            }
             Command::CheckOperand => {
                 let id = at(args, 2)?;
                 let index = at(args, 3)?;
-                let target = Request::decode(at(args, 1)?).operand_target(id, index)?;
+                let request = Request::decode(at(args, 1)?);
                 let Decoded::Value(value) = unpack(args.get(4..).ok_or(Error::Argument)?)? else {
                     return Err(Error::Argument);
                 };
-                self.store.check_operand(target, value).await?;
+                if matches!(
+                    request,
+                    Request::Command(Command::Execute(Invocation::Instantiate))
+                ) {
+                    let module = self.module(id)?;
+                    self.store.check_import_global(module, index, value).await?;
+                } else {
+                    self.store
+                        .check_operand(request.operand_target(id, index)?, value)
+                        .await?;
+                }
                 Ok(Status::Success.code())
             }
             Command::Slot => self.read_slot(at(args, 1)?, at(args, 2)?),
@@ -431,6 +445,35 @@ impl<'a, H: Modules> Bridge<'a, H> {
         Ok(())
     }
 
+    async fn collect_imports(
+        &mut self,
+        module: &'a Module<H>,
+        mut words: &[Js],
+    ) -> Result<willclimb::CollectedImports<'_, 'a, H>, Error> {
+        const RAW_GLOBAL: i64 = -1;
+        let mut imports = self.store.imports(module).await?;
+        for import in module.view().imports {
+            let (head, tail) = words.split_first().ok_or(Error::Unlinkable)?;
+            words = tail;
+            if matches!(import.item, Item::Global(_)) && integer(head)? == RAW_GLOBAL {
+                let (operand, tail) = words
+                    .split_first_chunk::<OPERAND_WORDS>()
+                    .ok_or(Error::Unlinkable)?;
+                words = tail;
+                match unpack(operand)? {
+                    Decoded::Value(value) => imports.immutable(value)?,
+                    Decoded::Wrap(reference) => imports.wrapped(reference)?,
+                }
+            } else {
+                imports.external(bind(import.item, head).ok_or(Error::Unlinkable)?)?;
+            }
+        }
+        if !words.is_empty() {
+            return Err(Error::Unlinkable);
+        }
+        imports.finish()
+    }
+
     async fn execute(&mut self, op: Invocation, args: &[Js]) -> Result<f64, Error> {
         // A nested adapter may itself have been interrupted. A reply must
         // never pop its suspension in place of the one we are answering.
@@ -449,17 +492,8 @@ impl<'a, H: Modules> Bridge<'a, H> {
             Invocation::Instantiate => {
                 let module = self.module(at(args, 1)?)?;
                 let bindings = args.get(2..).ok_or(Error::Argument)?;
-                let view = module.view();
-                let imports = view.imports;
-                if bindings.len() != imports.len() {
-                    return Err(Error::Unlinkable);
-                }
-                let mut pairs = imports.iter().zip(bindings);
-                pin!(self.store.begin_instantiate(module, move |_, _, _| {
-                    let (import, value) = pairs.next()?;
-                    bind(import.item, value)
-                }))
-                .await?
+                let imports = pin!(self.collect_imports(module, bindings)).await?;
+                pin!(imports.link()).await?
             }
             Invocation::Call => {
                 let f = Extern::Func(at(args, 1)?);
@@ -676,6 +710,7 @@ impl Request {
             42 => return Self::AliasShared,
             99 => return Self::Bind,
             100 => Command::CheckOperand,
+            101 => Command::BeginImportChecks,
             120 => return Self::FunctionIntrinsic(js::RealmIntrinsic::ObjectPrototype),
             121 => return Self::FunctionIntrinsic(js::RealmIntrinsic::ErrorPrototype),
             122 => Command::BufferSource,
@@ -725,6 +760,7 @@ enum Command {
     ExceptionRead,
     ExceptionNew,
     CheckOperand,
+    BeginImportChecks,
     BufferSource,
     Depth,
     Abandon,

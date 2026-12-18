@@ -27,6 +27,7 @@
   const slots = new WeakMap();
   const getSlot = WeakMap.prototype.get.bind(slots);
   const setSlot = WeakMap.prototype.set.bind(slots);
+  const Map = globalThis.Map, mapGet = Map.prototype.get, mapSet = Map.prototype.set;
   const externIds = new Map();
   const getExtern = Map.prototype.get.bind(externIds);
   const setExtern = Map.prototype.set.bind(externIds);
@@ -50,7 +51,7 @@
   const LAST_EXN = 35, EXN_TAG = 36, EXN_READ = 37, EXN_NEW = 38;
   const GLOBAL_NEW = 39, MEMORY_GENERATION = 40, ALIAS_SHARED = 42;
 
-  const CHECK_OPERAND = 100, CALLBACK_INTRINSIC = 130;
+  const CHECK_OPERAND = 100, BEGIN_IMPORT_CHECKS = 101, CALLBACK_INTRINSIC = 130;
   const REALM_OBJECT = 120, REALM_ERROR = 121, BUFFER_SOURCE = 122;
   const DEPTH = 140, ABANDON = 141;
 
@@ -409,29 +410,36 @@
       Error: bridge(CALLBACK_INTRINSIC, fn, CALLBACK_ERROR)
     };
   }
-  function importAddress(id, i, value, builtin) {
+  // Only global imports use this marker. Function imports use negative keys.
+  const RAW_GLOBAL = -1;
+  function collectImport(args, pending, id, i, value, builtin) {
     const kind = bridge(IMPORT_KIND, id, i);
     const r = getSlot(value);
-    if (r && r.kind === kind) return r.id;
+    if (r && r.kind === kind) {
+      args[args.length] = r.id;
+      return;
+    }
     if (kind === FUNC && typeof value === "function") {
-      const callback = callbacks.length;
-      callbacks[callback] = {
-        __proto__: null, builtin, fn: value, realm: callbackRealm(value),
+      pending[pending.length] = {
+        __proto__: null, position: args.length, builtin, fn: value, realm: callbackRealm(value),
         params: signature(IMPORT_SIGNATURE, id, i, PARAMETERS),
         results: signature(IMPORT_SIGNATURE, id, i, RESULTS)
       };
-      return -callback;
+      args[args.length] = undefined;
+      return;
     }
     if (kind === GLOBAL) {
       const type = bridge(IMPORT_TYPE, id, i);
       const base = type & TYPE_MASK;
-      if (type & MUTABLE || base === V128 ||
+      if (base === V128 ||
           (base === I64 && typeof value !== "bigint") ||
           (base >= F64 && base !== I64 && typeof value !== "number")) {
         throw new LinkError("incompatible imported WebAssembly global");
       }
       try {
-        return newGlobal(type & ~CONCRETE, false, value);
+        args[args.length] = RAW_GLOBAL;
+        encode(args, type, value, i, local, pending);
+        return;
       } catch (error) {
         if (getPrototypeOf(error) === TypeError.prototype) {
           throw new LinkError("incompatible imported WebAssembly global");
@@ -446,8 +454,8 @@
       const m = slot(module, MODULE), id = m.id;
       if (imports !== undefined) object(imports);
       const receiver = create(prototype(new.target, Instance, "Instance"));
-      const args = list(INSTANTIATE, id);
-      const count = bridge(IMPORT_COUNT, id);
+      const args = list(INSTANTIATE, id), pending = list();
+      const count = bridge(BEGIN_IMPORT_CHECKS, id);
       if (count && imports === undefined) {
         throw new TypeError("WebAssembly.Instance: missing imports");
       }
@@ -458,9 +466,15 @@
           const group = object(imports[name(id, IMPORT_MODULE, i)]);
           value = group[name(id, IMPORT_NAME, i)];
         }
-        args[args.length] = importAddress(id, i, value, hidden !== undefined);
+        collectImport(args, pending, id, i, value, hidden !== undefined);
       }
-      const instance = run(args);
+      // Import getters can instantiate other modules. Assign keys after
+      // the last getter so nested instantiations keep their own callbacks.
+      for (let i = 0; i < pending.length; i++) {
+        args[pending[i].position] = -(callbacks.length + i);
+      }
+      if (pending.refs) assignExternIds(args, pending.refs);
+      const instance = run(args, undefined, false, local, pending);
       const exports = create(null);
       const length = bridge(EXPORT_COUNT, id);
       for (let i = 0; i < length; i++) {
@@ -492,9 +506,28 @@
   setPrototypeOf(api.compile, Function.prototype);
   setPrototypeOf(api.instantiate, Function.prototype);
 
+  // Map uses SameValueZero. Preserve the sign of JS -0 across the boundary.
+  function externKey(value) { return is(value, -0) ? minusZero : value; }
+  function assignExternIds(args, refs) {
+    // Nested getters may already have interned a value. Reserve a single
+    // tentative key for each remaining value, including duplicate imports.
+    const added = new Map();
+    let next = externValues.length;
+    for (let i = 0; i < refs.length; i++) {
+      const entry = refs[i], key = externKey(entry.value);
+      let id = getExtern(key);
+      if (id === undefined) id = apply(mapGet, added, [key]);
+      if (id === undefined) {
+        id = next++;
+        apply(mapSet, added, [key, id]);
+        entry.id = id;
+        entry.key = key;
+      }
+      args[entry.position] = id;
+    }
+  }
   function externId(value) {
-    // Map uses SameValueZero. Preserve the sign of JS -0 across the boundary.
-    const key = is(value, -0) ? minusZero : value;
+    const key = externKey(value);
     let id = getExtern(key);
     if (id === undefined) {
       id = externValues.length;
@@ -517,7 +550,7 @@
     if (base >= F64) return 0;
     return base === EXTERN ? undefined : null;
   }
-  function encode(args, type, value, index, realm = local) {
+  function encode(args, type, value, index, realm = local, pending) {
     let tag = exposed(type, realm.TypeError), lo = 0, hi = 0;
     // With one argument Math.max performs ToNumber and preserves -0. Unlike
     // Number(), it also rejects BigInt, and runs conversion in its own realm.
@@ -546,8 +579,12 @@
         hi = tag === EXTERN ? WRAP_EXTERN : 0;
         tag = r.kind;
         lo = r.id;
-      } else if (tag === ANY || tag === EXTERN) lo = externId(value);
-      else throw new realm.TypeError("incompatible WebAssembly reference");
+      } else if (tag === ANY || tag === EXTERN) {
+        if (pending) {
+          const refs = pending.refs || (pending.refs = list());
+          refs[refs.length] = {__proto__: null, value, position: args.length + SLOT_LOW};
+        } else lo = externId(value);
+      } else throw new realm.TypeError("incompatible WebAssembly reference");
     }
     // A broad kind check cannot distinguish two function signatures or GC
     // types. Reject a mismatch before converting the next value or checking
@@ -611,12 +648,28 @@
     else if (types.length > 1) sequence(types, items(result, entry.realm), args, entry.realm);
     return args;
   }
-  function run(args, results, simple, realm = local) {
+  function run(args, results, simple, realm = local, pending) {
     const base = bridge(DEPTH);
     try {
       while (true) {
         syncMemories(MEMORY_IN);
         const status = apply(bridge, undefined, args);
+        if (pending) {
+          // Active segments can expose functions even if start traps.
+          // Commit before entering any callbacks, including start itself.
+          if (status >= SUCCESS || status === TRAP || status === THROWN || status === NOTIFY) {
+            for (let i = 0; i < pending.length; i++) callbacks[callbacks.length] = pending[i];
+            const refs = pending.refs;
+            for (let i = 0; refs && i < refs.length; i++) {
+              const entry = refs[i];
+              if (entry.id !== undefined) {
+                externValues[entry.id] = entry.value;
+                setExtern(entry.key, entry.id);
+              }
+            }
+          }
+          pending = undefined;
+        }
         // The next native entry can overwrite all visible slots. Capture
         // this step's result before refreshing any JS memory mirrors.
         let memory, offset, limit, entry, input, failure;

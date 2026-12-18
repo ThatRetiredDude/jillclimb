@@ -8,7 +8,8 @@ pub use willclimb_cache::{
     CacheError, CacheImage, CacheLayout, MODULE_VERSION, export_cache, import_cache,
 };
 pub use willclimb_engine::{
-    Instance, MemoryId, MirrorId, MirrorTransfer, Operand, Step, Store, SyncDirection,
+    CollectedImports, ImportBuilder, Instance, MemoryId, MirrorId, MirrorTransfer, Operand, Step,
+    Store, SyncDirection,
 };
 pub use willclimb_module as module;
 pub use willclimb_module::{Error as ParseError, Limits, Module};

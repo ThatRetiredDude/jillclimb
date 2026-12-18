@@ -6,7 +6,7 @@ use climb_credit::Policy;
 use willclimb_task::{Error, Host, List, Task, add};
 use willclimb_value::{Extern, Value};
 
-pub const SNAPSHOT_VERSION: u32 = 6;
+pub const SNAPSHOT_VERSION: u32 = 8;
 
 /// Synchronous codecs operate on memory only. The embedder bounds encoded
 /// size and work, performs I/O separately and discards incomplete streams.
@@ -132,13 +132,6 @@ impl<'a, H: Host, R: SnapshotReader> Input<'a, H, R> {
     pub fn value(&mut self) -> Result<Value, SnapshotError> {
         if let Record::Value(v) = self.take()? {
             Ok(v)
-        } else {
-            Err(SnapshotError::Identity)
-        }
-    }
-    pub fn binding(&mut self) -> Result<Extern, SnapshotError> {
-        if let Record::Binding(e) = self.take()? {
-            Ok(e)
         } else {
             Err(SnapshotError::Identity)
         }
