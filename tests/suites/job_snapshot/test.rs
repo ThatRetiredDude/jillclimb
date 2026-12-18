@@ -1392,6 +1392,10 @@ fn snapshots_preserve_resolver_state() {
             Ok((out.finish()?, tape))
         };
         let (mut pending, pair) = Promise::new(A);
+        let mut preparing = Promise::unpublished_disposal(A);
+        assert!(!pair.issued(preparing));
+        assert!(!preparing.claim(pair));
+        assert!(matches!(encode(preparing), Err(SnapshotError::Busy)));
         let mut claimed = pending;
         assert!(claimed.claim(pair));
         assert!(matches!(encode(claimed), Err(SnapshotError::Busy)));
@@ -1636,5 +1640,94 @@ fn partial_job_restore_releases_the_arena() {
             Err(SnapshotError::Fault(Fault::Cancelled))
         ));
         restore(Link::Valid).unwrap();
+    }
+}
+
+/// A disposal owns its result even if the return method created the source
+/// after the result. Only the recorded source can link it, exactly once.
+#[test]
+fn iterator_disposal_owners() {
+    const DISPOSING: u8 = 9;
+    const DISPOSAL: u8 = 2;
+    let host = Store::default();
+    let policy = Policy::default();
+    for (source, output) in [(A, B), (B, A)] {
+        for settled in [false, true] {
+            for count in 0..=2 {
+                let mut instance = Instance::empty(&host, &policy);
+                let capacity = 2;
+                let ready = if settled { count } else { 0 };
+                instance
+                    .budget
+                    .charge(
+                        &host,
+                        Resource::MemoryBytes,
+                        capacity * size_of::<JobSlot>(),
+                    )
+                    .unwrap();
+                instance
+                    .budget
+                    .charge(&host, Resource::Jobs, ready)
+                    .unwrap();
+                let mut tape = Tape::default();
+                let mut out = Encoder::new(&host, &mut tape, &instance.budget, 1).unwrap();
+                for id in [A, B] {
+                    out.u32(id.index()).unwrap();
+                    out.u32(0).unwrap();
+                    out.flag(id == source && count != 0).unwrap();
+                    if id == output {
+                        out.u8(DISPOSING).unwrap();
+                        out.u32(source.index()).unwrap();
+                    } else if settled {
+                        out.u8(2).unwrap();
+                        out.value(Value::Null).unwrap();
+                    } else {
+                        out.u8(0).unwrap();
+                    }
+                }
+                for _ in [RESOLVE, REJECT] {
+                    Function::Thunk(Settlement::Fulfilled(Value::Undefined))
+                        .write_snapshot(&mut out)
+                        .unwrap();
+                }
+                out.size(capacity).unwrap();
+                out.u32(ready as u32).unwrap();
+                if !settled && count != 0 {
+                    out.u32(count as u32).unwrap();
+                }
+                for _ in 0..count {
+                    if settled {
+                        out.u8(0).unwrap();
+                        out.u32(source.index()).unwrap();
+                    }
+                    out.u8(DISPOSAL).unwrap();
+                    out.u32(output.index()).unwrap();
+                }
+                let checkpoint = out.finish().unwrap();
+                let restore = |record| Instance::restore(&host, record, &checkpoint, &policy);
+                if count != 1 {
+                    assert_invalid(restore(tape), false);
+                    continue;
+                }
+                let restored = restore(tape.clone()).unwrap();
+                assert_eq!(restored.write(&host).1, tape);
+                for wrong in [source, THENABLE] {
+                    let mut changed = tape.clone();
+                    *changed.0.back_mut().unwrap() = Atom::U32(wrong.index());
+                    assert_invalid(restore(changed), false);
+                }
+                let owner = tape
+                    .0
+                    .iter()
+                    .position(|&a| a == Atom::U8(DISPOSING))
+                    .unwrap();
+                for wrong in [output, THENABLE] {
+                    let mut changed = tape.clone();
+                    assert_eq!(changed.0[owner + 1], Atom::U32(source.index()));
+                    changed.0[owner + 1] = Atom::U32(wrong.index());
+                    assert_invalid(restore(changed), false);
+                }
+            }
+        }
     }
 }

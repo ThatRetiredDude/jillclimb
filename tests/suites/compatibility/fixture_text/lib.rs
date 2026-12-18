@@ -381,13 +381,17 @@ impl Schema {
                     } else {
                         ty
                     };
+                    // Field numbers are permanent. Adjacent writers can insert
+                    // alternatives at the same place in the atom stream.
+                    let fields = schema.messages.get_mut(scope).unwrap();
+                    assert!(fields.values().all(|field| field.number != number));
                     let field = Field {
+                        position: fields.len() + 1,
                         name,
                         ty,
                         number,
                         repeated: label == "repeated",
                     };
-                    let fields = schema.messages.get_mut(scope).unwrap();
                     assert!(fields.insert(name, field).is_none());
                 }
             }
@@ -432,6 +436,7 @@ struct Field {
     name: &'static str,
     ty: &'static str,
     number: u32,
+    position: usize,
     repeated: bool,
 }
 
@@ -554,11 +559,11 @@ fn parse(data: &[u8]) -> Option<Vec<Event>> {
             let (ty, previous) = stack.last_mut()?;
             let field = SCHEMA.field(ty, key.trim_end_matches(':'))?;
             if *ty != "Fixture"
-                && (*previous > field.number || (*previous == field.number && !field.repeated))
+                && (*previous > field.position || (*previous == field.position && !field.repeated))
             {
                 return None;
             }
-            *previous = field.number;
+            *previous = field.position;
             if !key.ends_with(':') {
                 row = tail.trim_start().strip_prefix('{')?.trim_start();
                 events.push(Event::Begin(field.name));

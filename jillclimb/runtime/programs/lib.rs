@@ -7,7 +7,7 @@ use core::mem;
 use core::num::NonZeroU32;
 use core::pin::pin;
 
-use jillclimb_bytecode::{CodeHost, Function, FunctionId, Goal, Program};
+use jillclimb_bytecode::{CodeHost, Constant, ConstantId, Function, FunctionId, Goal, Program};
 use jillclimb_heap_storage::Storage;
 use jillclimb_policy::{Budget, Fault, Host, Reservation, Resource};
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, SnapshotRecordError, Writer};
@@ -621,6 +621,13 @@ impl<H: ProgramHost> Programs<H> {
             origin
                 .resolve(id, goal, prior)
                 .map_err(SnapshotError::link)?;
+            if index == 0
+                && decoder.legacy_adapter_origin()
+                && goal == Goal::Script
+                && matches!(origin, Origin::Source)
+            {
+                reject_untagged_bridge(decoder, &code.borrowed().ok_or(Fault::Capacity)?)?;
+            }
             let module = goal == Goal::Module;
             let meta = if module && decoder.named_flag("has_import_meta")? {
                 Some(ObjectId::new(decoder.named_u32("import_meta_id")?))
@@ -1140,4 +1147,32 @@ impl<B> Drop for Transfer<'_, B> {
             mem::swap(old, new);
         }
     }
+}
+
+/// Every pre-marker Wasm installer ran as the first script in a pristine
+/// realm, capturing the reserved bridge binding. Slot indices persist across
+/// migrations, including v34 re-saves as ordinary source. Such wrappers
+/// can use a wrong referrer or prototype even without the native bridge.
+/// Refuse this ambiguous first script. Never infer an adapter grant.
+fn reject_untagged_bridge<H, R>(
+    decoder: &mut Decoder<'_, H, R>,
+    code: &Program<&[u8]>,
+) -> Result<(), SnapshotError<H::Error, R::Error>>
+where
+    H: Host,
+    R: Reader,
+{
+    const BRIDGE: &str = "__willclimb";
+    for id in 0..code.layout().constants {
+        decoder.check()?;
+        if let Constant::String(text) = code.constant(ConstantId(id)).ok_or(Fault::Capacity)?
+            && code
+                .text(text)
+                .ok_or(Fault::Capacity)?
+                .eq(BRIDGE.encode_utf16())
+        {
+            return Err(SnapshotRecordError::MissingAdapterOrigin.into());
+        }
+    }
+    Ok(())
 }

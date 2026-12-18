@@ -373,6 +373,7 @@ message Promise {
   optional uint32 round = 2;
   optional bool handled = 3;
   optional Promise_State state = 4;
+  optional uint32 disposal_source = 10;
   optional uint64 deadline_ms = 5;
   optional uint32 buffer_id = 6;
   optional uint64 byte_offset = 7;
@@ -497,6 +498,7 @@ message Job {
   optional uint32 source_id = 4;
   optional Job_SourcedKind sourced_kind = 5;
   optional uint32 promise_id = 6;
+  optional Reaction_Kind reaction_kind = 23;
   optional bool has_fulfilled = 7;
   optional uint32 fulfilled_id = 8;
   optional bool has_rejected = 9;
@@ -889,6 +891,7 @@ enum Promise_State {
   PROMISE_TIMED_WAIT = 6;
   PROMISE_IMPORTED = 7;
   PROMISE_IMPORT_REACTION = 8;
+  PROMISE_DISPOSING = 9;
 }
 
 enum PromiseFunction_Kind {
@@ -911,6 +914,7 @@ enum PromiseFunction_Capture {
 enum Reaction_Kind {
   REACTION_NO_FULFILLED_HANDLER = 0;
   REACTION_FULFILLED_HANDLER = 1;
+  REACTION_DISPOSAL = 2;
   REACTION_IMPORT = 4;
 }
 

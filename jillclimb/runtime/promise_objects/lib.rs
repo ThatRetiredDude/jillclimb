@@ -46,6 +46,18 @@ pub struct Capability {
 }
 
 impl Capability {
+    /// Check the private resolving pair on the heap about to invoke it.
+    /// A capability contains handles, not proof of ownership on another heap.
+    pub fn check_intrinsic<H>(self, heap: &Heap<H>) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        if heap.original_pair(self.callbacks)?.promise() != self.promise {
+            return Err(Fault::InvalidState);
+        }
+        Ok(())
+    }
+
     /// Install callbacks on the private, still-open evaluation promise of
     /// a module whose dependencies have finished.
     pub async fn module<H>(
@@ -88,6 +100,69 @@ impl Capability {
         budget.check(host)?;
         batch.commit();
         Ok(cap)
+    }
+}
+
+/// An unpublished iterator disposal result. Its ID is a handle, not
+/// evidence of ownership: each use checks the phase on the current heap.
+#[derive(Clone, Copy, Debug)]
+pub struct DisposalOutput(ObjectId);
+
+impl DisposalOutput {
+    pub async fn new<H>(
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+    ) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let proto = heap.intrinsic(Intrinsic::PromisePrototype)?;
+        pin!(heap.reserve(host, budget, 1, 0)).await?;
+        let mut batch = heap.batch();
+        let id = batch.create_object(host, budget, ObjectKind::Ordinary, Some(proto))?;
+        batch.set_kind(id, ObjectKind::Promise(Promise::unpublished_disposal(id)))?;
+        budget.check(host)?;
+        batch.commit();
+        Ok(Self(id))
+    }
+
+    pub const fn promise(self) -> ObjectId {
+        self.0
+    }
+}
+
+/// Native async operations return their promise either at the first
+/// suspension or on immediate completion. They retain its identity until
+/// settlement, even after the caller has received the promise.
+#[derive(Clone, Copy, Debug)]
+pub enum AsyncOutput {
+    Initial(Capability),
+    Returned(Capability),
+}
+
+impl AsyncOutput {
+    pub const fn capability(self) -> Capability {
+        match self {
+            Self::Initial(cap) | Self::Returned(cap) => cap,
+        }
+    }
+
+    pub const fn output(self) -> Option<ObjectId> {
+        match self {
+            Self::Initial(cap) => Some(cap.promise),
+            Self::Returned(_) => None,
+        }
+    }
+
+    pub const fn take_output(&mut self) -> Value {
+        match *self {
+            Self::Initial(cap) => {
+                *self = Self::Returned(cap);
+                Value::Object(cap.promise)
+            }
+            Self::Returned(_) => Value::Undefined,
+        }
     }
 }
 
@@ -319,6 +394,66 @@ where
     let plan = pin!(jobs.prepare_settlement_async(promise, pair, result, selector)).await?;
     heap.transition(host, budget, source, |budget| {
         Ok(ObjectKind::Promise(plan.commit(host, budget)?))
+    })
+}
+
+/// The result belongs to this reaction, not a guest-selected species.
+/// Capture the result realm for a ready job; a dormant reaction derives
+/// the same realm when its source settles.
+pub async fn await_disposal<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    jobs: &mut Jobs<H>,
+    source: ObjectId,
+    output: DisposalOutput,
+) -> Result<(), Fault<H::Error>>
+where
+    H: HeapHost + JobHost,
+{
+    if source == output.promise() {
+        return Err(Fault::InvalidState);
+    }
+    let realm = heap.realm_of(output.promise())?;
+    pin!(jobs.reserve(host, budget)).await?;
+    heap.transition_promises(
+        host,
+        budget,
+        source,
+        output.promise(),
+        |budget, promise, result| {
+            let reaction = result
+                .await_disposal(source, output.promise())
+                .ok_or(Fault::InvalidState)?;
+            jobs.then(host, budget, promise, reaction, realm)
+        },
+    )
+}
+
+/// A missing return method or an abrupt completion settles the still
+/// unpublished result immediately. No fulfillment can be a thenable.
+pub fn finish_disposal<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    output: DisposalOutput,
+    result: Result<(), Value>,
+) -> Result<(), Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let id = output.promise();
+    let ObjectKind::Promise(promise) = heap.kind(id)? else {
+        return Err(Fault::InvalidState);
+    };
+    if promise != Promise::unpublished_disposal(id) {
+        return Err(Fault::InvalidState);
+    }
+    if let Err(reason) = result {
+        heap.check_value(reason)?;
+    }
+    heap.transition(host, budget, id, |_| {
+        Ok(ObjectKind::Promise(Promise::completed(id, result)))
     })
 }
 

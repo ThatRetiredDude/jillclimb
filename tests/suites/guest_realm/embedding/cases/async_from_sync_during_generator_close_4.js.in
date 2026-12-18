@@ -1,0 +1,6 @@
+function fill(n) {{
+    if (n > 1) fill(n - 1);
+    else {{ try {{ drain(); }} catch {{}} }}
+}}
+fill({callers});
+true

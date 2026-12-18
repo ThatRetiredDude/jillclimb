@@ -14,6 +14,8 @@ use jillclimb_promise_elements::Element;
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use jillclimb_value::{ModuleName, ObjectId, RealmId, Value};
 
+const DISPOSING: u8 = 9;
+
 pub trait JobHost: Host {
     type JobBuffer: AsRef<[JobSlot]> + AsMut<[JobSlot]> + Send + Sync;
 
@@ -660,6 +662,16 @@ impl Promise {
         (Self { pair, state }, pair)
     }
 
+    /// No resolving functions exist while the disposer looks up and
+    /// invokes return. The result is not yet visible to guest code.
+    pub const fn unpublished_disposal(id: ObjectId) -> Self {
+        let (_, pair) = Self::new(id);
+        Self {
+            pair,
+            state: State::pending(Phase::PreparingDisposal, false),
+        }
+    }
+
     /// Record an atomic wait on a fresh intrinsic promise. Both
     /// stores publish in order, with the buffer first and the resolver last.
     pub const fn waiting(id: ObjectId, waiter: Waiter) -> Option<Self> {
@@ -741,6 +753,25 @@ impl Promise {
     /// Issue the first resolving pair only to the import's completion job.
     pub fn start_imported(&mut self) -> Option<Resolver> {
         self.release(Owner::Imported)
+    }
+
+    /// An iterator disposer never publishes resolving functions. Its fresh
+    /// result belongs solely to the reaction awaiting the return value.
+    pub fn await_disposal(&mut self, source: ObjectId, output: ObjectId) -> Option<Reactions> {
+        if source == output || *self != Self::unpublished_disposal(output) {
+            return None;
+        }
+        *self.phase(Phase::PreparingDisposal)? = Phase::Queued(Owner::Disposal(source));
+        Some(Reactions::Dispose(Disposal { output }))
+    }
+
+    /// Restore exactly one reaction from the source recorded on its output.
+    pub fn link_disposal(&mut self, source: ObjectId) -> Option<Reactions> {
+        let owner = Owner::Disposal(source);
+        *self.phase(Phase::Unlinked(owner))? = Phase::Queued(owner);
+        Some(Reactions::Dispose(Disposal {
+            output: self.pair.promise,
+        }))
     }
 
     fn release(&mut self, owner: Owner) -> Option<Resolver> {
@@ -829,15 +860,22 @@ impl Promise {
             State::Pending {
                 phase: Phase::Queued(owner),
                 ..
-            } => out.named_u8(
-                "state",
-                match owner {
-                    Owner::Thenable => 1,
-                    Owner::Import => 4,
-                    Owner::Imported => 7,
-                    Owner::ImportReaction => 8,
-                },
-            ),
+            } => {
+                out.named_u8(
+                    "state",
+                    match owner {
+                        Owner::Disposal(_) => DISPOSING,
+                        Owner::Thenable => 1,
+                        Owner::Import => 4,
+                        Owner::Imported => 7,
+                        Owner::ImportReaction => 8,
+                    },
+                )?;
+                if let Owner::Disposal(source) = owner {
+                    out.named_u32("disposal_source", source.index())?;
+                }
+                Ok(())
+            }
             State::Waiting { waiter, .. } => {
                 if let Some(deadline) = waiter.deadline {
                     out.named_u8("state", 6)?;
@@ -850,7 +888,7 @@ impl Promise {
                 out.named_u32("resolve_id", waiter.resolve.index())
             }
             State::Pending {
-                phase: Phase::Claimed,
+                phase: Phase::Claimed | Phase::PreparingDisposal,
                 ..
             } => Err(SnapshotError::Busy),
             State::Pending {
@@ -894,6 +932,13 @@ impl Promise {
             4 if pair.round == 0 => State::pending(Phase::Unlinked(Owner::Import), handled),
             7 if pair.round == 0 => State::pending(Phase::Unlinked(Owner::Imported), handled),
             8 if pair.round == 0 => State::pending(Phase::Unlinked(Owner::ImportReaction), handled),
+            DISPOSING if pair.round == 0 && !input.legacy_disposal() => {
+                let source = ObjectId::new(input.named_u32("disposal_source")?);
+                if source == pair.promise {
+                    return Err(SnapshotError::Invalid);
+                }
+                State::pending(Phase::Unlinked(Owner::Disposal(source)), handled)
+            }
             2 => {
                 let value = input.named_value("result")?;
                 if value == Value::Object(pair.promise) {
@@ -953,11 +998,11 @@ impl Promise {
 
     /// The owning reaction can appear later in the stream on another
     /// promise's dormant list. Such owners need a final idle check.
-    pub const fn unlinked_import(&self) -> bool {
+    pub const fn unlinked_reaction(&self) -> bool {
         matches!(
             self.state,
             State::Pending {
-                phase: Phase::Unlinked(Owner::ImportReaction),
+                phase: Phase::Unlinked(Owner::ImportReaction | Owner::Disposal(_)),
                 ..
             }
         )
@@ -1037,6 +1082,7 @@ impl State {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Phase {
     Open,
+    PreparingDisposal,
     Claimed,
     Queued(Owner),
     /// A provisional snapshot must supply exactly one matching job.
@@ -1047,6 +1093,7 @@ enum Phase {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Owner {
+    Disposal(ObjectId),
     Thenable,
     Import,
     Imported,
@@ -1258,7 +1305,7 @@ impl Resolver {
                     && !matches!(
                         promise.state,
                         State::Pending {
-                            phase: Phase::Queued(_) | Phase::Unlinked(_),
+                            phase: Phase::PreparingDisposal | Phase::Queued(_) | Phase::Unlinked(_),
                             ..
                         }
                     )))
@@ -1414,10 +1461,40 @@ pub struct Callback {
     pub realm: RealmId,
 }
 
+/// Only attaching or restoring a matching iterator result creates this
+/// reaction. Its handle alone cannot authorize settlement on another heap.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Disposal {
+    output: ObjectId,
+}
+
+impl Disposal {
+    pub const fn output(self) -> ObjectId {
+        self.output
+    }
+
+    /// Consume ownership without ever issuing resolving functions. A
+    /// successful return always maps to undefined, never to a thenable.
+    pub fn start(self, result: &mut Promise, source: &Promise) -> Option<(Resolver, Settlement)> {
+        if result.pair.promise != self.output || !source.handled() {
+            return None;
+        }
+        let outcome = match source.result()? {
+            Settlement::Fulfilled(_) => Settlement::Fulfilled(Value::Undefined),
+            Settlement::Rejected(reason) => Settlement::Rejected(reason),
+        };
+        let owner = Owner::Disposal(source.pair.promise);
+        *result.phase(Phase::Queued(owner))? = Phase::Claimed;
+        Some((result.pair, outcome))
+    }
+}
+
 /// A missing handler must be able to forward the settlement to the
 /// result capability. Await has no such capability and supplies both handlers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Reactions {
+    /// A private iterator result, not a guest-provided handler or capability.
+    Dispose(Disposal),
     Then {
         fulfilled: Option<ObjectId>,
         rejected: Option<ObjectId>,
@@ -1433,6 +1510,7 @@ impl Reactions {
     /// Enqueue, restore and dispatch must agree on the function to call.
     pub const fn selected(self, result: Settlement) -> Reaction {
         match self {
+            Self::Dispose(disposal) => Reaction::Dispose(disposal),
             Self::Then {
                 fulfilled,
                 rejected,
@@ -1467,6 +1545,7 @@ impl Reactions {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Reaction {
+    Dispose(Disposal),
     Handler {
         function: ObjectId,
         argument: Value,
@@ -1485,6 +1564,7 @@ impl Reaction {
         match self {
             Self::Handler { function, .. } => RealmTarget::Handler { source, function },
             Self::Forward { function, .. } => RealmTarget::Direct(function),
+            Self::Dispose(disposal) => RealmTarget::Direct(disposal.output()),
         }
     }
 }

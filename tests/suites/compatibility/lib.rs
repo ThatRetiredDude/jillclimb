@@ -58,6 +58,7 @@ pub const CASES: &[Case] = &[
         ..script!("cursors", (26, 22), CHECK_JOBS)
     },
     script!("deferred", (34, 24)),
+    script!("disposal", (35, 25)),
     script!("duration_styles", (29, 24)),
     script!("dynamic", (26, 18)),
     script!("formats", (26, 18)),

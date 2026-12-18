@@ -73,7 +73,7 @@ macro_rules! snapshot_field {
 }
 
 /// New snapshots always use the current realm format.
-pub const SNAPSHOT_VERSION: u32 = 34;
+pub const SNAPSHOT_VERSION: u32 = 35;
 /// First realm format with a migration path to the current writer.
 pub const OLDEST_SNAPSHOT_VERSION: u32 = 26;
 
@@ -89,6 +89,7 @@ const UPGRADES: Chain<Step> = jillclimb_migration::chain!(
         Step::MirrorOwners,
         Step::JobSources,
         Step::ProtectedLocal,
+        Step::SafeMigration,
     ]
 );
 
@@ -482,12 +483,30 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
         self.upgrades.contains(&Step::JobSources)
     }
 
+    pub fn legacy_disposal(&self) -> bool {
+        self.upgrades.contains(&Step::SafeMigration)
+    }
+
     pub fn requires_mirror_owner(&self) -> bool {
         self.upgrades.contains(&Step::ProtectedLocal)
     }
 
     pub fn supports_compact_roots(&self) -> bool {
         !self.upgrades.contains(&Step::ProtectedLocal)
+    }
+
+    pub fn legacy_adapter_origin(&self) -> bool {
+        self.upgrades.contains(&Step::SafeMigration)
+    }
+
+    /// Before v29 an empty realm serialized no locale flag. A disabled
+    /// realm and an enabled one have identical checkpoints and bytes.
+    pub fn heap_present(&mut self) -> Result<bool, SnapshotError<H::Error, R::Error>> {
+        let present = self.named_flag("has_heap")?;
+        if !present && self.upgrades.contains(&Step::SingleLocaleMode) {
+            return Err(SnapshotRecordError::MissingLocaleMode.into());
+        }
+        Ok(present)
     }
 
     /// Every heap through v28 included its locale mode, independent of
@@ -729,6 +748,11 @@ enum Step {
     // v34 preserves detach protection even when the original writer
     // predates memory ownership. A restore must never manufacture an owner.
     ProtectedLocal,
+    // v35 adds a paired disposal owner and reaction. Earlier jobs use
+    // ordinary callable handlers and must keep their original records.
+    // Older migrations could relabel legacy Wasm adapter code as guest
+    // source, even in streams that support explicit adapter origins.
+    SafeMigration,
 }
 
 /// A single synchronous read borrows the framed stream and its cancellation state.
@@ -983,6 +1007,8 @@ pub enum SnapshotRecordError {
     MissingImportGraph,
     MissingRegistrationRealm,
     UnsupportedLocaleMode,
+    MissingLocaleMode,
+    MissingAdapterOrigin,
     Reference,
 }
 
@@ -1002,6 +1028,8 @@ impl fmt::Display for SnapshotRecordError {
             Self::MissingRegistrationRealm => {
                 f.write_str("legacy snapshot lacks the registration realm")
             }
+            Self::MissingLocaleMode => f.write_str("legacy realm lacks its Intl mode"),
+            Self::MissingAdapterOrigin => f.write_str("legacy realm lacks the Wasm adapter origin"),
             Self::UnsupportedLocaleMode => f.write_str("legacy realm disabled Intl"),
             Self::Reference => f.write_str("invalid snapshot reference"),
         }

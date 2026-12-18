@@ -72,11 +72,11 @@ impl Pending {
                 Ok(Action::Modify(access, modify)) => pin!(access.modify(state, modify)).await,
                 Ok(Action::Wait(kind, result)) => {
                     let mut cx = context(state, agent);
-                    let value = match kind {
+                    let result = match kind {
                         WaitKind::Sync => pin!(result.sleep(&mut cx)).await,
                         WaitKind::Async => pin!(result.publish(&mut cx)).await,
                     };
-                    return value.map(|v| CallStep::Complete(BuiltinStep::Return(v)));
+                    return result.map(CallStep::Complete);
                 }
                 Ok(Action::Notify(None, _)) => Ok(Value::Number(0.0)),
                 Ok(Action::Notify(Some(address), count)) => {

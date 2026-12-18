@@ -1,0 +1,18 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "async_iterator_dispose",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/runtime/async_step",
+        "//jillclimb/runtime/bootstrap",
+        "//jillclimb/runtime/builtins/proxy_trap",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/promise_objects",
+        "//jillclimb/runtime/value",
+    ],
+)

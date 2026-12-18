@@ -495,8 +495,11 @@ pub enum HostResult {
     /// Every published handle remains a root, so unreachable objects and
     /// cycles can survive collection.
     CollectGarbage,
-    /// Drain ready Promise jobs on the active guest stack. This never
-    /// performs an import, polls an agent or re-enters the interpreter.
+    /// Drain ready Promise jobs on the active guest stack. If the next
+    /// job needs a call slot and none is available, return normally and
+    /// leave that job at the front of the queue. A parked body can resume
+    /// at the limit. Its attempts to make new calls can throw a `RangeError`.
+    /// This never performs an import, polls an agent or re-enters the interpreter.
     /// While async modules are pending, leave all jobs on the queue so
     /// the outer scheduler can advance their parents after each job.
     RunPromiseJobs,

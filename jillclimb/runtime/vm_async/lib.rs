@@ -6,17 +6,15 @@ use core::pin::pin;
 use jillclimb_activation_site::{Site, site};
 use jillclimb_await_pair::Handlers;
 use jillclimb_bytecode::{Register, Target};
-use jillclimb_call::{Arguments, CallStep};
 use jillclimb_cursor::{AsyncBody, Cursor};
 use jillclimb_frames::{Stack, StackHost};
 use jillclimb_heap::{AsyncGenerator, Heap, HeapHost, ObjectKind};
-use jillclimb_intrinsic::Intrinsic;
 use jillclimb_jobs::{JobHost, Jobs, Reactions, Resumption, Settlement};
 use jillclimb_policy::{Fault, Host};
 use jillclimb_programs::{ProgramHost, Programs};
 use jillclimb_suspension::{SuspensionAccess, Suspensions};
 use jillclimb_value::{ObjectId, Value};
-use jillclimb_vm_call::{Activation, AfterAsync, Async, Flow, Resume};
+use jillclimb_vm_call::{Activation, AfterAsync, Async, AwaitPoint, Flow};
 use jillclimb_vm_flow::write;
 
 pub struct Functions<'a, H>
@@ -56,12 +54,7 @@ where
             }
             Async::Start(top) => pin!(self.start(stack, top)).await,
             Async::Value(value) => {
-                let step = CallStep::Call {
-                    callee: self.heap.intrinsic(Intrinsic::PromiseResolve)?,
-                    receiver: Value::Object(self.heap.intrinsic(Intrinsic::Promise)?),
-                    args: Arguments::One(value),
-                    resume: Resume::Async(AfterAsync::Await),
-                };
+                let step = AwaitPoint::Park.resolve(self.heap, value)?;
                 pin!(jillclimb_vm_call::suspend(
                     self.host,
                     stack,
@@ -72,6 +65,37 @@ where
                 .await
             }
             Async::Park(source) => pin!(self.park(stack, source)).await,
+            Async::FinishDisposal {
+                output,
+                destination,
+                resolution,
+            } => {
+                match resolution {
+                    Ok(source) => {
+                        pin!(jillclimb_promise_objects::await_disposal(
+                            self.host,
+                            stack.budget(),
+                            self.heap,
+                            self.jobs,
+                            source,
+                            output
+                        ))
+                        .await?;
+                    }
+                    Err(error) => jillclimb_promise_objects::finish_disposal(
+                        self.host,
+                        stack.budget(),
+                        self.heap,
+                        output,
+                        Err(error),
+                    )?,
+                }
+                stack.pop()?;
+                Ok(Flow::Complete(
+                    destination,
+                    Ok(Value::Object(output.promise())),
+                ))
+            }
             Async::Resume(handler, sent) => pin!(self.resume(stack, handler, sent)).await,
             Async::Finish(result) => {
                 let Activation::Guest(cursor) = stack.pop()? else {

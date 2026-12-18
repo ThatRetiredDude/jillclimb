@@ -10,9 +10,9 @@ use jillclimb_records::{
 };
 use jillclimb_utf16::SourceEncoding;
 
-/// Both v24 writers use indexed verification. Main also distinguishes
-/// implicit base constructors and fixes class scope exits in compiler output.
-pub const BYTECODE_VERSION: u32 = 24;
+/// v24 had writers both before and after the class-scope fix. v25
+/// also checks older programs before accepting and re-exporting them.
+pub const BYTECODE_VERSION: u32 = 25;
 pub const OLDEST_BYTECODE_VERSION: u32 = 18;
 
 const UPGRADES: Chain<Step> = jillclimb_migration::chain!(
@@ -25,6 +25,7 @@ const UPGRADES: Chain<Step> = jillclimb_migration::chain!(
         Step::ObjectChecks,
         Step::RegExpWork,
         Step::IndexedVerification,
+        Step::ClassScopes,
     ]
 );
 
@@ -61,8 +62,16 @@ impl Upgrade {
             ) => early == Some(saved),
             Some(Step::RegExpWork) => early == Some(saved) || late == Some(saved),
             Some(Step::IndexedVerification) => late == Some(saved) || saved == current,
-            None => saved == current,
+            Some(Step::ClassScopes) | None => saved == current,
         }
+    }
+
+    pub fn legacy_costs(self) -> bool {
+        self.0.contains(&Step::IndexedVerification)
+    }
+
+    pub fn legacy_classes(self) -> bool {
+        self.0.contains(&Step::ClassScopes)
     }
 
     pub fn source_encoding(self, marked: bool) -> Option<SourceEncoding> {
@@ -79,7 +88,7 @@ impl Upgrade {
     }
 
     /// An old Class record can describe either constructor. Preserve its
-    /// behavior instead of guessing from the stored source.
+    /// tag here until the complete body is available for class migration.
     pub fn function(self, function: Function) -> Option<Function> {
         if self.0.contains(&Step::IndexedVerification) && function.kind == FunctionKind::DefaultBase
         {
@@ -97,7 +106,8 @@ impl Upgrade {
                 | Step::Unicode17
                 | Step::FoldLiteralAddition
                 | Step::RegExpWork
-                | Step::IndexedVerification => instruction,
+                | Step::IndexedVerification
+                | Step::ClassScopes => instruction,
                 Step::ObjectChecks => instruction.upgrade_from_v21()?,
             };
         }
@@ -113,6 +123,7 @@ enum Step {
     ObjectChecks,
     RegExpWork,
     IndexedVerification,
+    ClassScopes,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

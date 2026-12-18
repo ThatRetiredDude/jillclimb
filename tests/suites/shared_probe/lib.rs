@@ -70,6 +70,15 @@ macro_rules! storage {
     };
 }
 
+pub const CREATE_CHILD: jillclimb::ExtensionId = jillclimb::ExtensionId::new(1);
+
+#[derive(Clone, Copy, Debug)]
+pub enum ChildGrant {
+    Denied,
+    Granted,
+    UntilSharedAuthorization,
+}
+
 /// Keys zero and one deliberately alias. Key two addresses another block.
 pub struct Probe<'a> {
     pub pump: FuelPump<RealmSlot<FuelState>>,
@@ -82,6 +91,7 @@ pub struct Probe<'a> {
     cancel_lookup: AtomicBool,
     imports: jillclimb_host::Imports,
     escrow: bool,
+    child_grant: ChildGrant,
     asked: AtomicBool,
 }
 
@@ -98,6 +108,7 @@ impl<'a> Probe<'a> {
             cancel_lookup: AtomicBool::new(false),
             imports: jillclimb_host::Imports::new(false),
             escrow: false,
+            child_grant: ChildGrant::Denied,
             asked: AtomicBool::new(false),
         }
     }
@@ -106,6 +117,11 @@ impl<'a> Probe<'a> {
     /// Restore maps both of its aliases to key zero.
     pub const fn with_escrow(mut self) -> Self {
         self.escrow = true;
+        self
+    }
+
+    pub const fn with_child_grant(mut self, grant: ChildGrant) -> Self {
+        self.child_grant = grant;
         self
     }
 
@@ -193,7 +209,28 @@ impl Host for Probe<'_> {
     }
 }
 
-impl ExtensionHost for Probe<'_> {}
+impl jillclimb::SecondaryRealmHost for Probe<'_> {
+    type Realms = jillclimb_host::ChildGrant;
+
+    fn secondary_realms(&self) -> &Self::Realms {
+        Self::Realms::select(match self.child_grant {
+            ChildGrant::Denied => false,
+            ChildGrant::Granted => true,
+            ChildGrant::UntilSharedAuthorization => !self.asked_to_authorize(),
+        })
+    }
+}
+
+impl ExtensionHost for Probe<'_> {
+    async fn extension(
+        &self,
+        id: jillclimb::ExtensionId,
+        _: jillclimb::HostCall<'_, Self>,
+    ) -> io::Result<Option<jillclimb::HostResult>> {
+        static SETUP: jillclimb::RealmSetup = jillclimb::RealmSetup::new(None, &[]);
+        Ok((id == CREATE_CHILD).then_some(jillclimb::HostResult::CreateRealm(&SETUP)))
+    }
+}
 
 impl jillclimb::ImportHost for Probe<'_> {
     type Imports = jillclimb_host::Imports;
@@ -203,7 +240,7 @@ impl jillclimb::ImportHost for Probe<'_> {
     }
 }
 
-jillclimb_host::implement_storage!(Probe<'_> => storage; imports);
+jillclimb_host::implement_storage!(Probe<'_> => storage; imports, realms);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Purpose {

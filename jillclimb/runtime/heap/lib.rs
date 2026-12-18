@@ -2379,6 +2379,43 @@ impl<H: HeapHost> Heap<H> {
         Ok(())
     }
 
+    /// Publish both sides of a promise reaction with its queue entry.
+    /// Check both destinations before the queue can change.
+    pub fn transition_promises(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        source: ObjectId,
+        output: ObjectId,
+        update: impl FnOnce(
+            &mut Budget,
+            &mut jillclimb_jobs::Promise,
+            &mut jillclimb_jobs::Promise,
+        ) -> Result<(), Fault<H::Error>>,
+    ) -> Result<(), Fault<H::Error>> {
+        let from = offset(source.index())?;
+        let to = offset(output.index())?;
+        self.writable(from)?;
+        self.writable(to)?;
+        let slots = self.slots.write()?;
+        let [source, output] = slots
+            .get_disjoint_mut([from, to])
+            .map_err(|_| Fault::InvalidState)?;
+        let (Entry::Object(from), Entry::Object(to)) = (&mut source.0, &mut output.0) else {
+            return Err(Fault::InvalidState);
+        };
+        let (ObjectKind::Promise(mut source), ObjectKind::Promise(mut output)) =
+            (from.kind, to.kind)
+        else {
+            return Err(Fault::InvalidState);
+        };
+        budget.check(host)?;
+        update(budget, &mut source, &mut output)?;
+        from.kind = ObjectKind::Promise(source);
+        to.kind = ObjectKind::Promise(output);
+        Ok(())
+    }
+
     pub fn prototype(&self, id: ObjectId) -> Result<Option<ObjectId>, Fault<H::Error>> {
         let object = self.object(id)?;
         object.require_ordinary_methods()?;

@@ -471,17 +471,15 @@ fn explicit_membership_and_cleanup() {
         owner.join_wait_queue(&queue).unwrap();
         setup(&owner);
         assert_eq!(execute(&owner, &wait).unwrap(), Value::Boolean(true));
-        assert!(matches!(
-            execute(&owner, &wait),
-            Err(ExecutionError::Fault(Fault::Capacity))
-        ));
+        assert_eq!(execute(&owner, &wait).unwrap(), Value::Boolean(false));
         assert_eq!(
             eval(
                 &observer,
                 include_str!("dispatch_cases/explicit_membership_and_cleanup_2.js")
             ),
-            Value::Number(0.0)
+            Value::Number(1.0)
         );
+        jobs(&owner, 1);
         assert_eq!(execute(&observer, &wait).unwrap(), Value::Boolean(true));
         assert_eq!(
             eval(
@@ -491,6 +489,52 @@ fn explicit_membership_and_cleanup() {
             Value::Number(1.0)
         );
     }
+}
+
+/// Exhausting shared wait slots must leave peers on disjoint blocks usable.
+/// A refused registration must release its promise and job credit.
+#[test]
+fn full_queue_preserves_peer() {
+    let mut slots = [WaitSlot::default()];
+    let queue = WaitQueue::new(&mut slots);
+    let mut left = [AtomicU64::new(0)];
+    let mut right = [AtomicU64::new(0)];
+    let first = SharedMemory::new(&mut left, 8, None)
+        .unwrap()
+        .with_waiters(&queue)
+        .unwrap();
+    let second = SharedMemory::new(&mut right, 8, None)
+        .unwrap()
+        .with_waiters(&queue)
+        .unwrap();
+    let host = Probe::new(&first, &first);
+    let peer_host = Probe::new(&second, &second);
+    let mut policy = Policy::default();
+    policy.set(Resource::Jobs, Limit::Finite(1));
+    let mut owner = Realm::new(&host, &policy);
+    let mut peer = Realm::new(&peer_host, &policy);
+    for realm in [&mut owner, &mut peer] {
+        realm.join_wait_queue(&queue).unwrap();
+        setup(realm);
+    }
+    assert_eq!(
+        eval(
+            &owner,
+            include_str!("dispatch_cases/explicit_membership_and_cleanup.js")
+        ),
+        Value::Boolean(true)
+    );
+    assert_eq!(
+        eval(&peer, include_str!("dispatch_cases/full_queue.js")),
+        Value::Boolean(true)
+    );
+    assert_eq!(poll_timeout(&peer).unwrap(), Timeout::Idle);
+    jobs(&peer, 0);
+    drop(owner);
+    assert_eq!(
+        eval(&peer, include_str!("dispatch_cases/retry_wait.js")),
+        Value::Boolean(true)
+    );
 }
 
 /// Clean terminal failures keep the latched cause and release every

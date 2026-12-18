@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::collections::HashSet;
+use std::collections::{HashSet, TryReserveError};
 use std::convert::Infallible;
 use std::fs;
 use std::mem::{Discriminant, discriminant};
@@ -40,6 +40,7 @@ const REALMS: &[(u32, u32)] = &[
     (32, 24),
     (33, 24),
     (34, 24),
+    (35, 25),
 ];
 
 // Mutate logical fields, not byte offsets in a particular host encoding.
@@ -138,7 +139,7 @@ fn migrate_programs() {
         // versions or count instructions emitted by a migration or probe.
         let expected = match version {
             18..=21 => 89,
-            22..=23 => 91,
+            22..=24 => 91,
             _ => panic!("pin the previous writer's instruction inventory"),
         };
         check_programs(version, expected);
@@ -185,7 +186,15 @@ fn check_program(
     let policy = Policy::permissive();
     let bytes = load(name);
     let (checkpoint, data) = fixture(&bytes);
-    let imported = import_frozen_cache(case, version, &checkpoint, data, stored);
+    let imported = import_frozen_cache(
+        case.source,
+        case.options,
+        version,
+        &checkpoint,
+        data,
+        stored,
+    )
+    .unwrap();
 
     let mut input = Input::new(data);
     let (mut decoder, mut budget) =
@@ -237,15 +246,16 @@ fn check_program(
     }
 }
 
-// The v18–v24 standalone files store the same record sections as the typed
+// The v18–v25 standalone files store the same record sections as the typed
 // cache, preceded by a frame and a verification cost specific to snapshots.
 fn import_frozen_cache(
-    case: &Case,
+    source_text: &str,
+    options: CompileOptions,
     version: u32,
     checkpoint: &Checkpoint,
     data: &[u8],
     stored: &mut HashSet<Discriminant<Instruction>>,
-) -> Program<Vec<u8>> {
+) -> Result<Program<Vec<u8>>, jillclimb::CacheError<TryReserveError, Infallible>> {
     let policy = Policy::permissive();
     let mut input = Input::new(data);
     let (mut decoder, _) = Decoder::new(&Local, &mut input, checkpoint, &policy, 1).unwrap();
@@ -309,12 +319,11 @@ fn import_frozen_cache(
     decoder.finish().unwrap();
     run(import_cache(
         &Local,
-        case.source,
-        case.options,
+        source_text,
+        options,
         &policy,
         &mut FrozenCache(records.into_iter()),
     ))
-    .unwrap()
 }
 
 /// Isolate successful reads: no compiler, guest execution, saving, rejected
@@ -328,8 +337,15 @@ fn restore_only() {
                 for name in program_files(case, version) {
                     let bytes = load(&name);
                     let (checkpoint, data) = fixture(&bytes);
-                    let imported =
-                        import_frozen_cache(case, version, &checkpoint, data, &mut stored);
+                    let imported = import_frozen_cache(
+                        case.source,
+                        case.options,
+                        version,
+                        &checkpoint,
+                        data,
+                        &mut stored,
+                    )
+                    .unwrap();
                     let packed = read_packed(&checkpoint, data);
                     assert_eq!(imported.verify_work(), packed.verify_work());
                     assert_eq!(packed.source(), Some(case.source));
@@ -337,13 +353,17 @@ fn restore_only() {
             }
         }
     }
-    for name in ["regexp-22.textproto", "module-23.textproto"] {
+    for name in [
+        "regexp-22.textproto",
+        "module-23.textproto",
+        "class-after-yield-23.textproto",
+    ] {
         let bytes = load(name);
         let (checkpoint, data) = fixture(&bytes);
         read_packed(&checkpoint, data);
     }
 
-    for version in (26..=SNAPSHOT_VERSION).filter(|&v| v != 31) {
+    for version in (29..=SNAPSHOT_VERSION).filter(|&v| v != 31) {
         let bytes = load(&format!("empty-{version}.textproto"));
         let (checkpoint, data) = fixture(&bytes);
         jillclimb_shared::restore_only("", &checkpoint, data);
@@ -419,6 +439,182 @@ fn historical_regexp_work() {
     assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
 }
 
+/// The first three realm writers stored Intl mode only in a materialized heap.
+/// Neither original mode can be recovered from an empty realm.
+#[test]
+fn legacy_empty_realm_needs_locale_mode() {
+    for version in 26..=28 {
+        let bytes = load(&format!("empty-{version}.textproto"));
+        let (checkpoint, data) = fixture(&bytes);
+        let result = run(Realm::restore(
+            &Local,
+            &Policy::permissive(),
+            &checkpoint,
+            &mut Input::new(data),
+        ));
+        assert!(matches!(
+            result,
+            Err(SnapshotError::Record(
+                SnapshotRecordError::MissingLocaleMode
+            ))
+        ));
+    }
+}
+
+/// In this c3a515696 generator, no yield can suspend class evaluation.
+/// Empty and nonempty explicit constructors keep their body environments.
+#[test]
+fn legacy_private_class_after_yield() {
+    let bytes = load("class-after-yield-23.textproto");
+    let (checkpoint, data) = fixture(&bytes);
+    let packed = read_packed(&checkpoint, data);
+    let cache = import_frozen_cache(
+        packed.source().unwrap(),
+        packed.options(),
+        23,
+        &checkpoint,
+        data,
+        &mut HashSet::new(),
+    )
+    .unwrap();
+    let policy = Policy::permissive();
+    let probe = run(compile(
+        &Local,
+        include_str!("cases/class_after_yield.js"),
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    for program in [&packed, &cache] {
+        let realm = Realm::new(&Local, &policy);
+        run(realm.execute(program)).unwrap();
+        assert_eq!(run(realm.execute(&probe)).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// Both v24 writers use the same version. Only the synthetic constructor
+/// should take the default-base path for a proxy's prototype lookup.
+#[test]
+fn legacy_constructor_identity() {
+    let before = load("links/bytecode-24.textproto");
+    let after = load("links/bytecode-24-main.textproto");
+    let (checkpoint, data) = fixture(&after);
+    let expected = read_packed(&checkpoint, data);
+    let (checkpoint, data) = fixture(&before);
+    let program = read_packed(&checkpoint, data);
+    let cache = import_frozen_cache(
+        expected.source().unwrap(),
+        expected.options(),
+        24,
+        &checkpoint,
+        data,
+        &mut HashSet::new(),
+    )
+    .unwrap();
+    for i in 0..program.sections().functions {
+        let id = jillclimb::bytecode::FunctionId(i);
+        assert_eq!(program.function(id), expected.function(id));
+        assert_eq!(cache.function(id), expected.function(id));
+    }
+}
+
+/// A generator compiled by c3a515696 returned its shadowed private argument
+/// during cleanup. Re-export by ace81742b as v24 preserved the bad unwind.
+#[test]
+fn legacy_generator_cannot_resume_in_private_scope() {
+    let source = include_str!("cases/private_generator.raw.js");
+    let options = CompileOptions::default();
+    let policy = Policy::permissive();
+    for version in [23, 24] {
+        let bytes = load(&format!("private-generator-{version}.textproto"));
+        let (checkpoint, data) = fixture(&bytes);
+        let imported = import_frozen_cache(
+            source,
+            options,
+            version,
+            &checkpoint,
+            data,
+            &mut HashSet::new(),
+        );
+        let mut input = Input::new(data);
+        let (mut decoder, mut budget) =
+            Decoder::new(&Local, &mut input, &checkpoint, &policy, 1).unwrap();
+        let packed = run(Program::read_snapshot(&Local, &mut budget, &mut decoder));
+        assert!(matches!(
+            imported,
+            Err(jillclimb::CacheError::Fault(Fault::Bytecode(
+                BytecodeError::LegacyClassScope
+            )))
+        ));
+        assert!(matches!(
+            packed,
+            Err(SnapshotError::Fault(Fault::Bytecode(
+                BytecodeError::LegacyClassScope
+            )))
+        ));
+    }
+    let program = run(compile(&Local, source, options, &policy)).unwrap();
+    let imported = run(import_cache(
+        &Local,
+        source,
+        options,
+        &policy,
+        &mut export_cache(&program),
+    ))
+    .unwrap();
+    let realm = Realm::new(&Local, &policy);
+    run(realm.execute(&imported)).unwrap();
+    let suspend = run(compile(
+        &Local,
+        include_str!("cases/private_generator_suspend.js"),
+        options,
+        &policy,
+    ))
+    .unwrap();
+    assert_eq!(run(realm.execute(&suspend)).unwrap(), Value::Boolean(true));
+    let mut out = Output::new(Encoding::Fixed);
+    let cp = realm.snapshot(&mut out).unwrap();
+    let copy = run(Realm::restore(&Local, &policy, &cp, &mut out.input())).unwrap();
+    let probe = run(compile(
+        &Local,
+        include_str!("cases/private_generator_resume.js"),
+        options,
+        &policy,
+    ))
+    .unwrap();
+    assert_eq!(run(copy.execute(&probe)).unwrap(), Value::Number(0.0));
+}
+
+/// A v34 writer can carry a bridge bootstrap from before adapter origins
+/// existed. The isolated program registries were written with ace81742b.
+#[test]
+fn legacy_bridge_needs_adapter_origin() {
+    use jillclimb_programs::{CodeId, Programs};
+    for (name, adapter) in [
+        ("bridge-adapter-34.textproto", true),
+        ("bridge-source-34.textproto", false),
+    ] {
+        let bytes = load(name);
+        let (checkpoint, data) = fixture(&bytes);
+        let mut input = Input::new(data);
+        let (mut decoder, mut budget) =
+            Decoder::realm(&Local, &mut input, &checkpoint, &Policy::permissive()).unwrap();
+        let loaded = run(Programs::read_snapshot(&Local, &mut budget, &mut decoder));
+        if adapter {
+            let programs = loaded.unwrap();
+            assert!(programs.is_adapter(CodeId(0)).unwrap());
+            decoder.finish().unwrap();
+        } else {
+            assert!(matches!(
+                loaded,
+                Err(SnapshotError::Record(
+                    SnapshotRecordError::MissingAdapterOrigin
+                ))
+            ));
+        }
+    }
+}
+
 /// A realm saved before its first script must still bootstrap on demand.
 fn check_empty(version: u32) {
     let policy = Policy::permissive();
@@ -458,7 +654,7 @@ fn saved_realms() {
 /// Migrate every previous pair, even when only the embedded bytecode changed.
 #[test]
 fn migrate_realms() {
-    for version in (26..SNAPSHOT_VERSION).filter(|&v| v != 31) {
+    for version in (29..SNAPSHOT_VERSION).filter(|&v| v != 31) {
         check_empty(version);
     }
     let mut previous = (26, 22);

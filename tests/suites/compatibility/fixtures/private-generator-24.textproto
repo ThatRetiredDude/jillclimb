@@ -1,0 +1,140 @@
+# proto-file: snapshot.proto
+# proto-message: jillclimb.fixture.Fixture
+checkpoint {
+  logical_bytes: 1798
+  memory_bytes: 1748
+}
+stream_sha256: "605cd77ca466f74e7836302fa19c3c0be33cceaa0ff6f35a2e78127c0b6af1d5"
+
+standalone {
+  version: 1
+  program {
+    bytecode_version: 24
+    source_format: SCRIPT
+    strict: false
+    source_bytes: 235
+    registers: 2
+    constant_count: 25
+    instruction_count: 72
+    text_units: 88
+    function_count: 4
+    module_entry_count: 0
+    verification_work: 335
+    payload {
+      source_line: "function* events(privateValue) {\n"
+      source_line: "  const value = 0;\n"
+      source_line: "  try {\n"
+      source_line: "    for (;;) {\n"
+      source_line: "      try {\n"
+      source_line: "        const value = privateValue;\n"
+      source_line: "        (class { #field; [yield \"paused\"]() {} });\n"
+      source_line: "      } catch {}\n"
+      source_line: "    }\n"
+      source_line: "  } finally {\n"
+      source_line: "    return value;\n"
+      source_line: "  }\n"
+      source_line: "}\n"
+      constant { id: 0 text: "events" }
+      constant { id: 1 text: "privateValue" }
+      constant { id: 2 text: "value" }
+      constant { id: 3 text: "value" }
+      constant { id: 4 number_bits: 0 }
+      constant { id: 5 special: UNDEFINED }
+      constant { id: 6 text: "value" }
+      constant { id: 7 text: "value" }
+      constant { id: 8 text: "privateValue" }
+      constant { id: 9 text: "#field" }
+      constant { id: 10 text: "prototype" }
+      constant { id: 11 text: "#field" }
+      constant { id: 12 text: "paused" }
+      constant { id: 13 number_bits: 4629981891913580544 }
+      constant { id: 14 special: NULL_VALUE }
+      constant { id: 15 boolean: true }
+      constant { id: 16 special: UNDEFINED }
+      constant { id: 17 text: "value" }
+      constant { id: 18 boolean: true }
+      constant { id: 19 special: UNDEFINED }
+      constant { id: 20 special: UNDEFINED }
+      constant { id: 21 text: "#field" }
+      constant { id: 22 special: UNDEFINED }
+      constant { id: 23 special: UNDEFINED }
+      constant { id: 24 special: UNDEFINED }
+      function { id: 0 kind: "Generator" strict: false entry_pc: 4 registers: 3 length: 1 name_constant: 0 source_start: 0 source_end: 234 }
+      function { id: 1 kind: "Class" strict: true entry_pc: 60 registers: 1 length: 0 source_start: 132 source_end: 171 }
+      function { id: 2 kind: "Initializer" strict: true entry_pc: 63 registers: 3 length: 0 source_start: 0 source_end: 0 }
+      function { id: 3 kind: "Method" strict: true entry_pc: 69 registers: 1 length: 0 source_start: 148 source_end: 169 }
+      instruction { pc: 0 opcode: "Declare" name: 0 kind: "GlobalFunction" }
+      instruction { pc: 1 opcode: "Closure" dst: 1 function: 0 }
+      instruction { pc: 2 opcode: "StoreScriptFunction" name: 0 src: 1 }
+      instruction { pc: 3 opcode: "Return" src: 0 }
+      instruction { pc: 4 opcode: "Declare" name: 1 kind: "Var" }
+      instruction { pc: 5 opcode: "Argument" dst: 0 index: 0 }
+      instruction { pc: 6 opcode: "StoreName" name: 1 src: 0 strict: false }
+      instruction { pc: 7 opcode: "EnterBody" parameter_expressions: false }
+      instruction { pc: 8 opcode: "EnterScope" }
+      instruction { pc: 9 opcode: "Declare" name: 2 kind: "Const" }
+      instruction { pc: 10 opcode: "GeneratorStart" }
+      instruction { pc: 11 opcode: "LoadConstant" dst: 1 constant: 4 }
+      instruction { pc: 12 opcode: "Initialize" name: 3 src: 1 }
+      instruction { pc: 13 opcode: "Handler" target: 46 dst: 0 scopes: 1 }
+      instruction { pc: 14 opcode: "LoadConstant" dst: 0 constant: 5 }
+      instruction { pc: 15 opcode: "Jump" target: 17 }
+      instruction { pc: 16 opcode: "Jump" target: 44 }
+      instruction { pc: 17 opcode: "Handler" target: 43 dst: 0 scopes: 1 }
+      instruction { pc: 18 opcode: "EnterScope" }
+      instruction { pc: 19 opcode: "Declare" name: 6 kind: "Const" }
+      instruction { pc: 20 opcode: "LoadName" dst: 1 name: 8 strict: false }
+      instruction { pc: 21 opcode: "Initialize" name: 7 src: 1 }
+      instruction { pc: 22 opcode: "EnterScope" }
+      instruction { pc: 23 opcode: "Declare" name: 9 kind: "PrivateName" }
+      instruction { pc: 24 opcode: "Closure" dst: 0 function: 1 }
+      instruction { pc: 25 opcode: "LoadConstant" dst: 2 constant: 10 }
+      instruction { pc: 26 opcode: "GetProperty" dst: 1 object: 0 key: 2 }
+      instruction { pc: 27 opcode: "LoadConstant" dst: 2 constant: 11 }
+      instruction { pc: 28 opcode: "AddField" class: 0 key: 2 function: 2 }
+      instruction { pc: 29 opcode: "LoadConstant" dst: 2 constant: 12 }
+      instruction { pc: 30 opcode: "Yield" dst: 2 src: 2 returned: 32 }
+      instruction { pc: 31 opcode: "Jump" target: 38 }
+      instruction { pc: 32 opcode: "LeaveScope" }
+      instruction { pc: 33 opcode: "Move" dst: 0 src: 2 }
+      instruction { pc: 34 opcode: "LoadConstant" dst: 1 constant: 13 }
+      instruction { pc: 35 opcode: "Jump" target: 47 }
+      instruction { pc: 36 opcode: "LeaveScope" }
+      instruction { pc: 37 opcode: "Return" src: 0 }
+      instruction { pc: 38 opcode: "ToPropertyKey" dst: 2 src: 2 }
+      instruction { pc: 39 opcode: "DefineMethod" object: 1 key: 2 function: 3 kind: "ClassMethod" }
+      instruction { pc: 40 opcode: "LeaveScope" }
+      instruction { pc: 41 opcode: "LeaveScope" }
+      instruction { pc: 42 opcode: "Jump" target: 43 }
+      instruction { pc: 43 opcode: "Jump" target: 17 }
+      instruction { pc: 44 opcode: "LoadConstant" dst: 1 constant: 14 }
+      instruction { pc: 45 opcode: "Jump" target: 47 }
+      instruction { pc: 46 opcode: "LoadConstant" dst: 1 constant: 15 }
+      instruction { pc: 47 opcode: "LoadConstant" dst: 2 constant: 16 }
+      instruction { pc: 48 opcode: "LoadName" dst: 2 name: 17 strict: false }
+      instruction { pc: 49 opcode: "Move" dst: 0 src: 2 }
+      instruction { pc: 50 opcode: "LeaveScope" }
+      instruction { pc: 51 opcode: "Return" src: 0 }
+      instruction { pc: 52 opcode: "Branch" test: 1 target: 57 when: "Nullish" }
+      instruction { pc: 53 opcode: "LoadConstant" dst: 2 constant: 18 }
+      instruction { pc: 54 opcode: "Binary" dst: 2 left: 1 right: 2 op: "StrictEqual" }
+      instruction { pc: 55 opcode: "Branch" test: 2 target: 36 when: "Falsy" }
+      instruction { pc: 56 opcode: "Throw" src: 0 }
+      instruction { pc: 57 opcode: "LeaveScope" }
+      instruction { pc: 58 opcode: "LoadConstant" dst: 0 constant: 19 }
+      instruction { pc: 59 opcode: "Return" src: 0 }
+      instruction { pc: 60 opcode: "RunField" index: 0 }
+      instruction { pc: 61 opcode: "LoadConstant" dst: 0 constant: 20 }
+      instruction { pc: 62 opcode: "Return" src: 0 }
+      instruction { pc: 63 opcode: "This" dst: 0 }
+      instruction { pc: 64 opcode: "Argument" dst: 1 index: 0 }
+      instruction { pc: 65 opcode: "LoadConstant" dst: 2 constant: 22 }
+      instruction { pc: 66 opcode: "AddPrivate" object: 0 name: 21 value: 2 }
+      instruction { pc: 67 opcode: "LoadConstant" dst: 0 constant: 23 }
+      instruction { pc: 68 opcode: "Return" src: 0 }
+      instruction { pc: 69 opcode: "EnterBody" parameter_expressions: false }
+      instruction { pc: 70 opcode: "LoadConstant" dst: 0 constant: 24 }
+      instruction { pc: 71 opcode: "Return" src: 0 }
+    }
+  }
+}

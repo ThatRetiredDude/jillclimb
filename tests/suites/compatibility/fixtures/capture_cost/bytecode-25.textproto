@@ -1,0 +1,71 @@
+# proto-file: snapshot.proto
+# proto-message: jillclimb.fixture.Fixture
+checkpoint {
+  logical_bytes: 4016
+  memory_bytes: 3966
+}
+stream_sha256: "faed92342ee552e3a001b03ab60534ea5c6be8b38b4024d1899f8e152dbc62a0"
+
+standalone {
+  version: 1
+  program {
+    bytecode_version: 25
+    source_format: SCRIPT
+    strict: false
+    source_bytes: 1325
+    registers: 2
+    constant_count: 13
+    instruction_count: 25
+    text_units: 1074
+    function_count: 1
+    module_entry_count: 0
+    verification_work: 7288
+    payload {
+      source_line: "// The old writer compared every pair of duplicate names. The newer v22\n"
+      source_line: "// writer records less work than the 127 * 126 extra ticks alone.\n"
+      source_line: "// Split one UTF-8 character across the verifier’s 1024-byte reads.\n"
+      source_line: "const pattern = /(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>🍎)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>b)/u;\n"
+      source_line: "function capture(input) { return pattern.exec(input).groups.x; }\n"
+      source_line: "true\n"
+      constant { id: 0 text: "pattern" }
+      constant { id: 1 text: "capture" }
+      constant { id: 2 text: "pattern" }
+      constant { id: 3 text: "(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>🍎)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>a)|(?<x>b)" }
+      constant { id: 4 text: "u" }
+      constant { id: 5 boolean: true }
+      constant { id: 6 text: "input" }
+      constant { id: 7 text: "pattern" }
+      constant { id: 8 text: "exec" }
+      constant { id: 9 text: "input" }
+      constant { id: 10 text: "groups" }
+      constant { id: 11 text: "x" }
+      constant { id: 12 special: UNDEFINED }
+      function { id: 0 kind: "Normal" strict: false entry_pc: 8 registers: 3 length: 1 name_constant: 1 source_start: 1255 source_end: 1319 }
+      instruction { pc: 0 opcode: "Declare" name: 0 kind: "Const" }
+      instruction { pc: 1 opcode: "Declare" name: 1 kind: "GlobalFunction" }
+      instruction { pc: 2 opcode: "Closure" dst: 1 function: 0 }
+      instruction { pc: 3 opcode: "StoreScriptFunction" name: 1 src: 1 }
+      instruction { pc: 4 opcode: "RegExp" dst: 1 pattern: 3 flags: 4 }
+      instruction { pc: 5 opcode: "Initialize" name: 2 src: 1 }
+      instruction { pc: 6 opcode: "LoadConstant" dst: 0 constant: 5 }
+      instruction { pc: 7 opcode: "Return" src: 0 }
+      instruction { pc: 8 opcode: "Declare" name: 6 kind: "Var" }
+      instruction { pc: 9 opcode: "Argument" dst: 0 index: 0 }
+      instruction { pc: 10 opcode: "StoreName" name: 6 src: 0 strict: false }
+      instruction { pc: 11 opcode: "EnterBody" parameter_expressions: false }
+      instruction { pc: 12 opcode: "LoadName" dst: 0 name: 7 strict: false }
+      instruction { pc: 13 opcode: "Move" dst: 1 src: 0 }
+      instruction { pc: 14 opcode: "LoadConstant" dst: 2 constant: 8 }
+      instruction { pc: 15 opcode: "GetProperty" dst: 0 object: 0 key: 2 }
+      instruction { pc: 16 opcode: "LoadName" dst: 2 name: 9 strict: false }
+      instruction { pc: 17 opcode: "Call" dst: 0 callee: 0 count: 1 }
+      instruction { pc: 18 opcode: "LoadConstant" dst: 1 constant: 10 }
+      instruction { pc: 19 opcode: "GetProperty" dst: 0 object: 0 key: 1 }
+      instruction { pc: 20 opcode: "LoadConstant" dst: 1 constant: 11 }
+      instruction { pc: 21 opcode: "GetProperty" dst: 0 object: 0 key: 1 }
+      instruction { pc: 22 opcode: "Return" src: 0 }
+      instruction { pc: 23 opcode: "LoadConstant" dst: 0 constant: 12 }
+      instruction { pc: 24 opcode: "Return" src: 0 }
+    }
+  }
+}

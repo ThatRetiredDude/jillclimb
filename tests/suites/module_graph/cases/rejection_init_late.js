@@ -1,0 +1,1 @@
+globalThis.late = () => 42;

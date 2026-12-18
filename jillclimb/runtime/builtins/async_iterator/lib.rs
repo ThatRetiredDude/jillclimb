@@ -1,4 +1,4 @@
-//! Async-from-sync iterators and async iterator disposal (ECMA-262 §27.1).
+//! Async-from-sync iterators (ECMA-262 §27.1).
 //! All guest calls, including accessors, return to the VM's frame stack.
 #![no_std]
 
@@ -8,7 +8,7 @@ use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{AsyncIteratorMethod, Builtin, Intrinsic, IteratorField};
 use jillclimb_iterator_record::Closing;
-use jillclimb_jobs::{Function, JobHost, Jobs, Reactions, Settlement};
+use jillclimb_jobs::{JobHost, Jobs, Reactions};
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_promise_objects::{Capability, Functions};
 use jillclimb_value::{ObjectId, Value};
@@ -21,7 +21,6 @@ pub enum Operation {
     Next,
     Return,
     Throw,
-    Dispose,
     Unwrap(bool),
     Reject(ObjectId),
 }
@@ -30,11 +29,10 @@ impl Operation {
     pub const fn select(kind: ObjectKind) -> Option<Self> {
         if let ObjectKind::Builtin(Builtin::AsyncIterator(method)) = kind {
             match method {
-                AsyncIteratorMethod::AsyncIterator => None,
+                AsyncIteratorMethod::AsyncIterator | AsyncIteratorMethod::AsyncDispose => None,
                 AsyncIteratorMethod::Next => Some(Self::Next),
                 AsyncIteratorMethod::Return => Some(Self::Return),
                 AsyncIteratorMethod::Throw => Some(Self::Throw),
-                AsyncIteratorMethod::AsyncDispose => Some(Self::Dispose),
             }
         } else if let ObjectKind::IteratorUnwrap(done) = kind {
             Some(Self::Unwrap(done))
@@ -74,19 +72,6 @@ impl Operation {
                 BuiltinStep::Throw(call.arg(0)),
             )?;
             return pin!(cx.closed(None, step)).await;
-        }
-        if let Self::Dispose = self {
-            let cap = pin!(Capability::intrinsic(host, cx.budget, cx.heap)).await?;
-            let receiver = call.receiver;
-            let step = pin!(jillclimb_proxy_trap::read_named_v(
-                host,
-                cx.budget,
-                cx.heap,
-                receiver,
-                IteratorField::Return.units()
-            ))
-            .await?;
-            return pin!(cx.read(cap, Read::Method(Method::Dispose(receiver), None), step)).await;
         }
         let Value::Object(wrapper) = call.receiver else {
             return Ok(invalid);
@@ -222,14 +207,12 @@ enum Read {
 enum Method {
     Return(ObjectId),
     Throw(ObjectId),
-    Dispose(Value),
 }
 
 #[derive(Clone, Copy, Debug)]
 enum Reaction {
     Done,
     Yield(Option<ObjectId>),
-    Dispose,
 }
 
 impl Reaction {
@@ -248,9 +231,6 @@ impl Reaction {
         let fulfilled = match self {
             Self::Done => ObjectKind::IteratorUnwrap(true),
             Self::Yield(_) => ObjectKind::IteratorUnwrap(false),
-            Self::Dispose => ObjectKind::PromiseFunction(Function::Thunk(Settlement::Fulfilled(
-                Value::Undefined,
-            ))),
         };
         let slots = if matches!(self, Self::Yield(Some(_))) {
             9
@@ -323,7 +303,6 @@ impl<H: HeapHost> Context<'_, H> {
         let (receiver, stage) = match method {
             Method::Return(id) => (Value::Object(id), Stage::Result(None)),
             Method::Throw(id) => (Value::Object(id), Stage::Result(Some(id))),
-            Method::Dispose(receiver) => (receiver, Stage::Read(Read::Value(Reaction::Dispose))),
         };
         if matches!(value, Value::Null | Value::Undefined) {
             return match method {
@@ -342,7 +321,6 @@ impl<H: HeapHost> Context<'_, H> {
                     )?;
                     pin!(self.closed(Some(cap), step)).await
                 }
-                Method::Dispose(_) => Ok(settle(cap, Ok(Value::Undefined))),
             };
         }
         if let Value::Object(id) = value

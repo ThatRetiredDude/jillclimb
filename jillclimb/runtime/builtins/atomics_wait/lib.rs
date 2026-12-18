@@ -9,14 +9,14 @@ use core::task::Poll;
 
 use jillclimb_atomics::Address;
 use jillclimb_buffers::{BufferHost, BufferId, Buffers};
-use jillclimb_call::{Arguments, BuiltinStep, CallStep};
+use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use jillclimb_clock::ClockHost;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_jobs::{Deadline, Function, Promise, Waiter};
 use jillclimb_policy::{Budget, Capability, Fault, Host, Resource};
 use jillclimb_property::Descriptor;
-use jillclimb_shared_wait::{Agent, Delivery, Place, Reason, Sleep, WaitSignal};
+use jillclimb_shared_wait::{Admission, Agent, Delivery, Place, Reason, Sleep, WaitSignal};
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
 const NOT_EQUAL: &str = "not-equal";
@@ -153,7 +153,7 @@ impl Outcome {
 
     /// Stage all guest allocations before making a registration visible.
     /// Recheck the expected value under the monitor after suspension.
-    pub async fn publish<H>(self, cx: &mut Context<'_, H>) -> Result<Value, Fault<H::Error>>
+    pub async fn publish<H>(self, cx: &mut Context<'_, H>) -> Result<BuiltinStep, Fault<H::Error>>
     where
         H: HeapHost + BufferHost + ClockHost<<H as Host>::Error>,
     {
@@ -163,23 +163,26 @@ impl Outcome {
             Self::Equal(comparison) => return pin!(comparison.schedule(cx)).await,
         };
         pin!(cx.heap.reserve(cx.host, cx.budget, 6, 19)).await?;
-        immediate(cx, message)
+        immediate(cx, message).map(BuiltinStep::Return)
     }
 
     /// A matching synchronous zero timeout still registers and can race
     /// another agent's notify. Publish one primitive result on completion.
-    pub async fn sleep<H>(self, cx: &mut Context<'_, H>) -> Result<Value, Fault<H::Error>>
+    pub async fn sleep<H>(self, cx: &mut Context<'_, H>) -> Result<BuiltinStep, Fault<H::Error>>
     where
         H: HeapHost + BufferHost + ClockHost<<H as Host>::Error>,
     {
         pin!(cx.heap.reserve(cx.host, cx.budget, 1, 9)).await?;
         let message = match self {
             Self::NotEqual => NOT_EQUAL,
-            Self::Equal(comparison) => pin!(comparison.park(cx)).await?,
+            Self::Equal(comparison) => match pin!(comparison.park(cx)).await? {
+                Admission::Granted(reason) => message(reason),
+                Admission::NotEqual => NOT_EQUAL,
+                Admission::Full => return Ok(BuiltinStep::Error(ErrorKind::Range)),
+            },
         };
-        cx.heap
-            .intern_str(cx.host, cx.budget, message)
-            .map(Value::String)
+        let id = cx.heap.intern_str(cx.host, cx.budget, message)?;
+        Ok(BuiltinStep::Return(Value::String(id)))
     }
 }
 
@@ -193,7 +196,7 @@ pub struct Comparison {
 }
 
 impl Comparison {
-    async fn schedule<H>(self, cx: &mut Context<'_, H>) -> Result<Value, Fault<H::Error>>
+    async fn schedule<H>(self, cx: &mut Context<'_, H>) -> Result<BuiltinStep, Fault<H::Error>>
     where
         H: HeapHost + BufferHost + ClockHost<<H as Host>::Error>,
     {
@@ -228,21 +231,22 @@ impl Comparison {
                 )
                 .await;
             match registered {
-                Ok(true) => {}
-                Ok(false) => {
+                Ok(Admission::Granted(())) => {}
+                Ok(Admission::Full) => return Ok(BuiltinStep::Error(ErrorKind::Range)),
+                Ok(Admission::NotEqual) => {
                     drop(batch);
                     drop(scheduled);
-                    return immediate(cx, NOT_EQUAL);
+                    return immediate(cx, NOT_EQUAL).map(BuiltinStep::Return);
                 }
                 Err(fault) => return Err(fault.widen()),
             }
         }
         batch.commit();
         scheduled.keep();
-        Ok(pending.result)
+        Ok(BuiltinStep::Return(pending.result))
     }
 
-    async fn park<H>(self, cx: &mut Context<'_, H>) -> Result<&'static str, Fault<H::Error>>
+    async fn park<H>(self, cx: &mut Context<'_, H>) -> Result<Admission<Reason>, Fault<H::Error>>
     where
         H: HeapHost + BufferHost + ClockHost<<H as Host>::Error>,
     {
@@ -275,8 +279,9 @@ impl Comparison {
                 target.place(host, cx.buffers, width)
             };
             match pin!(target.agent.sleep(host, cx.budget, fresh, expected)).await {
-                Ok(Some(sleep)) => Some(sleep),
-                Ok(None) => return Ok(NOT_EQUAL),
+                Ok(Admission::Granted(sleep)) => Some(sleep),
+                Ok(Admission::NotEqual) => return Ok(Admission::NotEqual),
+                Ok(Admission::Full) => return Ok(Admission::Full),
                 Err(fault) => return Err(fault.widen()),
             }
         } else {
@@ -304,7 +309,7 @@ impl Comparison {
         if let Err(fault) = recheck() {
             return Err(fault.widen());
         }
-        Ok(message(reason))
+        Ok(Admission::Granted(reason))
     }
 }
 

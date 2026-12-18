@@ -771,6 +771,7 @@ fn inspect_error(error: ExecutionError<TryReserveError>) -> Error {
     match error {
         ExecutionError::Fault(fault) => fault.into(),
         ExecutionError::Busy => Error::Setup("unexpected realm reentry".into()),
+        ExecutionError::JobCallLimit => Error::Setup(error.to_string()),
         ExecutionError::Exception(_) => Error::Setup("inspection threw".into()),
     }
 }

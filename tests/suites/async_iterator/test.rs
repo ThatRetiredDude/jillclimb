@@ -21,6 +21,109 @@ fn eval(realm: &Realm<'_, Local>, source: &str) -> Value {
     run(realm.execute(&code)).unwrap_or_else(|error| panic!("execute {source}: {error}"))
 }
 
+/// Disposing one iterator need not search unrelated parked async functions.
+#[test]
+fn disposal_cost_with_parked_functions() {
+    const INITIAL_PARKED: usize = 16;
+    const EXTRA_PARKED: usize = 256;
+    const SAMPLES: usize = 4;
+    let cost = |parked| {
+        let realm = Realm::new(&Local, &Policy::permissive());
+        let source = format!(
+            include_str!("cases/disposal_cost_with_parked_functions.js.in"),
+            parked = parked
+        );
+        let Value::Object(close) = eval(&realm, &source) else {
+            panic!("missing close")
+        };
+        // Use the cheapest call to exclude the cost of resizing a shared arena.
+        (0..SAMPLES)
+            .map(|_| {
+                let before = realm.used(Resource::Fuel).unwrap();
+                let Value::Object(promise) = run(realm.call(close, Value::Undefined, &[])).unwrap()
+                else {
+                    panic!("missing result")
+                };
+                assert_eq!(realm.promise_result(promise).unwrap(), None);
+                assert!(run(realm.run_next_job()).unwrap());
+                assert!(!run(realm.run_next_job()).unwrap());
+                assert_eq!(
+                    realm.promise_result(promise).unwrap(),
+                    Some(Value::Undefined)
+                );
+                realm.used(Resource::Fuel).unwrap() - before
+            })
+            .min()
+            .unwrap()
+    };
+    let small = cost(INITIAL_PARKED);
+    let large = cost(INITIAL_PARKED + EXTRA_PARKED);
+    // One scan of the extra owners would cost at least one unit per owner.
+    assert!(
+        large < small + EXTRA_PARKED,
+        "fuel with {EXTRA_PARKED} extra parked functions grew from {small} to {large}"
+    );
+}
+
+/// The inner disposal can start before or during the outer `return()`.
+/// Its result is also the source of the outer reaction.
+#[test]
+fn restore_between_nested_disposals() {
+    let policy = Policy::default();
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        for inner_first in [false, true] {
+            for fail in [false, true] {
+                let mut realm = Realm::new(&Local, &policy);
+                let setup = format!(
+                    include_str!("cases/restore_between_nested_disposals.js.in"),
+                    inner_first = inner_first
+                );
+                let Value::Object(outer) = eval(&realm, &setup) else {
+                    panic!("missing result")
+                };
+                let Value::Object(inner) = eval(
+                    &realm,
+                    include_str!("cases/restore_between_nested_disposals_2.js"),
+                ) else {
+                    panic!("missing inner result")
+                };
+                assert_ne!(inner, outer);
+                let restore = |realm: &Realm<'_, Local>| {
+                    let mut image = Output::new(encoding);
+                    let saved = realm.snapshot(&mut image).unwrap();
+                    run(Realm::restore(&Local, &policy, &saved, &mut image.input())).unwrap()
+                };
+                realm = restore(&realm);
+                assert!(!run(realm.run_next_job()).unwrap());
+                let reason = eval(
+                    &realm,
+                    include_str!("cases/restore_between_nested_disposals_3.js"),
+                );
+                eval(
+                    &realm,
+                    if fail {
+                        include_str!("cases/restore_between_nested_disposals_4.js")
+                    } else {
+                        include_str!("cases/restore_between_nested_disposals_5.js")
+                    },
+                );
+                for next in [inner, outer] {
+                    realm = restore(&realm);
+                    assert_eq!(realm.promise_result(next).unwrap(), None);
+                    assert!(run(realm.run_next_job()).unwrap());
+                    let result = realm.promise_result(next);
+                    if fail {
+                        assert!(matches!(result, Err(ExecutionError::Exception(e)) if e == reason));
+                    } else {
+                        assert_eq!(result.unwrap(), Some(Value::Undefined));
+                    }
+                }
+                assert!(!run(realm.run_next_job()).unwrap());
+            }
+        }
+    }
+}
+
 // ECMAScript does not expose the adapter object directly. This trusted,
 // verified module reads i.next once and exposes its adapter as w. Guest
 // scripts can then exercise all three methods and advance one job at a time.

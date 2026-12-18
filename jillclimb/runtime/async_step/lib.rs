@@ -3,6 +3,7 @@
 
 use jillclimb_call::CallStep;
 use jillclimb_policy::Fault;
+use jillclimb_promise_objects::{AsyncOutput, DisposalOutput};
 use jillclimb_value::Value;
 
 /// Await applies to guest values only. Terminal failures never enter
@@ -11,13 +12,18 @@ use jillclimb_value::Value;
 pub enum AsyncStep<R: Copy> {
     Run(CallStep<R>),
     Await(Value, R),
+    /// Only settlement of the result remains. There is no native resume point.
+    AwaitDisposal(Value, DisposalOutput),
+    Settle(AsyncOutput, Result<Value, Value>),
 }
 
 impl<R: Copy> AsyncStep<R> {
     pub const fn synchronous<E>(self) -> Result<CallStep<R>, Fault<E>> {
         match self {
             Self::Run(step) => Ok(step),
-            Self::Await(..) => Err(Fault::InvalidState),
+            Self::Await(..) | Self::AwaitDisposal(..) | Self::Settle(..) => {
+                Err(Fault::InvalidState)
+            }
         }
     }
 
@@ -29,6 +35,8 @@ impl<R: Copy> AsyncStep<R> {
         match self {
             Self::Run(step) => AsyncStep::Run(step.map_resume(map)),
             Self::Await(value, next) => AsyncStep::Await(value, map(next)),
+            Self::AwaitDisposal(value, output) => AsyncStep::AwaitDisposal(value, output),
+            Self::Settle(owner, result) => AsyncStep::Settle(owner, result),
         }
     }
 }

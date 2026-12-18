@@ -1,0 +1,7 @@
+const dispose = (async function*() {{}})()[Symbol.asyncDispose];
+const close = fn => dispose.call({{return: fn}});
+const gate = Promise.withResolvers();
+let inner;
+const open = () => inner ??= close(() => gate.promise);
+if ({inner_first}) open();
+close(open)

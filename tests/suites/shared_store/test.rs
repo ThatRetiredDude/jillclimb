@@ -806,3 +806,75 @@ fn cancelled_shared_fill_preserves_prefix() {
         assert_eq!(Some(run(peer.execute(&progress)).unwrap()), stopped);
     });
 }
+
+/// Shared authorization cannot publish a child whose restore permission it
+/// withdraws. A new attempt with both grants can still run the saved job.
+#[test]
+fn shared_authorization_cannot_revive_child() {
+    use jillclimb_shared_probe::{CREATE_CHILD, ChildGrant};
+    let setup = include_str!("cases/restore_requires_fresh_compatible_authority.js");
+    let policy = Policy::default();
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let mut words = [AtomicU64::new(0)];
+        let original = SharedMemory::new(&mut words, 4, None).unwrap();
+        let source = Probe::new(&original, &original)
+            .with_escrow()
+            .with_child_grant(ChildGrant::Granted);
+        let realm = Realm::new(&source, &policy);
+        run(realm.install(
+            None,
+            "createChild",
+            jillclimb::HostBinding::Function {
+                arity: 0,
+                service: CREATE_CHILD,
+            },
+        ))
+        .unwrap();
+        run(realm.bind_shared(object(&realm, setup), KEY)).unwrap();
+        eval(&realm, include_str!("cases/queue_child_write.js"));
+        let mut image = Output::new(encoding);
+        let saved = realm.snapshot(&mut image).unwrap();
+        drop(realm);
+
+        let mut fresh = [AtomicU64::new(0)];
+        let block = SharedMemory::new(&mut fresh, 4, None).unwrap();
+        let observer = Probe::new(&block, &block);
+        let peer = Realm::new(&observer, &policy);
+        run(peer.bind_shared(object(&peer, setup), KEY)).unwrap();
+        let observe = include_str!("cases/paused_evaluation_excludes_shared_binding_3.js");
+        eval(&peer, include_str!("cases/set_peer_word.js"));
+        let receiver = Probe::new(&block, &block)
+            .with_escrow()
+            .with_child_grant(ChildGrant::UntilSharedAuthorization);
+        let denied = run(Realm::restore(
+            &receiver,
+            &policy,
+            &saved,
+            &mut image.input(),
+        ));
+        assert!(receiver.asked_to_authorize());
+        if let Ok(revived) = &denied {
+            run(revived.run_next_job()).unwrap();
+        }
+        assert_eq!(eval(&peer, observe), Value::Number(31.0));
+        assert!(matches!(
+            denied,
+            Err(SnapshotError::Fault(Fault::MissingCapability(
+                Capability::SecondaryRealms
+            )))
+        ));
+
+        let authorized = Probe::new(&block, &block)
+            .with_escrow()
+            .with_child_grant(ChildGrant::Granted);
+        let restored = run(Realm::restore(
+            &authorized,
+            &policy,
+            &saved,
+            &mut image.input(),
+        ))
+        .unwrap();
+        assert!(run(restored.run_next_job()).unwrap());
+        assert_eq!(eval(&peer, observe), Value::Number(38.0));
+    }
+}

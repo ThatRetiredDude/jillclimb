@@ -118,8 +118,11 @@ impl<B: AsRef<[u8]>> Program<B> {
         // Keep one storage view from loading through final verification.
         let payload = buffer.as_mut();
         header.read_payload(host, &mut memory, decoder, payload)?;
+        if header.upgrade.legacy_classes() {
+            migrate_classes(host, &mut memory, &header.image, payload).map_err(Fault::widen)?;
+        }
         let mut verification = header.verifier(host, &memory)?;
-        let mut legacy = HistoricalWork::new((header.upgrade.steps() != 0).then_some(header.work));
+        let mut legacy = HistoricalWork::new(header.upgrade.legacy_costs().then_some(header.work));
         let options = header.options;
         let mut image = header.image;
         let highest_handler_end = match pin!(verify_image(
@@ -641,6 +644,16 @@ impl<H: ImageAccess> Builder<H> {
         })
     }
 
+    /// Apply the same class migration as packed snapshots to a historical
+    /// typed cache. The importer prepays one pass per step and instruction.
+    pub fn migrate_classes(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+    ) -> Result<(), Fault<H::CodeError>> {
+        migrate_classes(host, budget, &self.image, self.buffer.as_mut()).map_err(Fault::widen)
+    }
+
     /// Verify the entire final image, including unreachable instructions.
     pub async fn finish<V>(
         mut self,
@@ -1045,4 +1058,108 @@ where
         part.copy_from_slice(original);
     }
     budget.poll(host).map_err(Stop::fault)
+}
+
+/// Historical Class bodies contain either an explicit constructor, which
+/// enters a body environment, or exactly the synthetic field initializers
+/// followed by an undefined return. Restoring the latter's kind changes
+/// neither saved instruction sites nor verification cost.
+///
+/// A private name in a generator can require an extra scope exit on return
+/// from a computed key. Old writers omitted that exit. The instruction
+/// sites of suspended frames cannot be moved and old records do not say
+/// whether the compiler emitted the exit. Refuse the ambiguous combination.
+fn migrate_classes(
+    host: &impl Cancellation,
+    budget: &mut Budget,
+    image: &Image,
+    bytes: &mut [u8],
+) -> Result<(), Fault<Infallible>> {
+    let malformed = || Fault::Bytecode(BytecodeError::Encoding);
+    let mut end = image.layout.instructions;
+    for id in (0..image.sections.functions).rev() {
+        budget.poll(host).map_err(Stop::fault)?;
+        let slot = image.function(FunctionId(id)).ok_or_else(malformed)?;
+        let mut function = bytes
+            .get(slot.clone())
+            .and_then(Function::decode)
+            .ok_or_else(malformed)?;
+        let start = function.entry.0;
+        // This precedes full verification. Reject overlap before walking any
+        // body so the migration stays linear even on invalid input.
+        if start >= end {
+            return Err(Fault::Bytecode(BytecodeError::Function));
+        }
+        let region = start..end;
+        end = start;
+        let mut read = |pc| {
+            budget.poll(host).map_err(Stop::fault)?;
+            image
+                .instruction(Target(pc))
+                .and_then(|range| bytes.get(range))
+                .and_then(Instruction::decode)
+                .ok_or_else(malformed)
+        };
+        if function.kind.is_generator() {
+            let mut private = false;
+            for pc in region {
+                let op = read(pc)?;
+                if matches!(
+                    op,
+                    Instruction::Declare {
+                        kind: Declaration::PrivateName,
+                        ..
+                    }
+                ) {
+                    private = true;
+                }
+                if private
+                    && matches!(
+                        op,
+                        Instruction::Yield { .. } | Instruction::YieldResult { .. }
+                    )
+                {
+                    return Err(Fault::Bytecode(BytecodeError::LegacyClassScope));
+                }
+            }
+        } else if function.kind == FunctionKind::Class
+            && function.length == 0
+            && function.registers == 1
+            && let Some(id) = synthetic_constructor(region, read)?
+            && matches!(
+                image
+                    .constant(id)
+                    .and_then(|range| bytes.get(range))
+                    .and_then(Constant::decode),
+                Some(Constant::Undefined)
+            )
+        {
+            function.kind = FunctionKind::DefaultBase;
+            function
+                .encode(bytes.get_mut(slot).ok_or_else(malformed)?)
+                .ok_or_else(malformed)?;
+        }
+    }
+    Ok(())
+}
+
+fn synthetic_constructor(
+    mut body: Range<u32>,
+    mut read: impl FnMut(u32) -> Result<Instruction, Fault<Infallible>>,
+) -> Result<Option<ConstantId>, Fault<Infallible>> {
+    let (Some(ret), Some(load)) = (body.next_back(), body.next_back()) else {
+        return Ok(None);
+    };
+    let Instruction::LoadConstant { dst, constant } = read(load)? else {
+        return Ok(None);
+    };
+    if read(ret)? != (Instruction::Return { src: dst }) {
+        return Ok(None);
+    }
+    for (index, pc) in (0..u32::MAX).zip(body) {
+        if read(pc)? != (Instruction::RunField { index }) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(constant))
 }

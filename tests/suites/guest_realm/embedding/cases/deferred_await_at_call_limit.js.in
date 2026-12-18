@@ -1,0 +1,14 @@
+const other = create();
+const {{proxy, revoke}} = other.Proxy.revocable({{}}, {{}});
+let count = 0;
+async function close() {{
+    try {{
+        using lease = {{[Symbol.dispose]: revoke}};
+        using before = {{[Symbol.dispose]() {{ ++count; throw 2; }} }};
+        await using empty = {placeholder};
+        throw 1;
+    }} catch (e) {{
+        return e instanceof SuppressedError && e.error === 2 && e.suppressed === 1;
+    }}
+}}
+close()

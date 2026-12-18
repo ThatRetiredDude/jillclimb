@@ -39,11 +39,27 @@ where
 
     fn frame_provider(&self) -> &Self::Callers;
 
-    /// An optional language-level bound for a call that needs a new
-    /// frame. Storage credit and parked frames are independent of it.
+    /// An optional language-level bound on new guest calls. Resuming a
+    /// parked frame and resolving an async operation's own promise are not
+    /// new guest calls. A nested job checkpoint can therefore resume above
+    /// this depth, but cannot enter another guest call there. All frames,
+    /// including internal continuations, still require storage credit.
+    ///
+    /// A job that makes calls reserves one level of depth before dequeue.
+    /// That reservation covers its handler and direct settlement calls
+    /// until the job returns, even if the host lowers the limit. Deeper
+    /// calls and later jobs consult the current limit.
     fn call_limit(&self) -> Option<usize> {
         None
     }
+}
+
+/// Construct a job's bookkeeping frame from its admitted queue context.
+/// Selected calls still enter separately and pay for their own frames.
+pub trait JobFrame {
+    type JobContext;
+
+    fn job(context: Self::JobContext) -> Self;
 }
 
 /// Stack type selected at the runtime boundary. Unrelated services have
@@ -92,8 +108,33 @@ where
         self.depth == 0
     }
 
-    pub const fn depth(&self) -> usize {
-        self.depth
+    pub const fn at_call_limit(&self, limit: usize) -> bool {
+        self.active.call_depth.0 >= limit
+    }
+
+    /// Charge the same live frame storage for job dispatch as for a call.
+    /// A job has no callee, arguments or registers of its own.
+    pub fn push_job<H>(
+        &mut self,
+        host: &H,
+        context: C::JobContext,
+    ) -> impl Future<Output = Result<(), Fault<E>>>
+    where
+        C: JobFrame,
+        H: StackHost<
+                C,
+                StackError = E,
+                Callers: FrameHost<C, Frames = S>,
+                Values: RegisterHost<Registers = V>,
+            >,
+    {
+        self.enter(
+            host,
+            C::job(context),
+            0,
+            Window::Job,
+            |budget, _, refund| budget.release(Resource::MemoryBytes, refund),
+        )
     }
 
     /// Push a guest function or a resumable builtin. All growth is charged
@@ -580,6 +621,7 @@ pub enum Arguments<'a> {
 /// Opaque host storage slot. Offsets remain valid as the stack grows.
 #[derive(Clone, Copy)]
 pub struct Frame<C> {
+    call_depth: CallDepth,
     context: Option<C>,
     args_start: usize,
     args_end: usize,
@@ -592,6 +634,7 @@ impl<C> Frame<C> {
         let (args_start, args_end, start) = self.window(window)?;
         let end = start.checked_add(registers).ok_or(Fault::Overflow)?;
         Ok(Self {
+            call_depth: self.call_depth.child(window)?,
             context: Some(context),
             args_start,
             args_end,
@@ -615,7 +658,7 @@ impl<C> Frame<C> {
         C: Copy,
     {
         let charge = match window {
-            Window::New(_) => 1,
+            Window::Job | Window::New(_) => 1,
             Window::Resumed(_) => {
                 if budget.used(Resource::Frames) <= size.depth {
                     return Err(Fault::InvalidState);
@@ -758,6 +801,7 @@ impl<C> Frame<C> {
         match window {
             Window::New(Arguments::Values(values)) => self.inline(values.len()),
             Window::Resumed(count) => self.inline(count),
+            Window::Job => self.inline(0),
             Window::New(Arguments::Registers { first, count }) => {
                 let begin = self.start.checked_add(first).ok_or(Fault::Overflow)?;
                 let end = begin.checked_add(count).ok_or(Fault::Overflow)?;
@@ -785,11 +829,29 @@ impl<C> Frame<C> {
 impl<C> Default for Frame<C> {
     fn default() -> Self {
         Self {
+            call_depth: CallDepth(0),
             context: None,
             args_start: 0,
             args_end: 0,
             start: 0,
             end: 0,
+        }
+    }
+}
+
+/// Unwinding to a saved frame also restores the call depth at that
+/// point, even if the callee has run nested jobs.
+#[derive(Clone, Copy, Debug)]
+struct CallDepth(usize);
+
+impl CallDepth {
+    const fn child<E>(self, window: Window<'_>) -> Result<Self, Fault<E>> {
+        match window {
+            Window::Job => Ok(self),
+            Window::New(_) | Window::Resumed(_) => match self.0.checked_add(1) {
+                Some(depth) => Ok(Self(depth)),
+                None => Err(Fault::Overflow),
+            },
         }
     }
 }
@@ -889,6 +951,7 @@ struct Staged<'a, B> {
 
 #[derive(Clone, Copy)]
 enum Window<'a> {
+    Job,
     New(Arguments<'a>),
     Resumed(usize),
 }

@@ -1885,6 +1885,185 @@ fn competing_cycle_rejections() {
     panic!("cycle did not settle");
 }
 
+/// A synchronous throw fixes the error of every open cycle member. Node 24
+/// confirms that removing the back edge lets the resumed module keep its own error.
+#[test]
+fn abrupt_evaluation_fixes_the_error_of_each_open_member() {
+    let loader = Loader {
+        shared: true,
+        ..Loader::default()
+    };
+    let policy = Policy::default();
+    for back_edge in ["", include_str!("cases/rejection_back_edge.js")] {
+        let modules = registry(&[
+            include_str!("cases/rejection_root.js"),
+            &format!(
+                include_str!("cases/rejection_cycle_after_await.js.in"),
+                back_edge = back_edge
+            ),
+            include_str!("cases/rejection_cycle_early.js"),
+            include_str!("cases/rejection_member.js"),
+        ]);
+        let live = Realm::new(&Local, &policy);
+        let early = script(&live, include_str!("cases/rejection_init_early.js"));
+        let late = script(&live, include_str!("cases/rejection_init_late.js"));
+        assert!(matches!(
+            run(live.execute_module(ModuleKey(0), &modules, &loader)),
+            Err(ModuleError::Execution(ExecutionError::Exception(e))) if e == early
+        ));
+        assert_eq!(
+            script(&live, include_str!("cases/rejection_resumed.js")),
+            Value::Boolean(false)
+        );
+
+        let [fixed, varint] = [Encoding::Fixed, Encoding::Varint].map(|codec| {
+            let mut out = Output::new(codec);
+            let saved = live.snapshot(&mut out).unwrap();
+            run(Realm::restore(&Local, &policy, &saved, &mut out.input())).unwrap()
+        });
+        let reasons = [&live, &fixed, &varint].map(|realm| {
+            while run(realm.run_next_job()).unwrap() {}
+            assert_eq!(
+                script(realm, include_str!("cases/rejection_resumed.js")),
+                Value::Boolean(true)
+            );
+            match run(realm.execute_module(ModuleKey(3), &modules, &loader)) {
+                Err(ModuleError::Execution(ExecutionError::Exception(reason))) => reason,
+                other => panic!("importing the resumed member gave {other:?}"),
+            }
+        });
+        let expected = if back_edge.is_empty() { late } else { early };
+        assert_eq!(
+            reasons, [expected; 3],
+            "back edge={back_edge:?}, early={early:?}, late={late:?}"
+        );
+    }
+}
+
+/// Both siblings become ready in the same job. Node 24 confirms that the
+/// first to throw supplies the error even to a parent that lists it last.
+#[test]
+fn waiting_parent_keeps_the_first_sibling_rejection() {
+    let policy = Policy::default();
+    let loader = Loader {
+        shared: true,
+        ..Loader::default()
+    };
+    for (root, direct_first) in [
+        (include_str!("cases/rejection_indirect.js"), false),
+        (include_str!("cases/rejection_direct.js"), true),
+    ] {
+        // Module 3 always requests the private callable before the public denial. Only the root's import order
+        // changes which sibling runs first when their shared await completes.
+        let modules = registry(&[
+            root,
+            include_str!("cases/rejection_sibling_early.js"),
+            include_str!("cases/rejection_sibling_late.js"),
+            include_str!("cases/rejection_reversed.js"),
+            include_str!("cases/rejection_suspend.js"),
+            include_str!("cases/rejection_observer.js"),
+        ]);
+        let live = Realm::new(&Local, &policy);
+        let early = script(&live, include_str!("cases/rejection_init_early.js"));
+        let late = script(&live, include_str!("cases/rejection_init_late.js"));
+        let expected = if direct_first { early } else { late };
+        let Value::Object(top) = run(live.execute_module(ModuleKey(0), &modules, &loader)).unwrap()
+        else {
+            panic!("expected a pending evaluation")
+        };
+        assert_eq!(live.promise_result(top).unwrap(), None);
+
+        let [fixed, varint] = [Encoding::Fixed, Encoding::Varint].map(|codec| {
+            let mut out = Output::new(codec);
+            let saved = live.snapshot(&mut out).unwrap();
+            run(Realm::restore(&Local, &policy, &saved, &mut out.input())).unwrap()
+        });
+        let reasons = [&live, &fixed, &varint].map(|realm| {
+            while run(realm.run_next_job()).unwrap() {}
+            assert!(matches!(realm.promise_result(top), Err(ExecutionError::Exception(e)) if e == expected));
+            match run(realm.execute_module(ModuleKey(5), &modules, &loader)) {
+                Err(ModuleError::Execution(ExecutionError::Exception(reason))) => reason,
+                other => panic!("importing the waiting parent gave {other:?}"),
+            }
+        });
+        assert_eq!(reasons, [expected; 3], "wrong facade rejection for {root}");
+    }
+}
+
+/// `AsyncModuleExecutionRejected` rejects waiting parents before the next
+/// ready sibling can enqueue a job, even when only one module throws.
+#[test]
+fn parent_rejection_handler_runs_before_the_next_siblings_microtask() {
+    let policy = Policy::default();
+    for (root, expected) in [
+        (include_str!("cases/rejection_reversed.js"), "read deny"),
+        (include_str!("cases/rejection_root.js"), "deny read"),
+    ] {
+        let modules = registry(&[
+            root,
+            include_str!("cases/rejection_denial.js"),
+            include_str!("cases/rejection_read.js"),
+            include_str!("cases/rejection_suspend.js"),
+        ]);
+        let live = Realm::new(&Local, &policy);
+        let Value::Object(listen) = script(&live, include_str!("cases/rejection_listen.js")) else {
+            panic!("expected an evaluation observer")
+        };
+        let top = run(live.execute_module(ModuleKey(0), &modules, &Loader::default())).unwrap();
+        run(live.call(listen, Value::Undefined, &[top])).unwrap();
+
+        let [fixed, varint] = [Encoding::Fixed, Encoding::Varint].map(|codec| {
+            let mut out = Output::new(codec);
+            let saved = live.snapshot(&mut out).unwrap();
+            run(Realm::restore(&Local, &policy, &saved, &mut out.input())).unwrap()
+        });
+        let events = [&live, &fixed, &varint].map(|realm| {
+            while run(realm.run_next_job()).unwrap() {}
+            let Value::String(id) = script(realm, include_str!("cases/rejection_events.js")) else {
+                panic!("missing event log")
+            };
+            realm.with_string(id, String::from_utf16_lossy).unwrap()
+        });
+        assert_eq!(
+            events, [expected; 3],
+            "live, fixed and varint traces for {root}"
+        );
+    }
+}
+
+/// Both members were already ready when the first sibling rejected the
+/// cycle. The second still runs and keeps its own static-import error.
+#[test]
+fn a_ready_cycle_member_runs_after_a_sibling_throws() {
+    let loader = Loader {
+        shared: true,
+        ..Loader::default()
+    };
+    let modules = registry(&[
+        include_str!("cases/rejection_root.js"),
+        include_str!("cases/rejection_ready_first.js"),
+        include_str!("cases/rejection_ready_second.js"),
+        include_str!("cases/rejection_suspend.js"),
+        include_str!("cases/rejection_sibling.js"),
+    ]);
+    let realm = Realm::new(&Local, &Policy::default());
+    let Value::Object(top) = run(realm.execute_module(ModuleKey(0), &modules, &loader)).unwrap()
+    else {
+        panic!()
+    };
+    while run(realm.run_next_job()).unwrap() {}
+    assert!(matches!(
+        realm.promise_result(top),
+        Err(ExecutionError::Exception(Value::Number(1.0)))
+    ));
+    assert!(matches!(
+        run(realm.execute_module(ModuleKey(4), &modules, &loader)),
+        Err(ModuleError::Execution(ExecutionError::Exception(
+            Value::Number(2.0)
+        )))
+    ));
+}
+
 /// A pending graph must retain its request rows, cycle roots and promise
 /// states. A private dependency cannot become an orphan. Shared identities
 /// and recorded completions must agree with the evaluation order.

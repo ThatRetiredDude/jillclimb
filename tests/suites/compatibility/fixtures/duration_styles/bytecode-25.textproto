@@ -1,0 +1,123 @@
+# proto-file: snapshot.proto
+# proto-message: jillclimb.fixture.Fixture
+checkpoint {
+  logical_bytes: 1815
+  memory_bytes: 1765
+}
+stream_sha256: "b6f462ac629db7a0a30b2211a2cd42d2729f84856801824568c2abdc862f7119"
+
+standalone {
+  version: 1
+  program {
+    bytecode_version: 25
+    source_format: SCRIPT
+    strict: false
+    source_bytes: 305
+    registers: 4
+    constant_count: 30
+    instruction_count: 60
+    text_units: 149
+    function_count: 2
+    module_entry_count: 0
+    verification_work: 253
+    payload {
+      source_line: "// Digital clocks mix numeric and two-digit units; the other styles name each unit.\n"
+      source_line: "const styles = [\"short\", \"long\", \"narrow\", \"digital\"];\n"
+      source_line: "const clocks = styles.map(style => new Intl.DurationFormat(\"en\", {style}));\n"
+      source_line: "const original = clocks.map(clock => clock.format(\"PT1H2M3S\"));\n"
+      source_line: "original[3] === \"1:02:03\"\n"
+      constant { id: 0 text: "styles" }
+      constant { id: 1 text: "clocks" }
+      constant { id: 2 text: "original" }
+      constant { id: 3 text: "styles" }
+      constant { id: 4 number_bits: 0 }
+      constant { id: 5 text: "short" }
+      constant { id: 6 number_bits: 4607182418800017408 }
+      constant { id: 7 text: "long" }
+      constant { id: 8 number_bits: 4611686018427387904 }
+      constant { id: 9 text: "narrow" }
+      constant { id: 10 number_bits: 4613937818241073152 }
+      constant { id: 11 text: "digital" }
+      constant { id: 12 text: "clocks" }
+      constant { id: 13 text: "styles" }
+      constant { id: 14 text: "map" }
+      constant { id: 15 text: "original" }
+      constant { id: 16 text: "clocks" }
+      constant { id: 17 text: "map" }
+      constant { id: 18 text: "original" }
+      constant { id: 19 number_bits: 4613937818241073152 }
+      constant { id: 20 text: "1:02:03" }
+      constant { id: 21 text: "style" }
+      constant { id: 22 text: "Intl" }
+      constant { id: 23 text: "DurationFormat" }
+      constant { id: 24 text: "en" }
+      constant { id: 25 text: "style" }
+      constant { id: 26 text: "clock" }
+      constant { id: 27 text: "clock" }
+      constant { id: 28 text: "format" }
+      constant { id: 29 text: "PT1H2M3S" }
+      function { id: 0 kind: "Arrow" strict: false entry_pc: 37 registers: 5 length: 1 source_start: 165 source_end: 212 }
+      function { id: 1 kind: "Arrow" strict: false entry_pc: 50 registers: 3 length: 1 source_start: 243 source_end: 276 }
+      instruction { pc: 0 opcode: "Declare" name: 0 kind: "Const" }
+      instruction { pc: 1 opcode: "Declare" name: 1 kind: "Const" }
+      instruction { pc: 2 opcode: "Declare" name: 2 kind: "Const" }
+      instruction { pc: 3 opcode: "NewArray" dst: 1 }
+      instruction { pc: 4 opcode: "LoadConstant" dst: 2 constant: 4 }
+      instruction { pc: 5 opcode: "LoadConstant" dst: 3 constant: 5 }
+      instruction { pc: 6 opcode: "DefineProperty" object: 1 key: 2 value: 3 }
+      instruction { pc: 7 opcode: "LoadConstant" dst: 2 constant: 6 }
+      instruction { pc: 8 opcode: "LoadConstant" dst: 3 constant: 7 }
+      instruction { pc: 9 opcode: "DefineProperty" object: 1 key: 2 value: 3 }
+      instruction { pc: 10 opcode: "LoadConstant" dst: 2 constant: 8 }
+      instruction { pc: 11 opcode: "LoadConstant" dst: 3 constant: 9 }
+      instruction { pc: 12 opcode: "DefineProperty" object: 1 key: 2 value: 3 }
+      instruction { pc: 13 opcode: "LoadConstant" dst: 2 constant: 10 }
+      instruction { pc: 14 opcode: "LoadConstant" dst: 3 constant: 11 }
+      instruction { pc: 15 opcode: "DefineProperty" object: 1 key: 2 value: 3 }
+      instruction { pc: 16 opcode: "Initialize" name: 3 src: 1 }
+      instruction { pc: 17 opcode: "LoadName" dst: 1 name: 13 strict: false }
+      instruction { pc: 18 opcode: "Move" dst: 2 src: 1 }
+      instruction { pc: 19 opcode: "LoadConstant" dst: 3 constant: 14 }
+      instruction { pc: 20 opcode: "GetProperty" dst: 1 object: 1 key: 3 }
+      instruction { pc: 21 opcode: "Closure" dst: 3 function: 0 }
+      instruction { pc: 22 opcode: "Call" dst: 1 callee: 1 count: 1 }
+      instruction { pc: 23 opcode: "Initialize" name: 12 src: 1 }
+      instruction { pc: 24 opcode: "LoadName" dst: 1 name: 16 strict: false }
+      instruction { pc: 25 opcode: "Move" dst: 2 src: 1 }
+      instruction { pc: 26 opcode: "LoadConstant" dst: 3 constant: 17 }
+      instruction { pc: 27 opcode: "GetProperty" dst: 1 object: 1 key: 3 }
+      instruction { pc: 28 opcode: "Closure" dst: 3 function: 1 }
+      instruction { pc: 29 opcode: "Call" dst: 1 callee: 1 count: 1 }
+      instruction { pc: 30 opcode: "Initialize" name: 15 src: 1 }
+      instruction { pc: 31 opcode: "LoadName" dst: 0 name: 18 strict: false }
+      instruction { pc: 32 opcode: "LoadConstant" dst: 1 constant: 19 }
+      instruction { pc: 33 opcode: "GetProperty" dst: 0 object: 0 key: 1 }
+      instruction { pc: 34 opcode: "LoadConstant" dst: 1 constant: 20 }
+      instruction { pc: 35 opcode: "Binary" dst: 0 left: 0 right: 1 op: "StrictEqual" }
+      instruction { pc: 36 opcode: "Return" src: 0 }
+      instruction { pc: 37 opcode: "Declare" name: 21 kind: "Var" }
+      instruction { pc: 38 opcode: "Argument" dst: 0 index: 0 }
+      instruction { pc: 39 opcode: "StoreName" name: 21 src: 0 strict: false }
+      instruction { pc: 40 opcode: "LoadName" dst: 0 name: 22 strict: false }
+      instruction { pc: 41 opcode: "LoadConstant" dst: 1 constant: 23 }
+      instruction { pc: 42 opcode: "GetProperty" dst: 0 object: 0 key: 1 }
+      instruction { pc: 43 opcode: "LoadConstant" dst: 1 constant: 24 }
+      instruction { pc: 44 opcode: "NewObject" dst: 2 }
+      instruction { pc: 45 opcode: "LoadConstant" dst: 3 constant: 25 }
+      instruction { pc: 46 opcode: "LoadName" dst: 4 name: 25 strict: false }
+      instruction { pc: 47 opcode: "DefineProperty" object: 2 key: 3 value: 4 }
+      instruction { pc: 48 opcode: "Construct" dst: 0 callee: 0 count: 2 }
+      instruction { pc: 49 opcode: "Return" src: 0 }
+      instruction { pc: 50 opcode: "Declare" name: 26 kind: "Var" }
+      instruction { pc: 51 opcode: "Argument" dst: 0 index: 0 }
+      instruction { pc: 52 opcode: "StoreName" name: 26 src: 0 strict: false }
+      instruction { pc: 53 opcode: "LoadName" dst: 0 name: 27 strict: false }
+      instruction { pc: 54 opcode: "Move" dst: 1 src: 0 }
+      instruction { pc: 55 opcode: "LoadConstant" dst: 2 constant: 28 }
+      instruction { pc: 56 opcode: "GetProperty" dst: 0 object: 0 key: 2 }
+      instruction { pc: 57 opcode: "LoadConstant" dst: 2 constant: 29 }
+      instruction { pc: 58 opcode: "Call" dst: 0 callee: 0 count: 1 }
+      instruction { pc: 59 opcode: "Return" src: 0 }
+    }
+  }
+}

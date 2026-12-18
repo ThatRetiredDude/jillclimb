@@ -1,0 +1,6 @@
+{back_edge}
+const privateCallable = globalThis.late;
+delete globalThis.late;
+await 0;
+resumed = true;
+throw privateCallable;

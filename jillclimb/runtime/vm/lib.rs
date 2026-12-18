@@ -262,6 +262,12 @@ impl<'h, H: Runtime> Realm<'h, H> {
     /// in the string index require 12 bytes per string record plus 12
     /// bytes per UTF-16 unit in the physical span of possible duplicates.
     ///
+    /// Recreate realms with missing locale or adapter metadata, or with
+    /// bytecode that cannot safely unwind a private class scope. Even a
+    /// recent snapshot can contain migrated code. Restore cannot identify
+    /// lost grants or undo past effects in an image an older reader already
+    /// accepted and saved again. Use only images whose history you trust.
+    ///
     /// Host functions start unbound. Recover a trusted handle with
     /// [`Self::trusted_restored_object`] and call [`Self::bind_function`]
     /// only if every alias may use the service.
@@ -1051,12 +1057,12 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     instance
                 ))
                 .await?;
-                (Stage::Waiting, Ok(Value::Object(id)))
+                (Stage::Waiting(Default::default()), Ok(Value::Object(id)))
             }
             Readiness::Rejected(reason) => (Stage::Failed(reason), Err(reason)),
             Readiness::Ready => {
                 match pin!(self.drive(state, Entry::Module(instance), changes)).await {
-                    Ok(value @ Value::Object(_)) => (Stage::Running, Ok(value)),
+                    Ok(value @ Value::Object(_)) => (Stage::Running(Default::default()), Ok(value)),
                     Ok(Value::Undefined) => (Stage::Done, Ok(Value::Undefined)),
                     Ok(_) => return Err(Fault::InvalidState.into()),
                     Err(ExecutionError::Exception(reason)) => (Stage::Failed(reason), Err(reason)),
@@ -1077,6 +1083,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
         changes: &mut Changes,
     ) -> Result<(), ExecutionError<H::Error>> {
         let host = self.host;
+        let mut rejections = jillclimb_module_state::Rejections::default();
         let mut index = 0;
         while let Some(jillclimb_module_state::Active {
             code,
@@ -1089,21 +1096,24 @@ impl<'h, H: Runtime> Realm<'h, H> {
                 .environments
                 .module_evaluation(code.0, || state.budget.charge(host, Resource::Fuel, 1))?
                 .ok_or(Fault::InvalidState)?;
-            if matches!(stage, Stage::Running) {
-                if jillclimb_module_state::promise(heap, id)?
-                    .result()
-                    .is_some()
+            if let Some(result) = jillclimb_module_state::promise(heap, id)?.result() {
+                if matches!(stage, Stage::Running(_))
+                    && let Settlement::Rejected(reason) = result
                 {
-                    if internal {
-                        jillclimb_module_state::observe(
-                            state.heap.as_mut().ok_or(Fault::InvalidState)?,
-                            id,
-                        )?;
-                    }
-                    state
-                        .modules
-                        .update(host, &mut state.budget, code, Stage::Done)?;
+                    pin!(self.reject_parents(state, code, reason, &mut rejections)).await?;
                 }
+                if internal {
+                    jillclimb_module_state::observe(
+                        state.heap.as_mut().ok_or(Fault::InvalidState)?,
+                        id,
+                    )?;
+                }
+                state
+                    .modules
+                    .update(host, &mut state.budget, code, Stage::Done)?;
+                continue;
+            }
+            if matches!(stage, Stage::Running(_)) {
                 continue;
             }
             let completion = match state.modules.dependencies(
@@ -1126,9 +1136,12 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     let outcome = pin!(self.drive(state, Entry::Module(instance), changes)).await;
                     match outcome {
                         Ok(Value::Object(top)) if top == id => {
-                            state
-                                .modules
-                                .update(host, &mut state.budget, code, Stage::Running)?;
+                            state.modules.update(
+                                host,
+                                &mut state.budget,
+                                code,
+                                Stage::Running(Default::default()),
+                            )?;
                             continue;
                         }
                         Ok(Value::Undefined) => Ok(()),
@@ -1138,6 +1151,9 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     }
                 }
             };
+            if let Err(reason) = completion {
+                pin!(self.reject_parents(state, code, reason, &mut rejections)).await?;
+            }
             let heap = state.heap.as_mut().ok_or(Fault::InvalidState)?;
             pin!(jillclimb_module_state::settle(
                 host,
@@ -1156,6 +1172,49 @@ impl<'h, H: Runtime> Realm<'h, H> {
                 .update(host, &mut state.budget, code, Stage::Done)?;
         }
         Ok(())
+    }
+
+    /// Settle parents before a sibling can enqueue another reaction.
+    /// Retire each parent at its normal postorder position. A cycle root's
+    /// rejection must not exclude siblings already ready in this turn.
+    async fn reject_parents(
+        &self,
+        state: &mut State<H>,
+        code: CodeId,
+        reason: Value,
+        walk: &mut jillclimb_module_state::Rejections,
+    ) -> Result<(), Fault<H::Error>> {
+        let host = self.host;
+        walk.start(code);
+        loop {
+            let next = pin!(
+                state
+                    .modules
+                    .next_rejected_parent(host, &mut state.budget, walk)
+            )
+            .await?;
+            let Some(parent) = next else { return Ok(()) };
+            let id = state
+                .environments
+                .module_evaluation(parent.0, || state.budget.charge(host, Resource::Fuel, 1))?
+                .ok_or(Fault::InvalidState)?;
+            let heap = state.heap.as_mut().ok_or(Fault::InvalidState)?;
+            // Shared ancestors and repeated requests keep the first error.
+            if jillclimb_module_state::promise(heap, id)?
+                .result()
+                .is_none()
+            {
+                pin!(jillclimb_module_state::settle(
+                    host,
+                    &mut state.budget,
+                    heap,
+                    &mut state.jobs,
+                    id,
+                    Err(reason)
+                ))
+                .await?;
+            }
+        }
     }
 
     async fn link_modules<B, L>(
@@ -1495,6 +1554,10 @@ impl<'h, H: Runtime> Realm<'h, H> {
     /// Run one ready Promise job or, when none is ready, deliver one
     /// remote notification. Returns false when neither is available.
     /// The embedder chooses when to advance this realm's job queue.
+    ///
+    /// If the next job needs a call and none fits the host's language
+    /// call limit, returns [`ExecutionError::JobCallLimit`]. The job
+    /// stays at the head of the queue and the realm remains usable.
     pub async fn run_next_job(&self) -> Result<bool, ExecutionError<H::Error>> {
         let Some(mut lease) = WriteLease::new(&self.state, self) else {
             return Err(ExecutionError::Busy);
@@ -1897,7 +1960,7 @@ impl Entry<'_> {
         stack: &mut Stack<'_, H, Activation>,
         stores: &mut Stores<'_, H>,
         changes: &mut Changes,
-    ) -> Result<Flow, Fault<H::Error>>
+    ) -> Result<Flow, ExecutionError<H::Error>>
     where
         H: Runtime,
     {
@@ -1919,12 +1982,13 @@ impl Entry<'_> {
                 let mut calls = stores.calls(host)?;
                 changes.mark();
                 return pin!(calls.start(stack, target, CallArgs::Ready(Arguments::Values(args))))
-                    .await;
+                    .await
+                    .map_err(ExecutionError::Fault);
             }
             Self::Job => {
                 let mut calls = stores.calls(host)?;
-                changes.mark();
-                return pin!(calls.job(stack, jillclimb_vm_call::JobEntry::TopLevel)).await;
+                let started = pin!(calls.start_job(stack, || changes.mark())).await?;
+                return started.ok_or(ExecutionError::JobCallLimit);
             }
         };
         let count = usize::try_from(registers).map_err(|_| Fault::Overflow)?;
@@ -1941,7 +2005,7 @@ impl Entry<'_> {
             let jillclimb_environment::ScopeKind::Module(binding) =
                 stores.environments.kind(module.scope())?
             else {
-                return Err(Fault::InvalidState);
+                return Err(Fault::InvalidState.into());
             };
             Ok(Flow::Async(Async::Start(binding.evaluation())))
         } else {
@@ -2110,6 +2174,11 @@ impl<H: Runtime> State<H> {
             jillclimb_realm_permission::authorize(host, &mut self.budget).map_err(Fault::widen)?;
         }
         self.buffers.authorize_shared(host, &mut self.budget)?;
+        if secondary {
+            // A shared binding callback may withdraw permission to publish
+            // the child and its queued jobs after the EOF check.
+            jillclimb_realm_permission::authorize(host, &mut self.budget).map_err(Fault::widen)?;
+        }
         Ok(())
     }
 
@@ -2128,7 +2197,7 @@ impl<H: Runtime> State<H> {
         self.integers = pin!(BigInts::read_snapshot(host, &mut self.budget, input)).await?;
         self.buffers = pin!(Buffers::read_snapshot(host, &mut self.budget, input)).await?;
         let valid_bigint = |id| self.integers.contains(id);
-        if input.named_flag("has_heap")? {
+        if input.heap_present()? {
             self.collections = pin!(Collections::<H>::read_snapshot(
                 host,
                 &mut self.budget,
@@ -2662,10 +2731,7 @@ impl<H: Runtime> Stores<'_, H> {
     ) -> Result<Flow, Fault<H::Error>> {
         let mut calls = self.calls(host)?;
         match action {
-            CallAction::Checkpoint => {
-                let entry = jillclimb_vm_call::JobEntry::Checkpoint(modules.nested_jobs());
-                pin!(calls.job(stack, entry)).await
-            }
+            CallAction::Checkpoint => pin!(calls.checkpoint(stack, modules.nested_jobs())).await,
             CallAction::Invoke(target, input) => {
                 changes.mark();
                 pin!(calls.start(stack, target, CallArgs::from(&input))).await
@@ -2781,6 +2847,9 @@ pub enum ObjectPreview {
 #[derive(Debug)]
 pub enum ExecutionError<E> {
     Busy,
+    /// `Realm::run_next_job` could not reserve a language call slot.
+    /// Retry when the host can admit the queued job.
+    JobCallLimit,
     Exception(Value),
     Fault(Fault<E>),
 }
@@ -2795,6 +2864,7 @@ impl<E: fmt::Display> fmt::Display for ExecutionError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Busy => f.write_str("realm already in use"),
+            Self::JobCallLimit => f.write_str("queued job needs a call slot"),
             Self::Exception(_) => f.write_str("uncaught JavaScript exception"),
             Self::Fault(error) => error.fmt(f),
         }
@@ -2805,7 +2875,7 @@ impl<E: Error + 'static> Error for ExecutionError<E> {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Fault(error) => Some(error),
-            Self::Busy | Self::Exception(_) => None,
+            Self::Busy | Self::JobCallLimit | Self::Exception(_) => None,
         }
     }
 }

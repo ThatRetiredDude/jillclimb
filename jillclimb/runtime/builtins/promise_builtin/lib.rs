@@ -1045,6 +1045,27 @@ where
                     capability,
                 } => (function, argument, Next::Handler(capability)),
                 Reaction::Forward { function, argument } => (function, argument, Next::Forward),
+                Reaction::Dispose(disposal) => {
+                    let ObjectKind::Promise(mut result) = heap.kind(disposal.output())? else {
+                        return Err(Fault::InvalidState);
+                    };
+                    let (pair, value) = disposal
+                        .start(&mut result, &source)
+                        .ok_or(Fault::InvalidState)?;
+                    jobs.pop(host, budget)?;
+                    pin!(jillclimb_promise_objects::settle(
+                        host, budget, heap, jobs, result, pair, value
+                    ))
+                    .await?;
+                    // This job finishes before the VM can observe its
+                    // frame. Never borrow a reentrant checkpoint's source.
+                    if jobs.needs_source() {
+                        pin!(jobs.publish(host, budget, queued.context.source)).await?;
+                    }
+                    return Ok(Some(CallStep::Complete(BuiltinStep::Return(
+                        Value::Undefined,
+                    ))));
+                }
             };
             let action = Action::call(callee, Value::Undefined, Arguments::One(arg), next);
             jobs.pop(host, budget)?;

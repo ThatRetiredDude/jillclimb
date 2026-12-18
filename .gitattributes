@@ -1,1 +1,4 @@
 * text=auto eol=lf
+
+# The compatibility recorder writes these frozen streams.
+tests/suites/compatibility/fixtures/**/*.textproto linguist-generated=true

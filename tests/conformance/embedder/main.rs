@@ -82,6 +82,7 @@ enum Reply {
     HarnessError,
     Unsupported,
     Terminal(Fault<TryReserveError>),
+    JobCallLimit,
     Agent(AgentError, Option<Completion>),
     NoCompletion,
     PendingModule,
@@ -112,6 +113,7 @@ impl Reply {
             },
             Err(ExecutionError::Fault(error)) => Self::fault(error),
             Err(ExecutionError::Busy) => Self::Terminal(Fault::InvalidState),
+            Err(ExecutionError::JobCallLimit) => Self::JobCallLimit,
         }
     }
 
@@ -128,6 +130,7 @@ impl Reply {
         let expired = deadline.expired();
         let detail = match &self {
             Self::Terminal(error) => Some(error.to_string()),
+            Self::JobCallLimit => Some(ExecutionError::<TryReserveError>::JobCallLimit.to_string()),
             Self::Agent(error, None) => Some(error.to_string()),
             Self::Agent(error, Some(completion)) => {
                 Some(format!("{error} after {}", completion.reply()))
@@ -156,7 +159,7 @@ impl Reply {
     /// Failures outside the subject never provide an expected guest error.
     fn setup(self) -> Self {
         match self {
-            Self::Terminal(_) => self,
+            Self::Terminal(_) | Self::JobCallLimit => self,
             _ => Self::Unsupported,
         }
     }
@@ -206,6 +209,7 @@ impl fmt::Display for Reply {
             ) => f.write_str("unsupported"),
             Self::Agent(_, _)
             | Self::Terminal(_)
+            | Self::JobCallLimit
             | Self::NoCompletion
             | Self::PendingModule
             | Self::Failure => f.write_str("failure"),

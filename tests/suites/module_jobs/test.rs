@@ -777,6 +777,40 @@ fn ready_job_requires_a_source_record() {
     }
 }
 
+/// A nested drain cannot load an import or skip it to run later reactions.
+/// Returning to the guest must leave the rest of its cleanup intact.
+#[test]
+fn import_during_disposal() {
+    let host = Services::new();
+    let policy = Policy::default();
+    let realm = Realm::new(&host, &policy);
+    run(pin!(realm.install(
+        None,
+        "checkpoint",
+        jillclimb::HostBinding::Function {
+            arity: 0,
+            service: DRAIN
+        }
+    )))
+    .unwrap();
+
+    let source = include_str!("cases/import_during_disposal.js");
+    assert_eq!(script(&realm, source), Value::Number(1.0));
+    assert!(matches!(
+        run_job(&realm),
+        Err(ExecutionError::Fault(Fault::MissingCapability(
+            Capability::ModuleLoader
+        )))
+    ));
+    let loader = Loader::default();
+    drain(&realm, &[program(Goal::Module, "")], &loader);
+    assert_eq!(loader.calls.load(Relaxed), 1);
+    assert_eq!(
+        script(&realm, include_str!("cases/import_during_disposal_done.js")),
+        Value::Boolean(true)
+    );
+}
+
 /// Native jobs run in their own source context, even on another script's stack.
 #[test]
 fn promise_job_cannot_borrow_checkpoint_authority() {
@@ -811,6 +845,67 @@ fn promise_job_cannot_borrow_checkpoint_authority() {
             Capability::ModuleLoader
         )))
     ));
+}
+
+/// An observer of async disposal inherits the source that enqueued the
+/// disposal reaction, even across a tail call and a nested checkpoint.
+#[test]
+fn disposal_preserves_reaction_source() {
+    let host = Services {
+        strings: true,
+        ..Services::new()
+    };
+    let policy = Policy::default();
+    let launch = include_str!("cases/disposal_preserves_reaction_source.js");
+    let release = include_str!("cases/disposal_preserves_reaction_source_2.js");
+    for ready in [true, false] {
+        let realm = Realm::new(&host, &policy);
+        run(pin!(realm.install(
+            None,
+            "checkpoint",
+            jillclimb::HostBinding::Function {
+                arity: 0,
+                service: DRAIN
+            }
+        )))
+        .unwrap();
+        let observer = script(
+            &realm,
+            include_str!("cases/disposal_preserves_reaction_source_3.js"),
+        );
+        if ready {
+            script(&realm, release);
+        }
+        let Value::Object(start) = script(&realm, launch) else {
+            panic!()
+        };
+        let result = run(pin!(realm.call(start, Value::Undefined, &[]))).unwrap();
+        let Value::Object(then) = script(
+            &realm,
+            include_str!("cases/disposal_preserves_reaction_source_4.js"),
+        ) else {
+            panic!()
+        };
+        run(pin!(realm.call(then, result, &[observer]))).unwrap();
+        if !ready {
+            script(&realm, release);
+        }
+        script(
+            &realm,
+            include_str!("cases/disposal_preserves_reaction_source_5.js"),
+        );
+        script(
+            &realm,
+            include_str!("cases/disposal_preserves_reaction_source_6.js"),
+        );
+        let expected = if ready { launch } else { release };
+        assert_eq!(
+            realm
+                .pending_module(|r| r.referrer().source() == Some(expected))
+                .unwrap(),
+            Some(true)
+        );
+    }
 }
 
 /// Queue admission charges every request, even an import whose promise

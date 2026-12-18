@@ -134,12 +134,12 @@ impl Header {
     {
         let mut policy = budget.policy().clone();
         // Indexed verification can cost more than the historical scan.
-        // Only the current writer's claim bounds the new verifier. Check
+        // Only indexed writers' claims bound the new verifier. Check
         // historical costs exactly after verifying the entire image.
-        let limit = if self.upgrade.steps() == 0 {
-            Limit::Finite(self.work)
-        } else {
+        let limit = if self.upgrade.legacy_costs() {
             Limit::Unlimited
+        } else {
+            Limit::Finite(self.work)
         };
         policy.set(Resource::VerifyWork, limit);
         let mut verification = Budget::new(&policy);

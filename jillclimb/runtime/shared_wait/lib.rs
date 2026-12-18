@@ -178,7 +178,7 @@ impl<'a> Agent<'a> {
     }
 
     /// Commit only after the caller has prepared the entire result and
-    /// job reservation. A mismatch leaves the queue unchanged.
+    /// job reservation. A refusal leaves the queue unchanged.
     pub async fn register<'w>(
         &self,
         cancel: &impl Cancellation,
@@ -186,9 +186,9 @@ impl<'a> Agent<'a> {
         fresh: impl Fn() -> Result<Place<'w>, Fault<Infallible>>,
         expected: u64,
         token: NonZeroU32,
-    ) -> Result<bool, Fault<Infallible>> {
+    ) -> Result<Admission<()>, Fault<Infallible>> {
         pin!(self.under_monitor(cancel, budget, fresh, |place| {
-            Ok(self.append(place, expected, Some(token))?.is_some())
+            self.append(place, expected, Some(token), |_| ())
         }))
         .await
     }
@@ -201,15 +201,12 @@ impl<'a> Agent<'a> {
         budget: &mut Budget,
         fresh: impl Fn() -> Result<Place<'w>, Fault<Infallible>>,
         expected: u64,
-    ) -> Result<Option<Sleep<'_>>, Fault<Infallible>> {
+    ) -> Result<Admission<Sleep<'_>>, Fault<Infallible>> {
         pin!(self.under_monitor(cancel, budget, fresh, |place| {
-            let Some(slot) = self.append(place, expected, None)? else {
-                return Ok(None);
-            };
-            Ok(Some(Sleep {
+            self.append(place, expected, None, |slot| Sleep {
                 agent: self,
                 slot: Some(slot),
-            }))
+            })
         }))
         .await
     }
@@ -356,28 +353,31 @@ impl<'a> Agent<'a> {
             .find(|slot| self.owns(slot) && slot.token.load(SeqCst) == token.get())
     }
 
-    fn append(
-        &self,
+    fn append<'s, T>(
+        &'s self,
         place: Place<'_>,
         expected: u64,
         token: Option<NonZeroU32>,
-    ) -> Result<Option<&WaitSlot>, Fault<Infallible>> {
+        admitted: impl FnOnce(&'s WaitSlot) -> T,
+    ) -> Result<Admission<T>, Fault<Infallible>> {
         if !self.belongs_to(place.queue) {
             return Err(Fault::InvalidState);
         }
         if place.lane.load() != expected {
-            return Ok(None);
+            return Ok(Admission::NotEqual);
         }
         // Keep retired promise tokens stale even after slot reuse.
         if token.is_some_and(|token| token.get() <= self.last.load(SeqCst)) {
             return Err(Fault::InvalidState);
         }
         let slots = self.queue.slots;
-        let (index, slot) = slots
+        let Some((index, slot)) = slots
             .iter()
             .enumerate()
             .find(|(_, slot)| slot.owner.load(SeqCst) == 0)
-            .ok_or(Fault::Capacity)?;
+        else {
+            return Ok(Admission::Full);
+        };
         // Rotate the free index to the tail. Every other index keeps
         // its relative order, including those awaiting remote delivery.
         let mut tail = index;
@@ -399,7 +399,7 @@ impl<'a> Agent<'a> {
             slot.owner.store(0, SeqCst);
             return Err(Fault::InvalidState);
         }
-        Ok(Some(slot))
+        Ok(Admission::Granted(admitted(slot)))
     }
 
     // Only private synchronous core operations run inside this section.
@@ -472,6 +472,15 @@ impl Drop for Agent<'_> {
     fn drop(&mut self) {
         self.retire();
     }
+}
+
+/// Only a granted registration consumes a token or changes the FIFO.
+/// Other agents can exhaust shared capacity without faulting this agent.
+#[derive(Debug, Eq, PartialEq)]
+pub enum Admission<T> {
+    Granted(T),
+    NotEqual,
+    Full,
 }
 
 #[derive(Clone, Copy, Debug)]

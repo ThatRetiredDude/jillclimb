@@ -19,6 +19,9 @@ use jillclimb_value::{BigIntId, ObjectId, RealmId, StringId, Value};
 /// reactions have no captured realm until the promise settles.
 const REALM_PREFIX: u8 = 255;
 const SOURCE_PREFIX: u8 = 254;
+/// Ordinary reactions begin with a 0/1 handler flag. Disposal needs
+/// neither a handler nor a callable result capability.
+const DISPOSAL: u8 = 2;
 
 /// Forward references into previously restored interpreter stores.
 pub struct Links<B, S> {
@@ -366,7 +369,7 @@ where
             let kind = heap.object_at(slot)?;
             if let Some(ObjectKind::Promise(mut promise)) = kind {
                 read_dormant(input, heap, jobs, id, &mut promise)?;
-                if promise.unlinked_import() {
+                if promise.unlinked_reaction() {
                     first_unlinked = first_unlinked.min(slot);
                     last_unlinked = slot;
                 } else if !promise.valid_idle(id, slot_count) {
@@ -428,7 +431,7 @@ where
         if chains.found != chains.linked || chains.required_pairs != chains.pairs {
             return Err(SnapshotError::Invalid);
         }
-        // A dormant reaction can own an import allocated before its module.
+        // An import or disposal result can predate the promise it awaits.
         // Check those owners after every dormant list has been restored.
         if first_unlinked < slot_count {
             for slot in first_unlinked..=last_unlinked {
@@ -468,8 +471,8 @@ where
         for _ in 0..count {
             input.begin("reaction")?;
             match input.named_u8("kind")? {
-                tag @ (0 | 1) => {
-                    let reactions = read_reactions(input, heap, id, tag == 1)?;
+                tag @ (0 | 1 | DISPOSAL) => {
+                    let reactions = read_reactions(input, heap, id, tag)?;
                     jobs.reaction(promise, reactions, None)?;
                 }
                 4 if heap.realm_of(id)? == RealmId::PRIMARY => {
@@ -530,7 +533,12 @@ where
     H: Host,
     W: Writer,
 {
+    let kind = if dormant { "kind" } else { "reaction_kind" };
     let (fulfilled, rejected, capability) = match reactions {
+        Reactions::Dispose(disposal) => {
+            out.named_u8(kind, DISPOSAL)?;
+            return out.named_u32("result_promise_id", disposal.output().index());
+        }
         Reactions::Then {
             fulfilled,
             rejected,
@@ -541,12 +549,7 @@ where
             rejected,
         } => (Some(fulfilled), Some(rejected), None),
     };
-    // In dormant queues the first flag doubles as the reaction tag.
-    if dormant {
-        out.named_u8("kind", u8::from(fulfilled.is_some()))?;
-    } else {
-        out.named_flag("has_fulfilled", fulfilled.is_some())?;
-    }
+    out.named_u8(kind, u8::from(fulfilled.is_some()))?;
     if let Some(id) = fulfilled {
         out.named_u32("fulfilled_id", id.index())?;
     }
@@ -587,8 +590,12 @@ where
     match tag {
         Ready::Reaction => {
             let result = promise.result().ok_or(SnapshotError::Invalid)?;
-            let fulfilled = input.named_flag("has_fulfilled")?;
-            let reactions = read_reactions(input, heap, id, fulfilled)?;
+            let tag = if input.legacy_disposal() {
+                u8::from(input.named_flag("has_fulfilled")?)
+            } else {
+                input.named_u8("reaction_kind")?
+            };
+            let reactions = read_reactions(input, heap, id, tag)?;
             let target = reactions.selected(result).realm_target(id);
             let mut context = context;
             if let RealmTarget::Direct(callback) = target
@@ -721,16 +728,29 @@ fn read_reactions<H, R>(
     input: &mut Decoder<'_, H, R>,
     heap: &mut Heap<H>,
     source: ObjectId,
-    fulfilled: bool,
+    tag: u8,
 ) -> Result<Reactions, SnapshotError<H::Error, R::Error>>
 where
     H: HeapHost,
     R: Reader,
 {
-    let fulfilled = if fulfilled {
-        Some(ObjectId::new(input.named_u32("fulfilled_id")?))
-    } else {
-        None
+    let fulfilled = match tag {
+        0 => None,
+        1 => Some(ObjectId::new(input.named_u32("fulfilled_id")?)),
+        DISPOSAL if !input.legacy_disposal() => {
+            let output = ObjectId::new(input.named_u32("result_promise_id")?);
+            let ObjectKind::Promise(mut promise) =
+                heap.kind(output).map_err(SnapshotError::link)?
+            else {
+                return Err(SnapshotError::Invalid);
+            };
+            let reaction = promise
+                .link_disposal(source)
+                .ok_or(SnapshotError::Invalid)?;
+            heap.set_kind(output, ObjectKind::Promise(promise))?;
+            return Ok(reaction);
+        }
+        _ => return Err(SnapshotError::Invalid),
     };
     let rejected = if input.named_flag("has_rejected")? {
         Some(ObjectId::new(input.named_u32("rejected_id")?))

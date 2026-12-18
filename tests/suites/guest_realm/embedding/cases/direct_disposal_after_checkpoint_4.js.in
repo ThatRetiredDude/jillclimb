@@ -1,0 +1,7 @@
+let lease;
+(async function close() {{
+    const {{proxy, revoke}} = Proxy.revocable({{}}, {{}});
+    lease = proxy;
+    using cleanup = {{[Symbol.dispose]: revoke}};
+    {body}
+}})

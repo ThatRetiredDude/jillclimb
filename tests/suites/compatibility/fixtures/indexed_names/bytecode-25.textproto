@@ -1,0 +1,74 @@
+# proto-file: snapshot.proto
+# proto-message: jillclimb.fixture.Fixture
+checkpoint {
+  logical_bytes: 1129
+  memory_bytes: 1079
+}
+stream_sha256: "7fc59f936c60f120548fba1c9be29bea4a0209e2866240bd4657df02dd5d06f1"
+
+standalone {
+  version: 1
+  program {
+    bytecode_version: 25
+    source_format: SCRIPT
+    strict: false
+    source_bytes: 242
+    registers: 5
+    constant_count: 15
+    instruction_count: 28
+    text_units: 142
+    function_count: 1
+    module_entry_count: 0
+    verification_work: 578
+    payload {
+      source_line: "// Preserve forward and backward references to colliding capture names.\n"
+      source_line: "const indexedNames = /^\\k<tail>(?<aa>a)(?<bb>b)(?<dd>c)(?<tail>d)\\k<bb>\\k<tail>$/d;\n"
+      source_line: "const lookup = input => indexedNames.exec(input);\n"
+      source_line: "lookup(\"abcdbd\").groups.aa === \"a\";\n"
+      constant { id: 0 text: "indexedNames" }
+      constant { id: 1 text: "lookup" }
+      constant { id: 2 text: "indexedNames" }
+      constant { id: 3 text: "^\\k<tail>(?<aa>a)(?<bb>b)(?<dd>c)(?<tail>d)\\k<bb>\\k<tail>$" }
+      constant { id: 4 text: "d" }
+      constant { id: 5 text: "lookup" }
+      constant { id: 6 text: "lookup" }
+      constant { id: 7 text: "abcdbd" }
+      constant { id: 8 text: "groups" }
+      constant { id: 9 text: "aa" }
+      constant { id: 10 text: "a" }
+      constant { id: 11 text: "input" }
+      constant { id: 12 text: "indexedNames" }
+      constant { id: 13 text: "exec" }
+      constant { id: 14 text: "input" }
+      function { id: 0 kind: "Arrow" strict: false entry_pc: 18 registers: 3 length: 1 name_constant: 5 source_start: 171 source_end: 204 }
+      instruction { pc: 0 opcode: "Declare" name: 0 kind: "Const" }
+      instruction { pc: 1 opcode: "Declare" name: 1 kind: "Const" }
+      instruction { pc: 2 opcode: "RegExp" dst: 1 pattern: 3 flags: 4 }
+      instruction { pc: 3 opcode: "Initialize" name: 2 src: 1 }
+      instruction { pc: 4 opcode: "Closure" dst: 1 function: 0 }
+      instruction { pc: 5 opcode: "Initialize" name: 5 src: 1 }
+      instruction { pc: 6 opcode: "ResolveName" dst: 0 name: 6 }
+      instruction { pc: 7 opcode: "GetResolved" dst: 0 reference: 0 strict: false }
+      instruction { pc: 8 opcode: "WithBase" dst: 1 reference: 0 }
+      instruction { pc: 9 opcode: "LoadConstant" dst: 2 constant: 7 }
+      instruction { pc: 10 opcode: "Call" dst: 0 callee: 0 count: 1 }
+      instruction { pc: 11 opcode: "LoadConstant" dst: 1 constant: 8 }
+      instruction { pc: 12 opcode: "GetProperty" dst: 0 object: 0 key: 1 }
+      instruction { pc: 13 opcode: "LoadConstant" dst: 1 constant: 9 }
+      instruction { pc: 14 opcode: "GetProperty" dst: 0 object: 0 key: 1 }
+      instruction { pc: 15 opcode: "LoadConstant" dst: 1 constant: 10 }
+      instruction { pc: 16 opcode: "Binary" dst: 0 left: 0 right: 1 op: "StrictEqual" }
+      instruction { pc: 17 opcode: "Return" src: 0 }
+      instruction { pc: 18 opcode: "Declare" name: 11 kind: "Var" }
+      instruction { pc: 19 opcode: "Argument" dst: 0 index: 0 }
+      instruction { pc: 20 opcode: "StoreName" name: 11 src: 0 strict: false }
+      instruction { pc: 21 opcode: "LoadName" dst: 0 name: 12 strict: false }
+      instruction { pc: 22 opcode: "Move" dst: 1 src: 0 }
+      instruction { pc: 23 opcode: "LoadConstant" dst: 2 constant: 13 }
+      instruction { pc: 24 opcode: "GetProperty" dst: 0 object: 0 key: 2 }
+      instruction { pc: 25 opcode: "LoadName" dst: 2 name: 14 strict: false }
+      instruction { pc: 26 opcode: "Call" dst: 0 callee: 0 count: 1 }
+      instruction { pc: 27 opcode: "Return" src: 0 }
+    }
+  }
+}

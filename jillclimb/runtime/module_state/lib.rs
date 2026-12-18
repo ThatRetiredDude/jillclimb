@@ -118,8 +118,17 @@ impl<H: ModuleStateHost> Modules<H> {
                         return Err(Fault::InvalidState);
                     }
                 } else {
-                    self.push(host, budget, Record::Edge { code, row, target })
-                        .await?;
+                    self.push(
+                        host,
+                        budget,
+                        Record::Edge {
+                            code,
+                            row,
+                            target,
+                            parent_link: ParentLink::Unlinked,
+                        },
+                    )
+                    .await?;
                 }
             }
         }
@@ -283,13 +292,21 @@ impl<H: ModuleStateHost> Modules<H> {
             return Ok(Prior::Return(env.module_evaluation(code.0, &mut step)?));
         };
         if node.cycle != code {
-            if dependency && let Some(reason) = node.error(heap, env, &mut step)? {
-                return Ok(Prior::Throw(reason));
-            }
-            node = self
+            let root = self
                 .find(node.cycle, &mut step)?
                 .ok_or(Fault::InvalidState)?
                 .1;
+            // A synchronous abrupt exit marks every member on the open
+            // evaluation stack. Even a body that later resumes and throws
+            // cannot replace this error. Async rejections, in contrast,
+            // belong to the individual member on a static request.
+            if let Stage::Failed(reason) = root.stage {
+                return Ok(Prior::Throw(reason));
+            }
+            if dependency && let Some(reason) = node.error(heap, env, &mut step)? {
+                return Ok(Prior::Throw(reason));
+            }
+            node = root;
         }
         if let Stage::Failed(reason) = node.stage {
             return Ok(Prior::Throw(reason));
@@ -346,9 +363,17 @@ impl<H: ModuleStateHost> Modules<H> {
         Ok(())
     }
 
+    fn visit_index(&self, position: usize) -> Result<usize, Fault<H::Error>> {
+        Ok(self
+            .records()?
+            .get(position)
+            .ok_or(Fault::InvalidState)?
+            .visited_at)
+    }
+
     fn visited(&self, position: usize) -> Result<Node, Fault<H::Error>> {
+        let at = self.visit_index(position)?;
         let rows = self.records()?;
-        let at = rows.get(position).ok_or(Fault::InvalidState)?.visited_at;
         let Record::Module(node) = rows.get(at).ok_or(Fault::InvalidState)?.record else {
             return Err(Fault::InvalidState);
         };
@@ -371,11 +396,7 @@ impl<H: ModuleStateHost> Modules<H> {
             .and_then(|n| n.checked_add(usize::from(stage.pending())))
             .ok_or(Fault::InvalidState)?;
         node.stage = stage;
-        self.slots
-            .write()?
-            .get_mut(index)
-            .ok_or(Fault::Capacity)?
-            .record = Record::Module(node);
+        *self.record_mut(index)? = Record::Module(node);
         self.active = active;
         Ok(())
     }
@@ -406,6 +427,31 @@ impl<H: ModuleStateHost> Modules<H> {
         Ok(None)
     }
 
+    fn child(
+        &self,
+        parent: Node,
+        target: CodeId,
+        mut step: impl FnMut() -> Result<(), Fault<H::Error>>,
+    ) -> Result<Option<(usize, Node)>, Fault<H::Error>> {
+        let (mut at, mut child) = self.find(target, &mut step)?.ok_or(Fault::InvalidState)?;
+        // During the first walk, a request for a body with no
+        // postorder yet is an edge back to an open DFS ancestor.
+        if child.order.is_none() && matches!(parent.stage, Stage::Linked) {
+            return Ok(None);
+        }
+        if child.cycle == parent.cycle {
+            // A back edge to an evaluating ancestor never waits for it.
+            if child.order >= parent.order {
+                return Ok(None);
+            }
+        } else if child.cycle != child.code {
+            (at, child) = self
+                .find(child.cycle, &mut step)?
+                .ok_or(Fault::InvalidState)?;
+        }
+        Ok(Some((at, child)))
+    }
+
     pub fn dependencies(
         &self,
         host: &H,
@@ -427,25 +473,11 @@ impl<H: ModuleStateHost> Modules<H> {
             let Record::Edge { target, .. } = entry.record else {
                 break;
             };
-            let (_, mut child) = self.find(target, &mut step)?.ok_or(Fault::InvalidState)?;
-            // During the first walk, a request for a body with no
-            // postorder yet is an edge back to an open DFS ancestor.
-            if child.order.is_none() && matches!(parent.stage, Stage::Linked) {
+            let Some((_, child)) = self.child(parent, target, &mut step)? else {
                 continue;
-            }
-            if child.cycle == parent.cycle {
-                // A back edge to an evaluating ancestor never waits for it.
-                if child.order >= parent.order {
-                    continue;
-                }
-            } else if child.cycle != child.code {
-                child = self
-                    .find(child.cycle, &mut step)?
-                    .ok_or(Fault::InvalidState)?
-                    .1;
-            }
+            };
             match child.stage {
-                Stage::Waiting | Stage::Running => result = Readiness::Waiting,
+                Stage::Waiting(_) | Stage::Running(_) => result = Readiness::Waiting,
                 Stage::Done | Stage::Failed(_) => {
                     if let Some(reason) = child.error(heap, env, &mut step)? {
                         return Ok(Readiness::Rejected(reason));
@@ -466,6 +498,126 @@ impl<H: ModuleStateHost> Modules<H> {
             }
         }
         Ok(result)
+    }
+
+    /// Build reverse links only on the first rejection of a turn. Linking
+    /// backwards preserves registration order in each child's list. The
+    /// source-order edges and postorder stay intact for reuse and snapshots.
+    async fn index_parents(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+    ) -> Result<(), Fault<H::Error>> {
+        for position in 0..self.visited {
+            budget.charge_fuel(host, 1).await?;
+            let at = self.visit_index(position)?;
+            if let Some(parents) = self.parents(at)? {
+                parents.0 = None;
+            }
+        }
+        for position in (0..self.visited).rev() {
+            budget.charge_fuel(host, 1).await?;
+            let parent = self.visited(position)?;
+            if !matches!(parent.stage, Stage::Waiting(_)) {
+                continue;
+            }
+            let mut edge = self.visit_index(position)?;
+            loop {
+                edge = edge.checked_add(1).ok_or(Fault::Overflow)?;
+                let Some(Record::Edge { target, .. }) =
+                    self.records()?.get(edge).map(|slot| slot.record)
+                else {
+                    break;
+                };
+                budget.charge_fuel(host, 1).await?;
+                let Some((at, _)) =
+                    self.child(parent, target, || budget.charge(host, Resource::Fuel, 1))?
+                else {
+                    continue;
+                };
+                if let Some(parents) = self.parents(at)? {
+                    let link = ParentEdge(NonZeroUsize::new(edge).ok_or(Fault::InvalidState)?);
+                    let next = parents.0.replace(link);
+                    *self.parent_link(link)?.1 = ParentLink::Next(next);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn record_mut(&mut self, at: usize) -> Result<&mut Record, Fault<H::Error>> {
+        Ok(&mut self
+            .slots
+            .write()?
+            .get_mut(at)
+            .ok_or(Fault::Capacity)?
+            .record)
+    }
+
+    fn parents(&mut self, at: usize) -> Result<Option<&mut Parents>, Fault<H::Error>> {
+        let Record::Module(node) = self.record_mut(at)? else {
+            return Err(Fault::InvalidState);
+        };
+        Ok(match &mut node.stage {
+            Stage::Waiting(parents) | Stage::Running(parents) => Some(parents),
+            Stage::Linked | Stage::Done | Stage::Failed(_) => None,
+        })
+    }
+
+    fn parent_link(
+        &mut self,
+        edge: ParentEdge,
+    ) -> Result<(CodeId, &mut ParentLink), Fault<H::Error>> {
+        let Record::Edge {
+            code, parent_link, ..
+        } = self.record_mut(edge.0.get())?
+        else {
+            return Err(Fault::InvalidState);
+        };
+        Ok((*code, parent_link))
+    }
+
+    /// `AsyncModuleExecutionRejected` settles parents in depth-first
+    /// postorder. Consume each edge once and reuse it as our return link.
+    pub async fn next_rejected_parent(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        walk: &mut Rejections,
+    ) -> Result<Option<CodeId>, Fault<H::Error>> {
+        if !walk.indexed {
+            pin!(self.index_parents(host, budget)).await?;
+            walk.indexed = true;
+        }
+        loop {
+            budget.charge_fuel(host, 1).await?;
+            let code = walk.current.ok_or(Fault::InvalidState)?;
+            let (at, _) = self
+                .find(code, || budget.charge(host, Resource::Fuel, 1))?
+                .ok_or(Fault::InvalidState)?;
+            let head = self.parents(at)?.ok_or(Fault::InvalidState)?.0;
+            if let Some(edge) = head {
+                let (parent, link) = self.parent_link(edge)?;
+                let ParentLink::Next(next) = *link else {
+                    return Err(Fault::InvalidState);
+                };
+                *link = ParentLink::Back(code, walk.back);
+                self.parents(at)?.ok_or(Fault::InvalidState)?.0 = next;
+                walk.back = Some(edge);
+                walk.current = Some(parent);
+            } else if let Some(edge) = walk.back {
+                let (_, link) = self.parent_link(edge)?;
+                let ParentLink::Back(child, back) = *link else {
+                    return Err(Fault::InvalidState);
+                };
+                walk.current = Some(child);
+                walk.back = back;
+                return Ok(Some(code));
+            } else {
+                walk.current = None;
+                return Ok(None);
+            }
+        }
     }
 
     /// Write the same ordered links and capacity so future growth and
@@ -495,8 +647,8 @@ impl<H: ModuleStateHost> Modules<H> {
                 Record::Module(node) => {
                     let tag = match node.stage {
                         Stage::Linked => 0,
-                        Stage::Waiting => 1,
-                        Stage::Running => 2,
+                        Stage::Waiting(_) => 1,
+                        Stage::Running(_) => 2,
                         Stage::Done => 3,
                         Stage::Failed(_) => 4,
                     };
@@ -564,6 +716,7 @@ impl<H: ModuleStateHost> Modules<H> {
                 let target = CodeId(input.named_u32("target")?);
                 Record::Edge {
                     code: owner.ok_or(SnapshotError::Invalid)?,
+                    parent_link: ParentLink::Unlinked,
                     row,
                     target,
                 }
@@ -572,8 +725,8 @@ impl<H: ModuleStateHost> Modules<H> {
                 let cycle = CodeId(input.named_u32("cycle")?);
                 let stage = match tag & !8 {
                     0 => Stage::Linked,
-                    1 => Stage::Waiting,
-                    2 => Stage::Running,
+                    1 => Stage::Waiting(Parents::default()),
+                    2 => Stage::Running(Parents::default()),
                     3 => Stage::Done,
                     4 => Stage::Failed(input.named_value("reason")?),
                     _ => return Err(SnapshotError::Invalid),
@@ -700,6 +853,7 @@ impl<H: ModuleStateHost> Modules<H> {
                     code,
                     row: actual,
                     target,
+                    ..
                 }) = edges.next()
                 else {
                     return Err(SnapshotError::Invalid);
@@ -752,7 +906,7 @@ impl<H: ModuleStateHost> Modules<H> {
                             .result
                             .is_none_or(|r| r.is_err_and(|v| v.same_value(reason)))
                 }
-                Stage::Waiting => {
+                Stage::Waiting(_) => {
                     if let Some(id) = evaluation {
                         let mut p = promise(heap, id).map_err(SnapshotError::link)?;
                         waiting && p.claim(Promise::new(id).1)
@@ -760,7 +914,7 @@ impl<H: ModuleStateHost> Modules<H> {
                         false
                     }
                 }
-                Stage::Running => {
+                Stage::Running(_) => {
                     if let Some(id) = evaluation {
                         has_tla
                             && promise(heap, id)
@@ -789,7 +943,7 @@ impl<H: ModuleStateHost> Modules<H> {
             {
                 let recorded = match (node.stage, program.result) {
                     (Stage::Linked, None)
-                    | (Stage::Waiting | Stage::Running | Stage::Done, Some(Ok(_))) => true,
+                    | (Stage::Waiting(_) | Stage::Running(_) | Stage::Done, Some(Ok(_))) => true,
                     (Stage::Failed(reason), Some(Err(error))) => reason.same_value(error),
                     _ => false,
                 };
@@ -828,6 +982,7 @@ enum Record {
         code: CodeId,
         row: u32,
         target: CodeId,
+        parent_link: ParentLink,
     },
 }
 
@@ -860,7 +1015,7 @@ impl Node {
                 }
                 Ok(None)
             }
-            Stage::Linked | Stage::Waiting | Stage::Running => Ok(None),
+            Stage::Linked | Stage::Waiting(_) | Stage::Running(_) => Ok(None),
         }
     }
 }
@@ -875,15 +1030,45 @@ enum Role {
 #[derive(Clone, Copy)]
 pub enum Stage {
     Linked,
-    Waiting,
-    Running,
+    Waiting(Parents),
+    Running(Parents),
     Done,
     Failed(Value),
 }
 
 impl Stage {
     const fn pending(self) -> bool {
-        matches!(self, Self::Waiting | Self::Running)
+        matches!(self, Self::Waiting(_) | Self::Running(_))
+    }
+}
+
+/// Scratch links occupy the unused payload of a pending record.
+#[derive(Clone, Copy, Default)]
+pub struct Parents(Option<ParentEdge>);
+
+#[derive(Clone, Copy)]
+struct ParentEdge(NonZeroUsize);
+
+#[derive(Clone, Copy)]
+enum ParentLink {
+    Unlinked,
+    Next(Option<ParentEdge>),
+    Back(CodeId, Option<ParentEdge>),
+}
+
+/// One postorder pass may release several siblings that throw. Its
+/// reverse edges are scratch and are never serialized or reused next turn.
+#[derive(Default)]
+pub struct Rejections {
+    indexed: bool,
+    current: Option<CodeId>,
+    back: Option<ParentEdge>,
+}
+
+impl Rejections {
+    pub const fn start(&mut self, code: CodeId) {
+        self.current = Some(code);
+        self.back = None;
     }
 }
 

@@ -14,7 +14,9 @@ use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
 use jillclimb_jobs::{Callbacks, Capture, Function, Job, Jobs, Reactions, Settlement};
 use jillclimb_policy::{Budget, Fault, Host, Policy, Resource};
-use jillclimb_promise_objects::{Capability, Functions, attach, capture, completed};
+use jillclimb_promise_objects::{
+    Capability, DisposalOutput, Functions, attach, capture, completed,
+};
 use jillclimb_value::{ObjectId, Value};
 
 #[derive(Default)]
@@ -274,4 +276,154 @@ fn capability_capture_checks_the_executor_owner() {
         ObjectKind::PromiseFunction(Function::Executor { id, capture: Capture::Ready(pair) })
         if id == executor && pair.resolve == yes && pair.reject == no
     ));
+}
+
+/// A resolver pair must belong to the operation's result on the heap
+/// that is about to invoke it, even after the promise was returned.
+#[test]
+fn native_result_owner() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = callback_heap(&mut budget);
+    let first = ready(Capability::intrinsic(&Local, &mut budget, &mut heap)).unwrap();
+    let other = ready(Capability::intrinsic(&Local, &mut budget, &mut heap)).unwrap();
+    let mixed = Capability {
+        callbacks: other.callbacks,
+        ..first
+    };
+    first.check_intrinsic(&heap).unwrap();
+    assert!(matches!(
+        mixed.check_intrinsic(&heap),
+        Err(Fault::InvalidState)
+    ));
+
+    let foreign = callback_heap(&mut budget);
+    assert!(matches!(
+        first.check_intrinsic(&foreign),
+        Err(Fault::InvalidState)
+    ));
+}
+
+/// A pending guest promise can share an ID with a private disposal
+/// result on another heap. Neither immediate nor deferred completion
+/// may take that promise or attach a reaction on its behalf.
+#[test]
+fn disposal_cannot_take_guest_promise() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut issuing = callback_heap(&mut budget);
+    let output = ready(DisposalOutput::new(&Local, &mut budget, &mut issuing)).unwrap();
+    for deferred in [true, false] {
+        let mut heap = callback_heap(&mut budget);
+        let cap = ready(Capability::intrinsic(&Local, &mut budget, &mut heap)).unwrap();
+        assert_eq!(output.promise(), cap.promise);
+        let source = ready(completed(&Local, &mut budget, &mut heap, Ok(()))).unwrap();
+        let before = heap.kind(cap.promise).unwrap();
+        let original = heap.kind(source).unwrap();
+        let mut jobs = Jobs::new();
+        let attached = if deferred {
+            ready(jillclimb_promise_objects::await_disposal(
+                &Local,
+                &mut budget,
+                &mut heap,
+                &mut jobs,
+                source,
+                output,
+            ))
+        } else {
+            jillclimb_promise_objects::finish_disposal(
+                &Local,
+                &mut budget,
+                &mut heap,
+                output,
+                Ok(()),
+            )
+        };
+        assert!(
+            matches!(attached, Err(Fault::InvalidState)),
+            "{deferred}: {attached:?}"
+        );
+        assert_eq!(heap.kind(cap.promise).unwrap(), before);
+        assert_eq!(heap.kind(source).unwrap(), original);
+        assert_eq!(jobs.ready(), 0);
+    }
+}
+
+/// Neither a self-link nor a second source can claim a disposal result.
+/// Rejected attachments leave both promises and the queue unchanged.
+#[test]
+fn disposal_links() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = callback_heap(&mut budget);
+    let mut jobs = Jobs::new();
+    let result = ready(DisposalOutput::new(&Local, &mut budget, &mut heap)).unwrap();
+    let output = result.promise();
+    let fresh = heap.kind(output).unwrap();
+    let memory = budget.used(Resource::MemoryBytes);
+    assert!(matches!(
+        ready(jillclimb_promise_objects::await_disposal(
+            &Local,
+            &mut budget,
+            &mut heap,
+            &mut jobs,
+            output,
+            result
+        )),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(heap.kind(output).unwrap(), fresh);
+    assert_eq!(budget.used(Resource::MemoryBytes), memory);
+    assert_eq!(jobs.capacity(), 0);
+    let source = ready(completed(&Local, &mut budget, &mut heap, Ok(()))).unwrap();
+    ready(jillclimb_promise_objects::await_disposal(
+        &Local,
+        &mut budget,
+        &mut heap,
+        &mut jobs,
+        source,
+        result,
+    ))
+    .unwrap();
+    let other = ready(completed(&Local, &mut budget, &mut heap, Ok(()))).unwrap();
+    let original = heap.kind(other).unwrap();
+    let claimed = heap.kind(output).unwrap();
+    assert!(matches!(
+        ready(jillclimb_promise_objects::await_disposal(
+            &Local,
+            &mut budget,
+            &mut heap,
+            &mut jobs,
+            other,
+            result
+        )),
+        Err(Fault::InvalidState)
+    ));
+    assert!(matches!(
+        jillclimb_promise_objects::finish_disposal(&Local, &mut budget, &mut heap, result, Ok(())),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(heap.kind(other).unwrap(), original);
+    assert_eq!(heap.kind(output).unwrap(), claimed);
+    assert_eq!(jobs.ready(), 1);
+
+    // The right output with the wrong source cannot complete the reaction,
+    // even when both source promises are fulfilled and marked as handled.
+    let Some(Job::Reaction {
+        reactions: Reactions::Dispose(owner),
+        ..
+    }) = jobs.pop(&Local, &mut budget).unwrap()
+    else {
+        panic!("missing disposal");
+    };
+    let ObjectKind::Promise(mut result) = claimed else {
+        panic!("missing result");
+    };
+    let ObjectKind::Promise(mut wrong) = original else {
+        panic!("missing second source");
+    };
+    let ObjectKind::Promise(right) = heap.kind(source).unwrap() else {
+        panic!("missing source");
+    };
+    assert!(wrong.observe());
+    assert!(owner.start(&mut result, &wrong).is_none());
+    assert!(owner.start(&mut result, &right).is_some());
+    assert!(owner.start(&mut result, &right).is_none());
 }

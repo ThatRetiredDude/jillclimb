@@ -1,0 +1,86 @@
+# proto-file: snapshot.proto
+# proto-message: jillclimb.fixture.Fixture
+checkpoint {
+  logical_bytes: 927
+  fuel: 869
+  memory_bytes: 1044
+}
+stream_sha256: "2a8c9392912eca560f4da3944ae398ed08241d72865a47fa0d7235a43895fc9f"
+
+realm {
+  version: 34
+  programs {
+    count: 1
+    capacity: 1
+    saved_program {
+      id: 0
+      origin: ORIGIN_ADAPTER
+      program {
+        bytecode_version: 24
+        source_format: SCRIPT
+        strict: false
+        source_bytes: 130
+        registers: 2
+        constant_count: 12
+        instruction_count: 31
+        text_units: 72
+        function_count: 2
+        module_entry_count: 0
+        verification_work: 188
+        payload {
+          source_line: "(() => {\n"
+          source_line: "  \"use strict\";\n"
+          source_line: "  const bridge = globalThis.__willclimb;\n"
+          source_line: "  delete globalThis.__willclimb;\n"
+          source_line: "  return n => bridge(+n);\n"
+          source_line: "})();"
+          constant { id: 0 special: UNDEFINED }
+          constant { id: 1 text: "bridge" }
+          constant { id: 2 text: "use strict" }
+          constant { id: 3 text: "bridge" }
+          constant { id: 4 text: "globalThis" }
+          constant { id: 5 text: "__willclimb" }
+          constant { id: 6 text: "globalThis" }
+          constant { id: 7 text: "__willclimb" }
+          constant { id: 8 special: UNDEFINED }
+          constant { id: 9 text: "n" }
+          constant { id: 10 text: "bridge" }
+          constant { id: 11 text: "n" }
+          function { id: 0 kind: "Arrow" strict: true entry_pc: 4 registers: 3 length: 0 source_start: 1 source_end: 126 }
+          function { id: 1 kind: "Arrow" strict: true entry_pc: 21 registers: 5 length: 1 source_start: 108 source_end: 123 }
+          instruction { pc: 0 opcode: "Closure" dst: 0 function: 0 }
+          instruction { pc: 1 opcode: "LoadConstant" dst: 1 constant: 0 }
+          instruction { pc: 2 opcode: "Call" dst: 0 callee: 0 count: 0 }
+          instruction { pc: 3 opcode: "Return" src: 0 }
+          instruction { pc: 4 opcode: "EnterBody" parameter_expressions: false }
+          instruction { pc: 5 opcode: "EnterScope" }
+          instruction { pc: 6 opcode: "Declare" name: 1 kind: "Const" }
+          instruction { pc: 7 opcode: "LoadConstant" dst: 0 constant: 2 }
+          instruction { pc: 8 opcode: "LoadName" dst: 1 name: 4 strict: true }
+          instruction { pc: 9 opcode: "LoadConstant" dst: 2 constant: 5 }
+          instruction { pc: 10 opcode: "GetProperty" dst: 1 object: 1 key: 2 }
+          instruction { pc: 11 opcode: "Initialize" name: 3 src: 1 }
+          instruction { pc: 12 opcode: "LoadName" dst: 0 name: 6 strict: true }
+          instruction { pc: 13 opcode: "LoadConstant" dst: 1 constant: 7 }
+          instruction { pc: 14 opcode: "DeleteProperty" dst: 0 object: 0 key: 1 strict: true }
+          instruction { pc: 15 opcode: "Closure" dst: 0 function: 1 }
+          instruction { pc: 16 opcode: "LeaveScope" }
+          instruction { pc: 17 opcode: "Return" src: 0 }
+          instruction { pc: 18 opcode: "LeaveScope" }
+          instruction { pc: 19 opcode: "LoadConstant" dst: 0 constant: 8 }
+          instruction { pc: 20 opcode: "Return" src: 0 }
+          instruction { pc: 21 opcode: "Declare" name: 9 kind: "Var" }
+          instruction { pc: 22 opcode: "Argument" dst: 0 index: 0 }
+          instruction { pc: 23 opcode: "StoreName" name: 9 src: 0 strict: true }
+          instruction { pc: 24 opcode: "ResolveName" dst: 0 name: 10 }
+          instruction { pc: 25 opcode: "GetResolved" dst: 0 reference: 0 strict: true }
+          instruction { pc: 26 opcode: "WithBase" dst: 1 reference: 0 }
+          instruction { pc: 27 opcode: "LoadName" dst: 2 name: 11 strict: true }
+          instruction { pc: 28 opcode: "Unary" dst: 2 src: 2 op: "Plus" }
+          instruction { pc: 29 opcode: "Call" dst: 0 callee: 0 count: 1 }
+          instruction { pc: 30 opcode: "Return" src: 0 }
+        }
+      }
+    }
+  }
+}

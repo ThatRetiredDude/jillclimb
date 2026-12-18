@@ -1,0 +1,6 @@
+const pending = new Promise(() => {{}});
+async function wait() {{ await pending }}
+for (let i=0; i<{parked}; i++) wait();
+const method = (async function*() {{}})()[Symbol.asyncDispose];
+const iterator = {{ close: method, return() {{ return {{done:true}} }} }};
+() => iterator.close()

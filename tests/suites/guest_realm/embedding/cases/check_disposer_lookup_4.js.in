@@ -1,0 +1,6 @@
+let lookups = 0, returns = 0;
+const promise = Promise.resolve();
+Object.defineProperty(promise, 'constructor', {{
+    get() {{ ++lookups; {lookup} }}
+}});
+({{return() {{ ++returns; return promise; }} }})

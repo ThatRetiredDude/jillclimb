@@ -416,6 +416,9 @@ where
     .await?;
     let mut builder = builder;
     stream.body(&mut memory, &header, upgrade, &mut builder)?;
+    if upgrade.legacy_classes() {
+        builder.migrate_classes(host, &mut memory)?;
+    }
     let program = pin!(builder.finish(host, &mut memory)).await?;
     memory.poll(host).map_err(Stop::fault)?;
     memory.keep();

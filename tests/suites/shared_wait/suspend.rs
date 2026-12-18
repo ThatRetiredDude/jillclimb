@@ -328,6 +328,78 @@ fn matching_and_timeouts() {
     }
 }
 
+/// Refusing a synchronous wait must preserve the existing sleeper and
+/// let the same peer notify it and reuse the slot.
+#[test]
+fn full_queue_preserves_sleeper() {
+    let mut slots = [WaitSlot::default()];
+    let queue = WaitQueue::new(&mut slots);
+    let mut words = [AtomicU64::new(0)];
+    let memory = SharedMemory::new(&mut words, 8, None)
+        .unwrap()
+        .with_waiters(&queue)
+        .unwrap();
+    let host = Scheduler::new(&memory);
+    let policy = Policy::default();
+    let owner = setup(&host, &policy, &queue, true);
+    let peer = setup(&host, &policy, &queue, true);
+    let wait = script(include_str!(
+        "suspend_cases/subscriptions_are_durable_and_movable.js"
+    ));
+    let mut task = pin!(owner.execute(&wait));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(task.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(
+        eval(&peer, include_str!("suspend_cases/full_queue.js")),
+        Value::Boolean(true)
+    );
+    assert_eq!(
+        eval(
+            &peer,
+            include_str!("suspend_cases/subscriptions_are_durable_and_movable_2.js")
+        ),
+        Value::Number(1.0)
+    );
+    assert!(matches!(
+        task.as_mut().poll(&mut cx),
+        Poll::Ready(Ok(Value::Boolean(true)))
+    ));
+    assert_eq!(
+        eval(
+            &peer,
+            include_str!("suspend_cases/matching_and_timeouts.js")
+        ),
+        Value::Boolean(true)
+    );
+}
+
+/// Even an uncaught refusal on a zero-slot queue leaves no pending timer
+/// and the same realm can use its sole job credit again.
+#[test]
+fn zero_wait_slots_are_recoverable() {
+    let queue = WaitQueue::new(&mut []);
+    let mut words = [AtomicU64::new(0)];
+    let memory = SharedMemory::new(&mut words, 8, None)
+        .unwrap()
+        .with_waiters(&queue)
+        .unwrap();
+    let host = Scheduler::new(&memory);
+    let mut policy = Policy::default();
+    policy.set(Resource::Jobs, Limit::Finite(1));
+    let realm = setup(&host, &policy, &queue, true);
+    let wait = script(include_str!(
+        "suspend_cases/timeout_and_remote_notify_have_one_winner.js"
+    ));
+    for _ in 0..2 {
+        let result = run(pin!(realm.execute(&wait)));
+        assert!(
+            matches!(result, Err(ExecutionError::Exception(Value::Object(_)))),
+            "{result:?}"
+        );
+        assert_eq!(run(pin!(realm.poll_timeout())).unwrap(), Timeout::Idle);
+    }
+}
+
 /// Drop, cancellation, lost grants and scheduler refusal stay outside
 /// guest handlers. A selected waiter releases its slot on interruption.
 /// Dropping its realm after reuse must leave the new registration intact.

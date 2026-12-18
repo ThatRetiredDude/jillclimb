@@ -1,0 +1,63 @@
+# proto-file: snapshot.proto
+# proto-message: jillclimb.fixture.Fixture
+checkpoint {
+  logical_bytes: 683
+  memory_bytes: 633
+}
+stream_sha256: "7212331d73a94d13d9f409a92815edaf5513a2b581d7785a67cbf3a58bb5f28a"
+
+standalone {
+  version: 1
+  program {
+    bytecode_version: 25
+    source_format: SCRIPT
+    strict: false
+    source_bytes: 150
+    registers: 6
+    constant_count: 9
+    instruction_count: 23
+    text_units: 27
+    function_count: 1
+    module_entry_count: 0
+    verification_work: 67
+    payload {
+      source_line: "// A single UTF-16 unit has an immediate ID, not a slot before the generator.\n"
+      source_line: "function* echo(unit) { yield unit; }\n"
+      source_line: "const saved = echo(\"\\uD800\");\n"
+      source_line: "true\n"
+      constant { id: 0 text: "echo" }
+      constant { id: 1 text: "saved" }
+      constant { id: 2 text: "saved" }
+      constant { id: 3 text: "echo" }
+      constant { id: 4 utf16_le: "\x00\xd8" }
+      constant { id: 5 boolean: true }
+      constant { id: 6 text: "unit" }
+      constant { id: 7 text: "unit" }
+      constant { id: 8 special: UNDEFINED }
+      function { id: 0 kind: "Generator" strict: false entry_pc: 12 registers: 1 length: 1 name_constant: 0 source_start: 78 source_end: 114 }
+      instruction { pc: 0 opcode: "Declare" name: 0 kind: "GlobalFunction" }
+      instruction { pc: 1 opcode: "Declare" name: 1 kind: "Const" }
+      instruction { pc: 2 opcode: "Closure" dst: 1 function: 0 }
+      instruction { pc: 3 opcode: "StoreScriptFunction" name: 0 src: 1 }
+      instruction { pc: 4 opcode: "ResolveName" dst: 0 name: 3 }
+      instruction { pc: 5 opcode: "GetResolved" dst: 1 reference: 0 strict: false }
+      instruction { pc: 6 opcode: "WithBase" dst: 2 reference: 0 }
+      instruction { pc: 7 opcode: "LoadConstant" dst: 3 constant: 4 }
+      instruction { pc: 8 opcode: "Call" dst: 1 callee: 1 count: 1 }
+      instruction { pc: 9 opcode: "Initialize" name: 2 src: 1 }
+      instruction { pc: 10 opcode: "LoadConstant" dst: 0 constant: 5 }
+      instruction { pc: 11 opcode: "Return" src: 0 }
+      instruction { pc: 12 opcode: "Declare" name: 6 kind: "Var" }
+      instruction { pc: 13 opcode: "Argument" dst: 0 index: 0 }
+      instruction { pc: 14 opcode: "StoreName" name: 6 src: 0 strict: false }
+      instruction { pc: 15 opcode: "EnterBody" parameter_expressions: false }
+      instruction { pc: 16 opcode: "GeneratorStart" }
+      instruction { pc: 17 opcode: "LoadName" dst: 0 name: 7 strict: false }
+      instruction { pc: 18 opcode: "Yield" dst: 0 src: 0 returned: 20 }
+      instruction { pc: 19 opcode: "Jump" target: 21 }
+      instruction { pc: 20 opcode: "Return" src: 0 }
+      instruction { pc: 21 opcode: "LoadConstant" dst: 0 constant: 8 }
+      instruction { pc: 22 opcode: "Return" src: 0 }
+    }
+  }
+}

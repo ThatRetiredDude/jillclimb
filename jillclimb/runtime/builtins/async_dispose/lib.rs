@@ -5,11 +5,12 @@
 use core::pin::pin;
 
 use jillclimb_async_step::AsyncStep;
-use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
+use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_disposal::{Action, Mode, ResourceId, Stack};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_jobs::Callbacks;
 use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_promise_objects::AsyncOutput;
 use jillclimb_value::{ObjectId, Value};
 
 type Step = AsyncStep<Resume>;
@@ -17,22 +18,18 @@ type Step = AsyncStep<Resume>;
 #[derive(Clone, Copy, Debug)]
 pub struct Resume {
     root: ObjectId,
-    callbacks: Callbacks,
-    initial: Option<ObjectId>,
+    output: AsyncOutput,
     error: Option<Value>,
     stage: Stage,
 }
 
 impl Resume {
     pub const fn callbacks(&self) -> Callbacks {
-        self.callbacks
+        self.output.capability().callbacks
     }
 
     pub const fn take_output(&mut self) -> Value {
-        match self.initial.take() {
-            Some(id) => Value::Object(id),
-            None => Value::Undefined,
-        }
+        self.output.take_output()
     }
 
     fn advance<H>(
@@ -71,18 +68,10 @@ impl Resume {
         if let Wait::Needed = wait {
             return Ok(self.awaiting(None, Value::Undefined));
         }
-        let (callee, value) = if let Some(error) = self.error {
-            (self.callbacks.reject, error)
-        } else {
-            (self.callbacks.resolve, Value::Undefined)
-        };
-        self.stage = Stage::Settled;
-        Ok(Step::Run(CallStep::Call {
-            callee,
-            receiver: Value::Undefined,
-            args: Arguments::One(value),
-            resume: self,
-        }))
+        Ok(Step::Settle(
+            self.output,
+            self.error.map_or(Ok(Value::Undefined), Err),
+        ))
     }
 
     const fn awaiting(mut self, next: Option<ResourceId>, value: Value) -> Step {
@@ -126,10 +115,6 @@ impl Resume {
                 (previous, wait)
             }
             Stage::Waiting(previous) => (previous, Wait::Performed),
-            Stage::Settled => {
-                result.map_err(|_| Fault::InvalidState)?;
-                return Ok(deliver(self.take_output()));
-            }
         };
         if let Err(reason) = result {
             self.error = Some(
@@ -151,7 +136,6 @@ enum Stage {
         fallback: bool,
     },
     Waiting(Option<ResourceId>),
-    Settled,
 }
 
 /// Every record has async-dispose kind. Empty entries require one
@@ -203,10 +187,9 @@ where
         batch.commit_kind(host, budget, root, kind)?;
         return Resume {
             root,
-            callbacks: capability.callbacks,
-            initial: Some(capability.promise),
+            output: AsyncOutput::Initial(capability),
             error: None,
-            stage: Stage::Settled,
+            stage: Stage::Waiting(None),
         }
         .advance(host, budget, heap, list.head(), Wait::None);
     }

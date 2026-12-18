@@ -1,0 +1,11 @@
+load("//build/compile_fail:test.bzl", "compile_fail_test")
+
+compile_fail_test(
+    name = "job_frame_clients_test",
+    src = "test.rs",
+    deps = [
+        "//jillclimb",
+        "//jillclimb/runtime/frames",
+        "//jillclimb/runtime/jobs",
+    ],
+)

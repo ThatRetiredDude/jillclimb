@@ -18,17 +18,20 @@ use jillclimb_environment::{
     EnvironmentAccess, EnvironmentArena, EnvironmentId, Environments, ScopeBuffer, TailScopes,
 };
 use jillclimb_extension::{ExtensionHost, HostResult, RealmSetup};
-use jillclimb_frames::{Arguments, Frame, FrameStack, Stack, StackHost};
+use jillclimb_frames::{Arguments, Frame, FrameStack, JobFrame, Stack, StackHost};
 use jillclimb_functions::{Closure, Construction, Invocation};
 use jillclimb_heap::{ArgumentList, Heap, HeapHost, ObjectKind};
 use jillclimb_import_permission::ImportHost;
 use jillclimb_intrinsic::{
-    ArrayMethod, AsyncFunctionMethod, Builtin, DisposableMethod, FunctionMethod, GeneratorMethod,
-    Intrinsic,
+    ArrayMethod, AsyncFunctionMethod, AsyncIteratorMethod, Builtin, DisposableMethod,
+    FunctionMethod, GeneratorMethod, Intrinsic, PromiseMethod,
 };
-use jillclimb_jobs::{Callbacks, JobContext, JobHost, Jobs, Resumption};
+use jillclimb_jobs::{
+    Callbacks, Function as PromiseFunction, Job, JobHost, Jobs, Reactions, Resumption,
+};
 use jillclimb_policy::{Budget, Fault, Host, Stop};
-use jillclimb_programs::{CodeId, Pending, ProgramHost, Programs};
+use jillclimb_programs::{CodeId, Pending, ProgramHost, Programs, ScriptOrModule};
+use jillclimb_promise_objects::DisposalOutput;
 use jillclimb_realm_permission::SecondaryRealmHost;
 use jillclimb_shared_wait::Agent;
 use jillclimb_value::{ObjectId, PropertyKey, RealmId, Value};
@@ -64,11 +67,13 @@ impl Activation {
             Self::Native(native) => match native.origin {
                 NativeOrigin::Tail(Tail::Guest(id)) => Some(ActiveSource::Code(id)),
                 NativeOrigin::Job(job) => {
-                    Some(job.source.map_or(ActiveSource::Detached, |source| {
+                    Some(job.source().map_or(ActiveSource::Detached, |source| {
                         ActiveSource::Code(source.code())
                     }))
                 }
-                NativeOrigin::Tail(Tail::Native) | NativeOrigin::Forward => None,
+                NativeOrigin::Tail(Tail::Native)
+                | NativeOrigin::DirectJobCall
+                | NativeOrigin::Forward => None,
             },
         }
     }
@@ -105,6 +110,51 @@ impl Activation {
         None
     }
 
+    /// Await and async completion use private intrinsics, not guest calls.
+    /// The continuation and its immediate callee still consume metered
+    /// storage. A getter or species callback sees the callee's own frame,
+    /// not this continuation, so it must pass normal call admission.
+    const fn invokes_async_intrinsic(&self, callee: &ObjectKind) -> bool {
+        if matches!(callee, ObjectKind::Await { .. }) {
+            return self.is_await_job();
+        }
+        let Self::Native(Native {
+            target: None,
+            resume: Some(Resume::Async(next)),
+            ..
+        }) = self
+        else {
+            return false;
+        };
+        match next {
+            AfterAsync::Await(_) => matches!(
+                callee,
+                ObjectKind::Builtin(Builtin::Promise(PromiseMethod::Resolve))
+            ),
+            AfterAsync::Return(_) | AfterAsync::More(_) => matches!(
+                callee,
+                ObjectKind::PromiseFunction(
+                    PromiseFunction::Resolve(_) | PromiseFunction::Reject(_)
+                )
+            ),
+            AfterAsync::Returned(_) => false,
+        }
+    }
+
+    /// Only the job that selected the private handler can resume an
+    /// already admitted frame. A user-supplied reaction is a new call.
+    const fn is_await_job(&self) -> bool {
+        matches!(
+            self,
+            Self::Native(Native {
+                target: None,
+                origin: NativeOrigin::Job(JobDispatch::Continuation(_)),
+                resume: Some(Resume::Method(Method::Promise(next))),
+                ..
+            }) if next.is_internal_handler()
+        )
+    }
+
     /// Restore the caller before resuming a suspended or re-entered
     /// operation. A native continuation can have no callee of its own.
     pub fn activate<H>(
@@ -120,6 +170,17 @@ impl Activation {
             Self::Native(native) => native.realm,
         };
         heap.enter_realm(realm)
+    }
+}
+
+impl JobFrame for Activation {
+    type JobContext = AdmittedJob;
+
+    fn job(AdmittedJob(plan): AdmittedJob) -> Self {
+        Self::Native(Native {
+            origin: NativeOrigin::Job(plan.dispatch),
+            ..Native::new(plan.realm, None)
+        })
     }
 }
 
@@ -158,12 +219,16 @@ impl Native {
     }
 
     /// Discard only continuations that have finished all observable work.
-    /// A strict tail chain can pass through bound functions and proxies.
+    /// Tail calls and direct job calls retain their slot through
+    /// transparent forwarding by bound functions and proxies.
     const fn forwards(&self) -> bool {
         if let Some(Resume::Method(Method::Builtin(next))) = &self.resume {
             return next.forwards();
         }
-        if !matches!(self.origin, NativeOrigin::Tail(_)) {
+        if !matches!(
+            self.origin,
+            NativeOrigin::Tail(_) | NativeOrigin::DirectJobCall
+        ) {
             return false;
         }
         if let Some(Resume::Method(Method::ProxyCall(next))) = &self.resume {
@@ -315,6 +380,7 @@ pub enum Method {
     Buffer(jillclimb_view_vm::Resume),
     ArrayAsync(jillclimb_array_from_async::Resume),
     DisposeAsync(jillclimb_async_dispose::Resume),
+    IteratorDispose(jillclimb_async_iterator_dispose::Resume),
     Promise(jillclimb_promise_builtin::Resume),
     ProxyCall(jillclimb_proxy_call::Resume),
     AsyncIterator(jillclimb_async_iterator::Resume),
@@ -329,6 +395,12 @@ pub enum Method {
 enum Awaiting<'a> {
     Array(Option<(&'a jillclimb_array_from_async::Resume, Result<Value, Value>)>),
     Dispose(Option<(&'a jillclimb_async_dispose::Resume, Result<Value, Value>)>),
+    IteratorDispose(
+        Option<(
+            &'a jillclimb_async_iterator_dispose::Resume,
+            Result<Value, Value>,
+        )>,
+    ),
 }
 
 /// Call operands from a guest window, a private list or native continuation.
@@ -407,6 +479,11 @@ pub enum Async {
     Start(Option<ObjectId>),
     Value(Value),
     Park(ObjectId),
+    FinishDisposal {
+        output: DisposalOutput,
+        destination: Option<Register>,
+        resolution: Result<ObjectId, Value>,
+    },
     Resume(ObjectId, Value),
     Finish(Result<Value, Value>),
 }
@@ -424,7 +501,7 @@ pub enum Pull {
 /// Delivery after intrinsic Promise resolution or completion of an async body.
 #[derive(Clone, Copy, Debug)]
 pub enum AfterAsync {
-    Await,
+    Await(AwaitPoint),
     Return(Option<ObjectId>),
     More(ObjectId),
     Returned(ObjectId),
@@ -451,37 +528,71 @@ impl AfterAsync {
     fn complete<S, V, E>(
         self,
         stack: &mut FrameStack<'_, Activation, S, V, E>,
+        dst: Option<Register>,
         result: Result<Value, Value>,
     ) -> Result<Flow, Fault<E>>
     where
         S: AsRef<[Frame<Activation>]> + AsMut<[Frame<Activation>]>,
         V: AsRef<[Value]> + AsMut<[Value]>,
     {
-        let Activation::Native(native) = stack.pop()? else {
-            return Err(Fault::InvalidState);
-        };
-        match self {
-            Self::Await => match result {
-                Ok(Value::Object(source)) => Ok(Flow::Async(Async::Park(source))),
-                Ok(_) => Err(Fault::InvalidState),
-                Err(reason) => Ok(Flow::Complete(None, Err(reason))),
-            },
+        let flow = match self {
+            Self::Await(point) => {
+                let resolution = match result {
+                    Ok(Value::Object(source)) => Ok(source),
+                    Ok(_) => return Err(Fault::InvalidState),
+                    Err(reason) => Err(reason),
+                };
+                match (point, resolution) {
+                    (AwaitPoint::Park, Ok(source)) => Flow::Async(Async::Park(source)),
+                    (AwaitPoint::Park, Err(reason)) => Flow::Complete(None, Err(reason)),
+                    (AwaitPoint::Disposal(output), resolution) => {
+                        // Keep this frame's source active until we attach the reaction.
+                        return Ok(Flow::Async(Async::FinishDisposal {
+                            output,
+                            destination: dst,
+                            resolution,
+                        }));
+                    }
+                }
+            }
             Self::Return(promise) => {
                 result.map_err(|_| Fault::InvalidState)?;
                 let value = promise.map_or(Value::Undefined, Value::Object);
-                let dst = native
-                    .target
-                    .map_or(native.destination, |target| target.destination);
-                Ok(Flow::Complete(dst, Ok(value)))
+                Flow::Complete(dst, Ok(value))
             }
             Self::More(owner) => {
                 result.map_err(|_| Fault::InvalidState)?;
-                Ok(Flow::Async(Async::Generator(Pull::More(owner))))
+                Flow::Async(Async::Generator(Pull::More(owner)))
             }
-            Self::Returned(owner) => {
-                Ok(Flow::Async(Async::Generator(Pull::Returned(owner, result))))
-            }
-        }
+            Self::Returned(owner) => Flow::Async(Async::Generator(Pull::Returned(owner, result))),
+        };
+        stack.pop()?;
+        Ok(flow)
+    }
+}
+
+/// What remains to run after the intrinsic Promise resolution.
+#[derive(Clone, Copy, Debug)]
+pub enum AwaitPoint {
+    Park,
+    Disposal(DisposalOutput),
+}
+
+impl AwaitPoint {
+    pub fn resolve<H>(
+        self,
+        heap: &Heap<H>,
+        value: Value,
+    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        Ok(CallStep::Call {
+            callee: heap.intrinsic(Intrinsic::PromiseResolve)?,
+            receiver: Value::Object(heap.intrinsic(Intrinsic::Promise)?),
+            args: jillclimb_call::Arguments::One(value),
+            resume: Resume::Async(AfterAsync::Await(self)),
+        })
     }
 }
 
@@ -491,11 +602,70 @@ pub enum SuperCall {
     Bind(ObjectId),
 }
 
-/// Top-level jobs return to the scheduler after one turn. A guest
-/// checkpoint needs a borrow proving that no module needs advancement.
-pub enum JobEntry<'a> {
-    TopLevel,
-    Checkpoint(Option<jillclimb_module_state::NestedJobs<'a>>),
+/// Inspect the FIFO head under the realm's exclusive lease. The host
+/// may grant fuel before admission. No job can pass this one meanwhile.
+struct JobPlan {
+    realm: RealmId,
+    dispatch: JobDispatch,
+}
+
+impl JobPlan {
+    /// An import at the head belongs to the outer module scheduler.
+    fn next<H>(jobs: &Jobs<H>) -> Result<Option<Self>, Fault<H::Error>>
+    where
+        H: JobHost,
+    {
+        let queued = jobs.peek()?.ok_or(Fault::InvalidState)?;
+        let context = queued.context;
+        let dispatch = match queued.job {
+            Job::Import(_) => return Ok(None),
+            Job::Reaction {
+                reactions: Reactions::Await { .. } | Reactions::Dispose(_),
+                ..
+            } => JobDispatch::Continuation(context.source),
+            Job::Reaction {
+                reactions: Reactions::Then { .. },
+                ..
+            }
+            | Job::Thenable { .. }
+            | Job::Imported { .. }
+            | Job::ImportReaction(_) => JobDispatch::Call(context.source),
+        };
+        Ok(Some(Self {
+            realm: context.realm,
+            dispatch,
+        }))
+    }
+
+    fn admit<H>(self, host: &H, stack: &Stack<'_, H, Activation>) -> Option<AdmittedJob>
+    where
+        H: StackHost<Activation>,
+    {
+        if matches!(self.dispatch, JobDispatch::Call(_)) && Entry::Push.exhausted(host, stack) {
+            return None;
+        }
+        Some(AdmittedJob(self))
+    }
+}
+
+/// Consumed to create one job frame. Its handler and result resolver
+/// use the same reserved depth until that job leaves the stack.
+pub struct AdmittedJob(JobPlan);
+
+/// Native already holds the realm. A second copy here would change
+/// the size and saved storage charge of every parked activation.
+#[derive(Clone, Copy, Debug)]
+enum JobDispatch {
+    Continuation(Option<ScriptOrModule>),
+    Call(Option<ScriptOrModule>),
+}
+
+impl JobDispatch {
+    const fn source(self) -> Option<ScriptOrModule> {
+        match self {
+            Self::Continuation(source) | Self::Call(source) => source,
+        }
+    }
 }
 
 /// Actions that borrow the call machinery. Guest instructions and dynamic
@@ -988,7 +1158,9 @@ where
         // A rejected call throws in its caller. Check admission before any
         // built-in (including a default constructor) enters the callee realm.
         let entry = self.entry(stack, &mut target)?;
-        if entry.exhausted(host, stack) {
+        if entry.exhausted(host, stack)
+            && (stack.is_empty() || !stack.top()?.context.invokes_async_intrinsic(&kind))
+        {
             return Ok(Flow::Error(GuestError::StackOverflow));
         }
         let args = match args {
@@ -1150,6 +1322,15 @@ where
             return Ok(Entry::Push);
         }
         let view = stack.top()?;
+        if matches!(
+            view.context,
+            Activation::Native(Native {
+                origin: NativeOrigin::Job(JobDispatch::Call(_)),
+                ..
+            })
+        ) {
+            return Ok(Entry::DirectJobCall);
+        }
         if let Activation::Native(native) = view.context
             && native.forwards()
             && let Some(caller) = native.target
@@ -1159,7 +1340,7 @@ where
             target.destination = caller.destination;
             let tail = match native.origin {
                 NativeOrigin::Tail(tail) => tail,
-                NativeOrigin::Forward => Tail::Native,
+                NativeOrigin::Forward | NativeOrigin::DirectJobCall => Tail::Native,
                 NativeOrigin::Job(_) => return Err(Fault::InvalidState),
             };
             return Ok(Entry::Replace(None, tail));
@@ -1294,7 +1475,7 @@ where
         }
         let previous = match entry {
             Entry::Replace(base, _) => base,
-            Entry::Push => None,
+            Entry::Push | Entry::DirectJobCall => None,
         };
         pin!(entry.enter(host, stack, Activation::Guest(context), registers, args)).await?;
         if jillclimb_tail_call::eligible(&meta) && new_target.is_none() {
@@ -1379,6 +1560,10 @@ where
         }
         if let ObjectKind::Builtin(Builtin::Disposable(DisposableMethod::DisposeAsync)) = kind {
             return pin!(self.async_method(stack, Awaiting::Dispose(None))).await;
+        }
+        if let ObjectKind::Builtin(Builtin::AsyncIterator(AsyncIteratorMethod::AsyncDispose)) = kind
+        {
+            return pin!(self.async_method(stack, Awaiting::IteratorDispose(None))).await;
         }
         // Proxy creation and revocation never invoke guest code.
         if matches!(kind, ObjectKind::ProxyRevoker(_)) {
@@ -1697,60 +1882,63 @@ where
         // direct invocation of an intrinsic reaction by a Promise job.
         if matches!(native.origin, NativeOrigin::Tail(_))
             || stack.is_empty()
-            || !matches!(
-                stack.top()?.context,
-                Activation::Native(Native {
-                    target: None,
-                    resume: Some(Resume::Method(Method::Promise(next))),
-                    ..
-                }) if next.is_internal_handler()
-            )
+            || !stack.top()?.context.is_await_job()
         {
             return Ok(Flow::error(ErrorKind::Type));
         }
         Ok(Flow::Async(Async::Resume(handler, sent)))
     }
 
-    pub async fn job(
+    /// Mark the turn only after admission. Refusal leaves the realm usable.
+    pub async fn start_job(
         &mut self,
         stack: &mut Stack<'_, H, Activation>,
-        entry: JobEntry<'_>,
+        mark: impl FnOnce() + Send,
+    ) -> Result<Option<Flow>, Fault<H::Error>> {
+        if !stack.is_empty() {
+            return Err(Fault::InvalidState);
+        }
+        let plan = JobPlan::next(self.jobs)?.ok_or(Fault::MissingCapability(
+            jillclimb_policy::Capability::ModuleLoader,
+        ))?;
+        let Some(admitted) = plan.admit(self.host, stack) else {
+            return Ok(None);
+        };
+        mark();
+        pin!(self.dispatch_job(stack, admitted)).await.map(Some)
+    }
+
+    /// The module scheduler must be ready for nested jobs. If the head
+    /// job needs a loader or more stack, let the outer scheduler drain it later.
+    pub async fn checkpoint(
+        &mut self,
+        stack: &mut Stack<'_, H, Activation>,
+        permit: Option<jillclimb_module_state::NestedJobs<'_>>,
     ) -> Result<Flow, Fault<H::Error>> {
-        match entry {
-            JobEntry::TopLevel => {
-                if !stack.is_empty() {
-                    return Err(Fault::InvalidState);
-                }
-            }
-            JobEntry::Checkpoint(permit) => {
-                if permit.is_none() || self.jobs.ready() == 0 {
-                    return complete(self.host, stack, BuiltinStep::Return(Value::Undefined));
-                }
-                let Activation::Native(native) = stack.top()?.context else {
-                    return Err(Fault::InvalidState);
-                };
-                native.resume = Some(Resume::Checkpoint);
-            }
+        if permit.is_none() || self.jobs.ready() == 0 {
+            return complete(self.host, stack, BuiltinStep::Return(Value::Undefined));
         }
-        let queued = self.jobs.peek()?.ok_or(Fault::InvalidState)?;
-        if matches!(queued.job, jillclimb_jobs::Job::Import(_)) {
-            return Err(Fault::MissingCapability(
-                jillclimb_policy::Capability::ModuleLoader,
-            ));
-        }
-        let context = queued.context;
-        let realm = context.realm;
-        self.heap.enter_realm(realm)?;
-        pin!(stack.push(
-            self.host,
-            Activation::Native(Native {
-                origin: NativeOrigin::Job(context),
-                ..Native::new(realm, None)
-            }),
-            0,
-            Arguments::Values(&[])
-        ))
-        .await?;
+        let Some(plan) = JobPlan::next(self.jobs)? else {
+            return complete(self.host, stack, BuiltinStep::Return(Value::Undefined));
+        };
+        stack.budget().charge_fuel(self.host, 1).await?;
+        let Some(admitted) = plan.admit(self.host, stack) else {
+            return complete(self.host, stack, BuiltinStep::Return(Value::Undefined));
+        };
+        let Activation::Native(native) = stack.top()?.context else {
+            return Err(Fault::InvalidState);
+        };
+        native.resume = Some(Resume::Checkpoint);
+        pin!(self.dispatch_job(stack, admitted)).await
+    }
+
+    async fn dispatch_job(
+        &mut self,
+        stack: &mut Stack<'_, H, Activation>,
+        admitted: AdmittedJob,
+    ) -> Result<Flow, Fault<H::Error>> {
+        self.heap.enter_realm(admitted.0.realm)?;
+        pin!(stack.push_job(self.host, admitted)).await?;
         let step = pin!(jillclimb_promise_builtin::next_job(
             self.host,
             stack.budget(),
@@ -1785,7 +1973,12 @@ where
                     Ok(_) => Ok(Flow::Call(CallAction::Checkpoint)),
                 };
             }
-            Resume::Async(next) => return next.complete(stack, result),
+            Resume::Async(next) => {
+                let dst = native
+                    .target
+                    .map_or(native.destination, |target| target.destination);
+                return next.complete(stack, dst, result);
+            }
             Resume::Work { next, prepared } => {
                 return pin!(self.work(stack, Work::Resume(next, result), prepared)).await;
             }
@@ -1883,7 +2076,10 @@ where
             return Err(Fault::InvalidState);
         };
         let call = native.call(view.arguments)?;
-        if matches!(method, Awaiting::Array(None) | Awaiting::Dispose(None)) {
+        if matches!(
+            method,
+            Awaiting::Array(None) | Awaiting::Dispose(None) | Awaiting::IteratorDispose(None)
+        ) {
             jillclimb_builtin::check_call(host, view.budget, self.heap, call)?;
         }
         // As in the synchronous dispatch, share one result slot. Widen
@@ -1906,6 +2102,20 @@ where
                 ))
                 .await;
             }
+            Awaiting::IteratorDispose(next) => {
+                pin!(jillclimb_call::map_into(
+                    pin!(jillclimb_async_iterator_dispose::invoke(
+                        host,
+                        view.budget,
+                        self.heap,
+                        call.receiver,
+                        next
+                    )),
+                    |step| step.map_resume(Method::IteratorDispose),
+                    &mut output
+                ))
+                .await;
+            }
             Awaiting::Dispose(next) => {
                 pin!(jillclimb_call::map_into(
                     pin!(jillclimb_async_dispose::invoke(
@@ -1921,14 +2131,27 @@ where
                 .await;
             }
         }
-        match output {
-            Ok(AsyncStep::Run(ref step)) => advance(host, stack, step, Resume::Method),
+        let step = match output {
+            Ok(AsyncStep::Run(ref step)) => return advance(host, stack, step, Resume::Method),
+            Ok(AsyncStep::Settle(owner, result)) => {
+                let capability = owner.capability();
+                capability.check_intrinsic(self.heap)?;
+                AfterAsync::Return(owner.output()).settle(capability.callbacks, result)
+            }
+            Ok(AsyncStep::AwaitDisposal(value, output)) => {
+                AwaitPoint::Disposal(output).resolve(self.heap, value)?
+            }
             Ok(AsyncStep::Await(value, resume)) => {
                 native.resume = Some(Resume::Method(resume));
-                Ok(Flow::Async(Async::Value(value)))
+                return Ok(Flow::Async(Async::Value(value)));
             }
-            Err(error) => Err(error),
-        }
+            Err(error) => return Err(error),
+        };
+        // No more native work can resume. Reuse its metered frame so
+        // Promise resolution has the same call budget as a direct call.
+        let target = native.target.take().ok_or(Fault::InvalidState)?;
+        native.destination = target.destination;
+        advance(host, stack, &step, Into::into)
     }
 
     async fn resume_name(
@@ -2012,6 +2235,12 @@ where
             ),
             Method::ArrayAsync(ref next) => {
                 return pin!(self.async_method(stack, Awaiting::Array(Some((next, result))))).await;
+            }
+            Method::IteratorDispose(ref next) => {
+                return pin!(
+                    self.async_method(stack, Awaiting::IteratorDispose(Some((next, result))))
+                )
+                .await;
             }
             Method::DisposeAsync(ref next) => {
                 return pin!(self.async_method(stack, Awaiting::Dispose(Some((next, result)))))
@@ -2209,17 +2438,21 @@ enum Tail {
 #[derive(Clone, Copy, Debug)]
 enum NativeOrigin {
     Forward,
+    DirectJobCall,
     Tail(Tail),
-    Job(JobContext),
+    Job(JobDispatch),
 }
 
 enum Entry {
     Push,
+    /// Only calls directly from the admitted job frame use its slot.
+    DirectJobCall,
     Replace(Option<TailScopes>, Tail),
 }
 
 impl Entry {
-    /// Replacing the active frame never increases the call depth.
+    /// Replacements keep their depth. A direct job call pushes a metered
+    /// frame at the depth admitted before dequeue, even if the limit fell.
     fn exhausted<H>(&self, host: &H, stack: &Stack<'_, H, Activation>) -> bool
     where
         H: StackHost<Activation>,
@@ -2227,8 +2460,8 @@ impl Entry {
         match self {
             Self::Push => host
                 .call_limit()
-                .is_some_and(|limit| stack.depth() >= limit),
-            Self::Replace(..) => false,
+                .is_some_and(|limit| stack.at_call_limit(limit)),
+            Self::DirectJobCall | Self::Replace(..) => false,
         }
     }
 
@@ -2249,6 +2482,7 @@ impl Entry {
         let frame = Activation::Native(Native {
             origin: match self {
                 Self::Push => NativeOrigin::Forward,
+                Self::DirectJobCall => NativeOrigin::DirectJobCall,
                 Self::Replace(_, tail) => NativeOrigin::Tail(tail),
             },
             ..Native::new(realm, Some(*target))
@@ -2268,7 +2502,9 @@ impl Entry {
         H: StackHost<Activation>,
     {
         match self {
-            Self::Push => pin!(stack.push(host, frame, registers, args)).await,
+            Self::Push | Self::DirectJobCall => {
+                pin!(stack.push(host, frame, registers, args)).await
+            }
             Self::Replace(..) => pin!(stack.replace(host, frame, registers, args)).await,
         }
     }

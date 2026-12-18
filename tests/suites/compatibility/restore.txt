@@ -101,8 +101,8 @@ builtins/array_from::resume@2 3599b8ba96f813b7
   3:0 4 | Parked.resume at 492–529 builds only asynchronous phases from indexed or iterable inputs. Indexed awaits must be below length; projection to another state is invalid.
   12:0 13 13:0 13:1 14 18 | A cursor starts at zero and advances once per awaited item (array_from:304,337,408,567). Each next allocates two handlers (vm_async:167–231). The append-only heap has <2^32 slots (heap:7056); 2^53−1 iterations are impossible even with a proxy.
 
-builtins/array_from_async::parked 3188ee874dd11d44
-  1:1 2:1 6 | The saved Array.fromAsync resume must already have returned its capability. restore at 58–64 reconstructs Stage::Factory with returned=true.
+builtins/array_from_async::parked 3dc54219f95edb21
+  1:1 6 | Resume::restore reconstructs only Stage::Factory with AsyncOutput::Returned. A missing factory or unreturned output cannot reach parked during restore.
 builtins/array_from_async::restore
 
 builtins/calendar::from_token 3907aab9a4237950
@@ -266,7 +266,7 @@ bytecode/image_snapshot::read fdf93d1e101b082a
 bytecode/image_snapshot::read_payload 64383f0a5381a622
   38:1 39 | Invalid section layout, insufficient work or a partial instruction. A packed image has whole instructions.
   24:1 25 | The image layout reserves an integral number of fixed-width function records.
-bytecode/image_snapshot::verifier 36a9111c13bed3ae
+bytecode/image_snapshot::verifier a784c9c0ebf97d28
   20 | Propagation of a failed charge for already live memory, not a successful verification.
 bytecode/image_snapshot::check_source 84c4154e0a4240be
   16:1 16:3 17 | Only a split UTF-8 scalar before the last chunk is recoverable. A bad byte or a truncated final scalar is an encoding error.
@@ -274,9 +274,16 @@ bytecode/image_snapshot::check_source 84c4154e0a4240be
 bytecode::new@2
 bytecode::link
 bytecode::totals
-bytecode::read_snapshot 792eb42fd91417f9
-  34 40:0 44 | Exceeding the current ceiling or matching no historical writer rejects the saved verification charge.
-  36 | Propagation of verification failure, not a verified program.
+bytecode::read_snapshot 2b5ec90ae0416374
+  37 43:0 47 | Exceeding the current ceiling or matching no historical writer rejects the saved verification charge.
+  39 | Propagation of verification failure, not a verified program.
+bytecode::migrate_classes@1
+bytecode::migrate_classes@2 579b8fac2b29930a
+  18:0 19 | An empty or overlapping function region fails the migration before verification.
+  50 | A yield after a private declaration in legacy generator bytecode fails with LegacyClassScope.
+  57 | The constant lookup and rewrite both run. The unmatched arm would need a missing or non-undefined constant after synthetic_constructor recognizes the body. Both legacy class emitters end with a load of undefined.
+bytecode::synthetic_constructor 12bb24d1b04836cb
+  4:1 5 7:1 8 10:0 11 | The legacy lower_class and lower_function emitters end every base constructor with LoadConstant followed by Return from the same register. An explicit constructor can differ in the preceding body instructions.
 bytecode::snapshot_depth 7d27a66669607ed3
   0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 | Standalone host query for one PC. Realm restore groups parked frames by image and calls check_snapshot_frames directly.
 bytecode::check_snapshot_frames 19e38571d12404b9
@@ -316,6 +323,8 @@ bytecode/records::upgrade_from_v21 daa9289a1a80fc3b
 bytecode/sections::from_version
 bytecode/sections::steps
 bytecode/sections::accepts_work
+bytecode/sections::legacy_costs
+bytecode/sections::legacy_classes
 bytecode/sections::source_encoding adf7d1853443bbd5
   7 | A marked encoding was not a valid v18 field; the high bit was padding.
 bytecode/sections::function@1 330d60eac5deacde
@@ -629,15 +638,15 @@ job_snapshot::read e73e36582f651b6a
   12:0 13 41 | Resolver, reaction, constructor and callback links must agree in both directions. Promise IDs and owner realms are checked on restore.
   21:3 26:0 27 | Only v33 and later can prefix a job with a source. The resolved script or module must match its ID.
   44 | Import jobs retain their own referrer, never a job source prefix.
-job_snapshot::read_snapshot 493f58bc510ce4a4
+job_snapshot::read_snapshot c7d0d43ddc9f3fb7
   46:0 47 111:0 113 | Every idle promise must have valid links once its reactions and imports have been read.
   62:0 63 68:0 69 78:0 79 87:0 88 | Invalid resolver, promise element, finally constructor or executor identity.
   99 102:0 102:2 103 | All await handlers and promise element pairs must be linked exactly once.
-job_snapshot::read_dormant 49e2b85580daf78c
+job_snapshot::read_dormant 2d6c732db7368100
   27:1 30 | Resolver, reaction, constructor and callback links must agree in both directions. Promise IDs and owner realms are checked on restore.
 job_snapshot::read_requests 15d06a5c08f7e6ea
   17:0 17:2 18 28 | Resolver, reaction, constructor and callback links must agree in both directions. Promise IDs and owner realms are checked on restore.
-job_snapshot::read_ready f2bc2cdc3a0283d8
+job_snapshot::read_ready 1152bdca981c8113
   18:0 18:2 20 | Resolver, reaction, constructor and callback links must agree in both directions. Promise IDs and owner realms are checked on restore.
 job_snapshot::read_import_reaction 8f4d241c0c2b907e
   14:0 15 | Resolver, reaction, constructor and callback links must agree in both directions. Promise IDs and owner realms are checked on restore.
@@ -645,7 +654,9 @@ job_snapshot::read_namespace 0d82a655891bd2af
   9 9:0 12:0 14 | The operand must identify a module namespace in the primary realm.
 job_snapshot::check_capture 599c85fa069669e8
   20:0 21 | The callback's capture realm must match the resolved handler realm.
-job_snapshot::read_reactions
+job_snapshot::read_reactions 5245d757e5ffb6a3
+  13:1 26 | Before v35 only tags 0 and 1 encode these reactions. A disposal tag in an older stream or an unknown tag fails the read.
+  15:1 18 | The disposal result must identify a promise before its source can be linked.
 job_snapshot::read_callable
 job_snapshot::require_callable
 job_snapshot::source e1f32d925f2e273e
@@ -661,16 +672,19 @@ jobs::read_snapshot@1 1258351e256feee4
   23:0 23:2 24 56:0 56:2 57 | Queue lengths must reconcile. Promise owner and resolution round must agree, and a promise cannot fulfill itself (jobs:199–285, 813).
 jobs::reserve_result 4a96c259820cd0b2
   1:1 5 7:0 7:2 7:4 7:6 8 | An exclusive result promise must be pending, open, in the original round and free of reactions.
-jobs::read_snapshot@2 72b83a2f66d08ce1
-  13:1 14:1 15:1 16:1 19:0 20 31:1 46 | Queue lengths must reconcile. Promise owner and resolution round must agree, and a promise cannot fulfill itself (jobs:199–285, 813).
+jobs::read_snapshot@2 eb878a7fd7f9da9c
+  17:1 17:3 19:0 20 | Only v35 and later encode a disposal result. Its resolver must be in round zero and its source must be a different promise.
+  13:1 14:1 15:1 16:1 26:0 27 38:1 53 | The promise tag must be known and agree with its resolver round. No promise may fulfill itself.
+jobs::link_disposal
+jobs::unlinked_reaction
 jobs::valid_idle db6065119a8ba0ec
   2:0 3 5:1 16 | A promise and its resolver must match in owner and round. An unlinked pending state or incompatible namespace/evaluation cannot be published.
 jobs::from_millis 0cf378d50ce3a990
   10 | Conversion to a nonzero biased timestamp cannot fail for a valid time or the beyond-clock marker. i64::MIN would already fail time validation.
 jobs::read_snapshot@3 2595f41745b254cf
   20 33 | Queue lengths must reconcile. Promise owner and resolution round must agree, and a promise cannot fulfill itself (jobs:199–285, 813).
-jobs::issued fec5479bf998fd36
-  1:1 3:1 | A promise and its resolver must match in owner and round. An unlinked pending state or incompatible namespace/evaluation cannot be published.
+jobs::issued 39c9e45cde902524
+  1:1 3:1 | The resolver must belong to this promise and cannot come from a future round.
 jobs::read_snapshot@4
 jobs::new@3 6e438110ae488b4b
   3:0 4:0 5:0 6:0 7 7:0 18 | A promise and its resolver must match in owner and round. An unlinked pending state or incompatible namespace/evaluation cannot be published.
@@ -697,12 +711,12 @@ migration::from
 module_jobs::check_links 50ec6a36017e5ec1
   30:1 33 37:0 38 | The queued continuation needs a namespace with the matching module evaluation.
 
-module_state::read_snapshot 49232d919d47f392
-  15:0 16 53 55:0 56 92:0 93 117:0 118 121 | The module table covers its nodes; edges point to existing owners and linked nodes have a consistent stage and order (module_state:468–504).
+module_state::read_snapshot 0f470b46813cefb7
+  15:0 16 54 56:0 57 93:0 94 118:0 119 122 | The table must contain ordered owners and valid stage tags. Every started node is visited once, and each private dependency needs a discovery edge.
   24 | The operation is executed; this closing region maps to the error/early return of a fallible read or check, not another successful state.
-module_state::validate a39feb0b86a55ce3
-  24:0 25:0 26:2 28 41:1 47 49:0 49:2 50 59:0 60 71:0 72 79 84 87:1 92:1 98:1 100:1 102 106:1 107:1 113 119:3 136 138:0 139 142:0 143 | Broken cycle, request order, promise or completion. The validator rejects even indirect inconsistencies at 772/776. See vm:1001–1112.
-  85 | The operation is executed; this closing region maps to the error/early return of a fallible read or check, not another successful state.
+module_state::validate 9d4db58f283b9ac9
+  24:0 25:0 26:2 28 41:1 48 50:0 50:2 51 60:0 61 72:0 73 80 85 88:1 93:1 99:1 101:1 103 107:1 108:1 114 120:3 137 139:0 140 143:0 144 | Cycle roots and request rows must agree with visit order and verified bytecode. The stage must match the evaluation promise and any recorded completion.
+  86 | The operation is executed; this closing region maps to the error/early return of a fallible read or check, not another successful state.
 
 modules::check_meta 345b93ed490bf61f
   23:0 24:0 26:0 31 | Each import.meta is an ordinary object after the realm roots. The namespace must identify the loaded module.
@@ -756,10 +770,12 @@ programs::check_unique 8d1639a9beda65aa
   43 | Each edge fixes one more key bit. After 128 edges the key must match or a link must be vacant.
 programs::check_meta
 programs::check_loads
-programs::read_snapshot 57d76ae2ac611b53
-  14:0 15 19:0 19:4 20 56 81:0 82 89 97 113:0 114 | Count must fit capacity and the trusted module ledger. Shared IDs must be unique and refer to source modules.
+programs::read_snapshot 8a7944311bccdf12
+  14:0 15 19:0 19:4 20 56 88:0 89 96 104 120:0 121 | Count must fit capacity and the trusted module ledger. Shared IDs must be unique and refer to source modules.
   31 | The operation is executed; this closing region maps to the error/early return of a fallible read or check, not another successful state.
   55:1 | Earlier writers had no adapter origin.
+programs::reject_untagged_bridge 4a00239fcde4f0ae
+  12:0 17 | A legacy script in slot zero with source origin and the reserved __willclimb string is ambiguous. Restore fails with MissingAdapterOrigin.
 programs::outcome@1
 programs::resolve 8e152c3301eb4e41
   11:0 12 24:0 24:2 25 | Metadata objects and local loads are unique. Origin must match goal; referrers refer to an earlier source program (programs:125–140, 259–305).
@@ -778,6 +794,10 @@ snapshot::new@2 0e4b07c38e8dca88
 snapshot::realm@2 f701408bf50ed345
   10:0 11 | Main went directly from v30 to v32. No writer defines v31.
 snapshot::open
+snapshot::legacy_adapter_origin
+snapshot::legacy_disposal
+snapshot::heap_present a416873e2499dabf
+  2:2 3 | Before v29 a realm without a heap did not record its Intl mode. Restore fails with MissingLocaleMode.
 snapshot::migrate_locale_mode 97a8e3fd3dba0e2e
   1:2 2 | v29 cannot preserve the retired no-Intl semantics. The unsupported_locale_mode test checks the explicit refusal of no-intl-27.textproto.
 snapshot::missing_import_graph 5a05ef46e9ce4061
@@ -872,7 +892,7 @@ vm::restore@1
 vm::restore@2 ea97c9b546c7f13c
   17:0 18 | The realm flag and heap/buffer presence must agree with the restored stores.
 vm::finish_restore
-vm::restore_heap 746193fc5495172f
+vm::restore_heap d04e70a2b9d6d75a
   39 | Only an invalid heap link can fail this object kind check.
   78:0 79 | A realm without a heap cannot retain buffers.
 vm::restore_scopes c7bb1f67717821c3

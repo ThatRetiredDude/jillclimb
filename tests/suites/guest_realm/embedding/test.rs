@@ -9,11 +9,12 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
 use jillclimb::{
-    Capability, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault, Host,
+    Atom, Capability, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault, Host,
     HostBinding, HostCall, HostResult, Limit, Policy, Program, Realm, RealmSetup, Resource,
-    Timeout, Value, compile,
+    SnapshotReader, Timeout, Value, compile,
 };
 use jillclimb_host::{Local, run};
+use jillclimb_snapshot_examples::{Encoding, Output};
 
 macro_rules! storage {
     (HeapSlots, heap_slots, $element:ty) => {
@@ -36,6 +37,8 @@ macro_rules! storage {
 }
 
 const CREATE: ExtensionId = ExtensionId::new(1);
+const DRAIN: ExtensionId = ExtensionId::new(2);
+const STOP_CALLS: ExtensionId = ExtensionId::new(3);
 static SETUP: RealmSetup = RealmSetup::new(None, &[]);
 
 #[derive(Default)]
@@ -44,10 +47,18 @@ struct Services {
     cancelled: AtomicBool,
     revoked: AtomicBool,
     call_limit: Option<usize>,
+    stop_calls: AtomicBool,
     clock: jillclimb_host::ManualClock,
 }
 
 impl Services {
+    fn with_call_limit(n: usize) -> Self {
+        Self {
+            call_limit: Some(n),
+            ..Self::default()
+        }
+    }
+
     fn start(&self, policy: &Policy) -> Realm<'_, Self> {
         let realm = Realm::new(self, policy);
         let binding = HostBinding::Function {
@@ -89,6 +100,13 @@ impl ExtensionHost for Services {
         service: ExtensionId,
         call: HostCall<'_, Self>,
     ) -> Result<Option<HostResult>, Self::Error> {
+        if service == DRAIN {
+            return Ok(Some(HostResult::RunPromiseJobs));
+        }
+        if service == STOP_CALLS {
+            self.stop_calls.store(true, Relaxed);
+            return Ok(Some(HostResult::Return(Value::Undefined)));
+        }
         assert_eq!(service, CREATE);
         self.pause
             .store(call.arguments() == [Value::Boolean(true)], Relaxed);
@@ -112,7 +130,11 @@ impl<C: Copy + Send> jillclimb::StackHost<C> for Services {
     }
 
     fn call_limit(&self) -> Option<usize> {
-        self.call_limit
+        if self.stop_calls.load(Relaxed) {
+            Some(0)
+        } else {
+            self.call_limit
+        }
     }
 }
 
@@ -131,6 +153,33 @@ fn program(source: &str) -> Program<Vec<u8>> {
 fn check(realm: &Realm<'_, Services>, source: &str) {
     let value = run(realm.execute(&program(source))).unwrap_or_else(|e| panic!("{source}: {e}"));
     assert_eq!(value, Value::Boolean(true), "{source}");
+}
+
+fn install_drain(realm: &Realm<'_, Services>) {
+    let binding = HostBinding::Function {
+        arity: 0,
+        service: DRAIN,
+    };
+    run(realm.install(None, "drain", binding)).unwrap();
+}
+
+fn round_trip<'a>(
+    realm: &Realm<'_, Services>,
+    host: &'a Services,
+    policy: &Policy,
+    encoding: Encoding,
+) -> Realm<'a, Services> {
+    let mut image = Output::new(encoding);
+    let saved = realm.snapshot(&mut image).unwrap();
+    run(Realm::restore(host, policy, &saved, &mut image.input())).unwrap()
+}
+
+fn eval_object(realm: &Realm<'_, Services>, source: &str) -> jillclimb::ObjectId {
+    let value = run(realm.execute(&program(source))).unwrap_or_else(|e| panic!("{source}: {e}"));
+    let Value::Object(id) = value else {
+        panic!("expected an object, got {value:?} from {source}")
+    };
+    id
 }
 
 /// Argument forwarding must preserve objects by identity. Sloppy receiver
@@ -657,10 +706,7 @@ fn ambiguous_disposal_realm() {
 }
 
 fn limited_calls(source: &str) {
-    let host = Services {
-        call_limit: Some(3),
-        ..Services::default()
-    };
+    let host = Services::with_call_limit(3);
     let realm = host.start(&Policy::default());
     check(&realm, include_str!("cases/limited_calls.js"));
     check(&realm, source);
@@ -677,4 +723,857 @@ fn rejected_native_call_realm() {
 #[test]
 fn rejected_base_constructor_realm() {
     limited_calls(include_str!("cases/rejected_base_constructor_realm.js"));
+}
+
+/// Refusing a job preserves its quota charge and FIFO position. After
+/// restore, the refused handler throws once and its chain observes that throw.
+#[test]
+fn deferred_job_retry_after_restore() {
+    let host = Services::default();
+    let policy = Policy::default();
+    let realm = host.start(&policy);
+    let chain = eval_object(
+        &realm,
+        include_str!("cases/deferred_job_retry_after_restore.js"),
+    );
+
+    let zero = Services::with_call_limit(0);
+    let blocked = round_trip(&realm, &zero, &policy, Encoding::Fixed);
+    let save = || {
+        let mut image = Output::new(Encoding::Fixed);
+        blocked.snapshot(&mut image).unwrap();
+        image
+    };
+    let before = save();
+    for _ in 0..3 {
+        assert!(matches!(
+            run(blocked.run_next_job()),
+            Err(ExecutionError::JobCallLimit)
+        ));
+        assert_eq!(blocked.used(Resource::Jobs).unwrap(), 2);
+        assert_eq!(blocked.promise_result(chain).unwrap(), None);
+    }
+    assert!(
+        before.bytes() == save().bytes(),
+        "refusal changed the image"
+    );
+    check(
+        &blocked,
+        include_str!("cases/deferred_job_retry_after_restore_2.js"),
+    );
+
+    let one = Services::with_call_limit(1);
+    let retry = round_trip(&blocked, &one, &policy, Encoding::Varint);
+    assert!(run(retry.run_next_job()).unwrap());
+    check(
+        &retry,
+        include_str!("cases/deferred_job_retry_after_restore_3.js"),
+    );
+    assert!(run(retry.run_next_job()).unwrap());
+    check(
+        &retry,
+        include_str!("cases/deferred_job_retry_after_restore_4.js"),
+    );
+    assert_eq!(retry.promise_result(chain).unwrap(), None);
+    assert!(run(retry.run_next_job()).unwrap());
+    assert!(matches!(
+        retry.promise_result(chain),
+        Err(ExecutionError::Exception(Value::Number(7.0)))
+    ));
+    assert!(!run(retry.run_next_job()).unwrap());
+    assert_eq!(retry.used(Resource::Jobs).unwrap(), 0);
+}
+
+/// A saturated drain can resume a parked body. It must stop at the
+/// first new guest call, even when another parked body follows it.
+#[test]
+fn deferred_job_between_awaits() {
+    let host = Services::with_call_limit(3);
+    let realm = host.start(&Policy::default());
+    install_drain(&realm);
+    check(&realm, include_str!("cases/deferred_job_between_awaits.js"));
+    let saturated = run(realm.execute(&program(include_str!(
+        "cases/deferred_job_between_awaits_2.js"
+    ))));
+    check(
+        &realm,
+        include_str!("cases/deferred_job_retry_after_restore_3.js"),
+    );
+    assert_eq!(realm.used(Resource::Jobs).unwrap(), 2);
+    assert_eq!(saturated.unwrap(), Value::Boolean(true));
+
+    check(
+        &realm,
+        include_str!("cases/deferred_job_between_awaits_3.js"),
+    );
+    assert!(!run(realm.run_next_job()).unwrap());
+}
+
+/// Once deferred, thenable assimilation must use the method already
+/// read from the original receiver, ahead of later queued reactions.
+#[test]
+fn deferred_job_keeps_then_method() {
+    let host = Services::default();
+    let policy = Policy::default();
+    let realm = host.start(&policy);
+    let result = eval_object(
+        &realm,
+        include_str!("cases/deferred_job_keeps_then_method.js"),
+    );
+    let limited = Services::with_call_limit(2);
+    let realm = round_trip(&realm, &limited, &policy, Encoding::Fixed);
+    install_drain(&realm);
+    let saturated = run(realm.execute(&program(include_str!(
+        "cases/deferred_job_keeps_then_method_2.js"
+    ))));
+    check(
+        &realm,
+        include_str!("cases/deferred_job_keeps_then_method_3.js"),
+    );
+    assert_eq!(realm.used(Resource::Jobs).unwrap(), 2);
+    assert_eq!(realm.promise_result(result).unwrap(), None);
+    assert_eq!(saturated.unwrap(), Value::Undefined);
+
+    assert!(run(realm.run_next_job()).unwrap());
+    check(
+        &realm,
+        include_str!("cases/deferred_job_keeps_then_method_4.js"),
+    );
+    assert_eq!(
+        realm.promise_result(result).unwrap(),
+        Some(Value::Number(7.0))
+    );
+    assert!(run(realm.run_next_job()).unwrap());
+    check(
+        &realm,
+        include_str!("cases/deferred_job_keeps_then_method_5.js"),
+    );
+    assert!(!run(realm.run_next_job()).unwrap());
+}
+
+/// A revoker that fits when a scope opens still fits after a top-level
+/// checkpoint. Resumption should not add a language-level caller.
+#[test]
+fn direct_disposal_after_checkpoint() {
+    let host = Services::with_call_limit(2);
+    for body in [
+        include_str!("cases/direct_disposal_after_checkpoint.js.in"),
+        include_str!("cases/direct_disposal_after_checkpoint_2.js.in"),
+        include_str!("cases/direct_disposal_after_checkpoint_3.js.in"),
+    ] {
+        let realm = host.start(&Policy::default());
+        let source = format!(
+            include_str!("cases/direct_disposal_after_checkpoint_4.js.in"),
+            body = body
+        );
+        let Value::Object(close) = run(realm.execute(&program(&source))).unwrap() else {
+            panic!("missing function")
+        };
+        let Value::Object(promise) = run(realm.call(close, Value::Undefined, &[])).unwrap() else {
+            panic!("missing promise")
+        };
+        while run(realm.run_next_job()).unwrap() {}
+        check(
+            &realm,
+            include_str!("cases/direct_disposal_after_checkpoint_5.js"),
+        );
+        assert_eq!(
+            realm.promise_result(promise).unwrap(),
+            Some(Value::Undefined)
+        );
+    }
+}
+
+/// Nested dispatch needs five live frames (script, drain, job, handler,
+/// leaf). Four of these occupy slots in the language call limit.
+#[test]
+fn nested_job_frame_quota() {
+    let drain = |calls, frames| {
+        let host = Services::with_call_limit(calls);
+        let mut policy = Policy::default();
+        policy.set(Resource::Frames, Limit::Finite(frames));
+        let realm = host.start(&policy);
+        install_drain(&realm);
+        run(realm.execute(&program(include_str!("cases/nested_job_frame_quota.js"))))
+    };
+    assert_eq!(drain(4, 5).unwrap(), Value::Boolean(true));
+    assert_eq!(drain(3, 5).unwrap(), Value::Boolean(false));
+    assert!(matches!(
+        drain(4, 4),
+        Err(ExecutionError::Fault(Fault::Exhausted(Resource::Frames)))
+    ));
+}
+
+fn lower_limit_during_handler(setup: &str, observers: usize, expected: &str) {
+    for reject in [true, false] {
+        let host = Services::default();
+        let realm = host.start(&Policy::default());
+        let binding = HostBinding::Function {
+            arity: 0,
+            service: STOP_CALLS,
+        };
+        run(realm.install(None, "stopCalls", binding)).unwrap();
+        check(
+            &realm,
+            &format!(
+                include_str!("cases/lower_limit_during_handler.js.in"),
+                reject = reject
+            ),
+        );
+        check(
+            &realm,
+            include_str!("cases/lower_limit_during_handler_2.js"),
+        );
+        check(&realm, setup);
+        let ran = run(realm.run_next_job());
+        assert!(host.stop_calls.swap(false, Relaxed));
+        assert!(matches!(ran, Ok(true)), "reject={reject}: {ran:?}");
+        for _ in 0..observers {
+            assert!(run(realm.run_next_job()).unwrap());
+        }
+        assert!(!run(realm.run_next_job()).unwrap());
+        check(
+            &realm,
+            include_str!("cases/lower_limit_during_handler_3.js"),
+        );
+        check(&realm, expected);
+    }
+}
+
+/// Lowering the host limit cannot strand an admitted handler's completion.
+#[test]
+fn promise_forward_after_limit_change() {
+    lower_limit_during_handler(
+        include_str!("cases/promise_forward_after_limit_change.js"),
+        1,
+        include_str!("cases/promise_forward_after_limit_change_2.js"),
+    );
+}
+
+/// The resolver itself fits the admitted slot. A then getter does not;
+/// returning the object rejects, while throwing it preserves its identity.
+#[test]
+fn getter_forward_after_limit_change() {
+    lower_limit_during_handler(
+        include_str!("cases/getter_forward_after_limit_change.js"),
+        1,
+        include_str!("cases/promise_forward_after_limit_change_2.js"),
+    );
+}
+
+/// A species can return one object but supply callbacks from another.
+#[test]
+fn unrelated_forward_after_limit_change() {
+    lower_limit_during_handler(
+        include_str!("cases/unrelated_forward_after_limit_change.js"),
+        1,
+        include_str!("cases/promise_forward_after_limit_change_2.js"),
+    );
+}
+
+/// Direct and bound species callbacks receive the selected completion
+/// in the handler's slot. A deeper guest call uses the new host limit.
+#[test]
+fn species_forward_after_limit_change() {
+    lower_limit_during_handler(
+        include_str!("cases/species_forward_after_limit_change.js"),
+        0,
+        include_str!("cases/species_forward_after_limit_change_2.js"),
+    );
+}
+
+/// A queued handler is the first guest call on a fresh job stack.
+/// A second guest call must still obey the restored host's limit.
+#[test]
+fn direct_reaction_after_restore() {
+    let policy = Policy::default();
+    let host = Services::default();
+    let realm = host.start(&policy);
+    let Value::Object(promise) = run(realm.execute(&program(include_str!(
+        "cases/direct_reaction_after_restore.js"
+    ))))
+    .unwrap() else {
+        panic!("missing promise")
+    };
+    let mut data = Output::new(Encoding::Fixed);
+    let checkpoint = realm.snapshot(&mut data).unwrap();
+    for (limit, expected) in [(1, 0.0), (2, 1.0)] {
+        let limited = Services::with_call_limit(limit);
+        let realm = run(Realm::restore(
+            &limited,
+            &policy,
+            &checkpoint,
+            &mut data.input(),
+        ))
+        .unwrap();
+        assert!(run(realm.run_next_job()).unwrap());
+        assert_eq!(
+            realm.promise_result(promise).unwrap(),
+            Some(Value::Number(expected))
+        );
+        check(
+            &realm,
+            if limit == 1 {
+                include_str!("cases/direct_reaction_after_restore_2.js")
+            } else {
+                include_str!("cases/direct_reaction_after_restore_3.js")
+            },
+        );
+        assert!(!run(realm.run_next_job()).unwrap());
+    }
+}
+
+/// Nullish resources still defer cleanup at the call limit. Earlier
+/// disposers then run once, with the original error as the suppressed value.
+#[test]
+fn deferred_await_at_call_limit() {
+    // The script, async function and disposer fit, but a separate call to
+    // Promise.resolve on top of the await continuation would not.
+    let host = Services::with_call_limit(3);
+    for placeholder in ["null", "undefined"] {
+        let realm = host.start(&Policy::default());
+        let script = format!(
+            include_str!("cases/deferred_await_at_call_limit.js.in"),
+            placeholder = placeholder
+        );
+        let promise = eval_object(&realm, &script);
+        assert_eq!(realm.promise_result(promise).unwrap(), None);
+        check(
+            &realm,
+            include_str!("cases/deferred_await_at_call_limit_2.js"),
+        );
+        assert!(run(realm.run_next_job()).unwrap());
+        assert!(!run(realm.run_next_job()).unwrap());
+        check(
+            &realm,
+            include_str!("cases/deferred_await_at_call_limit_3.js"),
+        );
+        assert_eq!(
+            realm.promise_result(promise).unwrap(),
+            Some(Value::Boolean(true))
+        );
+    }
+}
+
+/// Completing an admitted async function must settle its own promise,
+/// even when a new guest call would fail the language stack check.
+#[test]
+fn async_completion_at_call_limit() {
+    let host = Services::with_call_limit(2);
+    let realm = host.start(&Policy::default());
+    let start = |body: &str| {
+        let script = format!(
+            include_str!("cases/async_completion_at_call_limit.js.in"),
+            body = body
+        );
+        eval_object(&realm, &script)
+    };
+    assert_eq!(
+        realm
+            .promise_result(start(include_str!(
+                "cases/async_completion_at_call_limit_2.js.in"
+            )))
+            .unwrap(),
+        Some(Value::Number(1.0))
+    );
+    assert!(matches!(
+        realm.promise_result(start(include_str!(
+            "cases/async_completion_at_call_limit_3.js.in"
+        ))),
+        Err(ExecutionError::Exception(Value::Number(2.0)))
+    ));
+    // Neither await nor return can lend its internal frame to a then getter.
+    check(
+        &realm,
+        include_str!("cases/async_completion_at_call_limit_4.js"),
+    );
+    let awaited = start(include_str!("cases/async_completion_at_call_limit_5.js.in"));
+    assert_eq!(realm.promise_result(awaited).unwrap(), None);
+    assert!(run(realm.run_next_job()).unwrap());
+    for promise in [
+        awaited,
+        start(include_str!("cases/async_completion_at_call_limit_6.js.in")),
+    ] {
+        assert!(matches!(
+            realm.promise_result(promise),
+            Err(ExecutionError::Exception(Value::Object(_)))
+        ));
+        check(
+            &realm,
+            include_str!("cases/async_completion_at_call_limit_7.js"),
+        );
+    }
+}
+
+/// A native async stack settles its own promise both immediately and after
+/// an implicit await. A user-supplied disposer is an ordinary guest call.
+#[test]
+fn native_disposal_at_call_limit() {
+    let host = Services::with_call_limit(2);
+    let realm = host.start(&Policy::default());
+    let empty = eval_object(
+        &realm,
+        include_str!("cases/native_disposal_at_call_limit.js"),
+    );
+    assert_eq!(realm.promise_result(empty).unwrap(), Some(Value::Undefined));
+    let deferred = eval_object(
+        &realm,
+        include_str!("cases/native_disposal_at_call_limit_2.js"),
+    );
+    assert_eq!(realm.promise_result(deferred).unwrap(), None);
+    assert!(run(realm.run_next_job()).unwrap());
+    assert_eq!(
+        realm.promise_result(deferred).unwrap(),
+        Some(Value::Undefined)
+    );
+    assert!(!run(realm.run_next_job()).unwrap());
+
+    // Even an intrinsic resolver can be a guest-selected disposer.
+    let other = eval_object(
+        &realm,
+        include_str!("cases/native_disposal_at_call_limit_3.js"),
+    );
+    let result = eval_object(
+        &realm,
+        include_str!("cases/native_disposal_at_call_limit_4.js"),
+    );
+    assert!(matches!(
+        realm.promise_result(result),
+        Err(ExecutionError::Exception(Value::Object(_)))
+    ));
+    assert_eq!(realm.promise_result(other).unwrap(), None);
+}
+
+/// Array.fromAsync can return a thenable. Its own resolution is internal
+/// but property lookups during assimilation still enforce guest call limits.
+#[test]
+fn native_array_at_call_limit() {
+    let host = Services::with_call_limit(2);
+    let realm = host.start(&Policy::default());
+    let promise = eval_object(&realm, include_str!("cases/native_array_at_call_limit.js"));
+    assert!(matches!(
+        realm.promise_result(promise),
+        Ok(Some(Value::Object(_)))
+    ));
+    let rejected = eval_object(
+        &realm,
+        include_str!("cases/native_array_at_call_limit_2.js"),
+    );
+    assert!(matches!(
+        realm.promise_result(rejected),
+        Err(ExecutionError::Exception(Value::Object(_)))
+    ));
+    check(
+        &realm,
+        include_str!("cases/async_completion_at_call_limit_7.js"),
+    );
+}
+
+/// An explicit resolver call and a guest species getter still require
+/// their own guest frames, even if the resolver is an intrinsic function.
+#[test]
+fn guest_promise_calls_at_call_limit() {
+    let host = Services::with_call_limit(2);
+    let realm = host.start(&Policy::default());
+    check(
+        &realm,
+        include_str!("cases/guest_promise_calls_at_call_limit.js"),
+    );
+}
+
+/// Dispatching a parked frame does not require another guest call. The
+/// reaction must survive a checkpoint and settle the original promise once.
+#[test]
+fn resume_at_call_limit() {
+    let host = Services::with_call_limit(1);
+    let policy = Policy::default();
+    let make = program(include_str!("cases/resume_at_call_limit.js"));
+    for format in [None, Some(Encoding::Fixed), Some(Encoding::Varint)] {
+        let mut realm = Realm::new(&host, &policy);
+        let Value::Object(function) = run(realm.execute(&make)).unwrap() else {
+            panic!("missing async function");
+        };
+        let Value::Object(promise) = run(realm.call(function, Value::Undefined, &[])).unwrap()
+        else {
+            panic!("missing async result");
+        };
+        assert_eq!(realm.promise_result(promise).unwrap(), None);
+        if let Some(format) = format {
+            realm = round_trip(&realm, &host, &policy, format);
+        }
+        assert!(run(realm.run_next_job()).unwrap());
+        assert_eq!(
+            realm.promise_result(promise).unwrap(),
+            Some(Value::Number(7.0))
+        );
+        assert!(!run(realm.run_next_job()).unwrap());
+    }
+}
+
+/// A nested drain resumes the async body but cannot admit new guest calls
+/// when the outer script and host callback already occupy the call budget.
+#[test]
+fn nested_resume_at_call_limit() {
+    let host = Services::with_call_limit(2);
+    let realm = host.start(&Policy::default());
+    install_drain(&realm);
+    check(&realm, include_str!("cases/nested_resume_at_call_limit.js"));
+    assert!(!run(realm.run_next_job()).unwrap());
+}
+
+/// Closing an async iterator in a nested checkpoint must deliver the
+/// result of `return()` and let the enclosing finally block run once.
+#[test]
+fn iterator_disposal_reaction_at_limit() {
+    let host = Services::with_call_limit(4);
+    let policy = Policy::default();
+    let start = program(include_str!("cases/iterator_disposal_reaction_at_limit.js"));
+    // Non-tail calls fill the four frames including drain().
+    let checkpoint = program(include_str!(
+        "cases/iterator_disposal_reaction_at_limit_2.js"
+    ));
+    for (settle, success) in [
+        (
+            include_str!("cases/iterator_disposal_reaction_at_limit_3.js"),
+            true,
+        ),
+        (
+            include_str!("cases/iterator_disposal_reaction_at_limit_4.js"),
+            false,
+        ),
+    ] {
+        let settle = program(settle);
+        for ready in [false, true] {
+            for encoding in [None, Some(Encoding::Fixed), Some(Encoding::Varint)] {
+                let mut realm = Realm::new(&host, &policy);
+                let Value::Object(result) = run(realm.execute(&start)).unwrap() else {
+                    panic!("missing async result");
+                };
+                check(
+                    &realm,
+                    include_str!("cases/iterator_disposal_reaction_at_limit_5.js"),
+                );
+                if ready {
+                    run(realm.execute(&settle)).unwrap();
+                }
+                if let Some(encoding) = encoding {
+                    realm = round_trip(&realm, &host, &policy, encoding);
+                }
+                if !ready {
+                    run(realm.execute(&settle)).unwrap();
+                }
+                install_drain(&realm);
+                let drained = run(realm.execute(&checkpoint)).unwrap();
+                check(
+                    &realm,
+                    include_str!("cases/iterator_disposal_reaction_at_limit_6.js"),
+                );
+                assert_eq!(drained, Value::Boolean(true));
+                assert!(!run(realm.run_next_job()).unwrap());
+                let outcome = realm.promise_result(result);
+                assert!(
+                    matches!(
+                        (success, &outcome),
+                        (true, Ok(Some(Value::Undefined)))
+                            | (false, Err(ExecutionError::Exception(Value::Number(9.0))))
+                    ),
+                    "{outcome:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A missing return fulfills at the limit. Calling even a built-in
+/// guest-supplied return method requires room for another call.
+#[test]
+fn iterator_disposal_direct_at_limit() {
+    let host = Services::with_call_limit(2);
+    let realm = host.start(&Policy::default());
+    let external = eval_object(
+        &realm,
+        include_str!("cases/iterator_disposal_direct_at_limit.js"),
+    );
+    let empty = eval_object(
+        &realm,
+        include_str!("cases/iterator_disposal_direct_at_limit_2.js"),
+    );
+    assert_eq!(realm.promise_result(empty).unwrap(), Some(Value::Undefined));
+
+    let refused = eval_object(
+        &realm,
+        include_str!("cases/iterator_disposal_direct_at_limit_3.js"),
+    );
+    let Err(ExecutionError::Exception(reason)) = realm.promise_result(refused) else {
+        panic!("expected rejected disposal");
+    };
+    let range_error = eval_object(
+        &realm,
+        include_str!("cases/iterator_disposal_direct_at_limit_4.js"),
+    );
+    assert_eq!(
+        run(realm.call(range_error, Value::Undefined, &[reason])).unwrap(),
+        Value::Boolean(true)
+    );
+    assert_eq!(realm.promise_result(external).unwrap(), None);
+}
+
+/// A pending foreign disposal must survive restore without retaining
+/// arguments the builtin ignored.
+#[test]
+fn iterator_disposal_snapshot_contents() {
+    let host = Services::default();
+    let policy = Policy::default();
+    let realm = host.start(&policy);
+    let disposer = eval_object(
+        &realm,
+        include_str!("cases/iterator_disposal_snapshot_contents.js"),
+    );
+    let receiver = eval_object(
+        &realm,
+        include_str!("cases/iterator_disposal_snapshot_contents_2.js"),
+    );
+    let ignored = std::f64::consts::PI.recip();
+    let Value::Object(promise) =
+        run(realm.call(disposer, Value::Object(receiver), &[Value::Number(ignored)])).unwrap()
+    else {
+        panic!("expected promise");
+    };
+    let mut image = Output::new(Encoding::Fixed);
+    let saved = realm.snapshot(&mut image).unwrap();
+    let restored = run(Realm::restore(&host, &policy, &saved, &mut image.input())).unwrap();
+    assert!(run(restored.run_next_job()).unwrap());
+    assert_eq!(
+        restored.promise_result(promise).unwrap(),
+        Some(Value::Undefined)
+    );
+
+    let mut input = image.input();
+    while let Some(atom) = input.read().unwrap() {
+        assert_ne!(
+            atom,
+            Atom::U64(ignored.to_bits()),
+            "saved an ignored argument"
+        );
+    }
+}
+
+/// The foreign disposer assimilates the thenable once, preserves its
+/// queue position and creates both the promise and any error in its realm.
+#[test]
+fn iterator_disposal_job_order() {
+    let host = Services::default();
+    for (success, outcome) in [(true, "fulfilled"), (false, "rejected")] {
+        let realm = host.start(&Policy::default());
+        check(
+            &realm,
+            &format!(
+                include_str!("cases/iterator_disposal_job_order.js.in"),
+                success = success
+            ),
+        );
+        check(
+            &realm,
+            include_str!("cases/iterator_disposal_job_order_2.js"),
+        );
+        // Thenable assimilation, disposal, two observers and three numbered reactions.
+        let jobs = 7;
+        for _ in 0..jobs {
+            assert!(run(realm.run_next_job()).unwrap());
+        }
+        assert!(!run(realm.run_next_job()).unwrap());
+        check(
+            &realm,
+            &format!(
+                include_str!("cases/iterator_disposal_job_order_3.js.in"),
+                outcome = outcome
+            ),
+        );
+    }
+}
+
+fn check_disposer_lookup(host: &Services, policy: &Policy) {
+    for (lookup, normal) in [
+        (include_str!("cases/check_disposer_lookup.js.in"), true),
+        (include_str!("cases/check_disposer_lookup_2.js.in"), false),
+    ] {
+        let realm = host.start(policy);
+        let disposer = eval_object(&realm, include_str!("cases/check_disposer_lookup_3.js"));
+        let iterator = eval_object(
+            &realm,
+            &format!(
+                include_str!("cases/check_disposer_lookup_4.js.in"),
+                lookup = lookup,
+            ),
+        );
+        let Value::Object(out) = run(realm.call(disposer, Value::Object(iterator), &[])).unwrap()
+        else {
+            panic!("missing result");
+        };
+        check(&realm, include_str!("cases/check_disposer_lookup_5.js"));
+        check(&realm, include_str!("cases/check_disposer_lookup_6.js"));
+        if normal {
+            assert_eq!(realm.promise_result(out).unwrap(), None);
+            assert!(run(realm.run_next_job()).unwrap());
+            assert_eq!(realm.promise_result(out).unwrap(), Some(Value::Undefined));
+        } else {
+            assert!(matches!(
+                realm.promise_result(out),
+                Err(ExecutionError::Exception(Value::Number(5.0)))
+            ));
+        }
+        assert!(!run(realm.run_next_job()).unwrap());
+    }
+}
+
+/// The disposer, `Promise.resolve` and a guest constructor getter fit in
+/// three language calls. Check the constructor before returning to script.
+#[test]
+fn iterator_disposal_constructor_at_call_limit() {
+    check_disposer_lookup(&Services::with_call_limit(3), &Policy::default());
+}
+
+/// The same three calls also fit in three funded frames.
+#[test]
+fn iterator_disposal_constructor_at_storage_limit() {
+    let mut policy = Policy::default();
+    policy.set(Resource::Frames, Limit::Finite(3));
+    check_disposer_lookup(&Services::default(), &policy);
+}
+
+/// Transparent forwarders can share one call slot. A trap getter
+/// needs a new call, and a revoked proxy still throws in the job's realm.
+#[test]
+fn direct_job_proxy_forwarding() {
+    let host = Services::default();
+    let policy = Policy::default();
+    let realm = host.start(&policy);
+    let chained = eval_object(&realm, include_str!("cases/direct_job_proxy_forwarding.js"));
+    // One slot remains above the script and drain().
+    let limited = Services::with_call_limit(3);
+    let realm = round_trip(&realm, &limited, &policy, Encoding::Fixed);
+    install_drain(&realm);
+    check(
+        &realm,
+        include_str!("cases/direct_job_proxy_forwarding_2.js"),
+    );
+    assert_eq!(
+        realm.promise_result(chained).unwrap(),
+        Some(Value::Number(7.0))
+    );
+    check(
+        &realm,
+        include_str!("cases/direct_job_proxy_forwarding_3.js"),
+    );
+    check(
+        &realm,
+        include_str!("cases/direct_job_proxy_forwarding_4.js"),
+    );
+    check(
+        &realm,
+        include_str!("cases/direct_job_proxy_forwarding_5.js"),
+    );
+    assert!(!run(realm.run_next_job()).unwrap());
+}
+
+/// Once a saturated nested drain returns, a top-level drain can settle the chain.
+#[test]
+fn forward_at_call_limit() {
+    let host = Services::with_call_limit(2);
+    for nested in ["", include_str!("cases/forward_at_call_limit.js")] {
+        let realm = host.start(&Policy::default());
+        install_drain(&realm);
+        let chained = eval_object(&realm, include_str!("cases/forward_at_call_limit_2.js"));
+        run(realm.execute(&program(nested))).unwrap();
+        while run(realm.run_next_job()).unwrap() {}
+        assert_eq!(
+            realm.promise_result(chained).unwrap(),
+            Some(Value::Number(7.0))
+        );
+    }
+}
+
+/// A saturated drain during a generator's finally block must leave the
+/// sync iterator's reaction queued so disposal can finish at the next turn.
+#[test]
+fn async_from_sync_during_generator_close() {
+    let limit = 8;
+    let host = Services::with_call_limit(limit);
+    for nested in [false, true] {
+        let realm = host.start(&Policy::default());
+        install_drain(&realm);
+        let started = eval_object(
+            &realm,
+            include_str!("cases/async_from_sync_during_generator_close.js"),
+        );
+        while run(realm.run_next_job()).unwrap() {}
+        assert!(matches!(
+            realm.promise_result(started),
+            Ok(Some(Value::Object(_)))
+        ));
+        let closing = eval_object(
+            &realm,
+            include_str!("cases/async_from_sync_during_generator_close_2.js"),
+        );
+        assert!(run(realm.run_next_job()).unwrap());
+        check(
+            &realm,
+            include_str!("cases/async_from_sync_during_generator_close_3.js"),
+        );
+        if nested {
+            let script_and_drain = 2;
+            let callers = limit - script_and_drain;
+            check(
+                &realm,
+                &format!(
+                    include_str!("cases/async_from_sync_during_generator_close_4.js.in"),
+                    callers = callers
+                ),
+            );
+        }
+        while run(realm.run_next_job()).unwrap() {}
+        check(
+            &realm,
+            include_str!("cases/async_from_sync_during_generator_close_5.js"),
+        );
+        assert_eq!(
+            realm.promise_result(closing).unwrap(),
+            Some(Value::Undefined)
+        );
+    }
+}
+
+/// Even at the call limit, cleanup must prevent a retained proxy from
+/// invoking a host operation after the lending scope settles.
+#[test]
+fn settled_lease_denies_the_host_operation() {
+    for depth in [0, 5] {
+        let host = Services::with_call_limit(8);
+        let realm = Realm::new(&host, &Policy::default());
+        run(realm.install(
+            None,
+            "service",
+            HostBinding::Function {
+                arity: 0,
+                service: STOP_CALLS,
+            },
+        ))
+        .unwrap();
+        let borrow = eval_object(&realm, include_str!("cases/leased_callback.js"));
+        let Value::Object(result) =
+            run(realm.call(borrow, Value::Undefined, &[Value::Number(f64::from(depth))])).unwrap()
+        else {
+            panic!("missing scope result")
+        };
+        while run(realm.run_next_job()).unwrap() {}
+        let finished = realm.promise_result(result);
+        let refused =
+            run(realm.execute(&program(include_str!("cases/leased_callback_refused.js"))));
+        assert!(
+            !host.stop_calls.load(Relaxed),
+            "expired proxy invoked the host"
+        );
+        assert_eq!(refused.unwrap(), Value::Boolean(true));
+        assert_eq!(finished.unwrap(), Some(Value::Undefined));
+    }
 }

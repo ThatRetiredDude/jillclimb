@@ -38,7 +38,13 @@ host_library(
 host_test(
     name = "compatibility_test",
     src = "test.rs",
-    compile_data = ["cases/empty_realm.js"],
+    compile_data = [
+        "cases/class_after_yield.js",
+        "cases/empty_realm.js",
+        "cases/private_generator.raw.js",
+        "cases/private_generator_resume.js",
+        "cases/private_generator_suspend.js",
+    ],
     data = glob(
         ["fixtures/**/*.textproto"],
         allow_empty = True,
@@ -47,6 +53,7 @@ host_test(
     deps = [
         ":compatibility",
         "//jillclimb/runtime/bytecode/records",
+        "//jillclimb/runtime/programs",
         "//tests/suites/compatibility/shared",
         "//tests/suites/snapshot_examples",
     ] + _DEPS,

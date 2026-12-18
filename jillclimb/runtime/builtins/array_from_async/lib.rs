@@ -4,12 +4,12 @@
 use core::pin::pin;
 
 use jillclimb_array_from::{Factory, Operation};
-use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
+use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_intrinsic::WellKnownSymbol;
 use jillclimb_iterator_record::{Progress, Record};
 use jillclimb_policy::{Budget, Fault};
-use jillclimb_promise_objects::Capability;
+use jillclimb_promise_objects::{AsyncOutput, Capability};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
@@ -19,25 +19,17 @@ pub type Step = Operation<Resume>;
 /// Retain only guest handles and the stage of the current callback.
 #[derive(Clone, Copy, Debug)]
 pub struct Resume {
-    cap: Capability,
-    returned: bool,
+    output: AsyncOutput,
     stage: Stage,
 }
 
 impl Resume {
     pub const fn capability(&self) -> Capability {
-        self.cap
+        self.output.capability()
     }
 
-    /// Return the promise once, at the first suspension or at completion
-    /// if no await parked the frame.
     pub const fn take_output(&mut self) -> Value {
-        if self.returned {
-            Value::Undefined
-        } else {
-            self.returned = true;
-            Value::Object(self.cap.promise)
-        }
+        self.output.take_output()
     }
 
     const fn at(self, stage: Stage) -> Self {
@@ -47,7 +39,7 @@ impl Resume {
     /// A saved factory must already have returned its promise.
     pub fn parked(&self) -> Option<jillclimb_array_from::Parked> {
         if let Stage::Factory(next) = self.stage
-            && self.returned
+            && matches!(self.output, AsyncOutput::Returned(_))
         {
             next.parked()
         } else {
@@ -57,8 +49,7 @@ impl Resume {
 
     pub fn restore(cap: Capability, parked: jillclimb_array_from::Parked) -> Option<Self> {
         Some(Self {
-            cap,
-            returned: true,
+            output: AsyncOutput::Returned(cap),
             stage: Stage::Factory(parked.resume()?),
         })
     }
@@ -69,7 +60,6 @@ enum Stage {
     Method(Protocol),
     Open(Protocol, jillclimb_iterator_record::Resume),
     Factory(jillclimb_array_from::Resume),
-    Settled,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -175,14 +165,9 @@ where
     C: Fn(&mut Budget, &Heap<H>, ObjectId) -> Result<bool, Fault<H::Error>>,
 {
     budget.charge_fuel(host, 1).await?;
-    let (state, event) = if let Some((mut state, result)) = next {
+    let (state, event) = if let Some((state, result)) = next {
         let (Ok(value) | Err(value)) = result;
         heap.check_value(value)?;
-        if let Stage::Settled = state.stage {
-            result.map_err(|_| Fault::InvalidState)?;
-            let done = BuiltinStep::Return(state.take_output());
-            return Ok(Step::Run(CallStep::Complete(done)));
-        }
         (state, Some((state.stage, result)))
     } else {
         if call.new_target.is_some() {
@@ -190,8 +175,7 @@ where
         }
         let cap = pin!(Capability::intrinsic(host, budget, heap)).await?;
         let state = Resume {
-            cap,
-            returned: false,
+            output: AsyncOutput::Initial(cap),
             stage: Stage::Method(Protocol::Async),
         };
         (state, None)
@@ -200,21 +184,14 @@ where
     let Operation::Run(CallStep::Complete(done)) = op else {
         return Ok(op.map_resume(|stage| state.at(stage)));
     };
-    let callbacks = state.cap.callbacks;
-    let (callee, arg) = match done {
-        BuiltinStep::Return(value) => (callbacks.resolve, value),
-        BuiltinStep::Throw(reason) => (callbacks.reject, reason),
+    let result = match done {
+        BuiltinStep::Return(value) => Ok(value),
+        BuiltinStep::Throw(reason) => Err(reason),
         BuiltinStep::Error(kind) => {
-            let reason = pin!(jillclimb_bootstrap::guest_error(host, budget, heap, kind)).await?;
-            (callbacks.reject, reason)
+            Err(pin!(jillclimb_bootstrap::guest_error(host, budget, heap, kind)).await?)
         }
     };
-    Ok(Step::Run(CallStep::Call {
-        callee,
-        receiver: Value::Undefined,
-        args: Arguments::One(arg),
-        resume: state.at(Stage::Settled),
-    }))
+    Ok(Step::Settle(state.output, result))
 }
 
 async fn proceed<H, C>(
@@ -244,7 +221,6 @@ where
                 reason,
             ))));
         }
-        Some((Stage::Settled, _)) => return Err(Fault::InvalidState),
         None if !factory.valid_mapper()? => {
             return Ok(Operation::Run(CallStep::Complete(TYPE_ERROR)));
         }

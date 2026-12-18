@@ -10,7 +10,7 @@ use std::task::{Context, Poll, Waker};
 use std::thread;
 
 use jillclimb_policy::{Budget, Cancellation, Fault, Limit, Policy, Resource};
-use jillclimb_shared_wait::{Agent, Delivery, Reason, WaitBlock, WaitQueue, WaitSlot};
+use jillclimb_shared_wait::{Admission, Agent, Delivery, Reason, WaitBlock, WaitQueue, WaitSlot};
 
 #[derive(Default)]
 struct Runner(AtomicBool);
@@ -90,14 +90,21 @@ fn block_identity_and_slot_reuse() {
     let low = || Ok(block.at(0..4).unwrap());
     let high = || Ok(block.at(4..8).unwrap());
     let same_address = || Ok(duplicate.at(0..8).unwrap());
-    assert!(run(agent.register(&host, &mut budget, low, 0, token(1))).unwrap());
-    let sleeper = run(peer.sleep(&host, &mut budget, double, 0))
-        .unwrap()
-        .unwrap();
-    assert!(run(peer.register(&host, &mut budget, double, 0, token(1))).unwrap());
+    assert_eq!(
+        run(agent.register(&host, &mut budget, low, 0, token(1))),
+        Ok(Admission::Granted(()))
+    );
+    let Admission::Granted(sleeper) = run(peer.sleep(&host, &mut budget, double, 0)).unwrap()
+    else {
+        panic!("expected a sleeping agent")
+    };
+    assert_eq!(
+        run(peer.register(&host, &mut budget, double, 0, token(1))),
+        Ok(Admission::Granted(()))
+    );
     assert_eq!(
         run(agent.register(&host, &mut budget, low, 0, token(2))),
-        Err(Fault::Capacity)
+        Ok(Admission::Full)
     );
     assert_eq!(
         run(agent.notify(&host, &mut budget, high, 3))
@@ -132,7 +139,10 @@ fn block_identity_and_slot_reuse() {
         run(agent.register(&host, &mut budget, low, 0, token(1))),
         Err(Fault::InvalidState)
     );
-    assert!(run(agent.register(&host, &mut budget, low, 0, token(2))).unwrap());
+    assert_eq!(
+        run(agent.register(&host, &mut budget, low, 0, token(2))),
+        Ok(Admission::Granted(()))
+    );
     let batch = run(agent.notify(&host, &mut budget, low, 1)).unwrap();
     assert_eq!((batch.count, batch.local), (1, 0));
     assert_eq!(
@@ -181,7 +191,10 @@ fn timeout_races_notify() {
             });
             let mut timed_out = 0;
             for n in 1..=256 {
-                assert!(run(a.register(&host, &mut budget, place, 0, token(n))).unwrap());
+                assert_eq!(
+                    run(a.register(&host, &mut budget, place, 0, token(n))),
+                    Ok(Admission::Granted(()))
+                );
                 sync.wait();
                 if run(a.remove(&host, &mut budget, place, token(n), Reason::Timeout)).unwrap() {
                     timed_out += 1;
@@ -225,15 +238,17 @@ fn failed_admission_and_drop() {
         run(agent.notify(&host, &mut budget, wrong, 1)),
         Err(Fault::InvalidState)
     ));
-    assert!(!run(agent.register(&host, &mut budget, own, 123, token(1))).unwrap());
-    assert!(
-        run(agent.sleep(&host, &mut budget, own, 123))
-            .unwrap()
-            .is_none()
+    assert_eq!(
+        run(agent.register(&host, &mut budget, own, 123, token(1))),
+        Ok(Admission::NotEqual)
     );
-    let asleep = run(agent.sleep(&host, &mut budget, own, 0))
-        .unwrap()
-        .unwrap();
+    assert!(matches!(
+        run(agent.sleep(&host, &mut budget, own, 123)),
+        Ok(Admission::NotEqual)
+    ));
+    let Admission::Granted(asleep) = run(agent.sleep(&host, &mut budget, own, 0)).unwrap() else {
+        panic!("expected a sleeping agent")
+    };
     assert!(agent.occupied());
     drop(asleep);
     assert!(!agent.occupied());
@@ -291,7 +306,11 @@ fn no_lost_wake_after_witness() {
                 if i % 2 == 1 {
                     thread::yield_now();
                 }
-                let queued = run(a.register(host, &mut budget, high, 0, token(i))).unwrap();
+                let queued = match run(a.register(host, &mut budget, high, 0, token(i))).unwrap() {
+                    Admission::Granted(()) => true,
+                    Admission::NotEqual => false,
+                    Admission::Full => panic!("unexpected pending registration"),
+                };
                 assert_eq!(count.recv().unwrap(), u32::from(queued));
                 if queued {
                     assert!(run(a.selected(host, &mut budget, token(i))).unwrap());
@@ -338,9 +357,9 @@ fn model_fifo_batches() {
             0 | 1 => {
                 let result = run(agent.register(&host, &mut budget, fresh, 0, token(step)));
                 if pool.len() == 7 {
-                    assert_eq!(result, Err(Fault::Capacity));
+                    assert_eq!(result, Ok(Admission::Full));
                 } else {
-                    assert_eq!(result, Ok(true));
+                    assert_eq!(result, Ok(Admission::Granted(())));
                     pool.push(Registration {
                         owner,
                         key,
@@ -458,8 +477,9 @@ fn concurrent_notifications_claim_whole_prefixes() {
             let first = i * 6 + 1;
             for j in 0..6 {
                 let place = if j % 2 == 0 { wide() } else { narrow() }.unwrap();
-                assert!(
-                    run(a.register(host, &mut budget, || Ok(place), 0, token(first + j))).unwrap()
+                assert_eq!(
+                    run(a.register(host, &mut budget, || Ok(place), 0, token(first + j))),
+                    Ok(Admission::Granted(()))
                 );
             }
             let mut notify_here = || {
