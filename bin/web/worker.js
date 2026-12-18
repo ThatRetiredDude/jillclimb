@@ -1,4 +1,4 @@
-import init, {Session} from "./engine.js?v=BUILD";
+import init, { Session } from "./engine.js?v=BUILD";
 
 // Each turn belongs to one branch. Other branches share its snapshot by
 // following parent indices, never by copying or replaying the prefix.
@@ -16,7 +16,8 @@ const dirty = new Set();
 function openStore() {
   return new Promise((resolve, reject) => {
     const request = indexedDB.open("jillclimb", 1);
-    request.onupgradeneeded = () => request.result.createObjectStore("timelines");
+    request.onupgradeneeded = () =>
+      request.result.createObjectStore("timelines");
     request.onerror = () => reject(request.error);
     request.onsuccess = () => resolve(request.result);
   });
@@ -47,12 +48,12 @@ async function load() {
       turn.branch = 0;
       dirty.add(i);
     });
-    return {turns: saved.turns, branch: 0, index: saved.index};
+    return { turns: saved.turns, branch: 0, index: saved.index };
   }
   if (saved.version !== 2 || saved.count !== history.length) {
     throw new Error("invalid or incompatible timeline");
   }
-  return {turns: history, branch: saved.branch, index: saved.index};
+  return { turns: history, branch: saved.branch, index: saved.index };
 }
 
 function save() {
@@ -68,7 +69,13 @@ function save() {
       next = dirty.size ? current + 1 : current;
       if (replacing) store.delete(turnKeys());
       for (const i of dirty) store.put(turns[i], [path, i]);
-      store.put({version: 2, revision: next, count: turns.length, index, branch}, path);
+      store.put({
+        version: 2,
+        revision: next,
+        count: turns.length,
+        index,
+        branch,
+      }, path);
     };
     tx.oncomplete = () => resolve(next);
     tx.onabort = () => reject(tx.error);
@@ -90,17 +97,27 @@ function evaluate(repl, source) {
   if (source.length > 64 * 1024) throw new Error("script exceeds 64 KiB");
   const output = JSON.parse(repl.run(source));
   const snapshot = new Blob([repl.save()]);
-  const turn = {source, output, snapshot, memory: repl.memory(), fuel: repl.fuel()};
+  const turn = {
+    source,
+    output,
+    snapshot,
+    memory: repl.memory(),
+    fuel: repl.fuel(),
+  };
   inspect(repl, turn);
   return turn;
 }
 
 function readTips() {
   const leaves = [];
-  for (const [i, {parent, branch}] of turns.entries()) {
-    if ((i === 0 ? parent !== null : !Number.isInteger(parent) || parent < 0 || parent >= i)
-        || !Number.isInteger(branch) || branch < 0 || branch > leaves.length
-        || (branch < leaves.length && leaves[branch] !== parent)) {
+  for (const [i, { parent, branch }] of turns.entries()) {
+    if (
+      (i === 0
+        ? parent !== null
+        : !Number.isInteger(parent) || parent < 0 || parent >= i)
+      || !Number.isInteger(branch) || branch < 0 || branch > leaves.length
+      || (branch < leaves.length && leaves[branch] !== parent)
+    ) {
       throw new Error("invalid timeline branch");
     }
     leaves[branch] = i;
@@ -113,34 +130,46 @@ async function restore(id, selected) {
   let cursor = tips[selected];
   while (cursor != null && cursor !== id) cursor = turns[cursor].parent;
   const turn = turns[id];
-  if (cursor == null || !(turn.snapshot instanceof Blob) || turn.snapshot.size > 16 * 1024 * 1024) {
+  if (
+    cursor == null || !(turn.snapshot instanceof Blob)
+    || turn.snapshot.size > 16 * 1024 * 1024
+  ) {
     throw new Error("cannot restore this checkpoint");
   }
-  const repl = Session.restore(new Uint8Array(await turn.snapshot.arrayBuffer()));
+  const repl = Session.restore(
+    new Uint8Array(await turn.snapshot.arrayBuffer()),
+  );
   // Updating a preview is not a timeline edit. Don't invalidate another
   // tab's save just because this tab inspected an older checkpoint.
   if (turn.variables?.version !== 2) inspect(repl, turn);
   return repl;
 }
 
-async function change({type, sources, source, index: selection, branch: selected, cursor}) {
+async function change(
+  { type, sources, source, index: selection, branch: selected, cursor },
+) {
   if (type === "init" || type === "reset" || type === "stop") {
-    await init({module_or_path: new URL("./engine_bg.wasm?v=BUILD", import.meta.url)});
+    await init({
+      module_or_path: new URL("./engine_bg.wasm?v=BUILD", import.meta.url),
+    });
     db ??= await openStore().catch(() => null);
     const saved = type !== "reset" && db && await load();
     if (saved) {
-      ({turns, index, branch} = saved);
+      ({ turns, index, branch } = saved);
       tips = readTips();
       // Another tab can move the shared cursor without editing history.
       // Stop keeps this tab's cursor only if it still refers to that history.
-      const keepCursor = type === "stop" && cursor && cursor.revision === revision;
-      if (keepCursor) ({index, branch} = cursor);
+      const keepCursor = type === "stop" && cursor
+        && cursor.revision === revision;
+      if (keepCursor) ({ index, branch } = cursor);
       session = await restore(index, branch);
       if (!dirty.size && !keepCursor) return;
     } else {
       const fresh = new Session();
       const history = sources.map((script, i) => ({
-        ...evaluate(fresh, script), parent: i ? i - 1 : null, branch: 0,
+        ...evaluate(fresh, script),
+        parent: i ? i - 1 : null,
+        branch: 0,
       }));
       session?.free();
       session = fresh;
@@ -171,7 +200,7 @@ async function change({type, sources, source, index: selection, branch: selected
       throw error;
     }
     if (index !== tips[branch]) branch = tips.length;
-    turns.push({...next, parent: index, branch});
+    turns.push({ ...next, parent: index, branch });
     index = turns.length - 1;
     tips[branch] = index;
     dirty.add(index);
@@ -180,7 +209,8 @@ async function change({type, sources, source, index: selection, branch: selected
   if (!db) return "storage unavailable; new checkpoints last until reload";
   try {
     const next = await save();
-    if (next === undefined) return "another tab changed the timeline; this tab's changes are unsaved";
+    if (next === undefined)
+      return "another tab changed the timeline; this tab's changes are unsaved";
     revision = next;
     replacing = false;
     dirty.clear();
@@ -191,7 +221,7 @@ async function change({type, sources, source, index: selection, branch: selected
 
 // Keep snapshots in the worker. After loading the tree only one preview
 // can change per request, even when the reader switches branches.
-function preview({snapshot, ...entry}) {
+function preview({ snapshot, ...entry }) {
   return entry;
 }
 
@@ -199,9 +229,18 @@ self.onmessage = async event => {
   try {
     const warning = await change(event.data);
     const initial = ["init", "reset", "stop"].includes(event.data.type);
-    const data = initial ? {turns: turns.map(preview)} : {turn: preview(turns[index])};
-    self.postMessage({type: "state", index, branch, revision, ...data, warning});
+    const data = initial
+      ? { turns: turns.map(preview) }
+      : { turn: preview(turns[index]) };
+    self.postMessage({
+      type: "state",
+      index,
+      branch,
+      revision,
+      ...data,
+      warning,
+    });
   } catch (error) {
-    self.postMessage({type: "error", message: String(error)});
+    self.postMessage({ type: "error", message: String(error) });
   }
 };

@@ -2,78 +2,78 @@
 
 Spell `jillclimb` and `willclimb` in lowercase, even at the start of a sentence.
 
-Implement current ECMA-262, ECMA-402 and WebAssembly Core 3.0 in full.
-Include TC39 proposals once they reach Stage 4.
+Implement current ECMA-262, ECMA-402 and WebAssembly Core 3.0 in full. Include
+TC39 proposals once they reach Stage 4.
 
 ## Documentation
 
 Keep lasting project constraints here, external requirements beside the code
-they govern, and executable invariants in tests. Document operational tasks
-in [skills](.agents/skills).
+they govern, and executable invariants in tests. Document operational tasks in
+[skills](.agents/skills).
 
 Get explicit user approval to create or extend any freeform Markdown file,
 README or `docs/` directory. Prior approval does not cover later additions.
 
 ## Diagnostics
 
-Explain failures in short, original, lowercase prose with no final period.
-Name the operation or suggest a fix when useful. Keep identifier casing and
+Explain failures in short, original, lowercase prose with no final period. Name
+the operation or suggest a fix when useful. Keep identifier casing and
 substitutions unchanged. Preserve wording required by the specs or Test262.
 
 ## Build
 
-* Install the pinned tools with `mise install --locked`. Build and test with
+- Install the pinned tools with `mise install --locked`. Build and test with
   Bazel using the project's Rust rules.
-* Build rules and macros must never choose behavior based on the caller's
+- Build rules and macros must never choose behavior based on the caller's
   package or target name.
-* Pin Rust dependencies in Starlark. Refresh generated locks with
+- Pin Rust dependencies in Starlark. Refresh generated locks with
   `mise run repin-crates`.
-* Keep vendored code and data in `vendor/` or `external/` with the upstream
+- Keep vendored code and data in `vendor/` or `external/` with the upstream
   license alongside and an entry in [NOTICE](NOTICE).
 
 ## Source layout
 
-| Tree | Purpose |
-| --- | --- |
-| `//bin` | Shell and browser demo |
-| `//build` | Host tools, generators and Bazel rules |
-| `//jillclimb/compiler` | JavaScript parsing and bytecode emission |
-| `//jillclimb/runtime` | JavaScript bytecode, interpreter and built-ins |
-| `//willclimb` | WebAssembly interpreter |
-| `//lib/compiler`, `//lib/runtime` | Shared interpreter libraries |
-| `//extensions` | Optional interpreter capabilities |
-| `//tests/benchmarks` | Performance suites |
-| `//tests/conformance` | Upstream conformance suites |
-| `//tests/oracles` | Other JavaScript engines for comparison |
-| `//tests/suites` | Integration tests |
+| Tree                              | Purpose                                        |
+| --------------------------------- | ---------------------------------------------- |
+| `//bin`                           | Shell and browser demo                         |
+| `//build`                         | Host tools, generators and Bazel rules         |
+| `//jillclimb/compiler`            | JavaScript parsing and bytecode emission       |
+| `//jillclimb/runtime`             | JavaScript bytecode, interpreter and built-ins |
+| `//willclimb`                     | WebAssembly interpreter                        |
+| `//lib/compiler`, `//lib/runtime` | Shared interpreter libraries                   |
+| `//extensions`                    | Optional interpreter capabilities              |
+| `//tests/benchmarks`              | Performance suites                             |
+| `//tests/conformance`             | Upstream conformance suites                    |
+| `//tests/oracles`                 | Other JavaScript engines for comparison        |
+| `//tests/suites`                  | Integration tests                              |
 
 ## Rust
 
-* Within a module, put documentation first, then imports, re-exports,
-  constants, public traits, primary types, helpers and tests. Use
-  `include!()` for tests in a separate file to speed up incremental builds.
-* Keep impls beside their type. Order inherent impls from most to least
-  generic, then trait impls. Put constructors first and helper and error
-  types after the impls that use them.
-* Encode invariants in types. Parse into nominal types. Use named constants
-  for all magic numbers. Prefer imperative control flow and narrow visibility.
-* Prefer specific, exhaustive error enums. Match failures exhaustively when
+- Within a module, put documentation first, then imports, re-exports, constants,
+  public traits, primary types, helpers and tests. Use `include!()` for tests in
+  a separate file to speed up incremental builds.
+- Keep impls beside their type. Order inherent impls from most to least generic,
+  then trait impls. Put constructors first and helper and error types after the
+  impls that use them.
+- Encode invariants in types. Parse into nominal types. Use named constants for
+  all magic numbers. Prefer imperative control flow and narrow visibility.
+- Prefer specific, exhaustive error enums. Match failures exhaustively when
   recovering internally. Use `thiserror` in demos and tests.
-* Keep changes focused.
+- Keep changes focused.
 
 ### Interpreter libraries
 
 These rules apply to `//jillclimb`, `//willclimb`, `//lib/compiler`,
-`//lib/runtime` and `//extensions`. Of these, only `//extensions` may
-depend on both engines.
+`//lib/runtime` and `//extensions`. Of these, only `//extensions` may depend on
+both engines.
 
-* Require `#![no_std]` and `#![forbid(unsafe_code)]`. Use only `core` and
+- Require `#![no_std]` and `#![forbid(unsafe_code)]`. Use only `core` and
   first-party interpreter libraries. No FFI.
-* Allocation, arithmetic, indexing and I/O must be fallible, including
-  operations exposed by host traits. Return errors to the embedder and
-  allow recovery where possible. Never panic.
-* I/O must be asynchronous. Never hold a lock across `.await`.
-* Do not recurse. Stay within Clippy's stack limits.
+- Allocation, arithmetic, indexing and I/O must be fallible, including
+  operations exposed by host traits. Return errors to the embedder and allow
+  recovery where possible. Never panic.
+- I/O must be asynchronous. Never hold a lock across `.await`.
+- Do not recurse. Stay within Clippy's stack limits.
 
 Host tools, demos and tests may use `std`, unsafe code, blocking I/O and
 crates.io dependencies. Prefer pure Rust dependencies.
@@ -82,58 +82,57 @@ crates.io dependencies. Prefer pure Rust dependencies.
 
 ### Execution
 
-* Compile JavaScript to owned, immutable, cacheable bytecode. Keep the
-  original WebAssembly binary in an owned, immutable, cacheable module
-  with a typed view of its instructions.
-* Share compiled code by reference across concurrent executions.
-  Interpreter futures must be `Send`.
-* Design data representations for 64-bit CPUs. Leave room for optimizations
-  such as guaranteed tail calls.
-* Meter guest work and live storage separately. When either credit runs
-  out, suspend until the host supplies more or cancels the task. Resume
-  without repeating completed effects.
+- Compile JavaScript to owned, immutable, cacheable bytecode. Keep the original
+  WebAssembly binary in an owned, immutable, cacheable module with a typed view
+  of its instructions.
+- Share compiled code by reference across concurrent executions. Interpreter
+  futures must be `Send`.
+- Design data representations for 64-bit CPUs. Leave room for optimizations such
+  as guaranteed tail calls.
+- Meter guest work and live storage separately. When either credit runs out,
+  suspend until the host supplies more or cancels the task. Resume without
+  repeating completed effects.
 
 ### Host capabilities
 
-* The host sets all resource bounds and supplies every capability for
-  side effects and nondeterminism. Do not hard-code runtime limits.
-* Keep generic capability traits small to limit recompilation. Group related
+- The host sets all resource bounds and supplies every capability for side
+  effects and nondeterminism. Do not hard-code runtime limits.
+- Keep generic capability traits small to limit recompilation. Group related
   operations such as allocation and release. Prefer task-specific allocators.
 
 ### Persistence
 
-* Version bytecode and snapshots. Bump the bytecode version when its format
-  or semantics change. Verify caches against the exact source and options.
-* Test round trips in the current version. Explicitly reject other versions.
-  Generate any future migrations from declarations beside the persisted
-  types. Keep hand-written conversion tables and serialization frameworks
-  out of the interpreters.
-* Support snapshots between top-level executions. The host chooses the
-  encoding. Save and restore preserve spent fuel and charge no guest fuel.
-  A round trip preserves guest behavior subject to the receiving host's
-  limits and grants.
+- Version bytecode and snapshots. Bump the bytecode version when its format or
+  semantics change. Verify caches against the exact source and options.
+- Test round trips in the current version. Explicitly reject other versions.
+  Generate any future migrations from declarations beside the persisted types.
+  Keep hand-written conversion tables and serialization frameworks out of the
+  interpreters.
+- Support snapshots between top-level executions. The host chooses the encoding.
+  Save and restore preserve spent fuel and charge no guest fuel. A round trip
+  preserves guest behavior subject to the receiving host's limits and grants.
 
 ## Testing
 
-Prefer public conformance suites, then guest integration tests, then mixed
-Rust and guest tests, then unit tests. Compare with other engines where
-possible. In committed tests, name each case's invariant in a short comment.
-Use property tests and fuzzing for large input spaces. Exercise recovery.
+Prefer public conformance suites, then guest integration tests, then mixed Rust
+and guest tests, then unit tests. Compare with other engines where possible. In
+committed tests, name each case's invariant in a short comment. Use property
+tests and fuzzing for large input spaces. Exercise recovery.
 
-* Run both interpreters' benchmarks and conformance suites without guest
-  quotas, optional language limits or host-imposed request deadlines.
-  Keep bounds required by the specification. Supervise processes externally.
-* Run exhaustion cases, including pinned upstream cases, in `//tests/suites`
+- Run both interpreters' benchmarks and conformance suites without guest quotas,
+  optional language limits or host-imposed request deadlines. Keep bounds
+  required by the specification. Supervise processes externally.
+- Run exhaustion cases, including pinned upstream cases, in `//tests/suites`
   with explicit limits. Keep them out of conformance scores. Test quotas at
-  zero, intermediate values and the maximum. Cover suspension,
-  replenishment and cancellation.
-* Use one JavaScript language configuration across conformance suites.
-  Keep fixtures, assertion helpers and host services explicit. Never patch
-  built-ins or vary language behavior to satisfy a suite.
-* Resolve conflicts in favor of Test262, then JavaScriptCore, then other
-  suites. Within Test262, prefer cases outside `staging/`. Ask the user
-  to break ties. Record the losing expectation, observation and reason.
-* Exclude a required test as invalid only after upstream merges a correction
-  to that test. Pin the correction until the suite includes it.
-* Maintain [line and branch coverage](.agents/skills/coverage/SKILL.md)
-  above 99% for the interpreter libraries.
+  zero, intermediate values and the maximum. Cover suspension, replenishment and
+  cancellation.
+- Use one JavaScript language configuration across conformance suites. Keep
+  fixtures, assertion helpers and host services explicit. Never patch built-ins
+  or vary language behavior to satisfy a suite.
+- Resolve conflicts in favor of Test262, then JavaScriptCore, then other suites.
+  Within Test262, prefer cases outside `staging/`. Ask the user to break ties.
+  Record the losing expectation, observation and reason.
+- Exclude a required test as invalid only after upstream merges a correction to
+  that test. Pin the correction until the suite includes it.
+- Maintain [line and branch coverage](.agents/skills/coverage/SKILL.md) above
+  99% for the interpreter libraries.

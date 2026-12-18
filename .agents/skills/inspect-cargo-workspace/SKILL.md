@@ -22,9 +22,9 @@ interpreter sysroot to `core`.
 
 ## Verify the export
 
-* `bazel test //:cargo_workspace_test` checks the source workspace offline
-  and compares it with `//:cargo_placeholders`, the dependency-free stubs
-  for reserving crate names.
-* `bazel test //:cargo_publish_test` verifies every package in both exports
-  with a temporary Git registry and `cargo publish --workspace --dry-run`.
-  It never contacts crates.io or publishes a crate.
+- `bazel test //:cargo_workspace_test` checks the source workspace offline and
+  compares it with `//:cargo_placeholders`, the dependency-free stubs for
+  reserving crate names.
+- `bazel test //:cargo_publish_test` verifies every package in both exports with
+  a temporary Git registry and `cargo publish --workspace --dry-run`. It never
+  contacts crates.io or publishes a crate.
