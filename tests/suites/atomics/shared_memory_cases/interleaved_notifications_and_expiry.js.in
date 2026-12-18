@@ -1,0 +1,13 @@
+let memory = new SharedArrayBuffer(24), trace = 0;
+             let thin = new Int32Array(memory,4), wide = new BigInt64Array(memory);
+             function track(wait, id) {{
+                 if (!wait.async) throw id;
+                 wait.value.then(v => {{
+                     trace = 10*trace + id + (v === 'ok' ? 0 : v === 'timed-out' ? 4 : 10000);
+                 }});
+             }}
+             track(Atomics.waitAsync(wide,1,0n,{first}),1);
+             track(Atomics.waitAsync(thin,3,0,{second}),2);
+             track(Atomics.waitAsync(thin,1,0,{third}),3);
+             track(Atomics.waitAsync(wide,2,0n,{fourth}),4);
+             Atomics.notify(thin,1,1)

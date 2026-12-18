@@ -1,0 +1,1 @@
+Reflect.defineProperty(new Proxy(a, {defineProperty() {return true;}}), '0', {value: 2n})

@@ -1,0 +1,3 @@
+try {{ {resume}; }} catch(e) {{ caught=e; }}
+             caught==='{thrown}' && log==='{trace}' && g.next().done &&
+             ({wrote} ? dest.x===7 : !('x' in dest))

@@ -1,0 +1,1 @@
+export function f(){{return this===undefined?'U{a}':'T{b}'}}

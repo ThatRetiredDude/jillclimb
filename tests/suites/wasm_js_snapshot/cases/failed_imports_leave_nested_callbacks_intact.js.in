@@ -1,0 +1,18 @@
+
+        var W = WebAssembly, mod = new W.Module(new Uint8Array({bytes:?}));
+        function make(js) {{ return new W.Instance(mod, {{js}}).exports.read; }}
+        var first = make({{f: x => x + 1, g: 10}}), nested, marker = {{}};
+        try {{
+            make({{f: () => -1, get g() {{
+                nested = make({{f: x => x + 2, g: 20}});
+                throw marker;
+            }}}});
+            throw new Error("expected a getter exception");
+        }} catch (e) {{ if (e !== marker) throw e; }}
+        var wrong = new W.Global({{value: "i32", mutable: true}}, 0);
+        try {{
+            make({{f: () => -2, g: wrong}});
+            throw new Error("expected a link error");
+        }} catch (e) {{ if (!(e instanceof W.LinkError)) throw e; }}
+        var last = make({{f: x => x + 3, g: 30}});
+    

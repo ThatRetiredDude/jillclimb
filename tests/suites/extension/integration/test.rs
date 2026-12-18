@@ -129,7 +129,13 @@ fn realm_local_bindings() {
     };
     let id = run(realm.install(None, "emit", binding)).unwrap();
     let options = CompileOptions::default();
-    let program = run(compile(&Local, "emit;", options, &policy)).unwrap();
+    let program = run(compile(
+        &Local,
+        include_str!("cases/realm_local_bindings.js"),
+        options,
+        &policy,
+    ))
+    .unwrap();
     for grant in [None, Some(ExtensionId::new(1))] {
         realm.bind_function(id, grant).unwrap();
         assert_eq!(
@@ -137,7 +143,13 @@ fn realm_local_bindings() {
             Value::Object(id.id())
         );
     }
-    let alias = run(compile(&Local, "globalThis;", options, &policy)).unwrap();
+    let alias = run(compile(
+        &Local,
+        include_str!("cases/realm_local_bindings_2.js"),
+        options,
+        &policy,
+    ))
+    .unwrap();
     assert_eq!(
         run(realm.execute(&alias)).unwrap(),
         Value::Object(global.id())
@@ -159,7 +171,13 @@ fn realm_local_bindings() {
 fn startup_without_execution_credit() {
     let mut policy = Policy::default();
     policy.set(Resource::Fuel, Limit::Finite(0));
-    let code = run(compile(&Local, "0", CompileOptions::default(), &policy)).unwrap();
+    let code = run(compile(
+        &Local,
+        include_str!("cases/startup_without_execution_credit.js"),
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
     let pristine = run(Pristine::new(&Local, &policy)).unwrap();
     for realm in [
         Realm::new(&Local, &policy),
@@ -216,7 +234,7 @@ fn colliding_slots_do_not_share_authority() {
     ));
     let code = run(compile(
         &Local,
-        "if ('leak' in api || api.read(42) !== 42) throw 1; api.read",
+        include_str!("cases/colliding_slots_do_not_share_authority.js"),
         CompileOptions::default(),
         &policy,
     ))
@@ -245,7 +263,13 @@ fn colliding_slots_do_not_share_authority() {
         resumed.trusted_restored_object(fresh.id()),
         Err(ExecutionError::Fault(Fault::InvalidState))
     ));
-    let primitive = run(compile(&Local, "0", CompileOptions::default(), &policy)).unwrap();
+    let primitive = run(compile(
+        &Local,
+        include_str!("cases/startup_without_execution_credit.js"),
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
     assert_eq!(run(resumed.execute_object(&primitive)).unwrap(), None);
 }
 
@@ -253,11 +277,7 @@ fn colliding_slots_do_not_share_authority() {
 /// even through a bound proxy, and guest exception handlers cannot catch it.
 #[test]
 fn installed_service_needs_host_permission() {
-    let source = "const proxy = new Proxy(read, { getPrototypeOf() { return null; } });
-                  const saved = Function.prototype.bind.call(proxy, null, 42);
-                  if (Object.getPrototypeOf(saved) !== null) throw 0;
-                  delete globalThis.read;
-                  try { saved(); } catch (e) { 1; }";
+    let source = include_str!("cases/installed_service_needs_host_permission.js");
     let code = run(compile(
         &Local,
         source,
@@ -289,15 +309,16 @@ fn installed_service_needs_host_permission() {
 fn rejected_binding_never_publishes() {
     let policy = Policy::default();
     let options = CompileOptions::default();
-    let source = "const target = {}, fixed = Object.preventExtensions(Object.create(null));
-                  let calls = 0;
-                  const traps = new Proxy({}, { get() { calls++; throw 1; } });
-                  const proxy = new Proxy(target, traps);
-                  fixed;";
+    let source = include_str!("cases/rejected_binding_never_publishes.js");
     let setup = run(compile(&Local, source, options, &policy)).unwrap();
-    let proxy = run(compile(&Local, "proxy", options, &policy)).unwrap();
-    let check = "calls === 0 && !('read' in target) && !('read' in fixed) &&
-                 typeof read === 'function' && read.length === 1";
+    let proxy = run(compile(
+        &Local,
+        include_str!("cases/read_proxy.js"),
+        options,
+        &policy,
+    ))
+    .unwrap();
+    let check = include_str!("cases/rejected_binding_never_publishes_check.js");
     let check = run(compile(&Local, check, options, &policy)).unwrap();
     for policy in [policy, Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);
@@ -325,7 +346,7 @@ fn rejected_binding_never_publishes() {
 /// hosts. Neither carries a service grant or overrides the active limit.
 #[test]
 fn execute_across_services() {
-    let text = "sensor.read(40);";
+    let text = include_str!("cases/execute_across_services.js");
     let opts = CompileOptions::default();
     let source = String::from(text);
     let compiled = run(compile(&Local, &source, opts, &Policy::default())).unwrap();
@@ -395,21 +416,7 @@ fn abstract_module_source() {
     let a = run(realm.install(Some(target), "source", HostBinding::AbstractModuleSource)).unwrap();
     let b = run(realm.install(Some(target), "alias", HostBinding::AbstractModuleSource)).unwrap();
     assert_eq!(a, b);
-    let source = "
-        if ('AbstractModuleSource' in globalThis) throw 1;
-        let c = api.source;
-        if (c !== api.alias || c.prototype.constructor !== c) throw 2;
-        if (c.name !== 'AbstractModuleSource' || c.length !== 0) throw 3;
-        if (Object.getPrototypeOf(c) !== Function.prototype || Object.getPrototypeOf(c.prototype) !== Object.prototype) throw 4;
-        let d = Object.getOwnPropertyDescriptor(c, 'prototype');
-        if (d.writable || d.enumerable || d.configurable) throw 5;
-        let tag = Object.getOwnPropertyDescriptor(c.prototype, Symbol.toStringTag);
-        if (tag.set !== undefined || !tag.configurable || tag.enumerable) throw 6;
-        let fake = { __proto__: c.prototype, [Symbol.toStringTag]: 'Module' };
-        if (tag.get.call(fake) !== undefined || tag.get.call(0) !== undefined) throw 7;
-        try { c(); throw 8; } catch (e) { if (!(e instanceof TypeError)) throw 9; }
-        try { new c(); throw 10; } catch (e) { if (!(e instanceof TypeError)) throw 11; }
-        c;";
+    let source = include_str!("cases/abstract_module_source.js");
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     assert_eq!(run(realm.execute(&program)).unwrap(), Value::Object(a.id()));
 }
@@ -418,17 +425,7 @@ fn abstract_module_source() {
 /// Calling the object still requires a grant, even through a bound function.
 #[test]
 fn web_callable() {
-    let source = "
-        let alias = legacy;
-        if (alias || Boolean(alias) || typeof alias !== 'undefined') throw 1;
-        if (alias != null || undefined != alias || !(alias == undefined) || !(null == alias)) throw 2;
-        if (alias === undefined || alias === null || alias !== legacy || (alias ?? 5) !== alias) throw 3;
-        if (alias?.(4) !== 4) throw 4;
-        let derived = {__proto__: alias};
-        if (!derived || derived == null || typeof derived !== 'object') throw 5;
-        let bound = Function.prototype.bind.call(alias, null, 7);
-        if (!bound || bound == null || typeof bound !== 'function') throw 6;
-        bound();";
+    let source = include_str!("cases/web_callable.js");
     let host = Services::default();
     let policy = Policy::default();
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
@@ -441,7 +438,7 @@ fn web_callable() {
     realm.bind_function(id, None).unwrap();
     let call = run(compile(
         &Local,
-        "bound()",
+        include_str!("cases/web_callable_2.js"),
         CompileOptions::default(),
         &policy,
     ))
@@ -462,7 +459,7 @@ fn suspended_call_excludes_reentry() {
     for policy in [Policy::default(), Policy::permissive()] {
         let program = run(compile(
             &Local,
-            "read(1);",
+            include_str!("cases/suspended_call_excludes_reentry.js"),
             CompileOptions::default(),
             &policy,
         ))
@@ -538,8 +535,8 @@ fn integer_callbacks() {
         ))
         .unwrap()
     };
-    let echo = code("let n= -18446744073709551617n; read(0n) === 0n && read(n) === n");
-    let caught = code("try { read(n) } catch (e) { e === n }");
+    let echo = code(include_str!("cases/integer_callbacks.js"));
+    let caught = code(include_str!("cases/integer_callbacks_2.js"));
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Services::default();
         let realm = Realm::new(&host, &policy);
@@ -568,27 +565,12 @@ fn integer_callbacks() {
 /// Ordinary buffers accept only an absent key. Shared buffers stay attached.
 #[test]
 fn detach_buffer_from_callback() {
-    let source = r"
-        let b = new ArrayBuffer(8);
-        let view = new Uint8Array(b);
-        let get = new DataView(b);
-        let shared = new SharedArrayBuffer(4);
-        let errors=0;
-        try { detach(b, undefined) } catch(e) { if (e instanceof TypeError) errors++ }
-        try { detach(b, 0) } catch(e) { if (e instanceof TypeError) errors++ }
-        try { detach(shared) } catch(e) { if (e instanceof TypeError) errors++ }
-        try { detach(view) } catch(e) { if (e instanceof TypeError) errors++ }
-        if (b.byteLength !== 8 || shared.byteLength !== 4) throw 1;
-        if (detach(b) !== undefined || detach(b) !== undefined) throw 2;
-        try { get.getInt8(0) } catch(e) { if (e instanceof TypeError) errors++ }
-        b.detached && b.byteLength === 0 && view.length === 0 &&
-            view.buffer === b && errors === 5;
-    ";
+    let source = include_str!("cases/detach_buffer_from_callback.js");
     let options = CompileOptions::default();
     let program = run(compile(&Local, source, options, &Policy::default())).unwrap();
     let invalid = run(compile(
         &Local,
-        "try { detach(b) } catch(e) { 1 }",
+        include_str!("cases/detach_buffer_from_callback_2.js"),
         options,
         &Policy::default(),
     ))
@@ -623,16 +605,16 @@ fn web_consumers() {
         };
         run(realm.install(None, "legacy", binding)).unwrap();
         for source in [
-            "typeof legacy === 'undefined' && (legacy && 1) === legacy && (legacy || 7) === 7",
-            "let obj = {}; obj.slot = legacy; obj.slot ??= 2; obj.slot === legacy",
-            "var calls = 0; legacy.valueOf = function() {calls++;return 0}; legacy == null && null == legacy && legacy == undefined && undefined == legacy && calls === 0",
-            "legacy == false && 0 == legacy && calls === 2 && legacy !== false",
-            "!!Object.create(legacy) && typeof Object.create(legacy) === 'object'",
-            "Object.is(legacy, legacy) && !Object.is(legacy, undefined)",
-            "Object.defineProperty(obj, 'hidden', {value:legacy,enumerable:legacy}); !Object.getOwnPropertyDescriptor(obj, 'hidden').enumerable",
-            "Array.isArray([1]) && [1,2].filter(function(){return legacy}).length === 0",
-            "[0,4].filter(legacy)[0] === 4",
-            "Promise.resolve(11).then(legacy); true",
+            include_str!("cases/web_consumers.js"),
+            include_str!("cases/web_consumers_2.js"),
+            include_str!("cases/web_consumers_3.js"),
+            include_str!("cases/web_consumers_4.js"),
+            include_str!("cases/web_consumers_5.js"),
+            include_str!("cases/web_consumers_6.js"),
+            include_str!("cases/web_consumers_7.js"),
+            include_str!("cases/web_consumers_8.js"),
+            include_str!("cases/web_consumers_9.js"),
+            include_str!("cases/web_consumers_10.js"),
         ] {
             let program = run(compile(&Local, source, CompileOptions::default(), &policy))
                 .unwrap_or_else(|err| panic!("{source}: {err:?}"));
@@ -661,28 +643,9 @@ fn script_from_callback() {
         ))
         .unwrap()
     };
-    let setup = code(
-        r#"
-        function caller() {
-            "use strict"; let local=99;
-            return script("var v=12; let lex=30; typeof local==='undefined' && this===globalThis ? v+lex : 0");
-        }
-        caller();
-    "#,
-    );
-    let check = code(
-        r#"
-        let failures=0;
-        try { script("new.target") } catch(e) { if (e instanceof SyntaxError) failures++ }
-        try { script("var leak; let lex=2;") } catch(e) { if (e instanceof SyntaxError) failures++ }
-        try { script("throw globalThis") } catch(e) { if (e===globalThis) failures++ }
-        try { script(0) } catch(e) { if (e instanceof TypeError) failures++ }
-        failures === 4 && !('leak' in globalThis) && !delete v &&
-            !Object.getOwnPropertyDescriptor(globalThis, "v").configurable && v+lex === 42;
-    "#,
-    );
-    let pending =
-        code(r#"let result; Promise.resolve("lex + v + 1").then(script).then(n=>{result=n});"#);
+    let setup = code(include_str!("cases/script_from_callback.js"));
+    let check = code(include_str!("cases/script_from_callback_2.js"));
+    let pending = code(include_str!("cases/script_from_callback_3.js"));
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Services::default();
         host.allow_scripts.store(true, Relaxed);
@@ -690,7 +653,8 @@ fn script_from_callback() {
         let id = run(realm.install(None, "script", SCRIPT)).unwrap();
         assert_eq!(run(realm.execute(&setup)).unwrap(), Value::Number(42.0));
         assert_eq!(run(realm.execute(&check)).unwrap(), Value::Boolean(true));
-        let value = run(realm.execute(&code("'lex + v - 1'"))).unwrap();
+        let value =
+            run(realm.execute(&code(include_str!("cases/script_from_callback_4.js")))).unwrap();
         assert_eq!(
             run(realm.call_object(id, Value::Undefined, &[value])).unwrap(),
             Value::Number(41.0)
@@ -700,7 +664,7 @@ fn script_from_callback() {
         assert!(run(realm.run_next_job()).unwrap());
         assert!(!run(realm.run_next_job()).unwrap());
         assert_eq!(
-            run(realm.execute(&code("result"))).unwrap(),
+            run(realm.execute(&code(include_str!("cases/script_from_callback_5.js")))).unwrap(),
             Value::Number(43.0)
         );
     }
@@ -712,7 +676,7 @@ fn script_from_callback() {
 fn requested_script_requires_current_authority() {
     let code = run(compile(
         &Local,
-        "try { script('42') } catch(e) { 1 }",
+        include_str!("cases/requested_script_requires_current_authority.js"),
         CompileOptions::default(),
         &Policy::default(),
     ))
@@ -775,15 +739,7 @@ fn requested_script_requires_current_authority() {
 /// properties without calling guest code or exposing a proxy target.
 #[test]
 fn inspect_properties() {
-    let source = "
-        function C() {}
-        let o = new C();
-        o.empty = undefined;
-        o.large = 42n;
-        o.proxy = new Proxy(o, { get() { throw 1 } });
-        Object.defineProperty(o, 'effect', { get() { throw 2 } });
-        o;
-    ";
+    let source = include_str!("cases/inspect_properties.js");
     let code = run(compile(
         &Local,
         source,
@@ -852,7 +808,7 @@ fn inspection_limits() {
         .unwrap();
     let code = run(compile(
         &host,
-        "const o = { x: 1 }; Object.defineProperty(o, 'hidden', { value: 2 }); o",
+        include_str!("cases/inspection_limits.js"),
         CompileOptions::default(),
         &policy,
     ))
@@ -905,7 +861,7 @@ fn nested_scripts_use_guest_frames() {
     std::thread::Builder::new()
         .stack_size(128 * 1024)
         .spawn(|| {
-            let source = "let n=128; let body='n===0 ? 42 : (--n, script(body))'; script(body)";
+            let source = include_str!("cases/nested_scripts_use_guest_frames.js");
             let mut policy = Policy::permissive();
             let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
             let host = Services::default();

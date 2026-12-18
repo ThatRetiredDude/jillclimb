@@ -1,0 +1,2 @@
+[Atomics.add(q,0,true), Atomics.xor(b,{},255),
+              Atomics.compareExchange(h,{half},{},{}), Atomics.load(q,0)].join(',')

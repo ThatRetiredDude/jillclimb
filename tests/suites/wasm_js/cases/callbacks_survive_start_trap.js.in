@@ -1,0 +1,10 @@
+
+        const W = WebAssembly, mod = new W.Module(new Uint8Array({bytes:?}));
+        const t = new W.Table({{element: "anyfunc", initial: 1}});
+        function attempt(n) {{
+            try {{ new W.Instance(mod, {{m: {{t, f: () => n}}}}); }}
+            catch (e) {{ if (e instanceof W.RuntimeError) return t.get(0); }}
+        }}
+        const first = attempt(1), second = attempt(2);
+        first() === 1 && second() === 2
+        

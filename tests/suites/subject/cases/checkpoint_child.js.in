@@ -1,0 +1,3 @@
+globalThis.allowed = true; {checkpoint}
+             await 0;
+             Promise.resolve().then(() => 0).then(() => {{ globalThis.observed = allowed; }});

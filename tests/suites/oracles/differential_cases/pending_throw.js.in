@@ -1,0 +1,1 @@
+Promise.resolve().then(()=>probe({b})); throw probe({a})

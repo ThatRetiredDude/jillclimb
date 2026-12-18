@@ -1,0 +1,1 @@
+const value = 42; globalThis.answer = value;

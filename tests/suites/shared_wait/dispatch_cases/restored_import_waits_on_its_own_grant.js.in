@@ -1,0 +1,1 @@
+Atomics.store({name},1,{digit}); Atomics.notify({name},1)

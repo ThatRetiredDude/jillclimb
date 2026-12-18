@@ -1,0 +1,2 @@
+{LOCAL}
+         try{{ joinBlock(null,block); bytes[2]=42; bytes[1]===17; }} catch(e){{ false; }}

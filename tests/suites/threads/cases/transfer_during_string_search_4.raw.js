@@ -1,0 +1,1 @@
+(needle + s).replaceAll(n, 'x') === expected

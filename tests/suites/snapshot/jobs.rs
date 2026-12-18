@@ -11,8 +11,7 @@ use jillclimb::{
 use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
-const OBSERVE: &str = "let observed, rejected=false; \
-    task.then(x=>{observed=x;},x=>{observed=x; rejected=true;});";
+const OBSERVE: &str = include_str!("jobs_cases/observe.js");
 
 struct Case {
     name: &'static str,

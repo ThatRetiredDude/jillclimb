@@ -1,0 +1,1 @@
+{source} const a = Array.from({{length: {n}}}, () => new C());

@@ -1,0 +1,15 @@
+
+        let calls = 0, conversions = 0, answer;
+        const later = {{ valueOf() {{ conversions++; return 0; }} }};
+        const mod = new WebAssembly.Module(new Uint8Array({bytes:?}));
+        const e = new WebAssembly.Instance(mod, {{app: {{
+            call() {{ calls++; return [answer, later]; }}
+        }}}}).exports;
+        answer = e.good;
+        const ok = e.test();
+        answer = e.bad;
+        let caught;
+        try {{ caught = e.test(); }} catch (e) {{ caught = -1; }}
+        answer = null;
+        ok === 0 && caught === 1 && e.test() === 0 && calls === 3 && conversions === 2
+        

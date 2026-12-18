@@ -162,40 +162,9 @@ fn replace_atom(fields: &[Atom], encoding: Encoding, at: usize, replacement: Ato
 /// yield awaits inside the body, while a cold return drains in the caller.
 #[test]
 fn borrowed_async_generator_requests() {
-    let setup = r"
-        let a = globalThis, b = child(), methods = (async function*(){})();
-        let make = b.eval('(async function*(){yield 17})');
-        let warm = make(), queued = make(), end = make(), cold = make();
-        let trace = 0, checks = true;
-        function gate(world) {
-            let pair = world.Promise.withResolvers();
-            Object.defineProperty(pair.promise, 'then', {
-                get() { checks = false; throw 0 }
-            });
-            return pair;
-        }
-        function observe(p, caller, world, value, done, digit) {
-            if (Object.getPrototypeOf(p) !== caller.Promise.prototype) checks = false;
-            p.then(x => {
-                trace = trace * 10 + digit;
-                if (Object.getPrototypeOf(x) !== world.Object.prototype ||
-                    x.value !== value || x.done !== done) checks = false;
-            }, () => { checks = false });
-        }
-        let av = gate(a), bv = gate(b);
-        observe(methods.next.call(warm), a, b, 17, false, 1);
-        observe(methods.next.call(queued), a, b, 17, false, 2);
-        observe(methods.return.call(queued, bv.promise), a, b, 29, true, 5);
-        observe(methods.return.call(queued, bv.promise), a, b, 29, true, 9);
-        observe(methods.next.call(end), a, b, 17, false, 3);
-        observe(methods.return.call(cold, av.promise), a, a, 31, true, 7);
-        observe(cold.next(), b, a, undefined, true, 8);
-    ";
-    let resume = r"
-        observe(methods.return.call(warm, bv.promise), a, b, 29, true, 6);
-        observe(methods.next.call(end), a, a, undefined, true, 4);
-    ";
-    let release = "bv.resolve(29); av.resolve(31);";
+    let setup = include_str!("cases/borrowed_async_generator_requests_setup.js");
+    let resume = include_str!("cases/borrowed_async_generator_requests_resume.js");
+    let release = include_str!("cases/borrowed_async_generator_requests_release.js");
     let host = Services::default();
     let policy = Policy::default();
     for encoding in [None, Some(Encoding::Fixed), Some(Encoding::Varint)] {
@@ -223,8 +192,14 @@ fn borrowed_async_generator_requests() {
             for n in 0..jobs {
                 assert!(run(realm.run_next_job()).unwrap(), "job {n} before {trace}");
             }
-            assert_eq!(eval(&realm, "trace").unwrap(), Value::Number(trace));
-            assert_eq!(eval(&realm, "checks").unwrap(), Value::Boolean(true));
+            assert_eq!(
+                eval(&realm, include_str!("cases/read_trace.js")).unwrap(),
+                Value::Number(trace)
+            );
+            assert_eq!(
+                eval(&realm, include_str!("cases/read_checks.js")).unwrap(),
+                Value::Boolean(true)
+            );
         }
         assert!(!run(realm.run_next_job()).unwrap());
     }
@@ -234,7 +209,12 @@ fn borrowed_async_generator_requests() {
 /// before disposal in a third global.
 #[test]
 fn adopted_callback_realms() {
-    adopted_callbacks("DisposableStack", "moved.dispose();", 1, "log === 'ba'");
+    adopted_callbacks(
+        "DisposableStack",
+        include_str!("cases/adopted_callback_realms.js"),
+        1,
+        include_str!("cases/adopted_callback_realms_2.js"),
+    );
 }
 
 /// The next adoption must enter its own registration realm after an await,
@@ -243,31 +223,17 @@ fn adopted_callback_realms() {
 fn async_adopted_callback_realms() {
     adopted_callbacks(
         "AsyncDisposableStack",
-        "let result = moved.disposeAsync();
-         if (result instanceof owner.Promise) result.then(() => log += '!');",
+        include_str!("cases/async_adopted_callback_realms.js"),
         4,
-        "log === 'ba!'",
+        include_str!("cases/async_adopted_callback_realms_2.js"),
     );
 }
 
 fn adopted_callbacks(name: &str, dispose: &str, jobs: usize, inspect: &str) {
     let setup = format!(
-        r"
-        const other = child(), owner = child(), stack = new {name}();
-        let log = '';
-        const callback = new Proxy(() => {{}}, {{
-            apply(_, receiver, args) {{
-                const realm = args[0] === 'a' ? globalThis : other;
-                log += receiver === undefined && args.length === 1 &&
-                    Object.getPrototypeOf(args) === realm.Array.prototype ? args[0] : '?';
-            }}
-        }});
-        stack.adopt('a', callback);
-        other.{name}.prototype.adopt.call(stack, 'b', callback.bind());
-        const moved = owner.{name}.prototype.move.call(stack);
-        Promise.resolve().then(() => {{ {dispose} }});
-        stack.disposed && !moved.disposed
-        "
+        include_str!("cases/adopted_callbacks_setup.js.in"),
+        name = name,
+        dispose = dispose
     );
     compare_restored_jobs(&setup, jobs, inspect);
 }
@@ -276,102 +242,28 @@ fn adopted_callbacks(name: &str, dispose: &str, jobs: usize, inspect: &str) {
 /// realm. A dormant reaction selects a different realm when it settles.
 #[test]
 fn captured_job_realms() {
-    let setup = r"
-        let a = child(), b = child(), log = '';
-        let pending = a.Promise.withResolvers();
-        let pair = Proxy.revocable(b.Object, {});
-        let f = pair.proxy.bind(null);
-        function failure(mark, owner) {
-            return e => { log += Object.getPrototypeOf(e) === owner.TypeError.prototype ? mark : '!' };
-        }
-        a.Promise.resolve().then(f).catch(failure('A', b));
-        a.Promise.resolve({then: f}).catch(failure('B', b));
-        pending.promise.then(f).catch(failure('C', a));
-        pair.revoke();
-        Promise.resolve().then(() => pending.resolve(1));
-        a.Promise.resolve(11).then().then(n => { log += n === 11 ? 'P' : '!' });
-        log === ''
-    ";
-    compare_restored_jobs(setup, 9, "log === 'ABPC'");
+    let setup = include_str!("cases/captured_job_realms_setup.js");
+    compare_restored_jobs(setup, 9, include_str!("cases/captured_job_realms.js"));
 }
 
 /// Without a handler the capability callback runs directly. Its proxy trap
 /// must not receive an argument array from the foreign source promise.
 #[test]
 fn handlerless_reaction_realms() {
-    let setup = r"
-        let source = child(), other = child(), log = '';
-        function attach(p, world, rejected, bound = false) {
-            function callback(mark, owner) {
-                let proxy = new owner.Proxy(source.Object, {
-                    apply(_, receiver, args) {
-                        log += receiver === undefined && args.length === 1 &&
-                            Object.getPrototypeOf(args) === owner.Array.prototype
-                            ? mark + args[0] : '!';
-                    }
-                });
-                return bound ? owner.Function.prototype.bind.call(proxy, undefined) : proxy;
-            }
-            p.constructor = { [Symbol.species]: function(executor) {
-                executor(callback('F', rejected ? source : world),
-                         callback('R', rejected ? world : source));
-            } };
-            // The opposite arm can have a handler in a different realm.
-            const unused = bound ? source.Object : undefined;
-            world.Promise.prototype.then.call(p,
-                rejected ? unused : undefined, rejected ? undefined : unused);
-        }
-        attach(source.Promise.resolve(1), globalThis, false);
-        attach(source.Promise.reject(2), other, true);
-        let a = source.Promise.withResolvers(), b = source.Promise.withResolvers();
-        attach(a.promise, globalThis, false);
-        attach(a.promise, other, false, true);
-        attach(b.promise, other, true, true);
-        attach(b.promise, globalThis, true);
-        Promise.resolve().then(() => { a.resolve(3); b.reject(4) });
-        log === ''
-    ";
-    compare_restored_jobs(setup, 7, "log === 'F1R2F3F3R4R4'");
+    let setup = include_str!("cases/handlerless_reaction_realms_setup.js");
+    compare_restored_jobs(
+        setup,
+        7,
+        include_str!("cases/handlerless_reaction_realms.js"),
+    );
 }
 
 /// Queued jobs retain aliased views and the callee realm across both codecs.
 /// Resizing in a conversion changes live bounds without shifting a negative offset.
 #[test]
 fn borrowed_index_jobs() {
-    let setup = r#"
-        let other = child(), log = "", copies = [];
-        function schedule(callee, owner, name) {
-            let b = new owner.ArrayBuffer(4, {maxByteLength: 8});
-            let view = new owner.Uint8Array(b, 1), alias = new owner.Uint8Array(b, 1, 3);
-            view[2] = 7;
-            Promise.resolve().then(() => {
-                let index = { valueOf(){ log += name + "i"; b.resize(8); return -1.9; } };
-                let value = { valueOf(){ log += name + "v"; return 42; } };
-                let replace = callee.Uint8Array.prototype.with;
-                let result = replace.call(view, index, value);
-                if (Object.getPrototypeOf(result) !== callee.Uint8Array.prototype ||
-                    Object.getPrototypeOf(result.buffer) !== callee.ArrayBuffer.prototype ||
-                    result.length !== 3 || result[2] !== 42 || alias[2] !== 7 ||
-                    view.buffer !== alias.buffer || result.buffer === alias.buffer)
-                    throw "copy";
-                let shrink = { valueOf(){ log += name + "s"; b.resize(0); return 11; } };
-                let error;
-                try { replace.call(alias, 0, shrink); }
-                catch (e) { error = e; }
-                if (!error || Object.getPrototypeOf(error) !== callee.RangeError.prototype)
-                    throw "range";
-                let start = { valueOf(){ log += name + "t"; return -2; } };
-                if (callee.String.prototype.slice.call("X\ud800\udc00Y", start) !== "\udc00Y")
-                    throw "slice";
-                copies.push(result);
-            }).catch(e => { log += "!" + String(e); });
-        }
-        schedule(globalThis, other, "A");
-        schedule(other, globalThis, "B");
-        log === ""
-    "#;
-    let inspect = "log === 'AiAvAsAtBiBvBsBt' && copies.length === 2 && \
-                   copies[0][2] === 42 && copies[1][2] === 42";
+    let setup = include_str!("cases/borrowed_index_jobs_setup.js");
+    let inspect = include_str!("cases/borrowed_index_jobs_inspect.js");
     compare_restored_jobs(setup, 4, inspect);
 }
 
@@ -379,27 +271,8 @@ fn borrowed_index_jobs() {
 /// between two private buffer views after the stores and heap are restored.
 #[test]
 fn queued_job_updates_aliased_bigint_views() {
-    let setup = r"
-        let other = child(), key = 18446744073709551615n;
-        let unsigned = new other.BigUint64Array(1);
-        let signed = new BigInt64Array(unsigned.buffer);
-        let values = new Map([[key, unsigned]]), calls = 0;
-        signed[0] = -1n;
-        function update(k) {
-            return delta => {
-                values.get(k)[0] += delta;
-                calls++;
-            };
-        }
-        Promise.resolve(2n).then(update(key));
-        calls === 0 && unsigned[0] === key
-    ";
-    let inspect = r"
-        calls === 1 && signed[0] === 1n && unsigned[0] === 1n &&
-        unsigned.buffer === signed.buffer &&
-        unsigned instanceof other.BigUint64Array &&
-        values.get(18446744073709551615n) === unsigned
-    ";
+    let setup = include_str!("cases/queued_job_updates_aliased_bigint_views_setup.js");
+    let inspect = include_str!("cases/queued_job_updates_aliased_bigint_views_inspect.js");
     compare_restored_jobs(setup, 1, inspect);
 }
 
@@ -452,38 +325,8 @@ fn compare_restored_jobs(setup: &str, count: usize, inspect: &str) {
 /// closures must retain their owners after restore through either codec.
 #[test]
 fn crossed_state() {
-    let setup = r#"
-        let a=child(), b=child(), item=new a.String('ab');
-        let aliased=new b.WeakRef(item), contents=new a.Uint8Array(4);
-        let view=new b.DataView(contents.buffer);
-        let key=a.Symbol.for('key');
-        b[key]=item;
-        let fn=a.Function('let n=0; return () => [globalThis, ++n]')();
-        let gen=b.eval('(function*(){ yield 1; return globalThis })()');
-        new a.RegExp('(p)').exec('p');
-        new b.RegExp('(q)').exec('q');
-        let mapped=a.Function('x', 'return [arguments, ()=>x]')(item);
-        let strict=b.Function('x', '"use strict"; return arguments')(item);
-        view.setUint8(1,27);
-        fn()[1] === 1 && gen.next().value === 1
-    "#;
-    let inspect = r"
-        let pair=fn(), last=gen.next();
-        view.setUint8(0,12);
-        mapped[0][0]=strict;
-        let poison=false;
-        try { strict.callee; } catch(e) { poison=e instanceof b.TypeError; }
-        poison && mapped[1]()===strict && strict[0]===item &&
-        pair[0]===a && pair[1]===2 && pair instanceof a.Array &&
-        last.done && last.value===b && last instanceof b.Object &&
-        aliased instanceof b.WeakRef && aliased.deref()===item &&
-        item instanceof a.String && String(item)==='ab' &&
-        key===Symbol.for('key') && b[key]===item &&
-        contents instanceof a.Uint8Array && view instanceof b.DataView &&
-        view.buffer===contents.buffer && view.buffer instanceof a.ArrayBuffer &&
-        contents[0]===12 && contents[1]===27 &&
-        a.RegExp.$1==='p' && b.RegExp.$1==='q'
-    ";
+    let setup = include_str!("cases/crossed_state_setup.js");
+    let inspect = include_str!("cases/crossed_state_inspect.js");
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Services::default();
         let live = host.start(&policy);
@@ -513,7 +356,11 @@ fn authority_at_admission_and_publication() {
     let policy = Policy::permissive();
     let host = Services::default();
     let realm = host.start(&policy);
-    let Value::Object(id) = eval(&realm, "let g=child(), alias=g.signal; alias").unwrap() else {
+    let Value::Object(id) = eval(
+        &realm,
+        include_str!("cases/authority_at_admission_and_publication.js"),
+    )
+    .unwrap() else {
         panic!("expected child service");
     };
     let mut out = Output::new(Encoding::Fixed);
@@ -544,7 +391,10 @@ fn authority_at_admission_and_publication() {
     ))
     .unwrap();
     assert!(matches!(
-        eval(&denied, "alias()"),
+        eval(
+            &denied,
+            include_str!("cases/authority_at_admission_and_publication_2.js")
+        ),
         Err(ExecutionError::Fault(Fault::MissingCapability(
             Capability::Extension
         )))
@@ -561,7 +411,7 @@ fn authority_at_admission_and_publication() {
     assert_eq!(
         eval(
             &allowed,
-            "alias===g.signal && alias()===42 && g.signal()===42"
+            include_str!("cases/authority_at_admission_and_publication_3.js")
         )
         .unwrap(),
         Value::Boolean(true)
@@ -577,7 +427,11 @@ fn failed_eof_precedes_final_grant_check() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Services::default();
         let live = host.start(&policy);
-        eval(&live, "let g=child(), held={ n: 40 }; g.link=held").unwrap();
+        eval(
+            &live,
+            include_str!("cases/failed_eof_precedes_final_grant_check.js"),
+        )
+        .unwrap();
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let mut out = Output::new(encoding);
             let saved = live.snapshot(&mut out).unwrap();
@@ -599,10 +453,21 @@ fn failed_eof_precedes_final_grant_check() {
             host.grant.store(true, Relaxed);
             let retry = run(Realm::restore(&host, &policy, &saved, &mut out.input())).unwrap();
             assert_eq!(
-                eval(&retry, "g.link.n++; g.link === held && held.n === 41").unwrap(),
+                eval(
+                    &retry,
+                    include_str!("cases/failed_eof_precedes_final_grant_check_2.js")
+                )
+                .unwrap(),
                 Value::Boolean(true)
             );
-            assert_eq!(eval(&live, "g.link.n").unwrap(), Value::Number(40.0));
+            assert_eq!(
+                eval(
+                    &live,
+                    include_str!("cases/failed_eof_precedes_final_grant_check_3.js")
+                )
+                .unwrap(),
+                Value::Number(40.0)
+            );
         }
     }
 }
@@ -614,14 +479,7 @@ fn malformed_realm_links() {
     let policy = Policy::permissive();
     let host = Services::default();
     let live = host.start(&policy);
-    let source = r"
-        let a=child(), b=child();
-        let x=a.eval('(function*(){yield globalThis})()');
-        let y=b.eval('(function*(){yield globalThis})()');
-        let mapped=a.Function('n','return arguments')(1);
-        let unmapped=b.Function('n=2','return arguments')(2);
-        y.next().value===b
-    ";
+    let source = include_str!("cases/malformed_realm_links.js");
     assert_eq!(eval(&live, source).unwrap(), Value::Boolean(true));
 
     let mut out = Output::new(Encoding::Fixed);
@@ -711,7 +569,7 @@ fn malformed_realm_links() {
     ))
     .unwrap();
     assert_eq!(
-        eval(&retry, "x.next().value===a && y.next().done").unwrap(),
+        eval(&retry, include_str!("cases/malformed_realm_links_2.js")).unwrap(),
         Value::Boolean(true)
     );
 }
@@ -720,23 +578,14 @@ fn malformed_realm_links() {
 /// Indirect eval in either realm has no access to those private names.
 #[test]
 fn private_names_follow_the_eval_caller() {
-    let setup = r#"
-        let g = child();
-        let source = '(class { #n=7; read(x) { return eval("x.#n") } indirect(x) { return (0,eval)("x.#n") } })';
-        let C = eval(source), D = g.eval(source);
-        let p = new C(), q = new D();
-        function throwsAs(f, proto) {
-            try { f() } catch (e) { return Object.getPrototypeOf(e) === proto }
-            return false
-        }
-    "#;
+    let setup = include_str!("cases/private_names_follow_the_eval_caller_setup.js");
     let check = |realm: &Realm<'_, Services>| {
         for probe in [
-            "p.read(p) === 7 && q.read(q) === 7",
-            "throwsAs(() => p.read(q), TypeError.prototype)",
-            "throwsAs(() => q.read(p), g.TypeError.prototype)",
-            "throwsAs(() => p.indirect(p), SyntaxError.prototype)",
-            "throwsAs(() => q.indirect(q), g.SyntaxError.prototype)",
+            include_str!("cases/private_names_follow_the_eval_caller.js"),
+            include_str!("cases/private_names_follow_the_eval_caller_2.js"),
+            include_str!("cases/private_names_follow_the_eval_caller_3.js"),
+            include_str!("cases/private_names_follow_the_eval_caller_4.js"),
+            include_str!("cases/private_names_follow_the_eval_caller_5.js"),
         ] {
             assert_eq!(eval(realm, probe).unwrap(), Value::Boolean(true), "{probe}");
         }
@@ -766,21 +615,9 @@ fn private_names_follow_the_eval_caller() {
 /// the wakeup must preserve both the captured value and a detached index.
 #[test]
 fn borrowed_wait_and_mapped_parameter() {
-    let setup = r#"
-        let g = child(), view = new Int32Array(new SharedArrayBuffer(4));
-        g.wait = g.Atomics.waitAsync(view, 0, 0).value;
-        let make = g.Function("x", "return {args: arguments, read: () => x, task: (async () => [await wait, x])()}");
-        let item = make(3), result;
-        item.task.then(a => { result = a });
-        item.args[0] = 5;
-        item.read() === 5 && result === undefined
-    "#;
-    let wake = "item.args[0] = 7; delete item.args[0]; item.args[0] = 9;
-        Atomics.notify(view, 0) === 1 && item.read() === 7 && result === undefined";
-    let observe = "result[0] === 'ok' && result[1] === 7 &&
-        item.args[0] === 9 && item.read() === 7 &&
-        Object.getPrototypeOf(result) === g.Array.prototype &&
-        Object.getPrototypeOf(item.task) === g.Promise.prototype";
+    let setup = include_str!("cases/borrowed_wait_and_mapped_parameter_setup.js");
+    let wake = include_str!("cases/borrowed_wait_and_mapped_parameter_wake.js");
+    let observe = include_str!("cases/borrowed_wait_and_mapped_parameter_observe.js");
     let finish = |realm: &Realm<'_, Services>, pending| {
         if pending {
             assert_eq!(eval(realm, wake).unwrap(), Value::Boolean(true));
@@ -820,19 +657,7 @@ fn borrowed_wait_and_mapped_parameter() {
 /// Firing replaces the timer with two reactions, taking one more slot.
 #[test]
 fn timeout_and_reactions_share_the_restored_job_limit() {
-    let setup = r"
-        let a = child(), b = child(), log = '';
-        let view = new Int32Array(new SharedArrayBuffer(4));
-        a.wait = a.Atomics.waitAsync(view, 0, 0, 2).value;
-        let gen = a.eval('(async function*(){ yield wait })()');
-        gen.next().then(r => { log += !r.done && r.value === 'timed-out' ? 'Y' : '!' });
-        gen.next().then(r => { log += r.done ? 'D' : '!' });
-        let pair = Proxy.revocable(b.Object, {});
-        a.wait.then(pair.proxy).catch(e => { log += e instanceof a.TypeError ? 'A' : '!' });
-        let ready = Promise.resolve().then(pair.proxy);
-        ready.catch(e => { log += e instanceof b.TypeError ? 'B' : '!' });
-        pair.revoke();
-    ";
+    let setup = include_str!("cases/timeout_and_reactions_share_the_restored_job_limit_setup.js");
     for mut policy in [Policy::default(), Policy::permissive()] {
         policy.set(Resource::Jobs, Limit::Finite(5));
         let host = Services::default();
@@ -871,7 +696,11 @@ fn timeout_and_reactions_share_the_restored_job_limit() {
             }
             assert!(!run(restored.run_next_job()).unwrap());
             assert_eq!(
-                eval(&restored, "log === 'BYDA'").unwrap(),
+                eval(
+                    &restored,
+                    include_str!("cases/timeout_and_reactions_share_the_restored_job_limit.js")
+                )
+                .unwrap(),
                 Value::Boolean(true)
             );
             let end = restored.snapshot(&mut Output::new(encoding)).unwrap();
@@ -888,13 +717,7 @@ fn waiter_resolver_owners() {
         let host = Services::default();
         host.clock.set(0);
         let live = host.start(&policy);
-        eval(
-            &live,
-            "let a = child(), b = child(), view = new Int32Array(new SharedArrayBuffer(4));
-             let first = a.Atomics.waitAsync(view, 0, 0).value;
-             let second = b.Atomics.waitAsync(view, 0, 0, 1).value;",
-        )
-        .unwrap();
+        eval(&live, include_str!("cases/waiter_resolver_owners.js")).unwrap();
         let mut original = Output::new(Encoding::Fixed);
         let checkpoint = live.snapshot(&mut original).unwrap();
         assert_eq!(checkpoint.budget().used(Resource::Jobs), 1);
@@ -941,10 +764,7 @@ fn waiter_resolver_owners() {
                 &mut saved.input(),
             ))
             .unwrap();
-            let subscribe = "let events = ''; first.then(v => { events += v; });
-                             second.then(v => { events += v; });
-                             first instanceof a.Promise && second instanceof b.Promise &&
-                             Atomics.notify(view, 0, 1) === 1";
+            let subscribe = include_str!("cases/waiter_resolver_owners_subscribe.js");
             assert_eq!(eval(&restored, subscribe).unwrap(), Value::Boolean(true));
             host.clock.set(1);
             assert_eq!(run(restored.poll_timeout()).unwrap(), Timeout::Fired);
@@ -952,7 +772,7 @@ fn waiter_resolver_owners() {
             assert!(run(restored.run_next_job()).unwrap());
             assert!(!run(restored.run_next_job()).unwrap());
             assert_eq!(
-                eval(&restored, "events === 'oktimed-out'").unwrap(),
+                eval(&restored, include_str!("cases/waiter_resolver_owners_2.js")).unwrap(),
                 Value::Boolean(true)
             );
         }
@@ -965,13 +785,8 @@ fn waiter_resolver_owners() {
 fn reciprocal_realm_links() {
     use Atom::{U8, U32};
 
-    let setup = r"
-        let a=child(), b=child();
-        let f=a.eval('() => globalThis'), g=b.eval('() => globalThis');
-        a.foreign=g;
-        b.foreign=f;
-    ";
-    let inspect = "a.foreign()===b && b.foreign()===a";
+    let setup = include_str!("cases/reciprocal_realm_links_setup.js");
+    let inspect = include_str!("cases/reciprocal_realm_links_inspect.js");
     let policy = Policy::default();
     let host = Services::default();
     let live = host.start(&policy);
@@ -1067,25 +882,8 @@ fn reciprocal_realm_links() {
 /// value keeps its identity while completion uses the new resuming method's realm.
 #[test]
 fn generator_resumer_can_change_after_restore() {
-    let setup = r"
-        let a=child(), b=child();
-        let make=a.eval('(function*(){ try { yield globalThis } finally { yield [globalThis] } })');
-        let other=b.eval('(function*(){})');
-        make.prototype=other.prototype;
-        let gen=make(), here=(function*(){}).prototype;
-        let start=gen.next();
-        let parked=here.return.call(gen,b);
-        Object.getPrototypeOf(start)===a.Object.prototype &&
-        !start.done && start.value===a && !parked.done &&
-        Object.getPrototypeOf(parked)===a.Object.prototype &&
-        parked.value instanceof a.Array && parked.value[0]===a
-    ";
-    let finish = r"
-        let result=gen.next(), completed=here.next.call(gen);
-        result.done && result.value===b && Object.getPrototypeOf(result)===b.Object.prototype &&
-        completed.done && completed.value===undefined && Object.getPrototypeOf(completed)===Object.prototype &&
-        Object.getPrototypeOf(gen)===other.prototype
-    ";
+    let setup = include_str!("cases/generator_resumer_can_change_after_restore_setup.js");
+    let finish = include_str!("cases/generator_resumer_can_change_after_restore_finish.js");
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Services::default();
         let live = host.start(&policy);
@@ -1113,7 +911,11 @@ fn inconsistent_accounting_and_exhaustion_have_distinct_causes() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Services::default();
         let live = host.start(&policy);
-        eval(&live, "let keep=42").unwrap();
+        eval(
+            &live,
+            include_str!("cases/inconsistent_accounting_and_exhaustion_have_distinct_causes.js"),
+        )
+        .unwrap();
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let mut output = Output::new(encoding);
             let checkpoint = live.snapshot(&mut output).unwrap();
@@ -1153,8 +955,14 @@ fn inconsistent_accounting_and_exhaustion_have_distinct_causes() {
                 &mut output.input(),
             ))
             .unwrap();
-            assert_eq!(eval(&retry, "keep").unwrap(), Value::Number(42.0));
-            assert_eq!(eval(&live, "keep").unwrap(), Value::Number(42.0));
+            assert_eq!(
+                eval(&retry, include_str!("cases/read_keep.js")).unwrap(),
+                Value::Number(42.0)
+            );
+            assert_eq!(
+                eval(&live, include_str!("cases/read_keep.js")).unwrap(),
+                Value::Number(42.0)
+            );
         }
     }
 }
@@ -1163,36 +971,7 @@ fn inconsistent_accounting_and_exhaustion_have_distinct_causes() {
 /// Only it enters the callee realm before reading `newTarget.prototype`.
 #[test]
 fn default_constructor_prototype_realm() {
-    let setup = r"
-        let owner = child();
-        let implicit = owner.eval('(class { field = globalThis })');
-        let explicit = owner.eval('(class { constructor() {} })');
-        let reads = 0, parent;
-        const get = new Proxy(function(){}, {
-            apply(t, self, args) {
-                reads++;
-                parent = Object.getPrototypeOf(args);
-                return null;
-            }
-        });
-        const target = new Proxy(function(){}, {get});
-        owner.Array !== Array
-    ";
-    let inspect = r"
-        function revoked(ctor) {
-            const pair = Proxy.revocable(function(){}, {
-                get() { pair.revoke(); return null; }
-            });
-            try { Reflect.construct(ctor, [], pair.proxy); }
-            catch (e) { return Object.getPrototypeOf(e); }
-        }
-        const a = Reflect.construct(implicit, [], target);
-        const first = parent;
-        const b = Reflect.construct(explicit, [], target);
-        reads === 2 && first === owner.Array.prototype && parent === Array.prototype &&
-        a.field === owner && Object.getPrototypeOf(a) === Object.prototype &&
-        Object.getPrototypeOf(b) === Object.prototype &&
-        revoked(implicit) === owner.TypeError.prototype && revoked(explicit) === TypeError.prototype
-    ";
+    let setup = include_str!("cases/default_constructor_prototype_realm_setup.js");
+    let inspect = include_str!("cases/default_constructor_prototype_realm_inspect.js");
     compare_restored_jobs(setup, 0, inspect);
 }

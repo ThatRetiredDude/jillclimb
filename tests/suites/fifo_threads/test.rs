@@ -45,14 +45,7 @@ macro_rules! storage {
     };
 }
 
-const QUEUE: &str = "
-    var trace=0;
-    Promise.resolve().then(() => {
-        trace=1;
-        try {trace += new ArrayBuffer(8).byteLength;} catch (e) {trace=101;}
-    }).then(() => {trace++;}, () => {trace=201;});
-    Promise.resolve().then(() => {trace*=2;});
-    trace;";
+const QUEUE: &str = include_str!("cases/queue.js");
 
 #[derive(Default)]
 struct Service {
@@ -250,7 +243,7 @@ fn check_restored_queue(source: &str) {
         .unwrap()
     };
     let setup = compile_script(source);
-    let read = compile_script("trace;");
+    let read = compile_script(include_str!("cases/check_restored_queue.js"));
     for policy in [Policy::default(), Policy::permissive()] {
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let realm = Realm::new(&original, &policy);
@@ -295,23 +288,7 @@ fn restored_job_handoff_keeps_exclusive_state() {
 /// final input. Recovery must restore that input and deliver exactly once.
 #[test]
 fn restored_aggregate_delivery_keeps_exclusive_state() {
-    check_restored_queue(
-        r#"
-        var trace=0;
-        const reason={};
-        function C(exec) {
-            exec(result => {
-                if (result[0].status !== "rejected" || result[0].reason !== reason)
-                    throw 1;
-                trace++;
-                try { trace += new ArrayBuffer(8).byteLength; } catch (e) { trace=101; }
-                Promise.resolve().then(() => {trace++;});
-            }, e => {trace=201;});
-        }
-        C.resolve = value => value;
-        Promise.allSettled.call(C, [Promise.reject(reason)]);
-        Promise.resolve().then(() => {trace*=2;});
-        trace;
-    "#,
-    );
+    check_restored_queue(include_str!(
+        "cases/restored_aggregate_delivery_keeps_exclusive_state.js"
+    ));
 }

@@ -42,7 +42,7 @@ fn snapshots_resume_in_isolation() {
     let policy = Policy::default();
     let program = run(compile(
         &Local,
-        "1 + 2 * 3;",
+        include_str!("round_trip_cases/snapshots_resume_in_isolation.js"),
         CompileOptions::default(),
         &policy,
     ))
@@ -108,22 +108,8 @@ fn snapshots_resume_in_isolation() {
 /// codecs restore the original property keys, characters and spent fuel.
 #[test]
 fn interleaved_strings() {
-    let initial = r"
-        let text = '', prefix = '', lookup = {};
-        for (let i = 0; i < 16; ++i) {
-            text += String.fromCodePoint(65536 + i, 0xdfff, 0).repeat(32);
-            if (i === 7) prefix = text;
-        }
-        lookup[prefix] = text;
-    ";
-    let more = r"
-        let branched = prefix + String.fromCharCode(64, 65);
-        lookup[text.slice(0, 1024)] === text && text.length === 2048
-            && branched.length === 1026 && branched.endsWith('@A')
-            && text.codePointAt(1024) === 65544 && text.codePointAt(2044) === 65551
-            && text.charCodeAt(2046) === 0xdfff && text.charCodeAt(2047) === 0
-            && prefix + text.slice(1024) === text
-    ";
+    let initial = include_str!("round_trip_cases/interleaved_strings.js");
+    let more = include_str!("round_trip_cases/interleaved_strings_2.js");
     let policy = Policy::default();
     let start = run(compile(&Local, initial, CompileOptions::default(), &policy)).unwrap();
     let resume = run(compile(&Local, more, CompileOptions::default(), &policy)).unwrap();
@@ -156,12 +142,8 @@ fn interleaved_strings() {
 #[test]
 fn append_to_an_interior_string_view() {
     let policy = Policy::default();
-    let source = "const raw = 'abc', view = raw.slice(0, 2);";
-    let resume = r"
-        let key = view + 'x';
-        let another = 'xyz'.substring(0, 2) + 'w';
-        key === 'abx' && view === 'ab' && raw === 'abc' && another === 'xyw'
-    ";
+    let source = include_str!("round_trip_cases/append_to_an_interior_string_view.js");
+    let resume = include_str!("round_trip_cases/append_to_an_interior_string_view_resume.js");
     let start = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     let resume = run(compile(&Local, resume, CompileOptions::default(), &policy)).unwrap();
     for encoding in [Encoding::Fixed, Encoding::Varint] {
@@ -186,20 +168,8 @@ fn append_to_an_interior_string_view() {
 /// be extended or branched with identical text and resource consumption.
 #[test]
 fn shared_strings() {
-    let initial = r"
-        let s = '\uD800', old = '';
-        for (var i = 0; i < 2048; ++i) {
-            s += 'XY';
-            if (i === 127) old = s;
-        }
-        s += '\uD800';
-    ";
-    let more = r"
-        s += '\uDC00';
-        s.length === 4099 && old.length === 257 && old === s.slice(0, 257)
-            && old + 'Z' === '\uD800' + 'XY'.repeat(128) + 'Z'
-            && s.charCodeAt(0) === 0xd800 && s.codePointAt(4097) === 0x10000
-    ";
+    let initial = include_str!("round_trip_cases/shared_strings.js");
+    let more = include_str!("round_trip_cases/shared_strings_2.js");
     let policy = Policy::default();
     let start = run(compile(&Local, initial, CompileOptions::default(), &policy)).unwrap();
     let finish = run(compile(&Local, more, CompileOptions::default(), &policy)).unwrap();
@@ -270,7 +240,7 @@ fn initialized_heap() {
     let policy = Policy::default();
     let program = run(compile(
         &Local,
-        r"'\uD800test'",
+        include_str!("round_trip_cases/initialized_heap.js"),
         CompileOptions::default(),
         &policy,
     ))
@@ -325,7 +295,7 @@ fn restore_on_small_stack() {
     let policy = Policy::default();
     let program = run(compile(
         &Local,
-        "function f(n){return n+1;} Promise.resolve(1).then(f); 'restored'",
+        include_str!("round_trip_cases/restore_on_small_stack.js"),
         CompileOptions::default(),
         &policy,
     ))
@@ -364,8 +334,12 @@ fn aliases_survive_in_isolation() {
     let policy = Policy::default();
     let compile_script =
         |text| run(compile(&Local, text, CompileOptions::default(), &policy)).unwrap();
-    let setup = compile_script("let left = {}; let right = left; left.count = 41; right.count");
-    let step = compile_script("right.count += 1; left.count");
+    let setup = compile_script(include_str!(
+        "round_trip_cases/aliases_survive_in_isolation.js"
+    ));
+    let step = compile_script(include_str!(
+        "round_trip_cases/aliases_survive_in_isolation_2.js"
+    ));
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         let original = Realm::new(&Local, &policy);
         assert_eq!(run(original.execute(&setup)).unwrap(), Value::Number(41.0));
@@ -392,38 +366,15 @@ fn aliases_survive_in_isolation() {
 fn refilled_indices_survive_two_snapshots() {
     let policy = Policy::default();
     let script = |text| run(compile(&Local, text, CompileOptions::default(), &policy)).unwrap();
-    let setup = script(
-        "
-        const items = [0, 1, 2], alias = items, tag = Symbol();
-        items.a = 10;
-        items[4294967295] = 20;
-        items[tag] = 30;
-        delete items[1];
-        items[1] = 4;
-        items.length = 1;
-        items.length === 1 && !('1' in alias) && !('2' in alias)
-    ",
-    );
-    let refill = script(
-        "
-        const box = { ref: alias };
-        Object.defineProperty(alias, '1', { get() { return box; }, configurable: true });
-        alias[2] = alias;
-        delete alias.a;
-        alias.a = 40;
-        items.length === 3 && items[1] === box && items[2] === alias
-    ",
-    );
-    let verify = script(
-        "
-        const keys = Reflect.ownKeys(items);
-        items === alias && items[1].ref === alias[2] && items[1] === box &&
-          items.a === 40 && items[4294967295] === 20 && items[tag] === 30 &&
-          keys.length === 7 && keys[6] === tag &&
-          keys.slice(0, 6).join() === '0,1,2,length,4294967295,a' &&
-          Object.keys(items).join() === '0,2,4294967295,a'
-    ",
-    );
+    let setup = script(include_str!(
+        "round_trip_cases/refilled_indices_survive_two_snapshots.js"
+    ));
+    let refill = script(include_str!(
+        "round_trip_cases/refilled_indices_survive_two_snapshots_2.js"
+    ));
+    let verify = script(include_str!(
+        "round_trip_cases/refilled_indices_survive_two_snapshots_3.js"
+    ));
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         let original = Realm::new(&Local, &policy);
         assert_eq!(run(original.execute(&setup)).unwrap(), Value::Boolean(true));
@@ -460,7 +411,7 @@ fn promise_reactions() {
     let policy = Policy::default();
     let setup = run(compile(
         &Local,
-        "let task = Promise.resolve(21).then().then(); task",
+        include_str!("round_trip_cases/promise_reactions.js"),
         CompileOptions::default(),
         &policy,
     ))
@@ -516,19 +467,9 @@ fn promise_reactions() {
 fn background_promise_between_turns() {
     let policy = Policy::default();
     let [start, resolve, inspect] = [
-        "let release, trace = '';
-         const gate = new Promise(resolve => { release = resolve; });
-         async function work(seed) {
-             trace += 'start';
-             const delta = await gate;
-             trace += '/wake';
-             return seed + delta;
-         }
-         work(40).then(n => { trace += '/' + n; });
-         Promise.resolve().then(() => { trace += '/queued'; });
-         trace === 'start'",
-        "release(2); release(99); trace === 'start/queued'",
-        "trace === 'start/queued/wake/42'",
+        include_str!("round_trip_cases/background_promise_between_turns.js"),
+        include_str!("round_trip_cases/background_promise_between_turns_2.js"),
+        include_str!("round_trip_cases/background_promise_between_turns_3.js"),
     ]
     .map(|source| run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap());
     for encoding in [Encoding::Fixed, Encoding::Varint] {
@@ -581,11 +522,11 @@ fn closure_jobs_across_programs() {
         let original = Realm::new(&Local, &policy);
         execute(
             &original,
-            "function Counter(x){this.add=n=>x+=n;} const c=new Counter(40);",
+            include_str!("round_trip_cases/closure_jobs_across_programs.js"),
         );
         execute(
             &original,
-            "const step=c.add; let trace=0; Promise.resolve(1).then(step).then(n=>{trace=n;});",
+            include_str!("round_trip_cases/closure_jobs_across_programs_2.js"),
         );
         let mut output = Output::new(encoding);
         let checkpoint = original.snapshot(&mut output).unwrap();
@@ -618,13 +559,34 @@ fn closure_jobs_across_programs() {
         ))
         .unwrap();
         for realm in [&original, &restored] {
-            assert_eq!(execute(realm, "step === c.add"), Value::Boolean(true));
+            assert_eq!(
+                execute(
+                    realm,
+                    include_str!("round_trip_cases/closure_jobs_across_programs_3.js")
+                ),
+                Value::Boolean(true)
+            );
             assert!(run(realm.run_next_job()).unwrap());
             assert!(run(realm.run_next_job()).unwrap());
             assert!(!run(realm.run_next_job()).unwrap());
-            assert_eq!(execute(realm, "trace"), Value::Number(41.0));
-            assert_eq!(execute(realm, "c.add(1)"), Value::Number(42.0));
-            assert_eq!(execute(realm, "step(1)"), Value::Number(43.0));
+            assert_eq!(
+                execute(realm, include_str!("round_trip_cases/read_trace.js")),
+                Value::Number(41.0)
+            );
+            assert_eq!(
+                execute(
+                    realm,
+                    include_str!("round_trip_cases/closure_jobs_across_programs_4.js")
+                ),
+                Value::Number(42.0)
+            );
+            assert_eq!(
+                execute(
+                    realm,
+                    include_str!("round_trip_cases/closure_jobs_across_programs_5.js")
+                ),
+                Value::Number(43.0)
+            );
         }
         let mut before = Output::new(encoding);
         let mut after = Output::new(encoding);
@@ -645,7 +607,7 @@ fn invalid_closure_references() {
     let original = Realm::new(&Local, &policy);
     let program = run(compile(
         &Local,
-        "(n => n + 1)",
+        include_str!("round_trip_cases/invalid_closure_references.js"),
         CompileOptions::default(),
         &policy,
     ))
@@ -722,7 +684,7 @@ fn module_captures() {
     let policy = Policy::default();
     let globals = run(compile(
         &Local,
-        "let next, read;",
+        include_str!("round_trip_cases/module_captures.js"),
         CompileOptions::default(),
         &policy,
     ))
@@ -733,21 +695,21 @@ fn module_captures() {
     };
     let module = run(compile(
         &Local,
-        "export let value=41; next=step; read=()=>value; export function step(){return ++value;}",
+        include_str!("round_trip_cases/module_captures_2.js"),
         options,
         &policy,
     ))
     .unwrap();
     let next = run(compile(
         &Local,
-        "next()",
+        include_str!("round_trip_cases/module_captures_3.js"),
         CompileOptions::default(),
         &policy,
     ))
     .unwrap();
     let read = run(compile(
         &Local,
-        "read()",
+        include_str!("round_trip_cases/module_captures_4.js"),
         CompileOptions::default(),
         &policy,
     ))
@@ -796,11 +758,9 @@ fn bigint_references() {
     let policy = Policy::default();
     let compile_script =
         |text| run(compile(&Local, text, CompileOptions::default(), &policy)).unwrap();
-    let setup = compile_script(
-        "let n = BigInt('-18446744073709551617'); let obj = { n: n }; Promise.resolve(n).then(v => { obj.settled = v; }); n",
-    );
-    let step = compile_script("obj.n === n && n === BigInt('-18446744073709551617')");
-    let settled = compile_script("obj.settled === n");
+    let setup = compile_script(include_str!("round_trip_cases/bigint_references.js"));
+    let step = compile_script(include_str!("round_trip_cases/bigint_references_2.js"));
+    let settled = compile_script(include_str!("round_trip_cases/bigint_references_3.js"));
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         let original = Realm::new(&Local, &policy);
         let Value::BigInt(id) = run(original.execute(&setup)).unwrap() else {
@@ -852,7 +812,7 @@ fn invalid_bigint_references() {
     let policy = Policy::permissive();
     let program = run(compile(
         &Local,
-        "let n = 42n; let box = { n: n }; Promise.resolve(n); n",
+        include_str!("round_trip_cases/invalid_bigint_references.js"),
         CompileOptions::default(),
         &policy,
     ))
@@ -919,7 +879,7 @@ fn restored_function_scope() {
     let program = run(compile(
         &Local,
         // The first invocation must escape so its scope survives a return.
-        "(function() { let arrow; return function() { return arrow ??= () => this; }; })()",
+        include_str!("round_trip_cases/restored_function_scope.js"),
         CompileOptions::default(),
         &policy,
     ))
@@ -990,7 +950,7 @@ fn strict_receiver() {
     let policy = Policy::default();
     let program = run(compile(
         &Local,
-        "(function() { 'use strict'; return () => this; }).call(7)",
+        include_str!("round_trip_cases/strict_receiver.js"),
         CompileOptions::default(),
         &policy,
     ))
@@ -1028,18 +988,20 @@ fn constructor_scope_and_wrong_target() {
         let code = run(compile(&Local, src, CompileOptions::default(), &policy)).unwrap();
         run(original.execute(&code)).unwrap()
     };
-    let Value::Object(class) =
-        eval("class C {constructor(){this.show=()=>this}} var obj=new C(); C")
-    else {
+    let Value::Object(class) = eval(include_str!(
+        "round_trip_cases/constructor_scope_and_wrong_target.js"
+    )) else {
         panic!()
     };
-    let Value::Object(arrow) = eval("obj.show") else {
+    let Value::Object(arrow) = eval(include_str!("round_trip_cases/read_obj_show.js")) else {
         panic!()
     };
-    let Value::String(string) = eval("'z'") else {
+    let Value::String(string) = eval(include_str!(
+        "round_trip_cases/constructor_scope_and_wrong_target_2.js"
+    )) else {
         panic!()
     };
-    let object = eval("obj");
+    let object = eval(include_str!("round_trip_cases/read_obj.js"));
     for format in [Encoding::Fixed, Encoding::Varint] {
         let mut data = Output::new(format);
         let checkpoint = original.snapshot(&mut data).unwrap();
@@ -1126,7 +1088,7 @@ fn checkpoint_construction_needs_only_cancellation() {
 fn private_typed_array_elements() {
     const SECRET: u8 = 91;
     // An intentional read checks that the marker is detectable in this format.
-    const READ: &str = "(globalThis.saved = Object.getOwnPropertyDescriptor(p, '0').value) > 0";
+    const READ: &str = include_str!("round_trip_cases/private_read.raw.js");
     let policy = Policy::default();
     let mut leaks = Vec::new();
     for (view, marker) in [
@@ -1135,42 +1097,34 @@ fn private_typed_array_elements() {
     ] {
         for probe in [
             READ,
-            "Object.keys(a).length === 1",
-            "Object.keys(p).length === 1",
-            "(() => { let n = 0; for (let k in a) n++; return n === 1; })()",
-            "(() => { let n = 0; for (let k in p) n++; return n === 1; })()",
-            "new Proxy(a, {get() {}})[0] === undefined",
-            "Reflect.ownKeys(new Proxy(a, {ownKeys() {return [];}})).length === 0",
-            "!Reflect.has(new Proxy(a, {has() {return false;}}), '0')",
-            "Reflect.deleteProperty(new Proxy(a, {deleteProperty() {return true;}}), '0')",
-            "Reflect.defineProperty(new Proxy(a, {defineProperty() {return true;}}), '0', {value: 2n})",
-            "Reflect.set(new Proxy(a, {set() {return true;}}), '0', 2n)",
-            "!Reflect.set(a, '0', 2n, Object.freeze({}))",
-            "!Reflect.set({0: 2n}, '0', 2n, new Proxy(a, {defineProperty() {return false;}}))",
-            "!Object.isFrozen(Object.preventExtensions(p))",
-            "!Object.isSealed(Object.preventExtensions(p))",
-            "a.__lookupGetter__('0') === undefined",
-            "p.__lookupSetter__('0') === undefined",
-            "a.propertyIsEnumerable('0')",
-            "Object.hasOwn(p, '0')",
-            "!Object.hasOwn(Object.assign({}, hidden), '0')",
-            "!Object.hasOwn(Object.defineProperties({}, hidden), '0')",
-            "!Object.hasOwn({...hidden}, '0')",
-            "Iterator.zipKeyed(hidden).next().done",
+            include_str!("round_trip_cases/private_keys.raw.js"),
+            include_str!("round_trip_cases/private_proxy_keys.raw.js"),
+            include_str!("round_trip_cases/private_for_in.raw.js"),
+            include_str!("round_trip_cases/private_proxy_for_in.raw.js"),
+            include_str!("round_trip_cases/private_get.raw.js"),
+            include_str!("round_trip_cases/private_own_keys.raw.js"),
+            include_str!("round_trip_cases/private_has.raw.js"),
+            include_str!("round_trip_cases/private_delete.raw.js"),
+            include_str!("round_trip_cases/private_define.raw.js"),
+            include_str!("round_trip_cases/private_set.raw.js"),
+            include_str!("round_trip_cases/private_set_frozen.raw.js"),
+            include_str!("round_trip_cases/private_set_refused.raw.js"),
+            include_str!("round_trip_cases/private_frozen.raw.js"),
+            include_str!("round_trip_cases/private_sealed.raw.js"),
+            include_str!("round_trip_cases/private_lookup_getter.raw.js"),
+            include_str!("round_trip_cases/private_lookup_setter.raw.js"),
+            include_str!("round_trip_cases/private_enumerable.raw.js"),
+            include_str!("round_trip_cases/private_has_own.raw.js"),
+            include_str!("round_trip_cases/private_assign.raw.js"),
+            include_str!("round_trip_cases/private_define_properties.raw.js"),
+            include_str!("round_trip_cases/private_spread.raw.js"),
+            include_str!("round_trip_cases/private_zip_keyed.raw.js"),
         ] {
             let script = format!(
-                r#"
-            const a = new {view}(1);
-            const bytes = new Uint8Array(a.buffer);
-            bytes.fill({SECRET});
-            const p = new Proxy(a, {{}});
-            const hidden = new Proxy(a, {{
-                getOwnPropertyDescriptor() {{ return {{ configurable: true }}; }}
-            }});
-            const result = {probe};
-            bytes.fill(0);
-            result
-        "#
+                include_str!("round_trip_cases/private_typed_array_elements.js.in"),
+                view = view,
+                SECRET = SECRET,
+                probe = probe
             );
             let program =
                 run(compile(&Local, &script, CompileOptions::default(), &policy)).unwrap();

@@ -28,23 +28,24 @@ fn script(realm: &Realm<'_, Local>, source: &str) -> Value {
 #[test]
 fn standalone() {
     let realm = Realm::new(&Local, &Policy::default());
-    script(&realm, "let value=99; let saved;");
-    let source = "
-        if (this !== undefined || (() => this)() !== undefined) throw 1;
-        saved = step;
-        if (value !== undefined) throw 2;
-        { var value = 40; } var value;
-        export function step() { return ++value; }
-        export { value as current };
-        123;
-    ";
+    script(&realm, include_str!("cases/standalone.js"));
+    let source = include_str!("cases/standalone_2.js");
     assert_eq!(
         run(realm.execute(&program(source, Goal::Module))).unwrap(),
         Value::Undefined
     );
-    assert_eq!(script(&realm, "saved()"), Value::Number(41.0));
-    assert_eq!(script(&realm, "saved()"), Value::Number(42.0));
-    assert_eq!(script(&realm, "value"), Value::Number(99.0));
+    assert_eq!(
+        script(&realm, include_str!("cases/standalone_3.js")),
+        Value::Number(41.0)
+    );
+    assert_eq!(
+        script(&realm, include_str!("cases/standalone_3.js")),
+        Value::Number(42.0)
+    );
+    assert_eq!(
+        script(&realm, include_str!("cases/standalone_4.js")),
+        Value::Number(99.0)
+    );
 }
 
 /// The temporal dead zone, const and strict stores apply during evaluation.
@@ -53,9 +54,15 @@ fn standalone() {
 fn lexical_errors() {
     let realm = Realm::new(&Local, &Policy::default());
     for (source, expected) in [
-        ("typeof value; export let value=1;", ErrorKind::Reference),
-        ("export const value=1; value=2;", ErrorKind::Type),
-        ("absent=1; export default 0;", ErrorKind::Reference),
+        (
+            include_str!("cases/lexical_errors.js"),
+            ErrorKind::Reference,
+        ),
+        (include_str!("cases/lexical_errors_2.js"), ErrorKind::Type),
+        (
+            include_str!("cases/lexical_errors_3.js"),
+            ErrorKind::Reference,
+        ),
     ] {
         let Err(ExecutionError::Exception(value)) =
             run(realm.execute(&program(source, Goal::Module)))
@@ -64,7 +71,10 @@ fn lexical_errors() {
         };
         assert_eq!(realm.error_kind(value).unwrap(), Some(expected));
     }
-    assert_eq!(script(&realm, "4+5"), Value::Number(9.0));
+    assert_eq!(
+        script(&realm, include_str!("cases/lexical_errors_4.js")),
+        Value::Number(9.0)
+    );
 }
 
 /// Compiled requests grant no authority. Missing loaders are reported
@@ -74,7 +84,10 @@ fn deny_requests() {
     for mut policy in [Policy::default(), Policy::permissive()] {
         policy.set(Resource::Modules, Limit::Finite(1));
         let realm = Realm::new(&Local, &policy);
-        for source in ["throw 1; import 'x';", "export * from './dep';"] {
+        for source in [
+            include_str!("cases/deny_requests.js"),
+            include_str!("cases/deny_requests_2.js"),
+        ] {
             let result = run(realm.execute(&program(source, Goal::Module)));
             assert!(matches!(
                 result,
@@ -84,7 +97,11 @@ fn deny_requests() {
             ));
         }
         assert_eq!(
-            run(realm.execute(&program("export default 42;", Goal::Module))).unwrap(),
+            run(realm.execute(&program(
+                include_str!("cases/deny_requests_3.js"),
+                Goal::Module
+            )))
+            .unwrap(),
             Value::Undefined
         );
     }
@@ -94,7 +111,7 @@ fn deny_requests() {
 /// bounded cumulatively in each independent realm.
 #[test]
 fn module_limits() {
-    let value = program("export const answer = 42;", Goal::Module);
+    let value = program(include_str!("cases/module_limits.js"), Goal::Module);
     for max in 0..=2 {
         let mut policy = Policy::permissive();
         policy.set(Resource::Modules, Limit::Finite(max));
@@ -124,23 +141,16 @@ fn bounded_stack() {
 /// with later calls to closures from the same module instance.
 #[test]
 fn import_meta() {
-    let source = "
-        export function current() { return import.meta; }
-        if (first === import.meta || current() !== import.meta) throw 1;
-        if (Object.getPrototypeOf(import.meta) !== null) throw 2;
-        if (!Object.isExtensible(import.meta)) throw 3;
-        if (Reflect.ownKeys(import.meta).length !== 0) throw 4;
-        first=import.meta; getMeta=current; import.meta.answer = 42;
-    ";
+    let source = include_str!("cases/import_meta.js");
     let module = program(source, Goal::Module);
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);
-        script(&realm, "let first, getMeta;");
+        script(&realm, include_str!("cases/import_meta_2.js"));
         run(realm.execute(&module)).unwrap();
-        script(&realm, "let old=getMeta; first.answer=21;");
+        script(&realm, include_str!("cases/import_meta_3.js"));
         run(realm.execute(&module)).unwrap();
         assert_eq!(
-            script(&realm, "old().answer + getMeta().answer"),
+            script(&realm, include_str!("cases/import_meta_4.js")),
             Value::Number(63.0)
         );
     }
@@ -150,11 +160,11 @@ fn import_meta() {
 /// Subsequent snapshots retain guest-chosen prototypes and alias identity.
 #[test]
 fn metadata_snapshot() {
-    let module = program("access=()=>import.meta;", Goal::Module);
+    let module = program(include_str!("cases/metadata_snapshot.js"), Goal::Module);
     let policy = Policy::default();
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         let realm = Realm::new(&Local, &policy);
-        script(&realm, "let access, saved;");
+        script(&realm, include_str!("cases/metadata_snapshot_2.js"));
         run(realm.execute(&module)).unwrap();
         let mut output = Output::new(encoding);
         let checkpoint = realm.snapshot(&mut output).unwrap();
@@ -166,10 +176,7 @@ fn metadata_snapshot() {
         ))
         .unwrap();
         for instance in [&realm, &restored] {
-            script(
-                instance,
-                "saved=access(); Object.setPrototypeOf(saved,{ inherited: 41 }); saved.own=1;",
-            );
+            script(instance, include_str!("cases/metadata_snapshot_3.js"));
             let mut output = Output::new(encoding);
             let checkpoint = instance.snapshot(&mut output).unwrap();
             let again = run(Realm::restore(
@@ -181,10 +188,7 @@ fn metadata_snapshot() {
             .unwrap();
             for current in [instance, &again] {
                 assert_eq!(
-                    script(
-                        current,
-                        "saved===access() && access().inherited+access().own"
-                    ),
+                    script(current, include_str!("cases/metadata_snapshot_4.js")),
                     Value::Number(42.0)
                 );
             }
@@ -196,10 +200,10 @@ fn metadata_snapshot() {
 /// object, a callable or a reference outside the heap.
 #[test]
 fn invalid_metadata() {
-    let module = program("access=()=>import.meta; first=import.meta;", Goal::Module);
+    let module = program(include_str!("cases/invalid_metadata.js"), Goal::Module);
     let policy = Policy::permissive();
     let realm = Realm::new(&Local, &policy);
-    script(&realm, "let access, first;");
+    script(&realm, include_str!("cases/invalid_metadata_2.js"));
     run(realm.execute(&module)).unwrap();
     let index = |s| {
         let Value::Object(id) = script(&realm, s) else {
@@ -248,27 +252,13 @@ fn invalid_metadata() {
 /// Dynamically compiled text has the Script grammar, even in a module.
 #[test]
 fn metadata_dynamic() {
-    let module = program(
-        r#"
-        export const value = 42;
-        function current() { return import.meta; }
-        access = eval('() => current()');
-        if (eval("this") !== undefined) throw 1;
-        try { eval('import.meta'); throw 2; }
-        catch(e) { if (!(e instanceof SyntaxError)) throw e }
-        try { Function('return import.meta'); throw 3; }
-        catch(e) { if (!(e instanceof SyntaxError)) throw e }
-        saved = current();
-        saved.value = value;
-        "#,
-        Goal::Module,
-    );
+    let module = program(include_str!("cases/metadata_dynamic.js"), Goal::Module);
     for mut policy in [Policy::default(), Policy::permissive()] {
         policy.set(Resource::Modules, Limit::Finite(2));
         let realm = Realm::new(&Local, &policy);
-        script(&realm, "let access, saved;");
+        script(&realm, include_str!("cases/metadata_snapshot_2.js"));
         run(realm.execute(&module)).unwrap();
-        script(&realm, "let before = access; saved.value = -1;");
+        script(&realm, include_str!("cases/metadata_dynamic_2.js"));
         run(realm.execute(&module)).unwrap();
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let mut output = Output::new(encoding);
@@ -282,10 +272,7 @@ fn metadata_dynamic() {
             .unwrap();
             for instance in [&realm, &restored] {
                 assert_eq!(
-                    script(
-                        instance,
-                        "before() !== saved && before().value === -1 && access() === saved && saved.value"
-                    ),
+                    script(instance, include_str!("cases/metadata_dynamic_3.js")),
                     Value::Number(42.0)
                 );
             }

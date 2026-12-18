@@ -1,0 +1,2 @@
+const row = helper.next().value;
+                 row[symbol] === {n} && Object.keys(row).every((k, i) => k === 'k' + i && row[k] === i)

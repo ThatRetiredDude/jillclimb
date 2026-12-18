@@ -417,13 +417,28 @@ fn sharding_is_lossless() {
 fn primitive_comparisons() {
     let s = Subject::new().unwrap();
     for (source, expected) in [
-        ("null", Observed::Null),
-        ("void 0", Observed::Undefined),
-        ("-0", Observed::Number(-0.0)),
-        ("0/0", Observed::Number(-f64::NAN)),
-        (r"'\uDC00'", Observed::String(vec![0xdc00])),
         (
-            "-4294967297n",
+            include_str!("cases/primitive_comparisons.js"),
+            Observed::Null,
+        ),
+        (
+            include_str!("cases/primitive_comparisons_2.js"),
+            Observed::Undefined,
+        ),
+        (
+            include_str!("cases/primitive_comparisons_3.js"),
+            Observed::Number(-0.0),
+        ),
+        (
+            include_str!("cases/primitive_comparisons_4.js"),
+            Observed::Number(-f64::NAN),
+        ),
+        (
+            include_str!("cases/primitive_comparisons_5.js"),
+            Observed::String(vec![0xdc00]),
+        ),
+        (
+            include_str!("cases/primitive_comparisons_6.js"),
             Observed::BigInt {
                 negative: true,
                 words: vec![1, 1],
@@ -436,16 +451,34 @@ fn primitive_comparisons() {
     assert_eq!(text(&[0xdc00]), "[56320]");
     assert_eq!(text(&[0xfffd]), "\"�\"");
     for (source, expected) in [
-        ("0", Observed::Number(-0.0)),
-        ("0n", Observed::Number(0.0)),
-        (r"'\uDC00'", Observed::String(vec![0xfffd])),
-        ("null", Observed::Undefined),
-        ("throw 3", Observed::Number(3.0)),
+        (
+            include_str!("cases/primitive_comparisons_7.js"),
+            Observed::Number(-0.0),
+        ),
+        (
+            include_str!("cases/primitive_comparisons_8.js"),
+            Observed::Number(0.0),
+        ),
+        (
+            include_str!("cases/primitive_comparisons_5.js"),
+            Observed::String(vec![0xfffd]),
+        ),
+        (
+            include_str!("cases/primitive_comparisons.js"),
+            Observed::Undefined,
+        ),
+        (
+            include_str!("cases/primitive_comparisons_9.js"),
+            Observed::Number(3.0),
+        ),
     ] {
         let result = Outcome::compare(s.script(source), &expected);
         assert!(matches!(result, Outcome::Mismatch(_)), "{result:?}");
     }
-    for source in ["({})", "Symbol()"] {
+    for source in [
+        include_str!("cases/primitive_comparisons_10.js"),
+        include_str!("cases/primitive_comparisons_11.js"),
+    ] {
         let handle = s.script(source).unwrap();
         assert!(matches!(
             Outcome::compare(s.script(source), &handle),
@@ -459,7 +492,7 @@ fn primitive_comparisons() {
 fn pending_module() {
     let subject = Subject::new().unwrap();
     let pending = subject.run(jillclimb_subject::Grants::default(), |s| {
-        s.module("await new Promise(() => {});", &[])
+        s.module(include_str!("cases/pending_module.js"), &[])
     });
     assert_eq!(
         Outcome::compare(pending.result, &Observed::Undefined),
@@ -473,7 +506,9 @@ fn pending_module() {
 fn comparison_withholds_detached_rejections() {
     let subject = Subject::new().unwrap();
     let normal = subject.run(jillclimb_subject::Grants::default(), |s| {
-        s.script("Promise.reject('private'); 42;")
+        s.script(include_str!(
+            "cases/comparison_withholds_detached_rejections.js"
+        ))
     });
     assert!(matches!(
         normal.withheld(),
@@ -485,7 +520,10 @@ fn comparison_withholds_detached_rejections() {
         denied
     );
     let thrown = subject.run(jillclimb_subject::Grants::default(), |s| {
-        s.module("await 0; Promise.reject('private'); throw -0;", &[])
+        s.module(
+            include_str!("cases/comparison_withholds_detached_rejections_2.js"),
+            &[],
+        )
     });
     assert!(matches!(thrown.withheld(),
         Some(Err(Error::Throw(None, Observed::Number(n)))) if n.to_bits()==(-0.0_f64).to_bits()));
@@ -497,7 +535,7 @@ fn comparison_withholds_detached_rejections() {
 #[test]
 fn queued_callback_withholds_a_match() {
     let subject = Subject::new().unwrap();
-    let result = subject.script("Promise.resolve().then(() => {throw 1;}); 42;");
+    let result = subject.script(include_str!("cases/queued_callback_withholds_a_match.js"));
     assert_eq!(
         Outcome::compare(result, &Observed::Number(42.0)),
         Outcome::Ambiguous("ReadyJob".into())
@@ -509,7 +547,7 @@ fn queued_callback_withholds_a_match() {
 #[test]
 fn bound_is_distinct_from_host_failure() {
     let s = Subject::new().unwrap();
-    let result = s.script("BigInt.asUintN(9007199254740991, -1n)");
+    let result = s.script(include_str!("cases/bound_is_distinct_from_host_failure.js"));
     assert!(matches!(
         result,
         Err(Error::Throw(Some(jillclimb::ErrorKind::Range), _))
@@ -607,10 +645,7 @@ fn three_calls(subject: &Subject, source: &str) -> Vec<Outcome> {
 #[test]
 fn interrupted_batch() {
     let subject = Subject::with_timeout(Duration::from_secs(2)).unwrap();
-    let replies = three_calls(
-        &subject,
-        "n => { while (n === 2) {} if (globalThis.used) throw 7; globalThis.used = true; return n; }",
-    );
+    let replies = three_calls(&subject, include_str!("cases/interrupted_batch.js"));
     assert!(
         matches!(
             replies.as_slice(),
@@ -626,23 +661,17 @@ fn interrupted_batch() {
 #[test]
 fn batch_final_checks() {
     let subject = Subject::new().unwrap();
-    let replies = three_calls(
-        &subject,
-        "n => { if (n === 2) Promise.reject(7); return n; }",
-    );
+    let replies = three_calls(&subject, include_str!("cases/batch_final_checks.js"));
     for (reply, n) in replies.iter().zip([1.0_f64, 2.0, 3.0]) {
         assert!(matches!(reply, Outcome::Ambiguous(raw)
             if raw.contains("UnhandledRejection") && raw.contains(&format!("{:016x}", n.to_bits()))));
     }
-    let replies = three_calls(&subject, "n => { if (n === 2) throw 7; return n; }");
+    let replies = three_calls(&subject, include_str!("cases/batch_final_checks_2.js"));
     assert!(matches!(
         replies.as_slice(),
         [Outcome::Pass(_), Outcome::Mismatch(_), Outcome::Pass(_)]
     ));
-    let replies = three_calls(
-        &subject,
-        "n => { if (n === 2) { Promise.reject(6); throw 7; } return n; }",
-    );
+    let replies = three_calls(&subject, include_str!("cases/batch_final_checks_3.js"));
     assert!(
         matches!(
             replies.as_slice(), [Outcome::Ambiguous(_), Outcome::Ambiguous(raw), Outcome::Pass(_)]
@@ -660,7 +689,7 @@ fn unsettled_mismatches() {
     let setup = call_batch(
         &subject,
         &[1, 2],
-        |s| s.script("throw 1"),
+        |s| s.script(include_str!("cases/unsettled_mismatches.js")),
         |_, _, _| panic!("setup threw"),
     );
     assert_eq!(setup.len(), 2);
@@ -669,8 +698,8 @@ fn unsettled_mismatches() {
             if raw.contains("Throw") && raw.contains("setup")));
     }
     for script in [
-        "n => { if (n === 2) Promise.reject(1); return 0; }",
-        "n => { if (n === 2) { Promise.reject(1); throw 1; } return 0; }",
+        include_str!("cases/unsettled_batch.js"),
+        include_str!("cases/unsettled_batch_2.js"),
     ] {
         let replies = three_calls(&subject, script);
         assert!(matches!(replies.first(), Some(Outcome::Ambiguous(raw))
@@ -686,7 +715,7 @@ fn batch_infrastructure_failures() {
     let replies = call_batch(
         &expired,
         &[1, 2],
-        |s| s.script("n => n"),
+        |s| s.script(include_str!("cases/batch_infrastructure_failures.js")),
         |_, _, _| panic!("interrupted setup"),
     );
     assert_eq!(replies.len(), 2);
@@ -698,7 +727,7 @@ fn batch_infrastructure_failures() {
     let replies = call_batch(
         &subject,
         &[0, 1],
-        |s| s.script("n => n"),
+        |s| s.script(include_str!("cases/batch_infrastructure_failures.js")),
         |_, _, &n| {
             if n == 0 {
                 Ok(Outcome::Pass(String::new()))

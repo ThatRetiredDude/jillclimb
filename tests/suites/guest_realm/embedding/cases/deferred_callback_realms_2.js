@@ -1,0 +1,1 @@
+other.resolvers && seen === undefined;

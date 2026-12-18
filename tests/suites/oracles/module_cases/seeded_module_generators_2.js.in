@@ -1,0 +1,1 @@
+import {{wrap}} from './1.mjs';const it=wrap({a});log+='Y'+it.next().value;log+='Z'+it.{end}({b}).value;Promise.resolve().then(()=>{{try{{const r=it.next();log+='R'+r.value}}catch(e){{log+='T'+e}}}});globalThis.finish=()=>{{log+='F'+it.next().done}}

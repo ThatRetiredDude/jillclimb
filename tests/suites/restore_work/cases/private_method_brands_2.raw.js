@@ -1,0 +1,1 @@
+#read() { return C.#answer; } read() { return this.#read(); } }

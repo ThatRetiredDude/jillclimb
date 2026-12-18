@@ -1,0 +1,22 @@
+
+        const mod = new WebAssembly.Module(new Uint8Array({bytes:?}));
+        let attempts = 0, failures = 0, successes = 0;
+        function probe() {{
+            try {{ probe(); }} catch (e) {{ if (!(e instanceof RangeError)) throw e; }}
+            if (attempts++ < 24) {{
+                try {{ x.inner(); successes++; }}
+                catch (e) {{ if (!(e instanceof RangeError)) throw e; failures++; }}
+            }}
+        }}
+        const x = new WebAssembly.Instance(mod, {{"": {{
+            outer() {{ probe(); {reply}; }},
+            nested() {{ return 0; }}
+        }}}}).exports;
+        // An exposed memory adds stack checks before native entry. Probe
+        // both paths so an interrupted reply cannot hide behind those checks.
+        const first = x.outer() === 42 && failures && successes;
+        x.mem.buffer;
+        attempts = failures = successes = 0;
+        const result = x.outer();
+        first && failures && successes && result
+        

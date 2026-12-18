@@ -1,0 +1,2 @@
+const rx = /(?<a>x){}/g;
+                   const template = "$<missing>".repeat(512) + "$<a>";

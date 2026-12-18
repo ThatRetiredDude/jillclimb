@@ -1,0 +1,3 @@
+(module
+                (import "{tag}{namespace}" "x" (func))
+                (import "y" "{tag}{field}" (func)))

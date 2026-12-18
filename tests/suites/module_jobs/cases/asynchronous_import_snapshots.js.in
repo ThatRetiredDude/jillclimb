@@ -1,0 +1,1 @@
+globalThis.calls++; await new Promise(r=>{{globalThis.wake=r;}}); {tail}

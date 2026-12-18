@@ -1,0 +1,1 @@
+const api = {{x:{a}, async sum(n) {{ const read = () => this.x; try {{ this.x += await n; }} catch(e) {{ probe(e); }} return read(); }} }}; api.sum(Promise.{settle}({b})).then(n=>probe(n)); api.x={c}; probe(api.x)

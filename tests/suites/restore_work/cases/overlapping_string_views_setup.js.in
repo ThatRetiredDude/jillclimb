@@ -1,0 +1,2 @@
+const text = 'abc💡'.repeat({}); let last = text;
+                     for (let i = 1; i <= {count}; ++i) last = text.slice(i, -i);

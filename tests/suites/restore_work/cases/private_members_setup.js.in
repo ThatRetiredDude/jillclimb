@@ -1,0 +1,7 @@
+const obj = {{}};
+         class Base {{ constructor() {{ return obj; }} }}
+         let last;
+         for (let i = 0; i < {n}; i++) {{
+           last = class extends Base {{ #x = i; static read(o) {{ return o.#x; }} }};
+           new last();
+         }}

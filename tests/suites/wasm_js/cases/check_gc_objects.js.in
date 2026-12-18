@@ -1,0 +1,14 @@
+
+        const module = new WebAssembly.Module(new Uint8Array({bytes:?}));
+        const exports = new WebAssembly.Instance(module).exports;
+        const other = child();
+        const check = other.Function("value", `
+            function rejected(operation) {{
+                try {{ operation(); }}
+                catch (error) {{ return Object.getPrototypeOf(error) === TypeError.prototype; }}
+                return false;
+            }}
+            {body}
+        `);
+        other.TypeError !== TypeError && check(exports.object()) && check(exports.array())
+        

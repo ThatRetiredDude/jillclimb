@@ -33,38 +33,7 @@ fn test(source: &str) -> Result<Value, AgentError> {
 /// the worker, whose script cannot observe the parent's globals.
 #[test]
 fn concurrent_updates() {
-    let result = test(
-        r#"
-        const a = $262.agent;
-        const block = new SharedArrayBuffer(8);
-        const v = new Int32Array(block);
-        v[0] = 13;
-        globalThis.parentSecret = 17;
-        for (let i = 0; i < 4; i++) {
-            a.start(`
-                const a = $262.agent;
-                if (typeof parentSecret !== 'undefined' || a.start !== undefined ||
-                    a.received !== undefined || a.bind !== undefined) throw 1;
-                a.receiveBroadcast(function(block, id) {
-                    if (id !== -42 || arguments.length !== 2) throw 2;
-                    const v = new Int32Array(block);
-                    for (let j = 0; j < 100; j++) Atomics.add(v, 0, 1);
-                    a.report(Atomics.add(v, 1, 1));
-                    a.leaving();
-                });`);
-        }
-        a.broadcast(block, -42);
-        for (let j = 0; j < 100; j++) Atomics.add(v, 0, 1);
-        const observed = [];
-        while (observed.length < 4) {
-            const r = a.getReport();
-            if (r === null) a.sleep(1);
-            else observed.push(r);
-        }
-        observed.sort().join() === '0,1,2,3' && v[0] === 513 && v[1] === 4 &&
-            a.getReport() === null && a.report === undefined && a.bind === undefined;
-    "#,
-    );
+    let result = test(include_str!("cases/concurrent_updates.js"));
     assert_eq!(result.unwrap(), Value::Boolean(true));
 }
 
@@ -72,33 +41,7 @@ fn concurrent_updates() {
 /// each before the parent proceeds, and receives exact signed `BigInt` tags.
 #[test]
 fn repeated_broadcast() {
-    let result = test(
-        r#"
-        const a = $262.agent;
-        const block = new SharedArrayBuffer(8, { maxByteLength: 16 });
-        const v = new Int32Array(block);
-        a.start(`
-            const a = $262.agent;
-            a.receiveBroadcast(function(first, id) {
-                if (id !== -9007199254740993n || !first.growable) throw 1;
-                first.grow(16);
-                const view = new Int32Array(first);
-                view[3] = 27;
-                a.receiveBroadcast(function(second, zero) {
-                    if (zero !== 0 || second.byteLength !== 16) throw 2;
-                    new Int32Array(second)[3] += 2;
-                    a.report(view[3]);
-                    a.leaving();
-                });
-            });
-        `);
-        a.broadcast(block, -9007199254740993n);
-        a.broadcast(block);
-        let r;
-        while ((r = a.getReport()) === null) a.sleep(1);
-        r === '29' && v[3] === 29;
-    "#,
-    );
+    let result = test(include_str!("cases/repeated_broadcast.js"));
     assert_eq!(result.unwrap(), Value::Boolean(true));
 }
 
@@ -106,29 +49,7 @@ fn repeated_broadcast() {
 /// and cannot inject source. Empty messages and an empty queue differ.
 #[test]
 fn reports_and_clock() {
-    let result = test(
-        r#"
-        const a = $262.agent;
-        if (a.getReport() !== null) throw 1;
-        a.start(`
-            const a = $262.agent;
-            let calls = 0;
-            const before = a.monotonicNow();
-            a.sleep(3);
-            if (a.monotonicNow() - before < 3) throw 2;
-            a.report('');
-            a.report({toString() { calls++; return String.fromCharCode(0xD800,0) + ');throw 3;'; }});
-            a.report(calls);
-            a.leaving();
-        `);
-        const read = function () {
-            let r;
-            while ((r = a.getReport()) === null) a.sleep(1);
-            return r;
-        };
-        read() === '' && read() === '\ud800\u0000);throw 3;' && read() === '1';
-    "#,
-    );
+    let result = test(include_str!("cases/reports_and_clock.js"));
     assert_eq!(result.unwrap(), Value::Boolean(true));
 }
 
@@ -137,23 +58,23 @@ fn reports_and_clock() {
 #[test]
 fn negative_controls() {
     assert!(matches!(
-        test("$262.agent.start('function (');"),
+        test(include_str!("cases/negative_controls.js")),
         Err(AgentError::Compilation(_))
     ));
     assert!(matches!(
-        test("$262.agent.start('');"),
+        test(include_str!("cases/negative_controls_2.js")),
         Err(AgentError::MissingLeave)
     ));
     assert!(matches!(
-        test("$262.agent.start('$262.agent.report(3); $262.agent.leaving(); throw 7;');"),
+        test(include_str!("cases/negative_controls_3.js")),
         Err(AgentError::Execution(ExecutionError::Exception(_)))
     ));
     assert!(matches!(
-        test("$262.agent.start('$262.agent.receiveBroadcast(() => { $262.agent.leaving() });');"),
+        test(include_str!("cases/negative_controls_4.js")),
         Err(AgentError::MissingBroadcast)
     ));
     assert_eq!(
-        test("$262.agent.getReport() === null;").unwrap(),
+        test(include_str!("cases/negative_controls_5.js")).unwrap(),
         Value::Boolean(true)
     );
 }
@@ -163,14 +84,11 @@ fn negative_controls() {
 #[test]
 fn async_completion() {
     for body in [
-        "await 0; $262.agent.leaving();",
-        "$262.agent.leaving(); await 0; throw 7;",
-        "$262.agent.leaving(); await new Promise(() => {});",
+        include_str!("cases/async_completion.js"),
+        include_str!("cases/async_completion_2.js"),
+        include_str!("cases/async_completion_3.js"),
     ] {
-        let source = format!(
-            "$262.agent.start(`$262.agent.receiveBroadcast(async () => {{ {body} }});`);
-             $262.agent.broadcast(new SharedArrayBuffer(0)); true;"
-        );
+        let source = format!(include_str!("cases/async_completion.js.in"), body = body);
         let result = test(&source);
         if body.contains("throw") {
             assert!(matches!(result, Err(AgentError::Rejected)), "{result:?}");
@@ -190,19 +108,22 @@ fn async_completion() {
 #[test]
 fn bounded_services() {
     for source in [
-        "$262.agent.start('x'.repeat(65537))",
-        "$262.agent.start(`$262.agent.report('x'.repeat(257)); $262.agent.leaving()`)",
-        "$262.agent.broadcast(new SharedArrayBuffer(65537))",
+        include_str!("cases/bounded_services.js"),
+        include_str!("cases/bounded_services_2.js"),
+        include_str!("cases/bounded_services_3.js"),
     ] {
-        let result = test(&format!("try {{ {source} }} catch (e) {{ }}"));
+        let result = test(&format!(
+            include_str!("cases/bounded_services.js.in"),
+            source = source
+        ));
         assert!(matches!(result, Err(AgentError::Limit)), "{result:?}");
     }
     assert!(matches!(
-        test(r"$262.agent.start('\ud800')"),
+        test(include_str!("cases/bounded_services_4.js")),
         Err(AgentError::InvalidSource)
     ));
     assert!(matches!(
-        test("$262.agent.broadcast(new ArrayBuffer(8))"),
+        test(include_str!("cases/bounded_services_5.js")),
         Err(AgentError::Protocol)
     ));
 }
@@ -222,33 +143,19 @@ fn scheduled_jobs() {
                     run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
                 services.execute(realm, &code).unwrap()
             };
-            execute(
-                "
-            let events = '';
-            setTimeout(() => {
-                events += 'a';
-                Promise.resolve().then(() => events += 'b');
-                setTimeout(() => events += 'd', 0);
-            }, 0);
-            setTimeout(() => events += 'c', 0);
-            Promise.resolve().then(() => events += 'j');
-            let fired = false;
-            const start = $262.agent.monotonicNow();
-            setTimeout(() => fired = $262.agent.monotonicNow() >= start + 3, 3);
-        ",
-            );
+            execute(include_str!("cases/scheduled_jobs.js"));
             services.drain(realm).unwrap();
             services.drain(realm).unwrap();
-            execute("events === 'jabcd' && fired")
+            execute(include_str!("cases/scheduled_jobs_2.js"))
         },
     );
     assert_eq!(outcome.unwrap(), Value::Boolean(true));
     assert!(matches!(
-        test("setTimeout(() => { throw new TypeError() }, 0);"),
+        test(include_str!("cases/scheduled_jobs_3.js")),
         Err(AgentError::Execution(ExecutionError::Exception(_)))
     ));
     assert!(matches!(
-        test("for(let i = 0; i < 129; ++i) setTimeout(() => {}, 0);"),
+        test(include_str!("cases/scheduled_jobs_4.js")),
         Err(AgentError::Limit)
     ));
 }
@@ -257,17 +164,7 @@ fn scheduled_jobs() {
 /// check or a replaced then property.
 #[test]
 fn foreign_promise_rejection() {
-    let result = test(
-        r#"
-        $262.agent.start(`$262.agent.receiveBroadcast(() => {
-            const p = $262.createRealm().global.Promise.reject(42);
-            p.then = function() { throw 99; };
-            $262.agent.leaving();
-            return p;
-        })`);
-        $262.agent.broadcast(new SharedArrayBuffer(8));
-    "#,
-    );
+    let result = test(include_str!("cases/foreign_promise_rejection.js"));
     assert!(matches!(result, Err(AgentError::Rejected)), "{result:?}");
 }
 
@@ -276,9 +173,7 @@ fn foreign_promise_rejection() {
 #[test]
 fn suspended_agent_deadline() {
     let policy = Policy::default();
-    let source = "
-        $262.agent.start('$262.agent.receiveBroadcast(() => $262.agent.leaving())');
-        try { $262.agent.sleep(10000) } catch (error) {}";
+    let source = include_str!("cases/suspended_agent_deadline.js");
     let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     let result = with_agents(
         &policy,
@@ -288,7 +183,7 @@ fn suspended_agent_deadline() {
     );
     assert!(matches!(result, Err(AgentError::Timeout)), "{result:?}");
     assert_eq!(
-        test("$262.agent.getReport() === null").unwrap(),
+        test(include_str!("cases/suspended_agent_deadline_2.js")).unwrap(),
         Value::Boolean(true)
     );
 }
@@ -296,17 +191,7 @@ fn suspended_agent_deadline() {
 /// Altering a promise's prototype does not remove its internal brand.
 #[test]
 fn hidden_pending_promise() {
-    let result = test(
-        r#"
-        $262.agent.start(`$262.agent.receiveBroadcast(() => {
-            const p = new Promise(() => {});
-            Object.setPrototypeOf(p, null);
-            $262.agent.leaving();
-            return p;
-        })`);
-        $262.agent.broadcast(new SharedArrayBuffer(8));
-    "#,
-    );
+    let result = test(include_str!("cases/hidden_pending_promise.js"));
     assert!(matches!(result, Err(AgentError::MissingCompletion)));
 }
 
@@ -314,25 +199,7 @@ fn hidden_pending_promise() {
 /// Sending before it enqueues cannot manufacture an "ok" completion.
 #[test]
 fn synchronous_notification() {
-    let result = test(
-        r"
-        const a = $262.agent;
-        const block = new SharedArrayBuffer(8);
-        const words = new Int32Array(block);
-        if (Atomics.notify(words, 0) !== 0) throw 1;
-        a.start(`$262.agent.receiveBroadcast(block => {
-            const view = new Int32Array(block);
-            $262.agent.report(Atomics.wait(view, 0, 0));
-            $262.agent.leaving();
-        })`);
-        a.broadcast(block);
-        let count;
-        while ((count = Atomics.notify(words, 0)) === 0) a.sleep(1);
-        let message;
-        while ((message = a.getReport()) === null) a.sleep(1);
-        count === 1 && message === 'ok' && Atomics.notify(words, 0) === 0;
-    ",
-    );
+    let result = test(include_str!("cases/synchronous_notification.js"));
     assert_eq!(result.unwrap(), Value::Boolean(true));
 }
 
@@ -340,27 +207,7 @@ fn synchronous_notification() {
 /// Only the matching byte offset consumes the pending waiter.
 #[test]
 fn asynchronous_notification() {
-    let result = test(
-        r"
-        const a = $262.agent;
-        const block = new SharedArrayBuffer(16);
-        const words = new Int32Array(block);
-        a.start(`$262.agent.receiveBroadcast(async block => {
-            const wait = Atomics.waitAsync(new BigInt64Array(block), 1, 0n);
-            $262.agent.report(wait.async);
-            $262.agent.report(await wait.value);
-            $262.agent.leaving();
-        })`);
-        a.broadcast(block);
-        let message;
-        while ((message = a.getReport()) === null) a.sleep(1);
-        if (message !== 'true') throw 1;
-        if (Atomics.notify(words, 1) !== 0) throw 2;
-        if (Atomics.notify(words, 2) !== 1) throw 3;
-        while ((message = a.getReport()) === null) a.sleep(1);
-        message === 'ok' && Atomics.notify(words, 2) === 0;
-    ",
-    );
+    let result = test(include_str!("cases/asynchronous_notification.js"));
     assert_eq!(result.unwrap(), Value::Boolean(true));
 }
 
@@ -371,22 +218,7 @@ fn bounded_request_stack() {
     std::thread::Builder::new()
         .stack_size(256 * 1024)
         .spawn(|| {
-            let result = test(
-                r"
-                function descend(n) {
-                    if (n > 0) return 1 + descend(n - 1);
-                    $262.agent.sleep(1);
-                    return 5;
-                }
-                $262.agent.start('$262.agent.report(2); $262.agent.leaving()');
-                setTimeout(() => {
-                    if (descend(300) !== 305) throw 1;
-                }, 0);
-                let r;
-                while ((r = $262.agent.getReport()) === null) $262.agent.sleep(1);
-                r === '2' && descend(200) === 205;
-            ",
-            );
+            let result = test(include_str!("cases/bounded_request_stack.js"));
             assert_eq!(result.unwrap(), Value::Boolean(true));
         })
         .unwrap()
@@ -400,21 +232,20 @@ fn bounded_request_stack() {
 fn worker_script_completion() {
     let result = |end| {
         test(&format!(
-            "$262.agent.start(`(async () => {{
-            await 0;
-            $262.agent.report(9);
-            $262.agent.leaving();
-            {end};
-        }})()`);
-        let msg;
-        while ((msg = $262.agent.getReport()) === null) $262.agent.sleep(1);
-        msg === '9';"
+            include_str!("cases/worker_script_completion.js.in"),
+            end = end
         ))
     };
-    assert_eq!(result("return 1").unwrap(), Value::Boolean(true));
-    assert!(matches!(result("throw 2"), Err(AgentError::Rejected)));
+    assert_eq!(
+        result(include_str!("cases/worker_script_completion.js")).unwrap(),
+        Value::Boolean(true)
+    );
     assert!(matches!(
-        result("return new Promise(() => {})"),
+        result(include_str!("cases/worker_script_completion_2.js")),
+        Err(AgentError::Rejected)
+    ));
+    assert!(matches!(
+        result(include_str!("cases/worker_script_completion_3.js")),
         Err(AgentError::MissingCompletion)
     ));
 }
@@ -425,15 +256,16 @@ fn worker_script_completion() {
 fn detached_worker_scripts() {
     let worker = |source: &str| {
         test(&format!(
-            "$262.agent.start(`{source}; $262.agent.leaving();`); true;"
+            include_str!("cases/detached_worker_scripts.js.in"),
+            source = source
         ))
     };
     for source in [
-        "Promise.reject(7)",
-        "Promise.resolve().then(() => { throw 8 })",
-        "Promise.reject(8).then(() => 8)",
-        "void (async () => { await 0; throw 9 })()",
-        "let p = $262.createRealm().global.Promise.reject(9); Object.setPrototypeOf(p, null)",
+        include_str!("cases/detached_worker_scripts.js"),
+        include_str!("cases/detached_worker_scripts_2.js"),
+        include_str!("cases/detached_worker_scripts_3.js"),
+        include_str!("cases/detached_worker_scripts_4.js"),
+        include_str!("cases/detached_worker_scripts_5.js"),
     ] {
         assert!(matches!(
             worker(source),
@@ -441,9 +273,9 @@ fn detached_worker_scripts() {
         ));
     }
     for source in [
-        "Promise.reject(7).catch(() => {})",
-        "let p = Promise.reject(8); Promise.resolve().then(() => { p.catch(() => {}) })",
-        "let p = $262.createRealm().global.Promise.reject(9); p.catch(() => {})",
+        include_str!("cases/detached_worker_scripts_6.js"),
+        include_str!("cases/detached_worker_scripts_7.js"),
+        include_str!("cases/detached_worker_scripts_8.js"),
     ] {
         assert_eq!(worker(source).unwrap(), Value::Boolean(true));
     }
@@ -453,21 +285,7 @@ fn detached_worker_scripts() {
 /// the last report, even if the parent already threw an expected error.
 #[test]
 fn detached_after_report() {
-    let result = test(
-        r"
-        const a = $262.agent;
-        a.start(`$262.agent.receiveBroadcast(async () => {
-            await 0;
-            $262.agent.report(11);
-            $262.agent.leaving();
-            Promise.resolve().then(() => { throw 12 });
-        })`);
-        a.broadcast(new SharedArrayBuffer(0));
-        let report;
-        while ((report = a.getReport()) === null) a.sleep(1);
-        if (report === '11') throw new TypeError();
-        ",
-    );
+    let result = test(include_str!("cases/detached_after_report.js"));
     assert!(matches!(result, Err(AgentError::UnhandledRejection)));
 }
 
@@ -476,14 +294,7 @@ fn detached_after_report() {
 #[test]
 fn worker_signals_stay_local() {
     let policy = Policy::default();
-    let source = r"
-        $262.agent.start(
-            `print('Test262:AsyncTestComplete'); $262.agent.report(7); $262.agent.leaving();`
-        );
-        let msg;
-        while ((msg = $262.agent.getReport()) === null) $262.agent.sleep(1);
-        msg === '7';
-    ";
+    let source = include_str!("cases/worker_signals_stay_local.js");
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     let signal = with_agents(
         &policy,
@@ -500,12 +311,8 @@ fn worker_signals_stay_local() {
 
     for final_signal in ["Test262:AsyncTestComplete", "Test262:AsyncTestFailure:late"] {
         let source = format!(
-            "$262.agent.start(`
-                 print('Test262:AsyncTestComplete');
-                 $262.agent.leaving();
-                 Promise.resolve().then(() => print('{final_signal}'));
-             `);
-             print('Test262:AsyncTestComplete');"
+            include_str!("cases/worker_signals_stay_local.js.in"),
+            final_signal = final_signal
         );
         let result = test(&source);
         assert!(matches!(result, Err(AgentError::Rejected)), "{result:?}");
@@ -519,35 +326,15 @@ fn overlapping_requests_keep_waiters_and_faults_separate() {
     let policy = Policy::default();
     let script =
         |source: &str| run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
-    let begin = script(
-        r"
-        const a = $262.agent;
-        const block = new SharedArrayBuffer(8);
-        const words = new Int32Array(block);
-        function read() {
-            let message;
-            while ((message = a.getReport()) === null) a.sleep(1);
-            return message;
-        }
-        a.start(`$262.agent.receiveBroadcast(async block => {
-            const view = new Int32Array(block);
-            const pending = Atomics.waitAsync(view, 0, 0);
-            $262.agent.report(pending.async);
-            if (await pending.value !== 'ok') throw 1;
-            const mark = Atomics.add(view, 1, 1);
-            $262.agent.report(mark);
-            $262.agent.leaving();
-            if (mark === 72) Promise.resolve().then(() => { throw 2; });
-        });`);
-        a.broadcast(block);
-        read() === 'true';
-        ",
-    );
-    let fail = script("Atomics.store(words, 1, 72); Atomics.notify(words, 0);");
-    let finish = script(
-        "a.getReport() === null && Atomics.load(words, 1) === 0 &&
-         Atomics.notify(words, 0) === 1 && read() === '0' && Atomics.load(words, 1) === 1;",
-    );
+    let begin = script(include_str!(
+        "cases/overlapping_requests_keep_waiters_and_faults_separate.js"
+    ));
+    let fail = script(include_str!(
+        "cases/overlapping_requests_keep_waiters_and_faults_separate_2.js"
+    ));
+    let finish = script(include_str!(
+        "cases/overlapping_requests_keep_waiters_and_faults_separate_3.js"
+    ));
     let ready = Value::Boolean(true);
     let timeout = Duration::from_secs(5);
     let (failed, answer) = with_agents(
@@ -593,12 +380,17 @@ fn request_deadlines() {
     let template = run(Pristine::new(&Services::default(), &policy)).unwrap();
     let expired = Services::new(Deadline::new(Duration::ZERO));
     assert!(matches!(
-        run(compile(&expired, "function", options, &policy)),
+        run(compile(
+            &expired,
+            include_str!("cases/request_deadlines.raw.js"),
+            options,
+            &policy
+        )),
         Err(CompileError::Fault(Fault::Cancelled))
     ));
     for source in [
-        "try { for (;;) {} } catch (e) { 42; }",
-        "Promise.resolve().then(() => { for (;;) {} });",
+        include_str!("cases/request_deadlines_2.js"),
+        include_str!("cases/request_deadlines_3.js"),
     ] {
         let code = run(compile(&Local, source, options, &policy)).unwrap();
         let services = Services::new(Deadline::new(Duration::from_millis(100)));
@@ -614,7 +406,13 @@ fn request_deadlines() {
     }
     let services = Services::default();
     let realm = Realm::from_template(&services, &policy, &template);
-    let code = run(compile(&services, "6 * 7", options, &policy)).unwrap();
+    let code = run(compile(
+        &services,
+        include_str!("cases/request_deadlines_4.js"),
+        options,
+        &policy,
+    ))
+    .unwrap();
     assert_eq!(
         services.execute(&realm, &code).unwrap(),
         Value::Number(42.0)
@@ -636,13 +434,13 @@ fn guest_timers() {
             services.execute(&realm, &code).unwrap()
         };
         assert_eq!(
-            eval("$guestTimeout(120); $guestTimeout()"),
+            eval(include_str!("cases/guest_timers.js")),
             Value::Number(120.0)
         );
         let remaining = services.deadline().remaining().unwrap();
         assert!(remaining <= timeout.unwrap_or(Duration::from_secs(120)));
         assert_eq!(
-            eval("$guestTimeout(-1); $guestTimeout()"),
+            eval(include_str!("cases/guest_timers_2.js")),
             Value::Number(-1.0)
         );
         assert_eq!(services.deadline().remaining().is_some(), timeout.is_some());
@@ -668,7 +466,7 @@ fn blocked_agent_deadline() {
     let policy = conformance_policy();
     let code = run(compile(
         &Local,
-        "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0)",
+        include_str!("cases/blocked_agent_deadline.js"),
         CompileOptions::default(),
         &policy,
     ))

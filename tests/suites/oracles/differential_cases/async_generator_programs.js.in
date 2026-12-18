@@ -1,0 +1,1 @@
+{results} async function* g(n,f) {{ try {{ return f(yield n); }} catch(e) {{ f(e); return -e; }} finally {{ yield n+1; }} }} const it=g({a},probe); it.next().then(done,fail); it.{op}({b}).then(done,fail); it.next({c}).then(done,fail); probe(false)

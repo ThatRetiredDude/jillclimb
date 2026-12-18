@@ -1,0 +1,5 @@
+const bytes = new Uint8Array({bytes:?});
+           [WebAssembly.compile, WebAssembly.instantiate].filter(method =>
+               method(bytes) instanceof Promise &&
+               Object.getPrototypeOf(method) === Function.prototype
+           ).length

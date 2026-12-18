@@ -1,0 +1,35 @@
+
+        const c = child();
+        const cb = c.eval("(...args) => {{ globalThis.refs = args; }}");
+        const fnProto = c.Function.prototype, arrProto = c.Array.prototype;
+        const errorProto = c.TypeError.prototype;
+        const poison = () => {{ throw "poisoned"; }};
+        const error = c.Error.prototype, object = c.Object.prototype;
+        c.Function = c.Array = c.TypeError = c.Proxy = c.Error = poison;
+        const module = new WebAssembly.Module(new Uint8Array({bytes:?}));
+        const e = new WebAssembly.Instance(module, {{app: {{cb}}}}).exports;
+        e.go();
+        const [first, existing, trap, exception] = c.refs;
+        const pair = first(3), next = pair[1];
+        function throwsHere(fn, arg) {{
+          try {{ fn(arg); }} catch (e) {{ return Object.getPrototypeOf(e) === errorProto; }}
+          return false;
+        }}
+        let failures = 0;
+        if (Object.getPrototypeOf(first) !== fnProto) failures |= 1;
+        if (existing !== e.outer || Object.getPrototypeOf(e.outer) !== Function.prototype) failures |= 2;
+        if (pair[0] !== 3 || Object.getPrototypeOf(pair) !== arrProto) failures |= 4;
+        if (Object.getPrototypeOf(next) !== fnProto || next(12n) !== 12n) failures |= 8;
+        if (!throwsHere(first, Symbol()) || !throwsHere(next, 2)) failures |= 16;
+        if (first.constructor("return globalThis")() !== c) failures |= 32;
+        e.go();
+        if (first !== c.refs[0] || first !== e.get() || first(0)[1] !== next) failures |= 64;
+        try {{ trap(); failures |= 128; }} catch (e) {{
+          if (e.name !== "RuntimeError" ||
+              Object.getPrototypeOf(Object.getPrototypeOf(e)) !== error) failures |= 256;
+        }}
+        try {{ exception(); failures |= 512; }} catch (e) {{
+          if (Object.getPrototypeOf(Object.getPrototypeOf(e)) !== object) failures |= 1024;
+        }}
+        failures
+        

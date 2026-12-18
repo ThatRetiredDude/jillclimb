@@ -1,0 +1,2 @@
+log += "X";
+throw marker;

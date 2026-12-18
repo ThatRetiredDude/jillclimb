@@ -20,7 +20,7 @@ use jillclimb::{
 use jillclimb_cache::import_with_budget;
 use jillclimb_host::{Local, run};
 
-const SOURCE: &str = "{ let x = '🪁'; /abc/; /(🪁)+/du; x; }";
+const SOURCE: &str = include_str!("storage_cases/source.js");
 
 #[derive(Default)]
 struct Storage {

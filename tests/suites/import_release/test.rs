@@ -115,16 +115,22 @@ fn cancelled_release_retires_the_instance() {
         ))
         .unwrap()
     };
-    let enqueue = code(Goal::Script, "import('root')");
+    let enqueue = code(
+        Goal::Script,
+        include_str!("cases/cancelled_release_retires_the_instance.js"),
+    );
     for root in [
-        "import 'leaf'; export const n=42",
-        "import 'leaf'; export const n=await Promise.resolve(42)",
-        "import 'leaf'; throw 17",
-        "import { absent } from 'leaf'",
+        include_str!("cases/cancelled_release_retires_the_instance_2.js"),
+        include_str!("cases/cancelled_release_retires_the_instance_3.js"),
+        include_str!("cases/cancelled_release_retires_the_instance_4.js"),
+        include_str!("cases/cancelled_release_retires_the_instance_5.js"),
     ] {
         let registry = [
             code(Goal::Module, root),
-            code(Goal::Module, "export const value=41"),
+            code(
+                Goal::Module,
+                include_str!("cases/cancelled_release_retires_the_instance_6.js"),
+            ),
         ];
         for policy in [Policy::default(), Policy::permissive()] {
             let realm = Realm::new(&host, &policy);

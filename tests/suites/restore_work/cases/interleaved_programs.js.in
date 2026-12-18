@@ -1,0 +1,1 @@
+function* g(o) {{ with(o) {{ {} x = yield 1; return x; }} }}

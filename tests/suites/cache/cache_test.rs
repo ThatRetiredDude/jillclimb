@@ -151,7 +151,7 @@ fn reject(source: &str, records: &[CacheRecord<'_>]) -> CacheError<TryReserveErr
 /// Execution always uses the receiving realm's limits.
 #[test]
 fn isolated_reuse() {
-    let source = r"function read() { return '\ud800🚀'; } read()";
+    let source = include_str!("cache_cases/isolated_reuse.js");
     let options = CompileOptions::default();
     let policy = Policy::default();
     let temporary = source.to_owned();
@@ -252,7 +252,7 @@ fn identical_source_does_not_prove_identical_code() {
 fn capabilities_belong_to_the_realm() {
     let policy = Policy::permissive();
     let options = CompileOptions::default();
-    let source = "throw Date.now() + Math.random() + Date.now()";
+    let source = include_str!("cache_cases/capabilities_belong_to_the_realm.js");
     let producer = Services::default();
     let compiled = run(compile(&producer, source, options, &policy)).unwrap();
     let imported = run(import_cache(
@@ -325,7 +325,7 @@ fn source_chunks() {
 /// or linked environment crosses the cache boundary.
 #[test]
 fn module_records() {
-    let source = "import 'x'";
+    let source = include_str!("cache_cases/module_records.js");
     let mut h = header(source);
     h.options.goal = Goal::Module;
     h.sections.module_entries = 1;
@@ -1033,7 +1033,7 @@ fn catch_entry() {
 #[test]
 fn restore_rebinds_entropy() {
     restore_service_alias(
-        "let draw = Math.random; draw()",
+        include_str!("cache_cases/restore_rebinds_entropy.js"),
         Capability::Random,
         0.5,
         0.5,
@@ -1044,7 +1044,12 @@ fn restore_rebinds_entropy() {
 /// clock. Restore itself must not choose a provider or read time.
 #[test]
 fn restore_rebinds_clock() {
-    restore_service_alias("let draw = Date.now; draw()", Capability::Clock, 17.0, 29.0);
+    restore_service_alias(
+        include_str!("cache_cases/restore_rebinds_clock.js"),
+        Capability::Clock,
+        17.0,
+        29.0,
+    );
 }
 
 fn restore_service_alias(source: &str, capability: Capability, first: f64, second: f64) {
@@ -1062,7 +1067,7 @@ fn restore_service_alias(source: &str, capability: Capability, first: f64, secon
         .unwrap();
         let resume = run(compile(
             &Local,
-            "try { draw() } catch(e) { 99 }",
+            include_str!("cache_cases/restore_service_alias.js"),
             options,
             &policy,
         ))
@@ -1158,7 +1163,7 @@ fn name_read_history() {
 /// strict program the frame already supplies that fact for every read.
 #[test]
 fn name_read_sites_survive_cache_reuse() {
-    let source = "let key = 8; class C { [key](){} [typeof key](){} [++key](){} } key;";
+    let source = include_str!("cache_cases/name_read_sites_survive_cache_reuse.js");
     let policy = Policy::default();
     for (goal, strict) in [
         (Goal::Script, false),

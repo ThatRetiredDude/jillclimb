@@ -1,0 +1,18 @@
+
+        const W = WebAssembly, mod = new W.Module(new Uint8Array({bytes:?}));
+        const stop = {{}};
+        let calls = 0;
+        function attempt(g, fail) {{
+            try {{
+                new W.Instance(mod, {{m: {{g, get next() {{
+                    calls++;
+                    if (fail) throw stop;
+                    return () => {{}};
+                }} }} }});
+            }} catch (e) {{ return e; }}
+        }}
+        attempt(1, true) === stop && calls === 1 &&
+        attempt(1, false) instanceof W.LinkError && calls === 2 &&
+        attempt(1n, true) instanceof W.LinkError && calls === 2 &&
+        attempt(new W.Global({{value: "i32", mutable: true}})) === undefined && calls === 3
+        

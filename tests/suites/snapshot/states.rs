@@ -11,14 +11,12 @@ use jillclimb_snapshot_examples::{Encoding, Output};
 fn locale_methods_survive_restore() {
     let policy = Policy::default();
     let script = |source| run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
-    let setup = script("typeof Intl === 'object' && delete globalThis.Intl");
-    let check = script(
-        "const v = { toLocaleString() { return arguments.length; } };\
-         typeof Intl === 'undefined' &&\
-         [v].toLocaleString('en', {}) === '2' &&\
-         (2000n).toLocaleString('en') === '2,000' &&\
-         (2000).toLocaleString('en') === '2,000'",
-    );
+    let setup = script(include_str!(
+        "states_cases/locale_methods_survive_restore.js"
+    ));
+    let check = script(include_str!(
+        "states_cases/locale_methods_survive_restore_2.js"
+    ));
     let template = run(Pristine::new(&Local, &policy)).unwrap();
     let live = Realm::from_template(&Local, &policy, &template);
     assert_eq!(run(live.execute(&setup)).unwrap(), Value::Boolean(true));

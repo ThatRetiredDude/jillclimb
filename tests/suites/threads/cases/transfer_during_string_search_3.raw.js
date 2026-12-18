@@ -1,0 +1,1 @@
+s.split(n).length === 2

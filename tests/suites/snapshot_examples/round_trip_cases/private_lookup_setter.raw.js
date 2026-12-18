@@ -1,0 +1,1 @@
+p.__lookupSetter__('0') === undefined

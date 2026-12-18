@@ -1,0 +1,1 @@
+import {{root}} from './0.mjs';export const v=root()+{b};log+='D';

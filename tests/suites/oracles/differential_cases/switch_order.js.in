@@ -1,0 +1,1 @@
+let t=1; switch({stop}) {{ case (t=t*10+2,0): t=t*10+3; default: t=t*10+4; case (t=t*10+5,1): t=t*10+6; }} t

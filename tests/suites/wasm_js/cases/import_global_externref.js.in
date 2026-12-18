@@ -1,0 +1,4 @@
+
+        const W = WebAssembly, mod = new W.Module(new Uint8Array({bytes:?}));
+        new W.Instance(mod, {{m: {{g: 42}}}}).exports.g.value === 42
+        

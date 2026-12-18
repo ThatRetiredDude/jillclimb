@@ -1,0 +1,2 @@
+[Atomics.add(q,0,true), w[1]={}, Atomics.sub(h,{half},3),
+              Atomics.load(q,0)].join(',')

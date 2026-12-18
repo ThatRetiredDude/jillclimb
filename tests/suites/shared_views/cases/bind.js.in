@@ -1,0 +1,1 @@
+var {name}=new SharedArrayBuffer(32,{{maxByteLength:64}}); {name}

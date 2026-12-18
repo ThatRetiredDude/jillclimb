@@ -1,0 +1,7 @@
+
+        var unused = new WebAssembly.Module(new Uint8Array({bytes:?}));
+        var mem = new WebAssembly.Memory({{initial:0}});
+        var tab = new WebAssembly.Table({{initial:0,element:"externref"}});
+        mem.grow(1);
+        tab.grow(1);
+        

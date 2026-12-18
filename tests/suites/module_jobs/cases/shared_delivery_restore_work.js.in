@@ -1,0 +1,5 @@
+let capture, next = 0;
+                 for (let i = 0; i < {scopes}; i++) capture = () => i;
+                 for (let i = 0; i < {deliveries}; i++) {{
+                     import('dep').then(m => {{ if (i === next && m.n === 42) ++next; }});
+                 }}

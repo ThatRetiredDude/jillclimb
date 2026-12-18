@@ -1,0 +1,1 @@
+!Reflect.set(a, '0', 2n, Object.freeze({}))

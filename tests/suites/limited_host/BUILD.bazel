@@ -24,6 +24,7 @@ CASES = {
 host_test(
     name = "exhaustion_test",
     src = "test.rs",
+    compile_data = glob(["cases/*.js"]),
     data = CASES.values(),
     env = {name: "$(rootpath %s)" % path for name, path in CASES.items()},
     deps = [

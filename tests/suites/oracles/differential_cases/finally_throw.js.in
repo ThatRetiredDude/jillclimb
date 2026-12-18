@@ -1,0 +1,1 @@
+try {{ throw {a}; }} finally {{ if ({c}) throw {b}; }}

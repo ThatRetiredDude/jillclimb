@@ -62,22 +62,12 @@ fn script(source: &str) -> Program<Vec<u8>> {
 /// Their reactions run in enqueue order, including after an idle restore.
 #[test]
 fn same_agent_notification_orders_reactions() {
-    let setup = script(
-        "let storage = new SharedArrayBuffer(16);
-         let thin = new Int32Array(storage, 4), wide = new BigInt64Array(storage);
-         let trace = [];
-         let first = Atomics.waitAsync(wide, 1, 0n).value;
-         let second = Atomics.waitAsync(thin, 1, 0).value;
-         let e1 = first.then(v => trace.push('one-' + v));
-         let e2 = second.then(v => trace.push('two-' + v));
-         Promise.resolve().then(() => trace.push('before'));
-         let n1 = Atomics.notify(thin, 1, 1);
-         Promise.resolve().then(() => trace.push('between'));
-         let n2 = Atomics.notify(wide, 1, 1);
-         Promise.resolve().then(() => trace.push('after'));
-         n1 === 1 && n2 === 1 && trace.length === 0",
-    );
-    let trace = script("trace.join(',')");
+    let setup = script(include_str!(
+        "shared_memory_cases/same_agent_notification_orders_reactions.js"
+    ));
+    let trace = script(include_str!(
+        "shared_memory_cases/same_agent_notification_orders_reactions_2.js"
+    ));
     for policy in [Policy::default(), Policy::permissive()] {
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let live = Realm::new(&Local, &policy);
@@ -114,13 +104,9 @@ fn same_agent_notification_orders_reactions() {
 /// a grant, their guest buffers and atomic sequences remain independent.
 #[test]
 fn sharing_code_does_not_share_storage() {
-    let program = script(
-        "let a = new Int32Array(new SharedArrayBuffer(4));
-         for (let i = 0; i < 127; ++i) {
-             if (Atomics.add(a, 0, 1) !== i) throw i;
-         }
-         Atomics.load(a, 0)",
-    );
+    let program = script(include_str!(
+        "shared_memory_cases/sharing_code_does_not_share_storage.js"
+    ));
     for policy in [Policy::default(), Policy::permissive()] {
         let start = Barrier::new(2);
         let agent = || {
@@ -143,10 +129,14 @@ fn sharing_code_does_not_share_storage() {
 #[test]
 fn interleaved_notifications_and_expiry() {
     let notify = [
-        script("Atomics.notify(thin,1,1)"),
-        script("Atomics.notify(wide,2,1)"),
+        script(include_str!(
+            "shared_memory_cases/interleaved_notifications_and_expiry.js"
+        )),
+        script(include_str!(
+            "shared_memory_cases/interleaved_notifications_and_expiry_2.js"
+        )),
     ];
-    let trace = script("trace");
+    let trace = script(include_str!("shared_memory_cases/read_trace.js"));
     // 14 expires a tie. 70 notifies after the deadline but before expiry is polled.
     for seed in (0..12).chain([14, 70]) {
         let mut state = 0x5eed_cafe_u32 ^ seed;
@@ -158,19 +148,11 @@ fn interleaved_notifications_and_expiry() {
         let actions: [u32; 8] = std::array::from_fn(|_| draw());
         // IDs 1 and 3 wait at byte 8, IDs 2 and 4 at byte 16.
         let setup = script(&format!(
-            "let memory = new SharedArrayBuffer(24), trace = 0;
-             let thin = new Int32Array(memory,4), wide = new BigInt64Array(memory);
-             function track(wait, id) {{
-                 if (!wait.async) throw id;
-                 wait.value.then(v => {{
-                     trace = 10*trace + id + (v === 'ok' ? 0 : v === 'timed-out' ? 4 : 10000);
-                 }});
-             }}
-             track(Atomics.waitAsync(wide,1,0n,{first}),1);
-             track(Atomics.waitAsync(thin,3,0,{second}),2);
-             track(Atomics.waitAsync(thin,1,0,{third}),3);
-             track(Atomics.waitAsync(wide,2,0n,{fourth}),4);
-             Atomics.notify(thin,1,1)"
+            include_str!("shared_memory_cases/interleaved_notifications_and_expiry.js.in"),
+            first = first,
+            second = second,
+            third = third,
+            fourth = fourth
         ));
         for policy in [Policy::default(), Policy::permissive()] {
             for encoding in [Encoding::Fixed, Encoding::Varint] {

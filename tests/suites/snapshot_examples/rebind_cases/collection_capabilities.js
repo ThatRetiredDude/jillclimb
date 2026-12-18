@@ -1,0 +1,17 @@
+let ref = new WeakRef(record), bucket = new WeakMap();
+let registry = new FinalizationRegistry(record), weak = new WeakSet();
+let m = new Map(), set = new Set();
+let key = Symbol("key");
+bucket.set(record, record);
+weak.add(key);
+weak.add(record);
+registry.register(key, record, key);
+registry.register(record, 5, key);
+registry.register(record, 7, key);
+m.set(record, 1);
+set.add(record);
+let it = m.keys();
+it.next();
+m.clear();
+m.set(record, 2);
+Promise.resolve(4).then(n => bucket.get(ref.deref())(n));

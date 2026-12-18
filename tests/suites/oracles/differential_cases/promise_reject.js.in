@@ -1,0 +1,1 @@
+Promise.reject({a}).then(null,e=>probe(e)).then(n=>probe(n)); probe({b})

@@ -1,0 +1,13 @@
+let storage = new SharedArrayBuffer(16);
+let thin = new Int32Array(storage, 4), wide = new BigInt64Array(storage);
+let trace = [];
+let first = Atomics.waitAsync(wide, 1, 0n).value;
+let second = Atomics.waitAsync(thin, 1, 0).value;
+let e1 = first.then(v => trace.push("one-" + v));
+let e2 = second.then(v => trace.push("two-" + v));
+Promise.resolve().then(() => trace.push("before"));
+let n1 = Atomics.notify(thin, 1, 1);
+Promise.resolve().then(() => trace.push("between"));
+let n2 = Atomics.notify(wide, 1, 1);
+Promise.resolve().then(() => trace.push("after"));
+n1 === 1 && n2 === 1 && trace.length === 0;

@@ -1,0 +1,2 @@
+const digit = JSON.rawJSON('7'); const text = '"' + 'x'.repeat(4096) + '"';
+           const raw = Array.from({{length: {n}}}, () => JSON.rawJSON(text));

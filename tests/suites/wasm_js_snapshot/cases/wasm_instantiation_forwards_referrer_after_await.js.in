@@ -1,0 +1,4 @@
+const bytes = new Uint8Array({bytes:?});
+           const bindings = Object.defineProperty({{}}, "js", {{
+               get: eval.bind(null, "import('dep'); ({{f: Math.abs}})")
+           }});

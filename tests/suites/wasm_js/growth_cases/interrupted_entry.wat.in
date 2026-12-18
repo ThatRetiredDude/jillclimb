@@ -1,0 +1,10 @@
+(module
+          (import "" "outer" (func $outer (result i32)))
+          (import "" "nested" (func $nested (result i32)))
+          (memory (export "mem") 1 1 shared)
+          (func (export "outer") (result i32)
+            try (result i32) call $outer catch_all i32.const 40 end
+            i32.const 2 i32.add)
+          (func (export "inner") (result i32)
+            try (result i32) {step} catch_all i32.const 40 end
+            i32.const 10 i32.add))

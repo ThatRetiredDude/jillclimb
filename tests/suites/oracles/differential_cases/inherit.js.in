@@ -1,0 +1,1 @@
+let o={{x:{a}}}, p={{__proto__:o}}; p.x+={b}; p.x-o.x

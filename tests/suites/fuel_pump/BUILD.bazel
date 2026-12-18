@@ -12,6 +12,10 @@ host_test(
 host_test(
     name = "guest_work",
     src = "guest_work.rs",
+    compile_data = glob([
+        "guest_work_cases/*.js",
+        "guest_work_cases/*.js.in",
+    ]),
     deps = [
         "//jillclimb",
         "//tests/conformance/host",

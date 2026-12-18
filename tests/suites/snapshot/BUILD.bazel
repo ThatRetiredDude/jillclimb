@@ -26,7 +26,7 @@ host_test(
 host_test(
     name = "jobs",
     src = "jobs.rs",
-    compile_data = ["jobs.tsv"],
+    compile_data = glob(["jobs_cases/*.js"]) + ["jobs.tsv"],
     deps = [
         "//jillclimb",
         "//tests/conformance/host",
@@ -37,7 +37,7 @@ host_test(
 host_test(
     name = "states",
     src = "states.rs",
-    compile_data = ["states.tsv"],
+    compile_data = glob(["states_cases/*.js"]) + ["states.tsv"],
     deps = [
         "//jillclimb",
         "//tests/conformance/host",

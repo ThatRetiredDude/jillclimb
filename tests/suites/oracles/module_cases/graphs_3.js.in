@@ -1,0 +1,1 @@
+import {{v}} from './1.mjs';export function root(){{return {a}}}log+='M'+v

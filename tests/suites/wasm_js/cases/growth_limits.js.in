@@ -1,0 +1,1 @@
+const [a,b] = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array({input:?}))).exports.check(); a === -1 && b === -1n

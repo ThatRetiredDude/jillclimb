@@ -1,0 +1,1 @@
+offer(null,block)===block && inspect(null,block)

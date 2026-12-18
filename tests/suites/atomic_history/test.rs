@@ -14,8 +14,7 @@ use jillclimb::{CompileOptions, Policy, Program, Realm, SharedId, SharedMemory, 
 use jillclimb_host::{Local, run};
 use jillclimb_shared_probe::{Action, Probe, Purpose};
 
-const SETUP: &str = "var block = new SharedArrayBuffer(8), b = new Uint8Array(block),
-    h = new Uint16Array(block), w = new Uint32Array(block), q = new BigUint64Array(block); block";
+const SETUP: &str = include_str!("cases/setup.js");
 
 #[derive(Debug)]
 struct Case {
@@ -44,14 +43,16 @@ impl Case {
     fn programs(&self) -> [Program<Vec<u8>>; 2] {
         let half = self.byte / 2;
         let left = format!(
-            "[Atomics.add(q,0,true), Atomics.xor(b,{},255),
-              Atomics.compareExchange(h,{half},{},{}), Atomics.load(q,0)].join(',')",
-            self.byte, self.expected, !self.expected
+            include_str!("cases/programs.js.in"),
+            self.byte,
+            self.expected,
+            !self.expected,
+            half = half
         );
         let right = format!(
-            "[Atomics.add(q,0,true), w[1]={}, Atomics.sub(h,{half},3),
-              Atomics.load(q,0)].join(',')",
-            self.store
+            include_str!("cases/programs_2.js.in"),
+            self.store,
+            half = half
         );
         [script(&left), script(&right)]
     }
@@ -133,7 +134,7 @@ fn numbers<const N: usize>(realm: &Realm<'_, Probe<'_>>, value: Value) -> [u64; 
 
 fn race(case: &Case, policy: &Policy, second_key: u64) -> History {
     let setup = script(SETUP);
-    let init = script(&format!("w[0]=4294967294; w[1]={}", case.start >> 32));
+    let init = script(&format!(include_str!("cases/race.js.in"), case.start >> 32));
     let mut a = [AtomicU64::new(0)];
     let mut b = [AtomicU64::new(0)];
     let first = SharedMemory::new(&mut a, 8, None).unwrap();
@@ -172,7 +173,7 @@ fn race(case: &Case, policy: &Policy, second_key: u64) -> History {
         });
         handles.map(|handle| handle.join().unwrap())
     });
-    let result = run(realms[0].execute(&script("w.join(',')"))).unwrap();
+    let result = run(realms[0].execute(&script(include_str!("cases/race.js")))).unwrap();
     let [lo, hi] = numbers(&realms[0], result);
     assert!(u32::try_from(lo).is_ok() && u32::try_from(hi).is_ok());
     History {

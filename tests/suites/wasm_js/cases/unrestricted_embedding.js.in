@@ -1,0 +1,2 @@
+const mem = new WebAssembly.Memory({{address:"i64",initial:0n,maximum:137438953472n}});
+           mem.grow(1n) === 0n && WebAssembly.validate(new Uint8Array({bytes:?}))

@@ -1,0 +1,7 @@
+let resolve, calls = 0;
+             const p = new Promise(r => {{ resolve = r; }});
+             const plain = x => {{ calls += x; }};
+             let handler = plain;
+             for (let i = 0; i < {N}; i++) handler = new Proxy(handler, {{}});
+             for (let i = 0; i < {N}; i++) p.then(new Proxy({nested} ? handler : plain, {{}}));
+             resolve(1);

@@ -1,0 +1,1 @@
+function C(x, ...xs) {{ this.get=()=>this.x; this.x=x+xs[0]; return 7; }} new C({a},{b}).get()

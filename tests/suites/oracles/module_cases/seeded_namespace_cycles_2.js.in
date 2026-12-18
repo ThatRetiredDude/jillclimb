@@ -1,0 +1,1 @@
+export * as next from './{next}.mjs';export let n={value};export function add(v){{n+=v}}

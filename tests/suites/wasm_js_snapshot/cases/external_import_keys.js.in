@@ -1,0 +1,13 @@
+
+        var W = WebAssembly, mod = new W.Module(new Uint8Array({bytes:?}));
+        function make(imports) {{ return new W.Instance(mod, {{"":imports}}).exports; }}
+        try {{ make({{x: {{}}, y: new W.Global({{value: "i32"}})}}); }}
+        catch (e) {{ if (!(e instanceof W.LinkError)) throw e; }}
+        var x = {{}}, y = {{}}, inside;
+        var outside = make({{x, get y() {{
+            inside = make({{x, y:x}});
+            return y;
+        }} }});
+        inside.x.value === x && inside.y.value === x &&
+            outside.x.value === x && outside.y.value === y
+        

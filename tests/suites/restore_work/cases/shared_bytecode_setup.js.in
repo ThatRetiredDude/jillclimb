@@ -1,0 +1,3 @@
+function unused(x) {{ {} return x; }}
+         function* g() {{ let x = 42; yield; return x; }}
+         const a = Array.from({{length: {n}}}, () => g()); a.forEach(it => it.next());

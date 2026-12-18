@@ -213,9 +213,7 @@ fn setup<'a>(
     bind: bool,
 ) -> Realm<'a, Scheduler<'a>> {
     let mut realm = Realm::new(host, policy);
-    let script = script(
-        "var a=new Int32Array(new SharedArrayBuffer(8)), b=new BigInt64Array(a.buffer); a.buffer",
-    );
+    let script = script(include_str!("suspend_cases/setup.js"));
     let Some(id) = run(pin!(realm.execute_object(&script))).unwrap() else {
         panic!("expected buffer");
     };
@@ -230,8 +228,12 @@ fn setup<'a>(
 /// suspended execution can resume on another thread and remains exclusive.
 #[test]
 fn subscriptions_are_durable_and_movable() {
-    let wait = script("Atomics.wait(b,0,0n) === 'ok'");
-    let notify = script("Atomics.notify(a,0)");
+    let wait = script(include_str!(
+        "suspend_cases/subscriptions_are_durable_and_movable.js"
+    ));
+    let notify = script(include_str!(
+        "suspend_cases/subscriptions_are_durable_and_movable_2.js"
+    ));
     for policy in [Policy::default(), Policy::permissive()] {
         let mut slots = [WaitSlot::default()];
         let queue = WaitQueue::new(&mut slots);
@@ -290,10 +292,8 @@ fn subscriptions_are_durable_and_movable() {
 /// cannot resolve early, even when the scheduler wakes spuriously.
 #[test]
 fn matching_and_timeouts() {
-    let quick = script(
-        "Atomics.wait(a,0,1,2)==='not-equal' && Atomics.wait(b,0,0n,0)==='timed-out' && Atomics.wait(a,1,0,-Infinity)==='timed-out'",
-    );
-    let delayed = script("Atomics.wait(a,0,0,1.1)==='timed-out'");
+    let quick = script(include_str!("suspend_cases/matching_and_timeouts.js"));
+    let delayed = script(include_str!("suspend_cases/matching_and_timeouts_2.js"));
     for policy in [Policy::default(), Policy::permissive()] {
         let mut slots = [WaitSlot::default()];
         let queue = WaitQueue::new(&mut slots);
@@ -333,8 +333,10 @@ fn matching_and_timeouts() {
 /// Dropping its realm after reuse must leave the new registration intact.
 #[test]
 fn interrupted_suspension() {
-    let wait = script("try {Atomics.wait(a,0,0)} catch(e) {1}");
-    let notify = script("Atomics.notify(a,0)");
+    let wait = script(include_str!("suspend_cases/interrupted_suspension.js"));
+    let notify = script(include_str!(
+        "suspend_cases/subscriptions_are_durable_and_movable_2.js"
+    ));
     for policy in [Policy::default(), Policy::permissive()] {
         let mut slots = [WaitSlot::default()];
         let queue = WaitQueue::new(&mut slots);
@@ -409,7 +411,10 @@ fn interrupted_suspension() {
             );
             if notified {
                 assert_eq!(
-                    eval(&peer, "Atomics.waitAsync(b,0,0n).async"),
+                    eval(
+                        &peer,
+                        include_str!("suspend_cases/interrupted_suspension_2.js")
+                    ),
                     Value::Boolean(true)
                 );
                 drop(owner);
@@ -445,9 +450,12 @@ fn interrupted_suspension() {
 /// kind of wait may publish the stale comparison or leak the staged job.
 #[test]
 fn compare_after_clock_suspension() {
-    let asynchronous =
-        script("var r=Atomics.waitAsync(b,0,0n,2); r.async===false && r.value==='not-equal'");
-    let synchronous = script("Atomics.wait(b,0,0n,2)==='not-equal'");
+    let asynchronous = script(include_str!(
+        "suspend_cases/compare_after_clock_suspension.js"
+    ));
+    let synchronous = script(include_str!(
+        "suspend_cases/compare_after_clock_suspension_2.js"
+    ));
     for mut policy in [Policy::default(), Policy::permissive()] {
         policy.set(Resource::Jobs, Limit::Finite(1));
         let mut slots = [WaitSlot::default()];
@@ -469,19 +477,34 @@ fn compare_after_clock_suspension() {
                     .is_pending()
             );
             assert_eq!(
-                eval(&peer, "a[1]=1; Atomics.notify(a,0)"),
+                eval(
+                    &peer,
+                    include_str!("suspend_cases/compare_after_clock_suspension_3.js")
+                ),
                 Value::Number(0.0)
             );
             assert_eq!(run(task).unwrap(), Value::Boolean(true));
             assert_eq!(
-                eval(&peer, "a[1]=0; Atomics.notify(a,0)"),
+                eval(
+                    &peer,
+                    include_str!("suspend_cases/compare_after_clock_suspension_4.js")
+                ),
                 Value::Number(0.0)
             );
             assert_eq!(
-                eval(&owner, "Atomics.waitAsync(b,0,0n).async"),
+                eval(
+                    &owner,
+                    include_str!("suspend_cases/interrupted_suspension_2.js")
+                ),
                 Value::Boolean(true)
             );
-            assert_eq!(eval(&peer, "Atomics.notify(a,0)"), Value::Number(1.0));
+            assert_eq!(
+                eval(
+                    &peer,
+                    include_str!("suspend_cases/subscriptions_are_durable_and_movable_2.js")
+                ),
+                Value::Number(1.0)
+            );
             assert!(run(pin!(owner.run_next_job())).unwrap());
             assert!(!run(pin!(owner.run_next_job())).unwrap());
         }
@@ -507,7 +530,7 @@ fn timeout_and_remote_notify_have_one_winner() {
         for notify_first in [false, true] {
             eval(
                 &owner,
-                "var log=''; Atomics.waitAsync(a,0,0,1).value.then(v=>log+=v)",
+                include_str!("suspend_cases/timeout_and_remote_notify_have_one_winner.js"),
             );
             host.timer.now.fetch_add(1, SeqCst);
             host.timer.pause_clock.store(true, SeqCst);
@@ -519,16 +542,38 @@ fn timeout_and_remote_notify_have_one_winner() {
                     .is_pending()
             );
             let expected = if notify_first {
-                assert_eq!(eval(&peer, "Atomics.notify(b,0)"), Value::Number(1.0));
+                assert_eq!(
+                    eval(
+                        &peer,
+                        include_str!(
+                            "suspend_cases/timeout_and_remote_notify_have_one_winner_2.js"
+                        )
+                    ),
+                    Value::Number(1.0)
+                );
                 assert_eq!(run(timer).unwrap(), Timeout::Idle);
                 assert!(run(pin!(owner.run_next_job())).unwrap());
-                "log==='ok'"
+                include_str!("suspend_cases/timeout_and_remote_notify_have_one_winner_3.js")
             } else {
                 assert_eq!(run(timer).unwrap(), Timeout::Fired);
-                assert_eq!(eval(&peer, "Atomics.notify(b,0)"), Value::Number(0.0));
-                "log==='timed-out'"
+                assert_eq!(
+                    eval(
+                        &peer,
+                        include_str!(
+                            "suspend_cases/timeout_and_remote_notify_have_one_winner_2.js"
+                        )
+                    ),
+                    Value::Number(0.0)
+                );
+                include_str!("suspend_cases/timeout_and_remote_notify_have_one_winner_4.js")
             };
-            assert_eq!(eval(&owner, "log===''"), Value::Boolean(true));
+            assert_eq!(
+                eval(
+                    &owner,
+                    include_str!("suspend_cases/timeout_and_remote_notify_have_one_winner_5.js")
+                ),
+                Value::Boolean(true)
+            );
             assert!(run(pin!(owner.run_next_job())).unwrap());
             assert!(!run(pin!(owner.run_next_job())).unwrap());
             assert_eq!(eval(&owner, expected), Value::Boolean(true));
@@ -540,7 +585,9 @@ fn timeout_and_remote_notify_have_one_winner() {
 /// Cancellation there cannot retract another agent's selected signal.
 #[test]
 fn cancellation_after_notify_preserves_remote_selection() {
-    let notify = script("try { Atomics.notify(b,0) } catch(e) { false }");
+    let notify = script(include_str!(
+        "suspend_cases/cancellation_after_notify_preserves_remote_selection.js"
+    ));
     for policy in [Policy::default(), Policy::permissive()] {
         let mut slots: [WaitSlot; 2] = Default::default();
         let queue = WaitQueue::new(&mut slots);
@@ -555,10 +602,15 @@ fn cancellation_after_notify_preserves_remote_selection() {
         let peer = setup(&issuing, &policy, &queue, true);
         eval(
             &owner,
-            "var log=''; Atomics.waitAsync(a,0,0).value.then(v=>log+=v)",
+            include_str!("suspend_cases/cancellation_after_notify_preserves_remote_selection_2.js"),
         );
         assert_eq!(
-            eval(&peer, "Atomics.waitAsync(a,0,0).async"),
+            eval(
+                &peer,
+                include_str!(
+                    "suspend_cases/cancellation_after_notify_preserves_remote_selection_3.js"
+                )
+            ),
             Value::Boolean(true)
         );
         issuing.cancel_on_wake.store(true, SeqCst);
@@ -566,16 +618,30 @@ fn cancellation_after_notify_preserves_remote_selection() {
             run(pin!(peer.execute(&notify))),
             Err(ExecutionError::Fault(Fault::Cancelled))
         ));
-        assert_eq!(eval(&owner, "Atomics.notify(a,0)"), Value::Number(0.0));
+        assert_eq!(
+            eval(
+                &owner,
+                include_str!("suspend_cases/subscriptions_are_durable_and_movable_2.js")
+            ),
+            Value::Number(0.0)
+        );
         assert!(run(pin!(owner.run_next_job())).unwrap());
         assert!(run(pin!(owner.run_next_job())).unwrap());
         assert!(!run(pin!(owner.run_next_job())).unwrap());
-        assert_eq!(eval(&owner, "log==='ok'"), Value::Boolean(true));
+        assert_eq!(
+            eval(
+                &owner,
+                include_str!("suspend_cases/timeout_and_remote_notify_have_one_winner_3.js")
+            ),
+            Value::Boolean(true)
+        );
         // Reuse both slots without dropping the notifying realm.
         assert_eq!(
             eval(
                 &owner,
-                "Atomics.waitAsync(a,0,0); Atomics.waitAsync(b,0,0n); Atomics.notify(a,0)"
+                include_str!(
+                    "suspend_cases/cancellation_after_notify_preserves_remote_selection_4.js"
+                )
             ),
             Value::Number(2.0)
         );

@@ -1,0 +1,1 @@
+import {{C as L}} from './1.mjs';import {{C as R}} from './2.mjs';const x=new L(),y=new R();x.add({a});y.add({b});Promise.resolve().then(()=>{{log+=x.has(x);log+=x.has(y);log+=y.has(x)}});globalThis.finish=()=>{{log+='F'+x.add(1)+'R'+y.add(2)}}

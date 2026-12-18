@@ -1,0 +1,1 @@
+{results} async function* g() {{ probe(9); }} const it=g(); it.return({{then(resolve,reject){{probe(0);{settle}({a});}}}}).then(done,fail); probe({b})

@@ -1,0 +1,8 @@
+function Base() {{}}
+         const item = new Base();
+         let chain = Function.prototype, outer = Base;
+         for (let i = 0; i < {depth}; ++i) chain = Object.create(chain);
+         for (let i = 0; i < {wrappers}; ++i) {{
+             outer = Function.prototype.bind.call(outer, null);
+             Object.setPrototypeOf(outer, Object.create(chain));
+         }}

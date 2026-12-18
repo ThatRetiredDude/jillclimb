@@ -1,0 +1,1 @@
+(module (tag (param i32)) (func try catch 0 end))

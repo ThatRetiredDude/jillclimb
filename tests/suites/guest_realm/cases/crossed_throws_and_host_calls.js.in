@@ -1,0 +1,1 @@
+var caught = false; try {{ {expression}; }} catch (e) {{ caught = e instanceof g.TypeError && !(e instanceof TypeError); }} caught

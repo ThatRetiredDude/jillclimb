@@ -20,9 +20,8 @@ use jillclimb::{
 use jillclimb_host::{Local, RealmSlot, Wakes, poll, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
-const SCRIPT: &str =
-    "var count = 19; try { count += pause(23); } catch (e) { count = -11; throw e; } count";
-const IMPORT: &str = "var count = 0; import('dep').then(m => count += m.step); count";
+const SCRIPT: &str = include_str!("cases/script.js");
+const IMPORT: &str = include_str!("cases/import.js");
 
 #[derive(Default)]
 struct Agent {
@@ -200,8 +199,8 @@ fn transfer_suspended_extension() {
 }
 
 fn check_transfer(script: &Program<Vec<u8>>) {
-    let read = program("count", Goal::Script);
-    let other = program("var count = 97; count", Goal::Script);
+    let read = program(include_str!("cases/read_count.js"), Goal::Script);
+    let other = program(include_str!("cases/check_transfer.js"), Goal::Script);
     for policy in [Policy::default(), Policy::permissive()] {
         for action in [Action::Resume, Action::Throw, Action::Cancel, Action::Drop] {
             let host = Agent {
@@ -265,34 +264,11 @@ fn check_transfer(script: &Program<Vec<u8>>) {
 #[test]
 fn transfer_during_iterator_close() {
     let script = program(
-        r"
-        const cause = {};
-        let trace = '';
-        const left = {
-            next(){ return {value: undefined} },
-            return(){ trace += 'L'; throw 1 }
-        };
-        const middle = {
-            next(){ return {get value(){ trace += 'M'; throw cause }} },
-            return(){ trace += '!' }
-        };
-        const right = {
-            next(){ trace += '!' },
-            get return(){
-                trace += 'R';
-                pause(42);
-                return function(){ trace += this === right ? 'r' : '!'; return 0 };
-            }
-        };
-        const it = Iterator.zip([left, middle, right], {mode:'strict'});
-        let caught;
-        try { it.next() } catch(e) { caught = e }
-        caught === cause && it.next().done && it.return().done
-        ",
+        include_str!("cases/transfer_during_iterator_close.js"),
         Goal::Script,
     );
     let read = program(
-        "trace === 'MRrL' ? 1 : trace === 'MRL' ? 2 : 0",
+        include_str!("cases/transfer_during_iterator_close_2.js"),
         Goal::Script,
     );
     for policy in [Policy::default(), Policy::permissive()] {
@@ -394,7 +370,10 @@ fn execution_and_allocation_credit() {
     policy.set(Resource::Fuel, Limit::Finite(0));
     policy.set(Resource::MemoryBytes, Limit::Finite(0));
     let realm = Realm::new(&host, &policy);
-    let script = program("let count = 41; ++count", Goal::Script);
+    let script = program(
+        include_str!("cases/execution_and_allocation_credit.js"),
+        Goal::Script,
+    );
     let mut task = pin!(realm.execute(&script));
     start(task.as_mut());
     busy(&realm, &script);
@@ -423,8 +402,7 @@ fn single_step_through_host_call_and_allocation() {
     let realm = Realm::new(&host, &policy);
     install(&realm);
     let script = program(
-        "var n = 0; for (let i = 0; i < 10; ++i) ++n;
-         n += pause(32); var b = new Uint8Array(4194304); b[0] = n; b[0]",
+        include_str!("cases/single_step_through_host_call_and_allocation.js"),
         Goal::Script,
     );
     let wakes = Arc::new(Wakes::default());
@@ -468,7 +446,7 @@ fn stop_a_parked_loop() {
     let mut policy = Policy::default();
     policy.set(Resource::Fuel, Limit::Finite(32));
     let realm = Realm::new(&host, &policy);
-    let script = program("try { while (true) {} } finally { throw 1 }", Goal::Script);
+    let script = program(include_str!("cases/stop_a_parked_loop.js"), Goal::Script);
     let mut task = pin!(realm.execute(&script));
     for _ in 0..3 {
         start(task.as_mut());
@@ -490,56 +468,7 @@ fn stop_a_parked_loop() {
 /// its own receiver, cached next and close order across thread transfers.
 #[test]
 fn transfer_nested_iterator() {
-    let source = r"
-        var count = 19;
-        let log = '', stepped = false;
-        function mark(event) {
-            log += event;
-            if (event === 'PAUSE' && pause(23) !== 23) throw 1;
-        }
-        const inner = {
-            get [Symbol.iterator]() {
-                mark('i');
-                return function() { if (this !== inner) throw 2; mark('I'); return this };
-            },
-            get next() {
-                mark('n');
-                return function() {
-                    if (this !== inner || stepped) throw 3;
-                    stepped = true;
-                    mark('N');
-                    return { value: 23 };
-                };
-            },
-            get return() {
-                mark('r');
-                return function() { if (this !== inner) throw 4; mark('R'); return {} };
-            }
-        };
-        const outer = {
-            get next() {
-                mark('o');
-                const wrapped = Iterator.from(inner);
-                delete inner.next;
-                if (!wrapped.some(v => { mark('p'); return v === 23 })) throw 5;
-                return function() {
-                    if (this !== outer) throw 6;
-                    mark('O');
-                    return { done: true, get value() { throw 7 } };
-                };
-            },
-            get return() { log += 'unexpected'; throw 8 }
-        };
-        try {
-            if (Iterator.prototype.some.call(outer, () => true)) throw 9;
-            if (log !== 'oiInNprRO') throw 10;
-            count += 23;
-        } catch (error) {
-            count = log === 'THROWN' ? -11 : -12;
-            throw error;
-        }
-        count
-    ";
+    let source = include_str!("cases/transfer_nested_iterator.js.in");
     for (phase, thrown) in [
         ("o", "o"),
         ("i", "oi"),
@@ -563,9 +492,15 @@ fn transfer_nested_iterator() {
 /// preserves the guest state and permits another attempt on the same realm.
 #[test]
 fn transfer_suspended_module() {
-    let setup = program("var count = 7; count", Goal::Script);
-    let read = program("count", Goal::Script);
-    let modules = [program("globalThis.count += 35", Goal::Module)];
+    let setup = program(
+        include_str!("cases/transfer_suspended_module.js"),
+        Goal::Script,
+    );
+    let read = program(include_str!("cases/read_count.js"), Goal::Script);
+    let modules = [program(
+        include_str!("cases/transfer_suspended_module_2.js"),
+        Goal::Module,
+    )];
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Agent::default();
         let realm = Realm::new(&host, &policy);
@@ -594,10 +529,10 @@ fn transfer_suspended_module() {
 #[test]
 fn competing_calls_have_one_owner() {
     let setup = program(
-        "var total = 3; function add(x) { total += x; return total += pause(x); } add",
+        include_str!("cases/competing_calls_have_one_owner.js"),
         Goal::Script,
     );
-    let read = program("total", Goal::Script);
+    let read = program(include_str!("cases/read_total.js"), Goal::Script);
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Agent::default();
         let realm = Realm::new(&host, &policy);
@@ -646,8 +581,11 @@ fn competing_calls_have_one_owner() {
 #[test]
 fn transfer_suspended_import() {
     let enqueue = program(IMPORT, Goal::Script);
-    let read = program("count", Goal::Script);
-    let modules = [program("count += 1; export const step = 41", Goal::Module)];
+    let read = program(include_str!("cases/read_count.js"), Goal::Script);
+    let modules = [program(
+        include_str!("cases/transfer_suspended_import.js"),
+        Goal::Module,
+    )];
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Agent::default();
         host.allow_import.set(true);
@@ -691,7 +629,10 @@ fn transfer_suspended_import() {
 #[test]
 fn cancel_transferred_import() {
     let enqueue = program(IMPORT, Goal::Script);
-    let modules = [program("export const step = 42", Goal::Module)];
+    let modules = [program(
+        include_str!("cases/cancel_transferred_import.js"),
+        Goal::Module,
+    )];
     for policy in [Policy::default(), Policy::permissive()] {
         for at_storage in [false, true] {
             let host = Agent::default();
@@ -726,18 +667,16 @@ fn cancel_transferred_import() {
 #[test]
 fn transfer_during_string_search() {
     for check in [
-        "s.indexOf(n) === 24",
-        "s.lastIndexOf(n, 23) === -1",
-        "s.split(n).length === 2",
-        "(needle + s).replaceAll(n, 'x') === expected",
-        "(needle + s).replaceAll(n, () => { ++calls; return 'x'; }) === expected && calls === 2",
+        include_str!("cases/transfer_during_string_search.raw.js"),
+        include_str!("cases/transfer_during_string_search_2.raw.js"),
+        include_str!("cases/transfer_during_string_search_3.raw.js"),
+        include_str!("cases/transfer_during_string_search_4.raw.js"),
+        include_str!("cases/transfer_during_string_search_5.raw.js"),
     ] {
         let script = program(
             &format!(
-                "var conversions = 0, calls = 0, needle = 'aaaaaaaab';
-                var s = 'a'.repeat(32) + 'b', expected = 'x' + 'a'.repeat(24) + 'x';
-                var n = {{ toString() {{ ++conversions; return needle; }} }};
-                {check} && conversions === 1"
+                include_str!("cases/transfer_during_string_search.js.in"),
+                check = check
             ),
             Goal::Script,
         );
@@ -841,7 +780,7 @@ fn snapshot_after_suspended_turn() {
     ))
     .unwrap();
     assert_eq!(
-        run(restored.execute(&program("count", Goal::Script))).unwrap(),
+        run(restored.execute(&program(include_str!("cases/read_count.js"), Goal::Script))).unwrap(),
         Value::Number(42.0)
     );
     assert_eq!(host.finished.load(SeqCst), 1);
@@ -890,7 +829,10 @@ fn interrupt_snapshot_wait() {
 /// the turn or the releasing thread wakes the registered executor.
 #[test]
 fn snapshot_registration_races_release() {
-    let script = program("6 * 7", Goal::Script);
+    let script = program(
+        include_str!("cases/snapshot_registration_races_release.js"),
+        Goal::Script,
+    );
     let mut policy = Policy::default();
     policy.set(Resource::Fuel, Limit::Finite(0));
     for _ in 0..32 {

@@ -1,0 +1,4 @@
+
+        const mod = new WebAssembly.Module(new Uint8Array({bytes:?}));
+        {}
+        

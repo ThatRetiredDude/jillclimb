@@ -1,0 +1,2 @@
+effects++;
+throw token;

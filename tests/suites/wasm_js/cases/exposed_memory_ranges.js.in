@@ -1,0 +1,12 @@
+const e = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array({input:?}))).exports;
+           const a = new Uint8Array(e.a.buffer), b = new Uint8Array(e.b.buffer);
+           a.set([1, 2], 8);
+           e.copy();
+           new DataView(a.buffer).setUint8(9, 7);
+           e.copy();
+           let trapped = false;
+           try {{ e.trap(); }} catch (err) {{ trapped = err instanceof WebAssembly.RuntimeError; }}
+           trapped && b[65534] === 88 && b[65535] === 89 &&
+           b[3] === 1 && b[4] === 1 && b[5] === 7 &&
+           a[3] === 52 && a[4] === 18 && a[9] === 7 &&
+           a[12] === 17 && a[13] === 17 && a[65535] === 99

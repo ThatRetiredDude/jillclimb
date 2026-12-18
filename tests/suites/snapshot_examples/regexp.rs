@@ -39,26 +39,14 @@ fn public_roundtrip() {
     let policy = Policy::default();
     let start = run(compile(
         &Local,
-        r#"
-        const re = new RegExp("(?<bug>🐛+)","yudg");
-        const alias = re;
-        function matchNext(input) { return alias.exec(input); }
-        const m = matchNext("🐛🐛!");
-        re.lastIndex === 4 && m.indices.groups.bug === m.indices[1]
-    "#,
+        include_str!("regexp_cases/public_roundtrip.js"),
         CompileOptions::default(),
         &policy,
     ))
     .unwrap();
     let next = run(compile(
         &Local,
-        r#"
-        const n = matchNext("🐛🐛🐛!");
-        re === alias && re.toString() === "/(?<bug>🐛+)/dguy" &&
-          m.indices.groups.bug === m.indices[1] && n.groups.bug === "🐛" &&
-          n.indices[0][0] === 4 && re.lastIndex === 6 &&
-          !re.test("🐛🐛🐛!") && alias.lastIndex === 0
-    "#,
+        include_str!("regexp_cases/public_roundtrip_2.js"),
         CompileOptions::default(),
         &policy,
     ))

@@ -1,0 +1,2 @@
+globalThis.finish();
+globalThis.log;

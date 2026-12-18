@@ -15,6 +15,10 @@ host_test(
     name = "shared_dispatch_test",
     size = "small",
     src = "dispatch.rs",
+    compile_data = glob([
+        "dispatch_cases/*.js",
+        "dispatch_cases/*.js.in",
+    ]),
     deps = [
         "//jillclimb",
         "//tests/conformance/host",
@@ -27,6 +31,7 @@ host_test(
     name = "shared_suspend_test",
     size = "small",
     src = "suspend.rs",
+    compile_data = glob(["suspend_cases/*.js"]),
     deps = [
         "//jillclimb",
         "//tests/conformance/host",

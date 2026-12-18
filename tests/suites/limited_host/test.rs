@@ -24,12 +24,9 @@ fn execute(realm: &Realm<'_, Limited>, source: &str) -> Value {
 }
 
 fn transcript(realm: &Realm<'_, Limited>, source: &str) -> String {
-    execute(
-        realm,
-        r#"let output = ""; function print(value) { output += value + "\n"; }"#,
-    );
+    execute(realm, include_str!("cases/transcript.js"));
     execute(realm, source);
-    let Value::String(id) = execute(realm, "output") else {
+    let Value::String(id) = execute(realm, include_str!("cases/transcript_2.js")) else {
         panic!("missing print transcript")
     };
     realm.with_string(id, String::from_utf16).unwrap().unwrap()
@@ -48,16 +45,10 @@ fn test262_recursion() {
         },
     ))
     .unwrap();
-    execute(
-        &realm,
-        "let collected = false; const $262 = { gc() { gc(); collected = true; } };",
-    );
+    execute(&realm, include_str!("cases/test262_recursion.js"));
     execute(&realm, &source("RECURSION"));
     assert_eq!(
-        execute(
-            &realm,
-            "collected && typeof r === 'object' && r.length === 0"
-        ),
+        execute(&realm, include_str!("cases/test262_recursion_2.js")),
         Value::Boolean(true)
     );
 }
@@ -67,7 +58,10 @@ fn test262_recursion() {
 fn jsc_grammar_depth() {
     let realm = Realm::new(&Limited, &Policy::permissive());
     execute(&realm, &source("PATTERNS"));
-    assert_eq!(execute(&realm, "(0, eval)('6 * 7')"), Value::Number(42.0));
+    assert_eq!(
+        execute(&realm, include_str!("cases/jsc_grammar_depth.raw.js")),
+        Value::Number(42.0)
+    );
 }
 
 /// JSON traversal stops even when the reviver keeps adding nested values.
@@ -90,10 +84,7 @@ fn duktape_json_depth() {
         let realm = Realm::new(&Limited, &Policy::permissive());
         assert_eq!(transcript(&realm, &source), expected, "{name}");
         assert_eq!(
-            execute(
-                &realm,
-                r#"JSON.parse('{"v":1}', (k,v) => k === 'v' ? 42 : v).v"#
-            ),
+            execute(&realm, include_str!("cases/duktape_json_depth.js")),
             Value::Number(42.0),
             "{name}"
         );

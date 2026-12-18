@@ -1,0 +1,1 @@
+(globalThis.saved = Object.getOwnPropertyDescriptor(p, '0').value) > 0

@@ -1,0 +1,1 @@
+let obj = {{x: {a}}}, current = obj; function* g(f) {{ current.x += yield f(obj.x); {{ let x = obj.x; const read = () => ++x; const n = yield read(); return f(n+read()); }} }} let it = g(probe); probe(it.next().value); current = null; obj.x = {c}; Promise.resolve().then(() => probe(it.next({b}).value)) .then(() => {{ probe(obj.x); probe(it.next({c}).value); }}); probe(-0)

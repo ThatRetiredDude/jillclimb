@@ -1,0 +1,1 @@
+!Object.hasOwn({...hidden}, '0')

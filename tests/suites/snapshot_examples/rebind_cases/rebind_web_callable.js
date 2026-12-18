@@ -1,0 +1,1 @@
+let alias = legacy;

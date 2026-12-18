@@ -1,0 +1,1 @@
+Promise.resolve({a}).then(v=>probe(v,true)).then(null,e=>probe(e)); probe({c})

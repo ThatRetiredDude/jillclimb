@@ -1,0 +1,2 @@
+import "./slow";
+import "./fast";

@@ -1,0 +1,1 @@
+i32.const 0 {ty}.const {arg} {ty}.atomic.rmw{width}.{op}{unsigned} {ty}.const {old} {ty}.ne if unreachable end

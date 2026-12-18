@@ -1,0 +1,1 @@
+import {{data,get}} from './1.mjs';const self=import.meta;self.count={a};log+=self!==data;log+=get()===data;Promise.resolve().then(()=>{{data.count+=self.count;log+='J'+get().count}});globalThis.finish=()=>{{log+=import.meta===self;log+='F'+self.count}}

@@ -352,7 +352,7 @@ fn presets() -> [(&'static str, Policy); 2] {
 #[test]
 fn code_storage() {
     let options = CompileOptions::default();
-    let source = "function test(v) { while(v>1) { let next=v-1; v=next; } return /a+/.test('a') && v===1; } test(3)";
+    let source = include_str!("storage_cases/code_storage.js");
     for (preset, policy) in presets() {
         let code = run(compile(&Local, source, options, &policy)).unwrap();
         let template = run(Pristine::new(&Local, &policy)).unwrap();
@@ -497,7 +497,13 @@ fn direct_json_storage() {
 #[test]
 fn inspection_excludes_reentry() {
     for (_, policy) in presets() {
-        let code = run(compile(&Local, "-7n", CompileOptions::default(), &policy)).unwrap();
+        let code = run(compile(
+            &Local,
+            include_str!("storage_cases/inspection_excludes_reentry.js"),
+            CompileOptions::default(),
+            &policy,
+        ))
+        .unwrap();
         let host = Probe::default();
         let realm = Realm::new(&host, &policy);
         let Value::BigInt(integer) = run(realm.execute(&code)).unwrap() else {
@@ -553,7 +559,7 @@ fn execution_storage() {
     let cases: &[(&str, &str, &[&str])] = &[
         (
             "scopes",
-            "function f(x=11){ let a=[]; for(let i=0;i<3;i++){a[i]=()=>i+x;} return a[1]()+a[2](); } f()===25",
+            include_str!("storage_cases/execution_storage.js"),
             &[
                 "frames",
                 "registers",
@@ -566,80 +572,34 @@ fn execution_storage() {
         ),
         (
             "compact-percent-range",
-            "try {
-                const nf = new Intl.NumberFormat('en', {style:'percent', notation:'compact'});
-                let order = '';
-                const first = { valueOf() { order += 'L'; return -10n; } };
-                const last = { valueOf() { order += 'R'; return 20n; } };
-                const parts = nf.formatRangeToParts(first, last);
-                order === 'LR' &&
-                    parts.some(p => p.type === 'minusSign' && p.source === 'startRange') &&
-                    parts.some(p => p.type === 'integer' && p.source === 'endRange' && p.value === '2') &&
-                    parts.map(p => p.value).join('') === nf.formatRange(-10n, 20n) &&
-                    nf.format(10n) === '1K%';
-            } catch (e) {
-                false;
-            }",
+            include_str!("storage_cases/execution_storage_2.js"),
             &["bigint_buffer", "string_units", "heap_slots"],
         ),
         (
             "buffers",
-            "let buf=new ArrayBuffer(16); let view=new DataView(buf);
-          view.setBigInt64(0,-123456789123n); view.getBigInt64(0)===-123456789123n",
+            include_str!("storage_cases/execution_storage_3.js"),
             &["buffer_slots", "buffer_bytes", "bigint_buffer"],
         ),
         (
             "bigint-text",
-            "try {
-                const view = new BigInt64Array(1);
-                const wide = Atomics.store(view, 0, '0x1ffffffffffffffff');
-                wide === 36893488147419103231n &&
-                    Atomics.load(view, 0) === -1n &&
-                    BigInt.asIntN(65, '0x10000000000000001') === -18446744073709551615n &&
-                    wide > '36893488147419103230' &&
-                    !(wide >= '1e2') &&
-                    parseInt(-10121n, 2) === -5;
-            } catch (e) {
-                false;
-            }",
+            include_str!("storage_cases/execution_storage_4.js"),
             &["buffer_bytes", "bigint_buffer", "string_units"],
         ),
         (
             "collections",
-            "let m=new Map(); for(let j=0;j<10;j++){ m.set(j,2*j); } m.get(9)===18 && m.size===10",
+            include_str!("storage_cases/execution_storage_5.js"),
             &["collection_buffer"],
         ),
         (
             "collection-diagnostic",
             // Fill the string store with the rejected argument so that
             // publishing the fixed error message requires further growth.
-            "let m = new Map(); m.set(m, 9);
-             try { m.getOrInsertComputed(m, 'x'.repeat(32768)); false }
-             catch (e) { e instanceof TypeError && e.message.includes('callback must be a function') &&
-                         e.message.length < 128 && m.size === 1 && m.get(m) === 9 }",
+            include_str!("storage_cases/execution_storage_6.js"),
             &["collection_buffer", "heap_slots", "string_units"],
         ),
         (
             "pending-constructors",
-            "const gen = (function*() {}).constructor;
-            const task = (async () => {}).constructor;
-            const outer = gen.bind(null);
-            const inner = task.bind(null);
-            let trace = '';
-            Object.defineProperty(inner, 'prototype', { get() {
-                trace += 'b';
-                throw 7;
-            }});
-            Object.defineProperty(outer, 'prototype', { get() {
-                trace += 'a';
-                try { Reflect.construct(task, ['return 2'], inner); }
-                catch (e) { if (e === 7) trace += 'c'; }
-                return false;
-            }});
-            const f = Reflect.construct(gen, ['n', 'yield n + 1'], outer);
-            trace === 'abc' && f(41).next().value === 42 &&
-                Object.getPrototypeOf(f) === gen.prototype &&
-                Object.getPrototypeOf(f.prototype) === gen.prototype.prototype",
+            include_str!("storage_cases/execution_storage_7.js"),
             &[
                 "source_buffer",
                 "program_buffer",
@@ -649,7 +609,7 @@ fn execution_storage() {
         ),
         (
             "dynamic",
-            "try { eval('let n=21; n*2')===42 } catch(e) { false }",
+            include_str!("storage_cases/execution_storage_8.js"),
             &[
                 "source_buffer",
                 "parse_nodes",
@@ -660,23 +620,14 @@ fn execution_storage() {
         ),
         (
             "regexp",
-            "try { /(a+|bb)c+/.test('abbc') } catch(e) { false }",
+            include_str!("storage_cases/execution_storage_9.js"),
             &["regexp_pattern", "regexp_match"],
         ),
         (
             "diagnostics",
             // The large RHS exercises string storage growth during the
             // failed assignment. Guest handlers must never absorb a fault.
-            r"const re = /(x|y)+/g, original = re;
-              re.lastIndex = 1;
-              let pattern, binding, rhs;
-              try { re.compile('\\k<missing>', 'v'); } catch (e) { pattern = e; }
-              try { re = rhs = 'x'.repeat(16384); } catch (e) { binding = e; }
-              pattern instanceof SyntaxError && pattern.message === 'invalid backreference' &&
-                binding instanceof TypeError &&
-                binding.message === 'cannot reassign an immutable binding' &&
-                rhs.length === 16384 && original === re && re.lastIndex === 1 &&
-                re.exec('-xy')[1] === 'y' && re.lastIndex === 3",
+            include_str!("storage_cases/execution_storage_10.js"),
             &[
                 "heap_slots",
                 "string_units",
@@ -686,59 +637,24 @@ fn execution_storage() {
         ),
         (
             "json",
-            "JSON.stringify(JSON.parse('[0,1,2]'))==='[0,1,2]'",
+            include_str!("storage_cases/execution_storage_11.js"),
             &["json_buffer"],
         ),
         // A search preserves the original index. A global match publishes
         // only its final capture and resets the index even on a miss.
         (
             "regexp_symbols",
-            r"const rx = /(a|b)+/g;
-              rx.lastIndex = -0;
-              const hit = '-ab'.search(rx), first = RegExp.$1;
-              const miss = '!'.search(rx);
-              const kept = Object.is(rx.lastIndex, -0) && RegExp.$1 === first;
-              const list = 'ab-ba'.match(rx), empty = '!'.match(rx);
-              Object.defineProperty(rx, 'lastIndex', {writable: false});
-              let refused = false;
-              try { '!'.search(rx); } catch (e) { refused = e instanceof TypeError; }
-              hit === 1 && first === 'b' && miss === -1 && kept &&
-                list.length === 2 && list[0] === 'ab' && list[1] === 'ba' &&
-                empty === null && refused && Object.is(rx.lastIndex, 0) && RegExp.$1 === 'a'",
+            include_str!("storage_cases/execution_storage_12.js"),
             &["regexp_pattern", "regexp_match"],
         ),
         (
             "generators",
-            "function* make(){ yield 21; return 21; } let g=make(); g.next().value+g.next().value===42",
+            include_str!("storage_cases/execution_storage_13.js"),
             &["suspensions"],
         ),
         (
             "forwarded-collation",
-            "'use strict';
-            try {
-                let order = '';
-                function compare(source) {
-                    const copy = { ...source };
-                    const collator = new Intl.Collator('en', {numeric: true});
-                    return arguments.length === 32 && copy.ok &&
-                        collator.compare(copy.name, arguments[31]) < 0;
-                }
-                function collect() {
-                    const input = {
-                        0: {
-                            get name() { order += 'L'; return { ...{name:'file2'} }.name; },
-                            ok: true
-                        },
-                        get 31() { order += 'R'; return 'file10'; },
-                        length: 32
-                    };
-                    return Reflect.apply(compare, null, input);
-                }
-                function forward() { return collect(); }
-                forward() && order === 'RL';
-            } catch (e) {
-                false;
-            }",
+            include_str!("storage_cases/execution_storage_14.js"),
             &["frames", "registers", "heap_slots", "string_units"],
         ),
     ];
@@ -774,11 +690,17 @@ fn execution_storage() {
 /// Interrupting either phase must release its reservations.
 #[test]
 fn queued_storage() {
-    let setup = "let done; Promise.resolve(3).then(n => { done=new ArrayBuffer(n); });";
+    let setup = include_str!("storage_cases/queued_storage_setup.js");
     for (preset, policy) in presets() {
         let options = CompileOptions::default();
         let code = run(compile(&Local, setup, options, &policy)).unwrap();
-        let check = run(compile(&Local, "done.byteLength", options, &policy)).unwrap();
+        let check = run(compile(
+            &Local,
+            include_str!("storage_cases/read_done_bytelength.js"),
+            options,
+            &policy,
+        ))
+        .unwrap();
         let owner = Probe::default();
         let template = run(Pristine::new(&owner, &policy)).unwrap();
         exercise(preset, "jobs", &["job_buffer", "buffer_bytes"], |host| {
@@ -815,12 +737,18 @@ fn restored_job_links() {
         let options = CompileOptions::default();
         let setup = run(compile(
             &Local,
-            "let done=0; Promise.resolve(1).then(x=>done=x);",
+            include_str!("storage_cases/restored_job_links.js"),
             options,
             &policy,
         ))
         .unwrap();
-        let read = run(compile(&Local, "done", options, &policy)).unwrap();
+        let read = run(compile(
+            &Local,
+            include_str!("storage_cases/read_done.js"),
+            options,
+            &policy,
+        ))
+        .unwrap();
         let owner = Probe::default();
         let live = Realm::new(&owner, &policy);
         run(live.execute(&setup)).unwrap();
@@ -853,13 +781,7 @@ fn restored_job_links() {
 /// and leaves the original checkpoint reusable.
 #[test]
 fn restore_storage() {
-    let source = "
-        let m=new Map(); let buf=new ArrayBuffer(16);
-        let a={t:/a+/, n:9999999999n}; m.set(a,buf);
-        function* g(x) { yield x; return x; }
-        let first=g(a), second=g(buf);
-        first.next(); second.next();
-        Promise.resolve(a).then(function(x){ x.n += 1n; });";
+    let source = include_str!("storage_cases/restore_storage.js");
     for (preset, policy) in presets() {
         let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
         let owner = Probe::default();
@@ -913,12 +835,17 @@ fn restore_storage() {
 /// wins. Failed restores release all staging before the same host retries.
 #[test]
 fn restored_verifier_scratch() {
-    let source = "function* g(){ {let x=41; yield /x/g.test('x'); return ++x;} }
-                  var it=g(); it.next().value";
+    let source = include_str!("storage_cases/restored_verifier_scratch.js");
     for (_, policy) in presets() {
         let options = CompileOptions::default();
         let setup = run(compile(&Local, source, options, &policy)).unwrap();
-        let next = run(compile(&Local, "it.next().value", options, &policy)).unwrap();
+        let next = run(compile(
+            &Local,
+            include_str!("storage_cases/restored_verifier_scratch_2.js"),
+            options,
+            &policy,
+        ))
+        .unwrap();
         let owner = Probe::default();
         let live = Realm::new(&owner, &policy);
         assert_eq!(run(live.execute(&setup)).unwrap(), Value::Boolean(true));
@@ -980,7 +907,7 @@ fn cancelled_timer_scan() {
         let realm = Realm::new(&host, &policy);
         let code = run(compile(
             &Local,
-            "Promise.resolve().then(() => 1)",
+            include_str!("storage_cases/cancelled_timer_scan.js"),
             CompileOptions::default(),
             &policy,
         ))
@@ -1010,18 +937,17 @@ fn cancelled_timer_scan() {
 /// Fill the UTF-16 store so expiration must grow it before waking the waiter.
 #[test]
 fn finite_wait_storage() {
-    let setup = "
-        const a=new Int32Array(new SharedArrayBuffer(4));
-        let observed='waiting';
-        try {
-            const wait=Atomics.waitAsync(a,0,0,1);
-            wait.value.then(v=>{ observed=v; });
-        } catch (_) { observed='caught'; }
-        'w'.repeat(40000);";
+    let setup = include_str!("storage_cases/finite_wait_storage_setup.js");
     for (preset, policy) in presets() {
         let options = CompileOptions::default();
         let code = run(compile(&Local, setup, options, &policy)).unwrap();
-        let check = run(compile(&Local, "observed==='timed-out'", options, &policy)).unwrap();
+        let check = run(compile(
+            &Local,
+            include_str!("storage_cases/finite_wait_storage.js"),
+            options,
+            &policy,
+        ))
+        .unwrap();
         let owner = Probe::default();
         let template = run(Pristine::new(&owner, &policy)).unwrap();
         exercise(
@@ -1070,22 +996,16 @@ fn finite_wait_storage() {
 /// or suppressing an earlier error. Failed reservations remain retryable.
 #[test]
 fn async_disposal_storage() {
-    let source = "
-        let s = new AsyncDisposableStack(), done;
-        s.defer(() => { throw 1n; });
-        s.adopt(3, v => { done = new ArrayBuffer(v); });
-        s.use({[Symbol.dispose]() { throw 2n; }});
-        s.use(null);
-        s.defer(() => { throw 3n; });
-        try {
-            s.move().disposeAsync('arg').catch(e => {
-                done = e.error === 1n && e.suppressed.error === 2n &&
-                    e.suppressed.suppressed === 3n && done.byteLength === 3
-            });
-        } catch (e) { done = false }";
+    let source = include_str!("storage_cases/async_disposal_storage.js");
     for (preset, policy) in presets() {
         let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
-        let check = run(compile(&Local, "done", CompileOptions::default(), &policy)).unwrap();
+        let check = run(compile(
+            &Local,
+            include_str!("storage_cases/read_done.js"),
+            CompileOptions::default(),
+            &policy,
+        ))
+        .unwrap();
         let owner = Probe::default();
         let template = run(Pristine::new(&owner, &policy)).unwrap();
         let run_jobs = async |realm: &Realm<'_, Probe>| {

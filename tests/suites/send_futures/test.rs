@@ -91,12 +91,17 @@ where
     let realm = Realm::from_template(host, &policy, &template);
     run(realm.install(None, "alias", HostBinding::Global)).unwrap();
     let sources = [
-        "import { n } from 'counter'; alias.read = () => n;",
-        "export let n = 41; Promise.resolve().then(() => { n++; });",
+        include_str!("cases/evaluate.js"),
+        include_str!("cases/evaluate_2.js"),
     ];
     let modules = sources.map(|source| program(host, &policy, Goal::Module, source));
     run(realm.execute_module(ModuleKey(0), &modules, loader)).unwrap();
-    let script = program(host, &policy, Goal::Script, "read");
+    let script = program(
+        host,
+        &policy,
+        Goal::Script,
+        include_str!("cases/read_read.js"),
+    );
     assert_eq!(observe(&realm, &script), Value::Number(41.0));
     let mut output = Output::new(Encoding::Varint);
     let checkpoint = realm.snapshot(&mut output).unwrap();

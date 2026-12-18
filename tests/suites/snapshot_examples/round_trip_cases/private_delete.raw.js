@@ -1,0 +1,1 @@
+Reflect.deleteProperty(new Proxy(a, {deleteProperty() {return true;}}), '0')

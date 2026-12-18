@@ -4,6 +4,10 @@ load("//build/compile_fail:test.bzl", "compile_fail_test")
 host_test(
     name = "shared_effect_test",
     src = "test.rs",
+    compile_data = glob([
+        "cases/*.js",
+        "cases/*.js.in",
+    ]),
     deps = [
         "//jillclimb",
         "//tests/conformance/host",

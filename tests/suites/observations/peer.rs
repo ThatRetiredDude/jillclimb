@@ -33,9 +33,9 @@ fn main() -> Result<()> {
         return malformed_peer(&mode);
     }
     let mut cases = vec![
-        ("a".into(), "1 / -0 < 0"),
-        ("b".into(), "2 * 2 === 5"),
-        ("c".into(), "true"),
+        ("a".into(), include_str!("peer_cases/main.raw.js")),
+        ("b".into(), include_str!("peer_cases/main_2.raw.js")),
+        ("c".into(), include_str!("peer_cases/main_3.raw.js")),
     ];
     match mode.as_str() {
         "duplicate" => cases[1].0 = "a".into(),
@@ -76,7 +76,7 @@ fn main() -> Result<()> {
     if mode == "exit-group" {
         return jillclimb_observations::run_grouped(
             cases,
-            |_, b| *b != "true",
+            |_, b| *b != include_str!("peer_cases/main_3.raw.js"),
             |inputs| inputs.iter().map(|s| check(s)).collect(),
         );
     }

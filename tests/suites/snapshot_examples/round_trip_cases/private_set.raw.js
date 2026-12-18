@@ -1,0 +1,1 @@
+Reflect.set(new Proxy(a, {set() {return true;}}), '0', 2n)

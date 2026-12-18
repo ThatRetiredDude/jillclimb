@@ -7,7 +7,7 @@ use jillclimb::{
 };
 use jillclimb_host::{Local, run};
 
-const SCRIPT: &str = "1 + 2 * 3;";
+const SCRIPT: &str = include_str!("cases/script.js");
 
 fn default_limit(resource: Resource) -> usize {
     let Limit::Finite(limit) = Policy::default().limit(resource) else {

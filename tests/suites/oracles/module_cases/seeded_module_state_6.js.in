@@ -1,0 +1,1 @@
+import {{api,invoke}} from './1.mjs';log+=api.get();Promise.resolve().then(()=>{{Object.setPrototypeOf(api,{{x:{b}}});log+='J'+invoke()}});globalThis.finish=()=>log+='F'+invoke()

@@ -5,6 +5,10 @@ host_test(
     name = "programs_test",
     size = "small",
     src = "test.rs",
+    compile_data = glob([
+        "cases/*.js",
+        "cases/*.js.in",
+    ]),
     deps = [
         "//jillclimb/runtime/bytecode",
         "//jillclimb/runtime/policy",

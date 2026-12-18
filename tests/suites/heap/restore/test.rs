@@ -12,45 +12,13 @@ use jillclimb::{
 use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Input, Output};
 
-const SETUP: &str = r#"
-    const locale = new Intl.Locale('en-us');
-    const words = new Intl.Segmenter('en', {granularity: 'grapheme'})
-        .segment('a\u0308💡z')[Symbol.iterator]();
-    const values = Iterator.concat([1, 2], [3]);
-    const pairs = Iterator.zip([words, values]);
-    const row = pairs.next().value;
-    row[0].segment === 'a\u0308' && row[1] === 1;
-"#;
+const SETUP: &str = include_str!("cases/setup.js");
 
-const CHECK: &str = r#"
-    const second = pairs.next().value;
-    const last = pairs.next().value;
-    locale.toString() === 'en-US' &&
-        second[0].segment === '💡' && second[0].index === 2 && second[1] === 2 &&
-        last[0].segment === 'z' && last[0].index === 4 && last[1] === 3 &&
-        pairs.next().done && values.next().done && words.next().done;
-"#;
+const CHECK: &str = include_str!("cases/check.js");
 
-const STORE_BEFORE: &str = r"
-    let calls = '';
-    class Store {
-        #n = 0;
-        get #slot() { calls += 'g'; return this.#n; }
-        set #slot(n) { calls += 's'; this.#n = n; }
-        get value() { return this.#slot; }
-        set value(n) { this.#slot = n; }
-    }
-    const store = new Store();
-    const iter = [3, 7].values();
-    const alias = iter;
-    store.value = iter.next().value;
-";
+const STORE_BEFORE: &str = include_str!("cases/store_before.js");
 
-const STORE_AFTER: &str = r"
-    const saved = store.value;
-    store.value = alias.next().value;
-    saved === 3 && store.value === 7 && calls === 'sgsg' && iter.next().done;
-";
+const STORE_AFTER: &str = include_str!("cases/store_after.js");
 
 struct Stop<'a> {
     input: Input<'a>,
@@ -159,37 +127,8 @@ fn localized_cursor(setup: &str, check: &str) {
 #[test]
 fn nested_segment_cursor() {
     localized_cursor(
-        r"
-        const cluster = '\ud83d\ude00\ufe0f';
-        const input = '\r\n' + cluster + '\ud800';
-        const parts = new Intl.Segmenter('en').segment(input);
-        const cursor = parts[Symbol.iterator](), alias = cursor;
-        const first = cursor.next().value;
-        first.index = 99;
-        let log = '';
-        const index = {
-            [Symbol.toPrimitive](hint) {
-                log += hint;
-                const inner = parts.containing({valueOf() {
-                    log += alias.next().value.index;
-                    return 3;
-                }});
-                return inner.segment === cluster && inner.index === 2 ? -0 : 3;
-            }
-        };
-        first.segment === '\r\n' && first.input === input;
-    ",
-        r"
-        const match = parts.containing(index);
-        const tail = cursor.next(), done = alias.next();
-        done.value = 2;
-        const again = cursor.next();
-        cursor === alias && log === 'number2' &&
-            first.index === 99 && match !== first && match.index === 0 &&
-            match.segment === first.segment && match.input === input &&
-            !tail.done && tail.value.index === 5 && tail.value.segment === '\ud800' &&
-            done.done && again.done && again !== done && again.value === undefined;
-    ",
+        include_str!("cases/nested_segment_cursor.js"),
+        include_str!("cases/nested_segment_cursor_2.js"),
     );
 }
 
@@ -198,21 +137,8 @@ fn nested_segment_cursor() {
 #[test]
 fn localized_sentence_cursor() {
     localized_cursor(
-        r"
-        const s = new Intl.Segmenter('el-GR', {granularity:'sentence'});
-        const input = 'Α. 1; α\u037e Ω.';
-        const greek = s.segment(input), cursor = greek[Symbol.iterator]();
-        const english = new Intl.Segmenter('en', {granularity:'sentence'});
-        english.segment(input).containing(3).segment === input &&
-            cursor.next().value.segment === 'Α. ' &&
-            cursor.next().value.segment === '1; ';
-    ",
-        r"
-        s.resolvedOptions().locale === 'el' &&
-            greek.containing(7).index === 6 &&
-            cursor.next().value.segment === 'α\u037e ' &&
-            cursor.next().value.index === 9 && cursor.next().done;
-    ",
+        include_str!("cases/localized_sentence_cursor.js"),
+        include_str!("cases/localized_sentence_cursor_2.js"),
     );
 }
 
@@ -221,25 +147,8 @@ fn localized_sentence_cursor() {
 #[test]
 fn japanese_word_cursor() {
     localized_cursor(
-        r"
-        const options = {granularity:'word'};
-        const s = new Intl.Segmenter('ja-JP', options);
-        const kana = 'ひ\u3099\u{1b132}', han = '東\u2060\u{20000}〇〻々a';
-        const input = kana + han + '\r\nカタ';
-        const words = s.segment(input), cursor = words[Symbol.iterator]();
-        const english = new Intl.Segmenter('en', options);
-        Intl.Segmenter.supportedLocalesOf('ja-JP')[0] === 'ja-JP' &&
-            english.segment(input).containing(3).index === 2 &&
-            cursor.next().value.segment === kana;
-    ",
-        r"
-        const item = cursor.next().value;
-        s.resolvedOptions().locale === 'ja' && item.segment === han &&
-            item.isWordLike && item.index === kana.length &&
-            words.containing(7).index === item.index &&
-            cursor.next().value.segment === '\r\n' &&
-            cursor.next().value.segment === 'カタ' && cursor.next().done;
-    ",
+        include_str!("cases/japanese_word_cursor.js"),
+        include_str!("cases/japanese_word_cursor_2.js"),
     );
 }
 

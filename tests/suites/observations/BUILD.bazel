@@ -4,6 +4,7 @@ host_binary(
     name = "observation_peer",
     testonly = True,
     src = "peer.rs",
+    compile_data = glob(["peer_cases/*.js"]),
     deps = [
         "//tests/conformance/additional/observations",
         "//tests/conformance/additional/profile_worker",
@@ -14,6 +15,7 @@ host_binary(
 host_test(
     name = "observations_test",
     src = "test.rs",
+    compile_data = glob(["cases/*.js"]),
     data = [":observation_peer"],
     env = {
         "JILLCLIMB_TEST_PROGRAM": "PEER",

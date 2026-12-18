@@ -1,0 +1,1 @@
+a.__lookupGetter__('0') === undefined

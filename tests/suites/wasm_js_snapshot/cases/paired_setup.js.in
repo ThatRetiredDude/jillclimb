@@ -1,0 +1,16 @@
+
+        var W = WebAssembly, calls = 0, obj = {{}};
+        var mod = new W.Module(new Uint8Array({bytes:?}));
+        var bindings = {{js:{{effect(v) {{ calls++; return v + calls; }}}}}};
+        var inst = new W.Instance(mod, bindings);
+        var glob = new W.Global({{value:"externref"}}, obj);
+        var unused = new W.Module(new Uint8Array([0,97,115,109,1,0,0,0]));
+        var array = new Uint8Array(inst.exports.mem.buffer);
+        var shared = new W.Memory({{shared:true,initial:1,maximum:3}});
+        var before = new Int32Array(shared.buffer);
+        var wait = Atomics.waitAsync(before, 0, 0);
+        shared.grow(1);
+        var after = new Int32Array(shared.buffer);
+        after[1] = 42;
+        array[9] = 40;
+    

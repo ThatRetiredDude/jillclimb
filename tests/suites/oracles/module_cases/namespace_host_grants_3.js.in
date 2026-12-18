@@ -1,0 +1,1 @@
+let calls=0, effects='';globalThis.relay=function(n){{const k=calls++<{prefix}?1:{service};effects+=(this===scope?'N':this===undefined?'U':'?')+k+'='+n;if(k===3)throw n;return n+k}};await import('./0.mjs');globalThis.finish();console.log(log+'|'+effects)

@@ -10,19 +10,9 @@ use jillclimb_wasm_host::{Reader, Saved, Stream, wat};
 use jillclimb_wasm_js_host::{Javascript, SERVICE, Wasm};
 use willclimb::{Error, Limit, Limits, Resource};
 
-const MODULE: &str = r#"(module
-    (import "js" "effect" (func $effect (param i32) (result i32)))
-    (memory (export "mem") 1)
-    (func $start (drop (call $effect (i32.const 0))))
-    (start $start)
-    (func (export "plus") (result i32)
-      (call $effect (i32.load8_u (i32.const 9)))))"#;
+const MODULE: &str = include_str!("cases/module.wat");
 
-const TABLE_IMPORT: &str = r#"
-    const table = new WebAssembly.Table({element:"externref", initial:1});
-    const get = table.get.bind(table, {valueOf: eval.bind(null, "import('dep'); 0")});
-    get
-"#;
+const TABLE_IMPORT: &str = include_str!("cases/table_import.js");
 
 fn capture(host: &Javascript<'_>) -> (Checkpoint, Stream) {
     let mut stream = Stream::default();
@@ -45,24 +35,10 @@ fn external_import_keys() {
     let wasm = Wasm::default();
     let js = Javascript::new(&wasm, policy.clone(), Limits::default());
     let realm = run(jillclimb_extension_wasm::realm(&js, &policy, SERVICE)).unwrap();
-    let bytes = wat(r#"(module
-        (import "" "x" (global externref))
-        (import "" "y" (global externref))
-        (export "x" (global 0)) (export "y" (global 1)))"#);
+    let bytes = wat(include_str!("cases/external_import_keys.wat"));
     let code = format!(
-        r#"
-        var W = WebAssembly, mod = new W.Module(new Uint8Array({bytes:?}));
-        function make(imports) {{ return new W.Instance(mod, {{"":imports}}).exports; }}
-        try {{ make({{x: {{}}, y: new W.Global({{value: "i32"}})}}); }}
-        catch (e) {{ if (!(e instanceof W.LinkError)) throw e; }}
-        var x = {{}}, y = {{}}, inside;
-        var outside = make({{x, get y() {{
-            inside = make({{x, y:x}});
-            return y;
-        }} }});
-        inside.x.value === x && inside.y.value === x &&
-            outside.x.value === x && outside.y.value === y
-        "#
+        include_str!("cases/external_import_keys.js.in"),
+        bytes = bytes
     );
     let program = run(compile(&Local, &code, CompileOptions::default(), &policy)).unwrap();
     assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
@@ -87,29 +63,12 @@ fn failed_imports_leave_nested_callbacks_intact() {
     let wasm = Wasm::default();
     let js = Javascript::new(&wasm, policy.clone(), limits);
     let realm = run(jillclimb_extension_wasm::realm(&js, &policy, SERVICE)).unwrap();
-    let bytes = wat(r#"(module
-        (import "js" "f" (func $f (param i32) (result i32)))
-        (import "js" "g" (global $g i32))
-        (func (export "read") (result i32) (call $f (global.get $g))))"#);
+    let bytes = wat(include_str!(
+        "cases/failed_imports_leave_nested_callbacks_intact.wat"
+    ));
     let setup = format!(
-        r#"
-        var W = WebAssembly, mod = new W.Module(new Uint8Array({bytes:?}));
-        function make(js) {{ return new W.Instance(mod, {{js}}).exports.read; }}
-        var first = make({{f: x => x + 1, g: 10}}), nested, marker = {{}};
-        try {{
-            make({{f: () => -1, get g() {{
-                nested = make({{f: x => x + 2, g: 20}});
-                throw marker;
-            }}}});
-            throw new Error("expected a getter exception");
-        }} catch (e) {{ if (e !== marker) throw e; }}
-        var wrong = new W.Global({{value: "i32", mutable: true}}, 0);
-        try {{
-            make({{f: () => -2, g: wrong}});
-            throw new Error("expected a link error");
-        }} catch (e) {{ if (!(e instanceof W.LinkError)) throw e; }}
-        var last = make({{f: x => x + 3, g: 30}});
-    "#
+        include_str!("cases/failed_imports_leave_nested_callbacks_intact.js.in"),
+        bytes = bytes
     );
     let code = run(compile(&Local, &setup, CompileOptions::default(), &policy)).unwrap();
     run(realm.execute(&code)).unwrap();
@@ -145,7 +104,7 @@ fn failed_imports_leave_nested_callbacks_intact() {
     ))
     .unwrap();
     saved.trusted_rebind(&resumed, SERVICE).unwrap();
-    let read = "if (first() !== 11 || nested() !== 22 || last() !== 33) throw 1;";
+    let read = include_str!("cases/failed_imports_leave_nested_callbacks_intact.js");
     let check = run(compile(&Local, read, CompileOptions::default(), &policy)).unwrap();
     run(realm.execute(&check)).unwrap();
     run(resumed.execute(&check)).unwrap();
@@ -162,24 +121,7 @@ fn paired_restore() {
     let js = Javascript::new(&wasm, policy.clone(), limits);
     let realm = run(jillclimb_extension_wasm::realm(&js, &policy, SERVICE)).unwrap();
     let bytes = wat(MODULE);
-    let setup = format!(
-        r#"
-        var W = WebAssembly, calls = 0, obj = {{}};
-        var mod = new W.Module(new Uint8Array({bytes:?}));
-        var bindings = {{js:{{effect(v) {{ calls++; return v + calls; }}}}}};
-        var inst = new W.Instance(mod, bindings);
-        var glob = new W.Global({{value:"externref"}}, obj);
-        var unused = new W.Module(new Uint8Array([0,97,115,109,1,0,0,0]));
-        var array = new Uint8Array(inst.exports.mem.buffer);
-        var shared = new W.Memory({{shared:true,initial:1,maximum:3}});
-        var before = new Int32Array(shared.buffer);
-        var wait = Atomics.waitAsync(before, 0, 0);
-        shared.grow(1);
-        var after = new Int32Array(shared.buffer);
-        after[1] = 42;
-        array[9] = 40;
-    "#
-    );
+    let setup = format!(include_str!("cases/paired_setup.js.in"), bytes = bytes);
     let code = run(compile(&Local, &setup, CompileOptions::default(), &policy)).unwrap();
     run(realm.execute(&code)).unwrap();
     let mut output = Output::new(Encoding::Fixed);
@@ -208,23 +150,7 @@ fn paired_restore() {
     saved.trusted_rebind(&resumed, SERVICE).unwrap();
     let (copy, _) = capture(&host);
     assert_eq!(saved.store, copy.store);
-    let read = r#"
-        if (glob.value !== obj || calls !== 1) throw 1;
-        new W.Instance(unused);
-        if (inst.exports.mem.buffer !== array.buffer) throw 2;
-        if (!wait.async || before[1] !== 42 || Atomics.notify(after, 0) !== 1) throw 3;
-        before[2] = 41;
-        shared.grow(1);
-        const newest = new Int32Array(shared.buffer);
-        if (newest[1] !== 42 || newest[2] !== 41 || newest[32768] !== 0) throw 4;
-        newest[3] = 43;
-        if (before[3] !== 43 || after[3] !== 43) throw 5;
-        array[8] = 17;
-        inst.exports.mem.grow(1);
-        const grown = new Uint8Array(inst.exports.mem.buffer);
-        if (array.byteLength !== 0 || grown[8] !== 17 || grown[65536] !== 0) throw 6;
-        inst.exports.plus()
-    "#;
+    let read = include_str!("cases/paired_restore.js");
     let check = run(compile(&Local, read, CompileOptions::default(), &policy)).unwrap();
     assert_eq!(run(realm.execute(&check)).unwrap(), Value::Number(42.0));
     assert_eq!(run(resumed.execute(&check)).unwrap(), Value::Number(42.0));
@@ -354,15 +280,10 @@ fn receiving_host_controls_admission() {
     let wasm = Wasm::default();
     let js = Javascript::new(&wasm, policy.clone(), limits);
     let realm = run(jillclimb_extension_wasm::realm(&js, &policy, SERVICE)).unwrap();
-    let bytes = wat("(module (memory 0)(memory 0))");
+    let bytes = wat(include_str!("cases/receiving_host_controls_admission.wat"));
     let setup = format!(
-        r#"
-        var unused = new WebAssembly.Module(new Uint8Array({bytes:?}));
-        var mem = new WebAssembly.Memory({{initial:0}});
-        var tab = new WebAssembly.Table({{initial:0,element:"externref"}});
-        mem.grow(1);
-        tab.grow(1);
-        "#
+        include_str!("cases/receiving_host_controls_admission.js.in"),
+        bytes = bytes
     );
     let code = run(compile(&Local, &setup, CompileOptions::default(), &policy)).unwrap();
     run(realm.execute(&code)).unwrap();
@@ -421,7 +342,7 @@ fn receiving_host_can_allow_growth() {
         memory_pages: 0,
         ..Default::default()
     });
-    let bytes = wat(r#"(module (memory (export "mem") 0 1))"#);
+    let bytes = wat(include_str!("cases/receiving_host_can_allow_growth.wat"));
     let module = parse(&wasm, &bytes, Limits::default()).unwrap();
     let mut store = Store::new(&wasm, Policy::default());
     let instance = run(store.instantiate(&module, |_, _, _| None)).unwrap();
@@ -454,11 +375,7 @@ fn indexed_module_capture() {
     let js = Javascript::new(&wasm, credit, Limits::default());
     let realm = run(jillclimb_extension_wasm::realm(&js, &policy, SERVICE)).unwrap();
     let (before, _) = capture(&js);
-    let setup = r#"
-        let bytes = new Uint8Array([0,97,115,109,1,0,0,0]), last;
-        for (let i = 0; i < 64; i++) last = new WebAssembly.Module(bytes);
-        for (let i = 0; i < 64; i++) new WebAssembly.Instance(last);
-    "#;
+    let setup = include_str!("cases/indexed_module_capture.js");
     let code = run(compile(&Local, setup, CompileOptions::default(), &policy)).unwrap();
     run(realm.execute(&code)).unwrap();
     let (saved, stream) = capture(&js);
@@ -483,21 +400,10 @@ fn memory_mirror_ownership() {
         service: SERVICE,
     };
     run(realm.install(None, "probe", probe)).unwrap();
-    let bytes = wat(r#"(module
-        (memory (export "first") 1)
-        (memory (export "second") 1)
-        (func (export "write") (i32.store8 (i32.const 0) (i32.const 42))))"#);
+    let bytes = wat(include_str!("cases/memory_mirror_ownership.wat"));
     let setup = format!(
-        r#"
-        var PARSE = 1, INSTANTIATE = 12, INSTANCE = 13, EXPORT = 14, CALL = 17, BIND = 99;
-        var GROW = 31, IN = 32, OUT = 33, DETACH = 34, PAGE = 65536, REJECT = -4;
-        probe(BIND, probe);
-        probe(INSTANTIATE, probe(PARSE, new Uint8Array({bytes:?})));
-        var i = probe(INSTANCE), m = probe(EXPORT, i, 0), n = probe(EXPORT, i, 1);
-        var write = probe(EXPORT, i, 2);
-        var primary = new ArrayBuffer(PAGE), other = new ArrayBuffer(PAGE);
-        probe(OUT, m, primary, PAGE) === 0 && probe(CALL, write) === 0
-        "#
+        include_str!("cases/memory_mirror_ownership.js.in"),
+        bytes = bytes
     );
     let code = run(compile(&Local, &setup, CompileOptions::default(), &policy)).unwrap();
     assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
@@ -525,30 +431,7 @@ fn memory_mirror_ownership() {
     .unwrap();
     saved.trusted_rebind(&resumed, SERVICE).unwrap();
 
-    let check = r#"
-        const errors = [
-          probe(OUT, m, other, PAGE) !== REJECT,
-          probe(IN, m, other, PAGE) !== REJECT,
-          probe(OUT, n, primary, PAGE) !== REJECT,
-          probe(IN, m, primary, PAGE) !== REJECT,
-          probe(OUT, m, primary, PAGE) !== 0 || new Uint8Array(primary)[0] !== 42,
-          probe(OUT, n, other, PAGE) !== 0
-        ];
-        new Uint8Array(primary)[1] = 11;
-        errors.push(probe(OUT, m, primary, PAGE) !== REJECT);
-        errors.push(probe(IN, m, primary, PAGE) !== 0);
-        probe(GROW, m, 0);
-        errors.push(probe(IN, m, primary, PAGE) !== REJECT);
-        errors.push(probe(OUT, m, primary, PAGE) !== REJECT);
-        probe(DETACH, primary, m);
-        const next = new ArrayBuffer(PAGE);
-        errors.push(probe(OUT, m, next, PAGE) !== 0 || new Uint8Array(next)[1] !== 11);
-        // Bulk replacement of the local allocation preserves ownership.
-        new Uint8Array(next).set(new Uint8Array([12, 13]), 0);
-        errors.push(probe(IN, m, next, PAGE) !== 0);
-        errors.push(probe(OUT, m, next, PAGE) !== 0 || new Uint8Array(next)[0] !== 12);
-        errors.reduce((mask, failed, bit) => mask | (failed << bit), 0)
-    "#;
+    let check = include_str!("cases/memory_mirror_ownership.js");
     let check = run(compile(&Local, check, CompileOptions::default(), &policy)).unwrap();
     let live = run(realm.execute(&check)).unwrap();
     let restored = run(resumed.execute(&check)).unwrap();
@@ -616,7 +499,7 @@ fn check_referrer(realm: &Realm<'_, Javascript<'_>>, source: &str) {
 #[test]
 fn wasm_adapter_forwards_guest_referrer() {
     with_imports(&[TABLE_IMPORT], |realm| {
-        let source = "get()";
+        let source = include_str!("cases/wasm_adapter_forwards_guest_referrer.js");
         script(realm, source);
         check_referrer(realm, source);
     });
@@ -627,9 +510,9 @@ fn wasm_adapter_forwards_guest_referrer() {
 #[test]
 fn wasm_adapter_forwards_tail_referrer() {
     with_imports(&[TABLE_IMPORT], |realm| {
-        let source = "'use strict'; const tail = () => get();";
+        let source = include_str!("cases/wasm_adapter_forwards_tail_referrer.js");
         script(realm, source);
-        script(realm, "tail()");
+        script(realm, include_str!("cases/invoke_tail.js"));
         check_referrer(realm, source);
     });
 }
@@ -639,7 +522,10 @@ fn wasm_adapter_forwards_tail_referrer() {
 #[test]
 fn wasm_adapter_cannot_supply_detached_referrer() {
     with_imports(&[TABLE_IMPORT], |realm| {
-        let Value::Object(get) = script(realm, "get") else {
+        let Value::Object(get) = script(
+            realm,
+            include_str!("cases/wasm_adapter_cannot_supply_detached_referrer.js"),
+        ) else {
             panic!()
         };
         let outcome = run(realm.call(get, Value::Undefined, &[]));
@@ -657,7 +543,7 @@ fn wasm_adapter_cannot_supply_detached_referrer() {
 #[test]
 fn wasm_adapter_forwards_job_referrer() {
     with_imports(&[TABLE_IMPORT], |realm| {
-        let source = "Promise.resolve().then(get)";
+        let source = include_str!("cases/wasm_adapter_forwards_job_referrer.js");
         script(realm, source);
         assert!(run(realm.run_next_job()).unwrap());
         check_referrer(realm, source);
@@ -668,16 +554,19 @@ fn wasm_adapter_forwards_job_referrer() {
 /// it replaced. Serializing its activation cannot change either identity.
 #[test]
 fn wasm_instantiation_forwards_referrer_after_await() {
-    let bytes = wat(r#"(module (import "js" "f" (func)))"#);
+    let bytes = wat(include_str!(
+        "cases/wasm_instantiation_forwards_referrer_after_await.wat"
+    ));
     let setup = format!(
-        r#"const bytes = new Uint8Array({bytes:?});
-           const bindings = Object.defineProperty({{}}, "js", {{
-               get: eval.bind(null, "import('dep'); ({{f: Math.abs}})")
-           }});"#
+        include_str!("cases/wasm_instantiation_forwards_referrer_after_await.js.in"),
+        bytes = bytes
     );
-    let direct = "WebAssembly.instantiate(bytes, bindings)";
-    let tail = "'use strict'; const make = () => WebAssembly.instantiate(bytes, bindings)";
-    for (before, invoke, source) in [("", direct, direct), (tail, "make()", tail)] {
+    let direct = include_str!("cases/instantiate_direct.js");
+    let tail = include_str!("cases/instantiate_tail.js");
+    for (before, invoke, source) in [
+        ("", direct, direct),
+        (tail, include_str!("cases/invoke_make.js"), tail),
+    ] {
         with_imports(&[&setup, before, invoke], |realm| {
             assert!(run(realm.run_next_job()).unwrap());
             check_referrer(realm, source);

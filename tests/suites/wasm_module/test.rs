@@ -9,39 +9,15 @@ use wasmparser::{Validator, WasmFeatures};
 use willclimb::module::{HeapType, Layout, Span, ValType, decode, opcode as op, parse_sized};
 use willclimb::{Limits, ParseError, parse};
 
-const EXAMPLE: &str = r#"(module
-    (type $pair (struct (field (mut i32)) (field f32)))
-    (type $vec (array i8))
-    (memory 1 2)
-    (data (i32.const 0) "a")
-    (table 1 funcref)
-    (elem (i32.const 0) func 0)
-    (tag (param i32))
-    (func (export "f") (param i32) (result i32)
-        (local i32)
-        local.get 0
-        if (result i32)
-            struct.new_default $pair
-            struct.get $pair 0
-        else
-            i32.const 0
-            array.new_default $vec
-            array.len
-        end))"#;
+const EXAMPLE: &str = include_str!("cases/example.wat");
 
 /// Small seeds stay below the oracle's implementation limits. Vary
 /// every byte, including sizes, indices, opcodes, immediates and delimiters.
 #[test]
 fn compare_all_single_byte_mutations() {
     compare_mutations(EXAMPLE);
-    compare_mutations(
-        "(module (memory 1 2 shared)
-            (func (result i64) atomic.fence i32.const 0 i64.const 2 i64.atomic.rmw16.add_u))",
-    );
-    compare_mutations(
-        "(module (tag (param i32)) (func try try i32.const 1 throw 0 delegate 0
-            catch 0 drop catch_all rethrow 0 end))",
-    );
+    compare_mutations(include_str!("cases/shared_atomics.wat"));
+    compare_mutations(include_str!("cases/legacy_exceptions.raw.wat"));
 }
 
 fn compare_mutations(example: &str) {
@@ -76,8 +52,9 @@ fn repeat_counts_do_not_expand_during_validation() {
         bytes: 4096,
         work: 4096,
     };
-    let body =
-        wat("(module (type $a (array i32)) (func unreachable array.new_fixed $a 4294967295 drop))");
+    let body = wat(include_str!(
+        "cases/repeat_counts_do_not_expand_during_validation.wat"
+    ));
     parse(&host, &body, limits).unwrap();
     let source=b"\0asm\x01\0\0\0\x01\x04\x01\x60\0\0\x03\x02\x01\0\x0a\x0a\x01\x08\x01\xff\xff\xff\xff\x0f\x7f\x0b";
     let module = parse(&host, source, limits).unwrap();
@@ -218,10 +195,10 @@ fn retry_partial_validation() {
 fn wrong_composite_and_missing_inputs() {
     let host = Local::default();
     for source in [
-        "(module (type $a (array i8)) (func struct.new_default $a drop))",
-        "(module (type $s (struct)) (func i32.const 0 array.new_default $s drop))",
-        "(module (type $a (array i8)) (func array.new_fixed $a 1 drop))",
-        "(module (type $s (struct)) (func ref.null $s call_ref $s))",
+        include_str!("cases/array_as_struct.wat"),
+        include_str!("cases/struct_as_array.wat"),
+        include_str!("cases/missing_array_input.wat"),
+        include_str!("cases/struct_as_function.wat"),
     ] {
         assert_eq!(
             parse(&host, &wat(source), Limits::default()).err(),

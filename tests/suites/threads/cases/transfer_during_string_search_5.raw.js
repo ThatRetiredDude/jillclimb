@@ -1,0 +1,1 @@
+(needle + s).replaceAll(n, () => { ++calls; return 'x'; }) === expected && calls === 2

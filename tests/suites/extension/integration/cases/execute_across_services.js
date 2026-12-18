@@ -1,0 +1,1 @@
+sensor.read(40);

@@ -1,0 +1,2 @@
+let first = results[0], second = results[1];
+                         effects === 1 && status === '{status}' && Object.is(first,second)

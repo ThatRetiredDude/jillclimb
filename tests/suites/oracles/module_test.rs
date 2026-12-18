@@ -24,18 +24,9 @@ use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 const ENGINES: [&str; 3] = ["NODE", "BUN", "QJS"];
-const SETUP: &str = "globalThis.log = ''; globalThis.finish = () => 0;";
-const FINISH: &str = "globalThis.finish(); globalThis.log";
-const DRIVER: &str = r"
-let result = 'normal';
-try {
-    await import('./0.mjs');
-} catch (error) {
-    result = 'error:' + error.name;
-}
-globalThis.finish();
-console.log(result + '|' + globalThis.log);
-";
+const SETUP: &str = include_str!("module_cases/setup.js");
+const FINISH: &str = include_str!("module_cases/finish.js");
+const DRIVER: &str = include_str!("module_cases/driver.js");
 
 struct Loader(u32);
 
@@ -181,8 +172,8 @@ struct Observation {
 fn graphs(seed: u32) -> Vec<Vec<String>> {
     let a = seed % 997;
     let b = (seed >> 16) % 991;
-    let left = "import {n,add} from './1.mjs';";
-    let right = "import {r} from './2.mjs';";
+    let left = include_str!("module_cases/graphs.js");
+    let right = include_str!("module_cases/graphs_2.js");
     let (first, second) = if seed.is_multiple_of(2) {
         (left, right)
     } else {
@@ -190,66 +181,71 @@ fn graphs(seed: u32) -> Vec<Vec<String>> {
     };
     vec![
         vec![
-            format!("{first}{second}log+='M'+n;add({b});globalThis.finish=()=>{{add(1);log+='F'+r}}"),
-            "export {n,add} from './3.mjs';log+='L';".to_owned(),
-            "import {n as r} from './3.mjs';export {r};log+='R';".to_owned(),
-            format!("export let n={a};export function add(v){{n+=v}}log+='D';"),
+            format!(
+                include_str!("module_cases/graphs.js.in"),
+                first = first,
+                second = second,
+                b = b
+            ),
+            include_str!("module_cases/graphs_3.js").to_owned(),
+            include_str!("module_cases/graphs_4.js").to_owned(),
+            format!(include_str!("module_cases/graphs_2.js.in"), a = a),
         ],
         vec![
-            format!("import {{v}} from './1.mjs';export function root(){{return {a}}}log+='M'+v"),
-            format!("import {{root}} from './0.mjs';export const v=root()+{b};log+='D';"),
+            format!(include_str!("module_cases/graphs_3.js.in"), a = a),
+            format!(include_str!("module_cases/graphs_4.js.in"), b = b),
         ],
         vec![
-            "import copy,{n,inc} from './1.mjs';inc();log+=copy+'|'+n;globalThis.finish=()=>{inc();log+='|'+n};".to_owned(),
-            format!("export let n={a};export default n;export function inc(){{n+={b}}}"),
+            include_str!("module_cases/graphs_5.js").to_owned(),
+            format!(include_str!("module_cases/graphs_5.js.in"), a = a, b = b),
         ],
         vec![
-            "import {n} from './1.mjs';log+='M'+n;Promise.resolve().then(()=>{log+='B'+n;});globalThis.finish=()=>log+='F'+n;".to_owned(),
-            format!("export let n={a};Promise.resolve().then(()=>{{n+={b};log+='A'+n;}});log+='D';"),
+            include_str!("module_cases/graphs_6.js").to_owned(),
+            format!(include_str!("module_cases/graphs_6.js.in"), a = a, b = b),
         ],
         vec![
-            r"import {n} from './1.mjs';import {n as m,inc} from './\u0031.mjs';inc();log+='M'+n+'|'+m;".to_owned(),
-            format!("log+='D';export let n={a};export function inc(){{++n}}"),
+            include_str!("module_cases/graphs_7.js").to_owned(),
+            format!(include_str!("module_cases/graphs_7.js.in"), a = a),
         ],
         vec![
-            "import {n} from './1.mjs';log+='M'+n;".to_owned(),
-            "export * from './2.mjs';export * from './3.mjs';export {n} from './3.mjs';".to_owned(),
-            format!("export const n={a};log+='L';"),
-            format!("export const n={b};log+='R';"),
+            include_str!("module_cases/graphs_8.js").to_owned(),
+            include_str!("module_cases/graphs_9.js").to_owned(),
+            format!(include_str!("module_cases/graphs_8.js.in"), a = a),
+            format!(include_str!("module_cases/graphs_9.js.in"), b = b),
         ],
         vec![
-            "import {n} from './1.mjs';log+='M'+n;".to_owned(),
-            "export * from './2.mjs';export * from './3.mjs';".to_owned(),
-            "export {v as n} from './4.mjs';log+='L';".to_owned(),
-            "export {v as n} from './4.mjs';log+='R';".to_owned(),
-            format!("export const v={a};log+='D';"),
+            include_str!("module_cases/graphs_8.js").to_owned(),
+            include_str!("module_cases/graphs_10.js").to_owned(),
+            include_str!("module_cases/graphs_11.js").to_owned(),
+            include_str!("module_cases/graphs_12.js").to_owned(),
+            format!(include_str!("module_cases/graphs_10.js.in"), a = a),
         ],
         vec![
-            format!("import './1.mjs';export let n={a};log+='M';"),
-            "import {n} from './0.mjs';log+='D';typeof n;".to_owned(),
+            format!(include_str!("module_cases/graphs_11.js.in"), a = a),
+            include_str!("module_cases/graphs_13.js").to_owned(),
         ],
         vec![
-            "import {absent} from './1.mjs';log+='M'+absent;".to_owned(),
-            format!("export const n={a};log+='D';"),
+            include_str!("module_cases/graphs_14.js").to_owned(),
+            format!(include_str!("module_cases/graphs_12.js.in"), a = a),
         ],
         vec![
-            "import {n} from './1.mjs';log+='M'+n;".to_owned(),
-            "export * from './2.mjs';export * from './3.mjs';".to_owned(),
-            format!("export const n={a};log+='L';"),
-            format!("export const n={b};log+='R';"),
+            include_str!("module_cases/graphs_8.js").to_owned(),
+            include_str!("module_cases/graphs_10.js").to_owned(),
+            format!(include_str!("module_cases/graphs_8.js.in"), a = a),
+            format!(include_str!("module_cases/graphs_9.js.in"), b = b),
         ],
         vec![
-            "import {f} from './1.mjs';log+=f();".to_owned(),
-            format!("export function f(){{return this===undefined?'U{a}':'T{b}'}}"),
+            include_str!("module_cases/graphs_15.js").to_owned(),
+            format!(include_str!("module_cases/graphs_13.js.in"), a = a, b = b),
         ],
         vec![
-            format!("import {{n}} from './1.mjs';log+='M';n={a};"),
-            format!("export let n={b};log+='D';"),
+            format!(include_str!("module_cases/graphs_14.js.in"), a = a),
+            format!(include_str!("module_cases/graphs_15.js.in"), b = b),
         ],
         vec![
-            "import './1.mjs';import './2.mjs';log+='M';".to_owned(),
-            format!("log+='L{a}';throw new TypeError('failed');"),
-            format!("log+='R{b}';"),
+            include_str!("module_cases/graphs_16.js").to_owned(),
+            format!(include_str!("module_cases/graphs_16.js.in"), a = a),
+            format!(include_str!("module_cases/graphs_17.js.in"), b = b),
         ],
         shared_dependencies(seed),
     ]
@@ -263,8 +259,11 @@ fn shared_dependencies(seed: u32) -> Vec<String> {
     for i in 0..count {
         let bits = seed.rotate_right(i * 5);
         let initial = bits % 31;
-        let mut text =
-            format!("export let x={initial};export function advance(){{++x;}}log+='M{i}';");
+        let mut text = format!(
+            include_str!("module_cases/shared_dependencies.js.in"),
+            initial = initial,
+            i = i
+        );
         let mut edges = Vec::new();
         for j in i + 1..count {
             if i == 0 || bits & (1 << j) != 0 {
@@ -275,10 +274,15 @@ fn shared_dependencies(seed: u32) -> Vec<String> {
             edges.reverse();
         }
         for j in edges {
-            write!(text, "import {{x as x{j},advance as inc{j}}} from './{j}.mjs';inc{j}();log+='D{j}='+x{j};").unwrap();
+            write!(
+                text,
+                include_str!("module_cases/shared_dependencies_2.js.in"),
+                j = j
+            )
+            .unwrap();
         }
         if i == 0 {
-            text.push_str("globalThis.finish=()=>{inc1();log+='F'+x1};");
+            text.push_str(include_str!("module_cases/shared_dependencies.js"));
         }
         graph.push(text);
     }
@@ -462,7 +466,13 @@ fn replay_relay(
     service: ExtensionId,
 ) -> String {
     let options = CompileOptions::default();
-    let scope = run(compile(&Local, "globalThis.scope", options, policy)).unwrap();
+    let scope = run(compile(
+        &Local,
+        include_str!("module_cases/replay_relay.js"),
+        options,
+        policy,
+    ))
+    .unwrap();
     let finish = run(compile(&Local, FINISH, options, policy)).unwrap();
     let host = Relay::default();
     let realm = Realm::new(&host, policy);
@@ -539,7 +549,15 @@ fn compare(seed: u32, cases: Vec<Vec<String>>, name: &str) {
     let mut mismatches = 0;
     for (case, sources) in cases.into_iter().enumerate() {
         let directory = directory(&format!("{name}-{case}"), &sources);
-        fs::write(directory.join("driver.mjs"), format!("{SETUP}\n{DRIVER}")).unwrap();
+        fs::write(
+            directory.join("driver.mjs"),
+            format!(
+                include_str!("module_cases/compare.js.in"),
+                SETUP = SETUP,
+                DRIVER = DRIVER
+            ),
+        )
+        .unwrap();
         let [node, bun, qjs] = ENGINES.map(|engine| native(engine, &directory));
         let jill = observe(&sources, false);
         let cached = observe(&sources, true);
@@ -575,58 +593,51 @@ fn seeded_module_state() {
     let seed = seed();
     let a = seed % 997;
     let b = (seed >> 16) % 991;
-    let class = "export class C { #n=0; add(n){return this.#n+=n} has(c){return #n in c} }";
+    let class = include_str!("module_cases/seeded_module_state.js");
     let cases = vec![
         vec![
             format!(
-                "import {{data,get}} from './1.mjs';const self=import.meta;self.count={a};\
-                 log+=self!==data;log+=get()===data;\
-                 Promise.resolve().then(()=>{{data.count+=self.count;log+='J'+get().count}});\
-                 globalThis.finish=()=>{{log+=import.meta===self;log+='F'+self.count}}"
+                include_str!("module_cases/seeded_module_state.js.in"),
+                a = a
             ),
             format!(
-                "export const data=import.meta;data.count={b};\
-                 export function get(){{return import.meta}}"
+                include_str!("module_cases/seeded_module_state_2.js.in"),
+                b = b
             ),
         ],
         vec![
             format!(
-                "import {{cell,get}} from './1.mjs';const alias=get();alias.n={a};\
-                 Promise.resolve().then(()=>{{alias.n+={b};log+=alias===cell;log+=cell.n}});\
-                 globalThis.finish=()=>{{log+='F'+get().n}}"
+                include_str!("module_cases/seeded_module_state_3.js.in"),
+                a = a,
+                b = b
             ),
-            "export let cell=import.meta;export function get(){return import.meta}\
-             Promise.resolve().then(()=>{cell={n:cell.n};log+='D'})"
-                .to_owned(),
+            include_str!("module_cases/seeded_module_state_2.js").to_owned(),
         ],
         vec![
-            "import {early} from './1.mjs';export function root(){return import.meta}\
-             log+=early===import.meta;globalThis.finish=()=>log+='F'+early.count"
-                .to_owned(),
+            include_str!("module_cases/seeded_module_state_3.js").to_owned(),
             format!(
-                "import {{root}} from './0.mjs';export const early=root();early.count={a};\
-                 Promise.resolve().then(()=>{{root().count+={b}}})"
+                include_str!("module_cases/seeded_module_state_4.js.in"),
+                a = a,
+                b = b
             ),
         ],
         vec![
             format!(
-                "import {{C as L}} from './1.mjs';import {{C as R}} from './2.mjs';\
-                 const x=new L(),y=new R();x.add({a});y.add({b});\
-                 Promise.resolve().then(()=>{{log+=x.has(x);log+=x.has(y);log+=y.has(x)}});\
-                 globalThis.finish=()=>{{log+='F'+x.add(1)+'R'+y.add(2)}}"
+                include_str!("module_cases/seeded_module_state_5.js.in"),
+                a = a,
+                b = b
             ),
             class.to_owned(),
             class.to_owned(),
         ],
         vec![
             format!(
-                "import {{api,invoke}} from './1.mjs';log+=api.get();\
-                 Promise.resolve().then(()=>{{Object.setPrototypeOf(api,{{x:{b}}});log+='J'+invoke()}});\
-                 globalThis.finish=()=>log+='F'+invoke()"
+                include_str!("module_cases/seeded_module_state_6.js.in"),
+                b = b
             ),
             format!(
-                "export const api={{__proto__:{{x:{a}}},get(){{return super.x}}}};\
-                 import.meta.read=api.get;export function invoke(){{return import.meta.read()}}"
+                include_str!("module_cases/seeded_module_state_7.js.in"),
+                a = a
             ),
         ],
     ];
@@ -648,40 +659,31 @@ fn seeded_module_generators() {
     let cases = vec![
         vec![
             format!(
-                "import {{count}} from './1.mjs';export let n={a};\
-                 const it=count();log+='Y'+it.next().value;\
-                 Promise.resolve().then(()=>{{n+={b};const r=it.next();log+='R'+r.value}});\
-                 globalThis.finish=()=>{{log+='F'+it.next().done}}"
+                include_str!("module_cases/seeded_module_generators.js.in"),
+                a = a,
+                b = b
             ),
-            "export {count} from './2.mjs'".to_owned(),
-            "import {n} from './0.mjs';const meta=import.meta;\
-             export function* count(){yield n;log+=meta===import.meta;return n}"
-                .to_owned(),
+            include_str!("module_cases/seeded_module_generators.js").to_owned(),
+            include_str!("module_cases/seeded_module_generators_2.js").to_owned(),
         ],
         vec![
             format!(
-                "import {{wrap}} from './1.mjs';const it=wrap({a});\
-                 log+='Y'+it.next().value;log+='Z'+it.{end}({b}).value;\
-                 Promise.resolve().then(()=>{{try{{const r=it.next();log+='R'+r.value}}\
-                 catch(e){{log+='T'+e}}}});globalThis.finish=()=>{{log+='F'+it.next().done}}"
+                include_str!("module_cases/seeded_module_generators_2.js.in"),
+                a = a,
+                end = end,
+                b = b
             ),
-            "import {inner} from './2.mjs';export function* wrap(n){\
-             try{return yield* inner(n)}finally{log+='O'}}"
-                .to_owned(),
-            "export function* inner(n){try{yield n}finally{yield n+1;log+='I'}}".to_owned(),
+            include_str!("module_cases/seeded_module_generators_3.js").to_owned(),
+            include_str!("module_cases/seeded_module_generators_4.js").to_owned(),
         ],
         vec![
             format!(
-                "import {{Derived}} from './1.mjs';const d=new Derived();\
-                 const it=d.walk({a});log+='Y'+it.next().value;\
-                 Promise.resolve().then(()=>{{log+='R'+it.next({b}).value}});\
-                 globalThis.finish=()=>{{log+='F'+d.read()}}"
+                include_str!("module_cases/seeded_module_generators_3.js.in"),
+                a = a,
+                b = b
             ),
-            "import {Base} from './2.mjs';export class Derived extends Base{\
-             #n;*walk(x){this.#n=x;const v=yield x;return this.#n+=super.scale(v)}\
-             read(){return this.#n}}"
-                .to_owned(),
-            "export class Base{scale(x){return x*2}}".to_owned(),
+            include_str!("module_cases/seeded_module_generators_5.js").to_owned(),
+            include_str!("module_cases/seeded_module_generators_6.js").to_owned(),
         ],
     ];
     compare(seed, cases, "module_generators");
@@ -692,14 +694,14 @@ fn seeded_module_generators() {
 #[test]
 fn module_binding_rules() {
     // Pinned Bun gives the module a different top-level receiver.
-    let receiver = ["export default this;log+=this===undefined;".to_owned()];
+    let receiver = [include_str!("module_cases/module_binding_rules.js").to_owned()];
     // Pinned QuickJS-NG calls this ambiguous. ParseModule rewrites the
     // imported binding as an indirect export of the binding from module 3.
     let alias = [
-        "import {x} from './1.mjs';log+=x;",
-        "export * from './2.mjs';export * from './3.mjs';",
-        "import {x} from './3.mjs';export {x};",
-        "export const x=7;",
+        include_str!("module_cases/module_binding_rules_2.js"),
+        include_str!("module_cases/graphs_10.js"),
+        include_str!("module_cases/module_binding_rules_3.js"),
+        include_str!("module_cases/module_binding_rules_4.js"),
     ]
     .map(String::from);
     for cached in [false, true] {
@@ -716,29 +718,29 @@ fn seeded_namespace_cycles() {
     let count = 2 + seed % 4;
     let b = (seed >> 16) % 991;
     let mut ring = vec![format!(
-        "import * as first from './1.mjs';let m=first;\
-         for(let i=0;i<{count};i++){{log+='D'+m.n;m.add(1);m=m.next}}\
-         log+=m===first;\
-         Promise.resolve().then(()=>{{first.next.add({b});log+='J'+first.next.n}});\
-         globalThis.finish=()=>log+='F'+m.n+'N'+m.next.n"
+        include_str!("module_cases/seeded_namespace_cycles.js.in"),
+        count = count,
+        b = b
     )];
     for i in 1..=count {
         let value = seed.rotate_right(i * 5) % 997;
         let next = i % count + 1;
         ring.push(format!(
-            "export * as next from './{next}.mjs';export let n={value};\
-             export function add(v){{n+=v}}"
+            include_str!("module_cases/seeded_namespace_cycles_2.js.in"),
+            next = next,
+            value = value
         ));
     }
     let diamond = vec![
         format!(
-            "import * as pair from './1.mjs';import * as leaf from './2.mjs';\
-             let alias=pair.group;log+=alias===leaf;log+=pair.n;\
-             Promise.resolve().then(()=>{{alias.add({b});log+='J'+pair.n}});\
-             globalThis.finish=()=>{{leaf.add(1);log+='F'+alias.n}}"
+            include_str!("module_cases/seeded_namespace_cycles_3.js.in"),
+            b = b
         ),
-        "export * as group from './2.mjs';export * from './2.mjs'".to_owned(),
-        format!("export let n={};export function add(v){{n+=v}}", seed % 997),
+        include_str!("module_cases/seeded_namespace_cycles.js").to_owned(),
+        format!(
+            include_str!("module_cases/seeded_namespace_cycles_4.js.in"),
+            seed % 997
+        ),
     ];
     compare(seed, vec![ring, diamond], "namespaces");
 }
@@ -750,11 +752,9 @@ fn namespace_properties() {
     // Pinned Bun differs on the prototype. Node and QuickJS-NG sort
     // integer keys as for ordinary objects. See ECMA-262 10.4.6.
     let sources = [
-        "import * as empty from './1.mjs';import * as ns from './2.mjs';\
-         globalThis.finish=()=>{log+=Object.getPrototypeOf(empty)===null;\
-         let keys=Object.keys(ns);log+='|'+keys[0]+'|'+keys[1]}",
-        "export {};",
-        "export {x as '2',x as '10'};const x=0",
+        include_str!("module_cases/namespace_properties.js"),
+        include_str!("module_cases/namespace_properties_2.js"),
+        include_str!("module_cases/namespace_properties_3.js"),
     ]
     .map(String::from);
     for cached in [false, true] {
@@ -771,17 +771,12 @@ fn namespace_host_grants() {
     let b = (seed >> 16) % 991;
     let sources = [
         format!(
-            "import * as ns from './1.mjs';globalThis.scope=ns;globalThis.relay=null;\
-            let it=ns.walk();globalThis.log='Y'+it.next().value;\
-            Promise.resolve().then(()=>log+='A'+it.next({b}).value);\
-            Promise.resolve().then(()=>{{const r=it.next();log+='B'+r.done+r.value}});\
-            globalThis.finish=()=>log+='F'+ns.n;"
+            include_str!("module_cases/namespace_host_grants.js.in"),
+            b = b
         ),
         format!(
-            "import * as self from './1.mjs';export const step=relay;export let n={a};\
-            export function* walk(){{const f=step;const add=yield n;\
-            try{{n=self.step(n+add)}}catch(e){{n=e-1}}yield n;\
-            try{{n=f(n)}}catch(e){{n=e-2}}return n}}"
+            include_str!("module_cases/namespace_host_grants_2.js.in"),
+            a = a
         ),
     ];
     let fresh = registry(&sources, false);
@@ -793,11 +788,9 @@ fn namespace_host_grants() {
     for prefix in 0..2 {
         for service in [2, 3] {
             let driver = format!(
-                "let calls=0, effects='';globalThis.relay=function(n){{\
-            const k=calls++<{prefix}?1:{service};\
-            effects+=(this===scope?'N':this===undefined?'U':'?')+k+'='+n;\
-            if(k===3)throw n;return n+k}};\
-            await import('./0.mjs');globalThis.finish();console.log(log+'|'+effects)"
+                include_str!("module_cases/namespace_host_grants_3.js.in"),
+                prefix = prefix,
+                service = service
             );
             fs::write(base.join("driver.mjs"), driver).unwrap();
             let [node, bun, qjs] = ENGINES.map(|engine| native(engine, &base));

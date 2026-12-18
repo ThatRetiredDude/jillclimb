@@ -10,25 +10,7 @@ use willclimb::{
     module::ValType, parse,
 };
 
-const MODULE: &str = r#"(module
-    (import "" "" (func $callback (param i32) (result i32)))
-    (export "callback" (func $callback))
-    (tag $e (export "tag") (param i32))
-    (global $g (export "g") (mut i32) (i32.const 0))
-    (memory (export "mem") 1 1)
-    (table (export "tab") 1 2 funcref)
-    (func $init (global.set $g (call $callback (i32.const 10))))
-    (start $init)
-    (func (export "tail") (result i32) (return_call $callback (i32.const 8)))
-    (func (export "outer") (result i32)
-        i32.const 2
-        (block $caught (result i32)
-            (try_table (result i32) (catch $e $caught)
-                (call $callback (i32.const 3))))
-        i32.add)
-    (func (export "grow") (drop (memory.grow (i32.const 0))))
-    (func (export "throw") (throw $e (i32.const 40)))
-    (func (export "trap") unreachable))"#;
+const MODULE: &str = include_str!("cases/module.wat");
 
 /// An exception must stop at the innermost entry even if an outer Wasm frame
 /// would catch it. Only resume can throw the same exception into that frame.
@@ -132,7 +114,7 @@ fn external_state() {
     let module = parse(&host, &wat(MODULE), Limits::default()).unwrap();
     let global = parse(
         &host,
-        &wat("(module (global externref (ref.null extern)))"),
+        &wat(include_str!("cases/external_state.wat")),
         Limits::default(),
     )
     .unwrap();
@@ -245,38 +227,7 @@ fn kinds() {
 /// preserve payloads through delegation and rethrow across a call.
 #[test]
 fn legacy_handlers() {
-    let source = wat(r#"(module
-      (tag $a (param i32)) (tag $b)
-      (func $throw i32.const 41 throw $a)
-      (func (export "test") (result i32)
-        i32.const 1
-        try (result i32)
-          try
-            try
-              try
-                i32.const 99 call $throw drop
-              delegate 1
-            catch_all
-              unreachable
-            end
-          catch $b
-            unreachable
-          catch_all
-            block rethrow 1 end
-          end
-          unreachable
-        catch $a
-        catch_all
-          unreachable
-        end
-        i32.add)
-      (func (export "normal") (result i32)
-        try (result i32)
-          try (result i32)
-            i32.const 42 br 0
-          delegate 0
-        catch_all unreachable
-        end))"#);
+    let source = wat(include_str!("cases/legacy_handlers.raw.wat"));
     let host = Local::default();
     let module = parse(&host, &source, Limits::default()).unwrap();
     let mut store = Store::new(&host, Policy::default());
@@ -291,19 +242,7 @@ fn legacy_handlers() {
 /// current location. A nested handler can catch an import's exception again.
 #[test]
 fn rethrow_imported_exception() {
-    let bytes = wat(r#"(module
-      (import "" "" (func $call))
-      (tag $a (export "tag") (param i32))
-      (func (export "f") (result i32)
-        try (result i32)
-          call $call unreachable
-        catch $a
-          try (result i32)
-            rethrow 1
-          catch $a
-          end
-          i32.add
-        end))"#);
+    let bytes = wat(include_str!("cases/rethrow_imported_exception.raw.wat"));
     let host = Local::default();
     let module = parse(&host, &bytes, Limits::default()).unwrap();
     let mut store = Store::new(&host, Policy::default());
@@ -326,16 +265,16 @@ fn rethrow_imported_exception() {
 /// and every arm must consume its inputs and leave the declared results.
 #[test]
 fn invalid_legacy_handlers() {
-    for body in [
-        "try rethrow 0 catch_all end",
-        "try catch_all block rethrow 0 end end",
-        "try delegate 1",
-        "try catch 0 end",
-        "try catch_all catch 0 drop end",
-        "try catch_all delegate 0",
-        "block catch_all end",
+    for source in [
+        include_str!("cases/rethrow_in_try.raw.wat"),
+        include_str!("cases/rethrow_in_block.raw.wat"),
+        include_str!("cases/delegate_out_of_range.wat"),
+        include_str!("cases/unconsumed_tag.raw.wat"),
+        include_str!("cases/catch_after_catch_all.raw.wat"),
+        include_str!("cases/delegate_after_catch_all.wat"),
+        include_str!("cases/catch_in_block.wat"),
     ] {
-        let bytes = wat(&format!("(module (tag (param i32)) (func {body}))"));
+        let bytes = wat(source);
         assert!(parse(&Local::default(), &bytes, Limits::default()).is_err());
     }
 }

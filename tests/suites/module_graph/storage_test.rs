@@ -259,9 +259,9 @@ fn registry() -> [Program<Vec<u8>>; 3] {
         strict: false,
     };
     [
-        "import {x,inc} from '1';import '1';globalThis.read=()=>x;globalThis.next=inc;",
-        "export {x,inc} from '2';",
-        "export let x=40; export function inc(){return ++x;}",
+        include_str!("storage_cases/registry.js"),
+        include_str!("storage_cases/registry_2.js"),
+        include_str!("storage_cases/registry_3.js"),
     ]
     .map(|text| run(compile(&Local, text, options, &Policy::default())).unwrap())
 }
@@ -283,7 +283,7 @@ fn trial(programs: &[Program<Vec<u8>>], policy: &Policy, boundary: Boundary, act
     run(realm.execute_module(ROOT, programs, &host)).unwrap();
     assert_eq!(host.visits.load(Relaxed), 3);
     assert_eq!(
-        script(&realm, "let first=read; next()"),
+        script(&realm, include_str!("storage_cases/trial.js")),
         Value::Number(41.0)
     );
     let mut original = Output::new(Encoding::Fixed);
@@ -329,9 +329,15 @@ fn trial(programs: &[Program<Vec<u8>>], policy: &Policy, boundary: Boundary, act
             &mut original.input(),
         ))
         .unwrap();
-        assert_eq!(script(&fresh, "first()"), Value::Number(41.0));
+        assert_eq!(
+            script(&fresh, include_str!("storage_cases/trial_2.js")),
+            Value::Number(41.0)
+        );
         run(fresh.execute_module(ROOT, programs, &host)).unwrap();
-        assert_eq!(script(&fresh, "first()-read()"), Value::Number(1.0));
+        assert_eq!(
+            script(&fresh, include_str!("storage_cases/trial_3.js")),
+            Value::Number(1.0)
+        );
     } else {
         if action != Action::Resume {
             let mut current = Output::new(Encoding::Fixed);
@@ -350,7 +356,7 @@ fn trial(programs: &[Program<Vec<u8>>], policy: &Policy, boundary: Boundary, act
             run(realm.execute_module(ROOT, programs, &host)).unwrap();
         }
         assert_eq!(
-            script(&realm, "next(); next(); first()*100+read()"),
+            script(&realm, include_str!("storage_cases/trial_4.js")),
             Value::Number(4142.0)
         );
     }
@@ -403,7 +409,13 @@ fn cancellation_after_resolution_refusal() {
 
         let fresh = Realm::new(&host, &policy);
         run(fresh.execute_module(ROOT, &programs, &host)).unwrap();
-        assert_eq!(script(&fresh, "next()"), Value::Number(41.0));
+        assert_eq!(
+            script(
+                &fresh,
+                include_str!("storage_cases/cancellation_after_resolution_refusal.js")
+            ),
+            Value::Number(41.0)
+        );
         assert!(!host.live.load(Relaxed));
     }
 }
@@ -415,7 +427,7 @@ fn default_attribute_set_is_empty() {
     let mut programs = registry();
     programs[1] = run(compile(
         &Local,
-        "export {x,inc} from '2' with {a:'ok'};",
+        include_str!("storage_cases/default_attribute_set_is_empty.js"),
         programs[1].options(),
         &Policy::default(),
     ))
@@ -434,7 +446,13 @@ fn default_attribute_set_is_empty() {
             assert_eq!(saved.budget().used(resource), 0);
         }
         run(realm.execute_module(ROOT, &registry(), &host)).unwrap();
-        assert_eq!(script(&realm, "next(); read()"), Value::Number(41.0));
+        assert_eq!(
+            script(
+                &realm,
+                include_str!("storage_cases/default_attribute_set_is_empty_2.js")
+            ),
+            Value::Number(41.0)
+        );
     }
 }
 
@@ -470,7 +488,13 @@ fn grant_each_reachable_program() {
     assert_eq!(run(task).unwrap(), Value::Undefined);
     assert_eq!(host.visits.load(Relaxed), 3);
     assert!(!host.live.load(Relaxed));
-    assert_eq!(script(&realm, "next(); read()"), Value::Number(41.0));
+    assert_eq!(
+        script(
+            &realm,
+            include_str!("storage_cases/default_attribute_set_is_empty_2.js")
+        ),
+        Value::Number(41.0)
+    );
 }
 
 /// A late missing export must not let the linker scan every name on credit.
@@ -482,8 +506,14 @@ fn named_imports_suspend_during_validation() {
         .collect::<Vec<_>>()
         .join(",");
     let programs = [
-        format!("import {{{names},missing}} from '1';"),
-        format!("export let {names};"),
+        format!(
+            include_str!("storage_cases/named_imports_suspend_during_validation.js.in"),
+            names = names
+        ),
+        format!(
+            include_str!("storage_cases/named_imports_suspend_during_validation_2.js.in"),
+            names = names
+        ),
     ]
     .map(|text| {
         let options = CompileOptions {

@@ -1,0 +1,1 @@
+function done(r){probe(r.value);probe(r.done)} function fail(e){probe('rejected');probe(e)} 

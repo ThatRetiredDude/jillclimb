@@ -1,0 +1,1 @@
+i32.const 0 {ty}.const 21 {ty}.const -1 {ty}.atomic.rmw{width}.cmpxchg{unsigned} {ty}.const 21 {ty}.ne if unreachable end i32.const 0 {ty}.atomic.load{width}{unsigned} {ty}.const {max} {ty}.ne if unreachable end

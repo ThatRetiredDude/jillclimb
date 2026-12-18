@@ -1,0 +1,1 @@
+Atomics.load(s, idx);

@@ -1,0 +1,1 @@
+Object.keys(rx.exec('').groups || {{}}).length === {n}

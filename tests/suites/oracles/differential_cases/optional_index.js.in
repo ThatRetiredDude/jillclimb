@@ -1,0 +1,1 @@
+let o=null,t={a}; o?.[t++]; t

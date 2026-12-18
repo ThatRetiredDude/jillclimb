@@ -4,6 +4,10 @@ load("//build/compile_fail:test.bzl", "compile_fail_test")
 host_test(
     name = "subject_test",
     src = "test.rs",
+    compile_data = glob([
+        "cases/*.js",
+        "cases/*.js.in",
+    ]),
     data = ["//tests/conformance/host:behavior.js"],
     deps = [
         "//jillclimb",

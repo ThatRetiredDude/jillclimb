@@ -1,0 +1,4 @@
+const unrelated = "z".repeat({padding});
+                    const a = "\ua2ff\u4093".repeat({}), text = a + "\0\ud800" + a;
+                    let last = text;
+                    for (let i = 0; i < {count}; ++i) last = text.slice(2*i, 2*(i+{n}));

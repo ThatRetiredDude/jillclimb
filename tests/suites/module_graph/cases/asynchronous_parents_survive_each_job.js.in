@@ -1,0 +1,1 @@
+globalThis.fail={fail}; globalThis.log=''; globalThis.token={{}}

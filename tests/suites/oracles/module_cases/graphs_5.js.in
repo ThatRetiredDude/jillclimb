@@ -1,0 +1,1 @@
+export let n={a};export default n;export function inc(){{n+={b}}}

@@ -4,7 +4,12 @@ load("//build/compile_fail:test.bzl", "compile_fail_test")
 host_test(
     name = "wasm_js",
     src = "test.rs",
-    compile_data = [
+    compile_data = glob([
+        "cases/*.js",
+        "cases/*.js.in",
+        "cases/*.wat",
+        "cases/*.wat.in",
+    ]) + [
         "callbacks.js",
         "poison.js",
         "roundtrip.js",
@@ -25,6 +30,12 @@ host_test(
     name = "growth_test",
     size = "small",
     src = "growth.rs",
+    compile_data = glob([
+        "growth_cases/*.js",
+        "growth_cases/*.js.in",
+        "growth_cases/*.wat",
+        "growth_cases/*.wat.in",
+    ]),
     deps = [
         "//extensions/wasm",
         "//jillclimb",

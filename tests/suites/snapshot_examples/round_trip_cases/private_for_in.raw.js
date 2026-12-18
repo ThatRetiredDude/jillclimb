@@ -1,0 +1,1 @@
+(() => { let n = 0; for (let k in a) n++; return n === 1; })()

@@ -1,0 +1,1 @@
+const get = () => import("dep");

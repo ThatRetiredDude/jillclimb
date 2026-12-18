@@ -1,0 +1,1 @@
+class C { static #answer = 42;

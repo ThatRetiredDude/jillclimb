@@ -1,0 +1,1 @@
+{results} async function* inner(n) {{ yield n; return n+1; }} async function* outer(n) {{ const v=yield* inner(n); return v+1; }} const it=outer({a}); it.next().then(done,fail); it.next({b}).then(done,fail); probe(-0)

@@ -4,6 +4,10 @@ host_test(
     name = "graph_test",
     size = "small",
     src = "test.rs",
+    compile_data = glob([
+        "cases/*.js",
+        "cases/*.js.in",
+    ]),
     deps = [
         "//jillclimb",
         "//jillclimb/compiler/default_export",
@@ -27,6 +31,10 @@ host_test(
     name = "storage_test",
     size = "small",
     src = "storage_test.rs",
+    compile_data = glob([
+        "storage_cases/*.js",
+        "storage_cases/*.js.in",
+    ]),
     deps = [
         "//jillclimb",
         "//tests/conformance/host",

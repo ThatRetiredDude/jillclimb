@@ -1,0 +1,2 @@
+globalThis.log = "";
+globalThis.marker = {};

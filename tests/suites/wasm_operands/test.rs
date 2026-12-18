@@ -85,7 +85,7 @@ fn type_flags() {
     const CONCRETE: u16 = 0x200;
     let module = parse(
         &Local::default(),
-        &wat("(module (type (func)))"),
+        &wat(include_str!("cases/concrete.wat")),
         Limits::default(),
     )
     .unwrap();

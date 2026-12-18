@@ -1,0 +1,1 @@
+Object.keys(p).length === 1

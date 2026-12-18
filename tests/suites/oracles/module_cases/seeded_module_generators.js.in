@@ -1,0 +1,1 @@
+import {{count}} from './1.mjs';export let n={a};const it=count();log+='Y'+it.next().value;Promise.resolve().then(()=>{{n+={b};const r=it.next();log+='R'+r.value}});globalThis.finish=()=>{{log+='F'+it.next().done}}

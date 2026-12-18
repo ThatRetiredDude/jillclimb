@@ -1,0 +1,1 @@
+import * as ns from './1.mjs';globalThis.scope=ns;globalThis.relay=null;let it=ns.walk();globalThis.log='Y'+it.next().value;Promise.resolve().then(()=>log+='A'+it.next({b}).value);Promise.resolve().then(()=>{{const r=it.next();log+='B'+r.done+r.value}});globalThis.finish=()=>log+='F'+ns.n;

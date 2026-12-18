@@ -1,0 +1,1 @@
+const p=Promise.resolve({a}); p.then(x=>probe(x)).then(n=>probe(n)); p.then(()=>probe({b})); probe({c})

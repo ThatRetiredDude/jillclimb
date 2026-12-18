@@ -1,0 +1,8 @@
+
+        const mod = new WebAssembly.Module(new Uint8Array({bytes:?}));
+        let count = 0;
+        const inst = new WebAssembly.Instance(mod, {{app: {{
+            call() {{ return ++count === 1 ? inst.exports.call() : 42; }}
+        }}}});
+        inst.exports.call()
+        

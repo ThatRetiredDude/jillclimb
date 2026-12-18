@@ -1,0 +1,7 @@
+let first = {{}}, tail = first;
+             for (let i = 0; i < {N}; ++i) {{
+                 const next = {{}};
+                 Object.setPrototypeOf(tail, {linked} ? next : null);
+                 tail = next;
+             }}
+             tail.marker = 42;

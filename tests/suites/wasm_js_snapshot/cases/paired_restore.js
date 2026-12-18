@@ -1,0 +1,15 @@
+if (glob.value !== obj || calls !== 1) throw 1;
+new W.Instance(unused);
+if (inst.exports.mem.buffer !== array.buffer) throw 2;
+if (!wait.async || before[1] !== 42 || Atomics.notify(after, 0) !== 1) throw 3;
+before[2] = 41;
+shared.grow(1);
+const newest = new Int32Array(shared.buffer);
+if (newest[1] !== 42 || newest[2] !== 41 || newest[32768] !== 0) throw 4;
+newest[3] = 43;
+if (before[3] !== 43 || after[3] !== 43) throw 5;
+array[8] = 17;
+inst.exports.mem.grow(1);
+const grown = new Uint8Array(inst.exports.mem.buffer);
+if (array.byteLength !== 0 || grown[8] !== 17 || grown[65536] !== 0) throw 6;
+inst.exports.plus();

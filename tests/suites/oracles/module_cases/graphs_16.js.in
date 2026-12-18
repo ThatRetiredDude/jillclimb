@@ -1,0 +1,1 @@
+log+='L{a}';throw new TypeError('failed');

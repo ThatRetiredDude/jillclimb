@@ -1,0 +1,5 @@
+let calls = 0;
+                 const input = {{next() {{ return {{value: calls++}}; }}}};
+                 const symbol = Symbol('k0'), source = {{[symbol]: input}};
+                 for (let i = 0; i < {n}; ++i) source['k' + i] = input;
+                 const helper = Iterator.zipKeyed(source);

@@ -9,7 +9,7 @@ use jillclimb_host::{Local, run};
 #[test]
 fn compile_once_run_twice() {
     let policy = Policy::default();
-    let source = String::from("1 + 2 * 3;");
+    let source = String::from(include_str!("example_cases/compile_once_run_twice.js"));
     let program = run(compile(&Local, &source, CompileOptions::default(), &policy)).unwrap();
     drop(source);
     let first = Realm::new(&Local, &policy);
@@ -28,7 +28,7 @@ fn compile_once_run_twice() {
 #[test]
 fn string_read_excludes_execution() {
     let policy = Policy::default();
-    let source = r"'\ud800\u{1f600}'";
+    let source = include_str!("example_cases/string_read_excludes_execution.js");
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     let template = run(jillclimb::Pristine::new(&Local, &policy)).unwrap();
     let realm = Realm::from_template(&Local, &policy, &template);
@@ -79,12 +79,18 @@ fn lexical_loop_and_globals() {
     let realm = Realm::new(&Local, &policy);
     let initialize = run(compile(
         &Local,
-        "let sum = 0; for (let i = 0; i < 4; i++) sum += i; sum",
+        include_str!("example_cases/lexical_loop_and_globals.js"),
         CompileOptions::default(),
         &policy,
     ))
     .unwrap();
-    let read = run(compile(&Local, "sum", CompileOptions::default(), &policy)).unwrap();
+    let read = run(compile(
+        &Local,
+        include_str!("example_cases/read_sum.js"),
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
     assert_eq!(run(realm.execute(&initialize)).unwrap(), Value::Number(6.0));
     assert_eq!(run(realm.execute(&read)).unwrap(), Value::Number(6.0));
     let fresh = Realm::new(&Local, &policy);

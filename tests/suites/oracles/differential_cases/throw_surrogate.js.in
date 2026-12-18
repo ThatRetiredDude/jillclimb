@@ -1,0 +1,1 @@
+throw '\uD800\u{unit:04x}';

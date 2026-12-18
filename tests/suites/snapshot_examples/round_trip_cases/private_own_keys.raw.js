@@ -1,0 +1,1 @@
+Reflect.ownKeys(new Proxy(a, {ownKeys() {return [];}})).length === 0

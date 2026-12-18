@@ -1,0 +1,1 @@
+print(1); Promise.resolve().then(() => {{print(2); throw 3;}}); {completion}

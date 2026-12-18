@@ -1,0 +1,1 @@
+import * as self from './1.mjs';export const step=relay;export let n={a};export function* walk(){{const f=step;const add=yield n;try{{n=self.step(n+add)}}catch(e){{n=e-1}}yield n;try{{n=f(n)}}catch(e){{n=e-2}}return n}}

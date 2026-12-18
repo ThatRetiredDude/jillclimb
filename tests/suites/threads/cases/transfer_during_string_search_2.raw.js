@@ -1,0 +1,1 @@
+s.lastIndexOf(n, 23) === -1

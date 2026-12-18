@@ -1,0 +1,1 @@
+function* g(n,emit) {{ try {{ return emit(yield n); }} finally {{emit(n+1)}} }} const it=g({a},probe); async function next() {{ try {{ probe(it.next().value); return it.next(await Promise.{settle}({b})).value; }} catch(e) {{return it.return(e).value;}} }} next().then(probe); probe({c})

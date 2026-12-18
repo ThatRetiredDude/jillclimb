@@ -1,0 +1,1 @@
+import {{root}} from './0.mjs';export const early=root();early.count={a};Promise.resolve().then(()=>{{root().count+={b}}})

@@ -11,22 +11,7 @@ use jillclimb::{
 use jillclimb_host::{Local, run};
 use jillclimb_snapshot_examples::{Encoding, Output};
 
-const BODY: &str = "
-    const i = gates.length, meta = import.meta;
-    tokens.push(meta);
-    log += 'S' + i;
-    try {
-        let received = await new Promise((yes, no) => {
-            gates.push(bad => bad ? no(meta) : yes(meta));
-        });
-        if (received !== meta) throw 'identity';
-        log += 'F' + i;
-    } finally {
-        log += 'A' + i;
-        await 0;
-        if (meta !== import.meta) throw 'metadata';
-        log += 'B' + i;
-    }";
+const BODY: &str = include_str!("cases/body.js");
 
 fn script(source: &str) -> Program<Vec<u8>> {
     run(pin!(compile(
@@ -42,12 +27,9 @@ fn script(source: &str) -> Program<Vec<u8>> {
 /// original identities and job order across a restore between every pair of jobs.
 #[test]
 fn repeated_roots() {
-    let setup = script("globalThis.log=''; globalThis.tokens=[]; globalThis.gates=[]");
-    let release = script("gates[2](true); gates[1](false); gates[0](true)");
-    let check = script(
-        "log==='S0S1S2A2F1A1A0B2B1B0' &&
-        tokens[0]!==tokens[1] && tokens[1]!==tokens[2] && tokens[0]!==tokens[2]",
-    );
+    let setup = script(include_str!("cases/repeated_roots.js"));
+    let release = script(include_str!("cases/repeated_roots_2.js"));
+    let check = script(include_str!("cases/repeated_roots_3.js"));
     let options = CompileOptions {
         goal: Goal::Module,
         ..CompileOptions::default()
@@ -74,7 +56,11 @@ fn repeated_roots() {
                         panic!("missing evaluation promise");
                     };
                     assert_eq!(realm.promise_result(id).unwrap(), None);
-                    let token = run(pin!(realm.execute(&script(&format!("tokens[{i}]"))))).unwrap();
+                    let token = run(pin!(realm.execute(&script(&format!(
+                        include_str!("cases/repeated_roots.js.in"),
+                        i = i
+                    )))))
+                    .unwrap();
                     assert!(matches!(token, Value::Object(_)));
                     (id, token)
                 });

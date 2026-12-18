@@ -1,0 +1,1 @@
+{checkpoint} await 0; await 0; throw 1;

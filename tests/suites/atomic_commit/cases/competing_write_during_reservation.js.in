@@ -1,0 +1,1 @@
+var idx = {{valueOf() {{trace=trace*10+1; return 0;}}}}, v = {{valueOf() {{trace=trace*10+2; return true;}}}}; var result={operation}; result

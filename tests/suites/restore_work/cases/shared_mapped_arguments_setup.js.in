@@ -1,0 +1,2 @@
+function f(y,{}x) {{ return [arguments, () => y]; }}
+                 const pairs = Array.from({{length: {n}}}, () => f(42));

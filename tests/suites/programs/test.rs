@@ -206,7 +206,7 @@ fn code_with_goal(goal: Goal) -> Program<View<u8>> {
     let (mut builder, mut memory) = ready(Builder::with_sections(
         &host,
         &mut budget,
-        "()=>{}",
+        include_str!("cases/code_with_goal_source.raw.js"),
         CompileOptions {
             goal,
             ..CompileOptions::default()
@@ -521,7 +521,7 @@ fn restore(
 fn module() -> Program<View<u8>> {
     let host = Storage::default();
     let mut budget = Budget::new(&Policy::default());
-    let source = format!("/*{}🪶*/ export var x;", " ".repeat(1021));
+    let source = format!(include_str!("cases/module_source.js.in"), " ".repeat(1021));
     let (mut builder, mut memory) = ready(Builder::with_sections(
         &host,
         &mut budget,
@@ -578,7 +578,7 @@ fn restored_eval_goal() {
     let (mut builder, mut memory) = ready(Builder::new(
         &host,
         &mut budget,
-        "new.target",
+        include_str!("cases/restored_eval_goal_source.raw.js"),
         options,
         Layout {
             registers: 1,

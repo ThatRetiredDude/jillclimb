@@ -1,0 +1,2 @@
+const source = {{}}, input = {{next() {{}}}};
+             for (let i = 0; i < {n}; ++i) source['k' + i] = input;

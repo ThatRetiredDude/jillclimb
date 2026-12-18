@@ -82,12 +82,30 @@ fn cancellation_from_scratch_drop() {
     let mut misses = Vec::new();
     for policy in [Policy::default(), Policy::permissive()] {
         for (source, target) in [
-            ("1;      ", "parse_frames"),
-            ("1;      ", "parse_nodes"),
-            ("1;      ", "lower_frames"),
-            ("(-1     ", "parse_frames"),
-            ("(-1     ", "parse_nodes"),
-            ("/(/;    ", "regexp_pattern"),
+            (
+                include_str!("cases/cancellation_from_scratch_drop.raw.js"),
+                "parse_frames",
+            ),
+            (
+                include_str!("cases/cancellation_from_scratch_drop.raw.js"),
+                "parse_nodes",
+            ),
+            (
+                include_str!("cases/cancellation_from_scratch_drop.raw.js"),
+                "lower_frames",
+            ),
+            (
+                include_str!("cases/cancellation_from_scratch_drop_2.raw.js"),
+                "parse_frames",
+            ),
+            (
+                include_str!("cases/cancellation_from_scratch_drop_2.raw.js"),
+                "parse_nodes",
+            ),
+            (
+                include_str!("cases/cancellation_from_scratch_drop_3.raw.js"),
+                "regexp_pattern",
+            ),
         ] {
             let host = Trigger::new(target);
             let result = run(compile(&host, source, options, &policy));
@@ -110,7 +128,10 @@ fn cancellation_from_scratch_drop() {
                 }
             }
         }
-        for source in ["1;", "throw 1;"] {
+        for source in [
+            include_str!("cases/cancellation_from_scratch_drop_4.js"),
+            include_str!("cases/cancellation_from_scratch_drop_5.js"),
+        ] {
             let compile_future = compile(&Local, source, options, &policy);
             eprintln!("Local compile future size {}", size_of_val(&compile_future));
             let program = run(compile_future).unwrap();

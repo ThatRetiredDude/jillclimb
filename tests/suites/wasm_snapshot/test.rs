@@ -12,73 +12,11 @@ use willclimb::{
     Resource, SnapshotError, SnapshotWriter, Store, Trap, Value, parse,
 };
 
-const SOURCE: &str = r#"(module
-  (import "app" "effect" (func $effect (param i32) (result i32)))
-  (export "effect" (func $effect))
-  (tag (export "tag") (param i32))
-  (memory (export "mem") 1 2)
-  (table (export "tab") 1 2 funcref)
-  (global $g (export "g") (mut i32) (i32.const 0))
-  (data (i32.const 0) "A")
-  (data $pass "B")
-  (elem $elems func $f)
-  (func $f (result i32) (global.get $g))
-  (func $init (global.set $g (call $effect (i32.const 2))))
-  (start $init)
-  (func (export "seed")
-    (drop (memory.grow (i32.const 1)))
-    (drop (table.grow (ref.null func) (i32.const 1)))
-    (memory.init $pass (i32.const 65536) (i32.const 0) (i32.const 1))
-    (data.drop $pass)
-    (table.init $elems (i32.const 1) (i32.const 0) (i32.const 1))
-    (elem.drop $elems))
-  (func (export "data") (memory.init $pass (i32.const 0) (i32.const 0) (i32.const 1)))
-  (func (export "elem") (table.init $elems (i32.const 0) (i32.const 0) (i32.const 1))))"#;
+const SOURCE: &str = include_str!("cases/source.wat");
 
-const ALIAS: &str = r#"(module
-  (import "a" "effect" (func $effect (param i32) (result i32)))
-  (import "a" "tag" (tag $err (param i32)))
-  (import "a" "mem" (memory 2 2))
-  (import "a" "tab" (table 2 2 funcref))
-  (import "a" "g" (global $g (mut i32)))
-  (export "effect" (func $effect))
-  (export "tag" (tag $err))
-  (func (export "read") (result i32 i32 i32 i32 i32)
-    memory.size table.size
-    (i32.load8_u (i32.const 0))
-    (i32.load8_u (i32.const 65536))
-    (call_indirect (result i32) (i32.const 1)))
-  (func (export "write") (param i32)
-    (i32.store8 (i32.const 0) (local.get 0))
-    (global.set $g (local.get 0))))"#;
+const ALIAS: &str = include_str!("cases/alias.wat");
 
-const HEAP: &str = r#"(module
-  (type $node (struct (field (mut (ref null $node))) (field (mut i32))))
-  (type $array (array (mut (ref null $node))))
-  (tag $error (param (ref $node)))
-  (global $nodes (mut (ref null $array)) (ref.null $array))
-  (global $ext (mut externref) (ref.null extern))
-  (global $err (mut exnref) (ref.null exn))
-  (func (export "seed") (local $n (ref null $node))
-    (local.set $n (struct.new $node (ref.null $node) (i32.const 7)))
-    (struct.set $node 0 (local.get $n) (local.get $n))
-    (global.set $nodes (array.new $array (local.get $n) (i32.const 2)))
-    (global.set $ext (extern.convert_any (local.get $n)))
-    (global.set $err (block $h (result exnref)
-      (try_table (catch_all_ref $h)
-        (throw $error (ref.as_non_null (local.get $n))))
-      unreachable)))
-  (func (export "read") (result i32 i32 i32 i32)
-    (local $n (ref null $node))
-    (local.set $n (block $h (result (ref $node))
-      (try_table (catch $error $h) (throw_ref (global.get $err)))
-      unreachable))
-    (ref.eq (local.get $n) (struct.get $node 0 (local.get $n)))
-    (ref.eq (local.get $n) (array.get $array (global.get $nodes) (i32.const 1)))
-    (ref.eq (local.get $n) (ref.cast (ref $node) (any.convert_extern (global.get $ext))))
-    (struct.get $node 1 (local.get $n)))
-  (func (export "write") (param i32)
-    (struct.set $node 1 (array.get $array (global.get $nodes) (i32.const 0)) (local.get 0))))"#;
+const HEAP: &str = include_str!("cases/heap.wat");
 
 fn snapshot(store: &Store<'_, Local>) -> (Checkpoint, Stream) {
     let mut stream = Stream::default();
@@ -104,7 +42,7 @@ fn call(
 #[test]
 fn instance_quota_admission() {
     let host = Local::default();
-    let bytes = wat(r#"(module (func (export "read") (result i32) i32.const 42))"#);
+    let bytes = wat(include_str!("cases/instance_quota_admission.wat"));
     let module = parse(&host, &bytes, Limits::default()).unwrap();
     let mut policy = Policy::default();
     policy.set(Resource::Modules, Limit::Finite(1));
@@ -125,8 +63,13 @@ fn instance_quota_admission() {
 #[test]
 fn storage_extent_admission() {
     let host = Local::default();
-    let first = parse(&host, &wat("(module)"), Limits::default()).unwrap();
-    let bytes = wat("(module (memory i64 281474976710656))");
+    let first = parse(
+        &host,
+        &wat(include_str!("cases/empty.wat")),
+        Limits::default(),
+    )
+    .unwrap();
+    let bytes = wat(include_str!("cases/storage_extent_admission.wat"));
     let huge = parse(&host, &bytes, Limits::default()).unwrap();
     let mut store = Store::new(&host, Policy::default());
     run(store.instantiate(&first, |_, _, _| None)).unwrap();
@@ -144,9 +87,9 @@ fn storage_extent_admission() {
 #[test]
 fn combined_extent_admission() {
     let host = Local::default();
-    let small = wat("(module (memory i64 0 281474976710656))");
+    let small = wat(include_str!("cases/maximum_memory.wat"));
     let first = parse(&host, &small, Limits::default()).unwrap();
-    let bytes = wat("(module (memory i64 140737488355328) (memory i64 140737488355328))");
+    let bytes = wat(include_str!("cases/combined_extent.wat"));
     let huge = parse(&host, &bytes, Limits::default()).unwrap();
     let mut store = Store::new(&host, Policy::default());
     run(store.instantiate(&first, |_, _, _| None)).unwrap();
@@ -283,17 +226,13 @@ fn concrete_import_collection() {
     let host = Local::default();
     let source = parse(
         &host,
-        &wat(r#"(module (func (export "f")))"#),
+        &wat(include_str!("cases/concrete_import_collection.wat")),
         Limits::default(),
     )
     .unwrap();
     let target = parse(
         &host,
-        &wat(r#"(module
-        (type $unit (func))
-        (import "" "a" (global (ref $unit)))
-        (import "" "b" (global (ref $unit)))
-        (export "g" (global 1)))"#),
+        &wat(include_str!("cases/concrete_import_collection_2.wat")),
         Limits::default(),
     )
     .unwrap();
@@ -444,7 +383,7 @@ fn snapshot_limits() {
     let host = Local::default();
     let module = parse(
         &host,
-        &wat("(module (func (export \"f\")))"),
+        &wat(include_str!("cases/snapshot_limits.wat")),
         Limits::default(),
     )
     .unwrap();
@@ -503,11 +442,7 @@ fn alias_in_first_instance() {
     let host = Local::default();
     let module = parse(
         &host,
-        &wat(r#"(module
-        (import "app" "one" (func $one (param i32) (result i32)))
-        (import "app" "two" (func $two (param i32) (result i32)))
-        (export "one" (func $one))
-        (export "two" (func $two)))"#),
+        &wat(include_str!("cases/alias_in_first_instance.wat")),
         Limits::default(),
     )
     .unwrap();
@@ -568,7 +503,12 @@ fn cancellation_and_checkpoint_bounds() {
         }
     }
     let host = Local::default();
-    let module = parse(&host, &wat("(module (func))"), Limits::default()).unwrap();
+    let module = parse(
+        &host,
+        &wat(include_str!("cases/one_function.wat")),
+        Limits::default(),
+    )
+    .unwrap();
     let mut store = Store::new(&host, Policy::default());
     run(store.instantiate(&module, |_, _, _| None)).unwrap();
     assert_eq!(
@@ -639,10 +579,7 @@ fn packed_fields() {
     let host = Local::default();
     let module = parse(
         &host,
-        &wat(r#"(module
-      (type $s (struct (field i8) (field i16)))
-      (type $short (struct (field i8)))
-      (func (export "seed") (drop (struct.new $s (i32.const 200) (i32.const 50000)))))"#),
+        &wat(include_str!("cases/packed_fields.wat")),
         Limits::default(),
     )
     .unwrap();
@@ -686,7 +623,7 @@ fn memory_and_segment_lengths() {
     let host = Local::default();
     let module = parse(
         &host,
-        &wat(r#"(module (memory i64 1 2) (data "xyz"))"#),
+        &wat(include_str!("cases/memory_and_segment_lengths.wat")),
         Limits::default(),
     )
     .unwrap();
@@ -730,12 +667,17 @@ fn memory_and_segment_lengths() {
 #[test]
 fn shared_module_payload() {
     let host = Local::default();
-    let mut bytes = wat("(module)");
+    let mut bytes = wat(include_str!("cases/empty.wat"));
     // An inert custom section with an empty name and 4095 bytes of data.
     bytes.extend([0, 0x80, 0x20]);
     bytes.extend([0; 4096]);
     let module = parse(&host, &bytes, Limits::default()).unwrap();
-    let other = parse(&host, &wat("(module)"), Limits::default()).unwrap();
+    let other = parse(
+        &host,
+        &wat(include_str!("cases/empty.wat")),
+        Limits::default(),
+    )
+    .unwrap();
     let mut store = Store::new(&host, Policy::permissive());
     let mut modules = vec![&module; 64];
     modules[1] = &other;
@@ -794,13 +736,18 @@ fn shared_module_payload() {
 fn indexed_type_restore() {
     const N: usize = 128;
     let host = Local::default();
-    let empty = parse(&host, &wat("(module)"), Limits::default()).unwrap();
-    let source = wat(r#"(module (func (export "f") (result i32) i32.const 42))"#);
+    let empty = parse(
+        &host,
+        &wat(include_str!("cases/empty.wat")),
+        Limits::default(),
+    )
+    .unwrap();
+    let source = wat(include_str!("cases/indexed_producer.wat"));
     let typed: Vec<_> = (0..N)
         .map(|_| parse(&host, &source, Limits::default()).unwrap())
         .collect();
     let modules: Vec<_> = std::iter::repeat_n(&empty, N).chain(&typed).collect();
-    let import = wat(r#"(module (import "" "f" (func (result i32))) (export "read" (func 0)))"#);
+    let import = wat(include_str!("cases/indexed_import.wat"));
     let consumer = parse(&host, &import, Limits::default()).unwrap();
     let mut store = Store::new(&host, Policy::permissive());
     let mut last = None;
@@ -836,17 +783,17 @@ fn distinct_type_restore() {
     let host = Local::default();
     let modules: Vec<_> = (0..N)
         .map(|i| {
-            let mut source = String::from("(module (type (func (param");
+            let mut params = String::new();
             for bit in (0..8).rev() {
-                source.push_str(if i & (1 << bit) == 0 { " i32" } else { " i64" });
+                params.push_str(if i & (1 << bit) == 0 { " i32" } else { " i64" });
             }
-            source.push_str("))))");
+            let source = format!(include_str!("cases/distinct_type.wat.in"), params);
             parse(&host, &wat(&source), Limits::default()).unwrap()
         })
         .collect();
     let imports = parse(
         &host,
-        &wat(r#"(module (import "" "missing" (func (param f32))))"#),
+        &wat(include_str!("cases/missing_import.wat")),
         Limits::default(),
     )
     .unwrap();
@@ -881,23 +828,10 @@ fn distinct_type_restore() {
 #[test]
 fn recursive_group_identity() {
     let host = Local::default();
-    let image = |prefix: &str, field: &str, body: &str| {
-        let source = format!(
-            r#"(module {prefix}
-            (type $item (array i32))
-            (rec (type $node (struct (field (ref null $node)) (field {field}))))
-            {body})"#
-        );
-        parse(&host, &wat(&source), Limits::default()).unwrap()
-    };
-    let producer = image(
-        "",
-        "(ref null $item)",
-        r#"(func (export "f") (param (ref null $node)))"#,
-    );
-    let import = r#"(import "m" "f" (func (param (ref null $node))))"#;
-    let consumer = image("(type (func))", "(ref null $item)", import);
-    let wrong = image("", "(mut (ref null $item))", import);
+    let image = |source: &str| parse(&host, &wat(source), Limits::default()).unwrap();
+    let producer = image(include_str!("cases/producer.wat"));
+    let consumer = image(include_str!("cases/consumer.wat"));
+    let wrong = image(include_str!("cases/wrong_field.wat"));
     let mut store = Store::new(&host, Policy::default());
     let first = run(store.instantiate(&producer, |_, _, _| None)).unwrap();
     let link = |s: &Store<'_, Local>, _: &str, name: &str| s.export(first, name);
@@ -933,9 +867,10 @@ fn shared_import_names() {
     let field = "ω".repeat(2_048);
     let sources = ['a', 'b'].map(|tag| {
         wat(&format!(
-            r#"(module
-                (import "{tag}{namespace}" "x" (func))
-                (import "y" "{tag}{field}" (func)))"#
+            include_str!("cases/shared_import_names.wat.in"),
+            tag = tag,
+            namespace = namespace,
+            field = field
         ))
     });
     let [a, b] = sources
@@ -1030,7 +965,9 @@ fn mirror_metadata_is_checked_during_restore() {
     let host = Local::default();
     let module = parse(
         &host,
-        &wat(r#"(module (memory (export "mem") 1))"#),
+        &wat(include_str!(
+            "cases/mirror_metadata_is_checked_during_restore.wat"
+        )),
         Limits::default(),
     )
     .unwrap();

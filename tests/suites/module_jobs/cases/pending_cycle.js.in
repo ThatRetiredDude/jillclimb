@@ -1,0 +1,4 @@
+var start = {n}, effects = '', first, second;
+             const load = () => import('dep');
+             load().then(m => {{ first = m; effects += 'A'; }});
+             load().then(m => {{ second = m; effects += 'B'; }});

@@ -100,30 +100,30 @@ struct Fixture {
 impl Fixture {
     fn new(load: Load) -> Self {
         let source = match load {
-            Load::Sync | Load::Rejected => "effects++; export const n = 5",
-            Load::Await => "effects++; export const n = await 5",
-            Load::SharedAwait => "import {only} from 'leaf'; effects++; export const n = only",
-            Load::Throw => "effects++; throw 17",
-            Load::LinkError => "import {missing} from 'leaf'; effects++",
+            Load::Sync | Load::Rejected => include_str!("cases/new.js"),
+            Load::Await => include_str!("cases/new_2.js"),
+            Load::SharedAwait => include_str!("cases/new_3.js"),
+            Load::Throw => include_str!("cases/new_4.js"),
+            Load::LinkError => include_str!("cases/new_5.js"),
         };
         let start = if matches!(load, Load::Rejected) {
-            "globalThis.effects=0; var start=()=>import('absent'); start()"
+            include_str!("cases/new_6.js")
         } else {
-            "globalThis.effects=0; var start=()=>import('dep'); start()"
+            include_str!("cases/new_7.js")
         };
         Self {
             load,
             start: program(Goal::Script, start),
-            again: program(Goal::Script, "start()"),
-            effects: program(Goal::Script, "effects"),
+            again: program(Goal::Script, include_str!("cases/new_8.js")),
+            effects: program(Goal::Script, include_str!("cases/new_9.js")),
             registry: [
                 program(Goal::Module, source),
                 program(
                     Goal::Module,
                     if matches!(load, Load::SharedAwait) {
-                        "export const only = await 3"
+                        include_str!("cases/new_10.js")
                     } else {
-                        "export const only = 3"
+                        include_str!("cases/new_11.js")
                     },
                 ),
             ],
@@ -265,8 +265,14 @@ fn object(realm: &Realm<'_, Services>, code: &Program<Vec<u8>>) -> ObjectId {
 /// A cancellation signaled before callback return withholds the result.
 #[test]
 fn pending_inspection_is_exclusive_until_return() {
-    let trigger = program(Goal::Script, "import('dep')");
-    let registry = [program(Goal::Module, "export let n = 1")];
+    let trigger = program(
+        Goal::Script,
+        include_str!("cases/pending_inspection_is_exclusive_until_return.js"),
+    );
+    let registry = [program(
+        Goal::Module,
+        include_str!("cases/pending_inspection_is_exclusive_until_return_2.js"),
+    )];
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Services::default();
         let realm = Realm::new(&host, &policy);
@@ -318,10 +324,10 @@ fn pending_inspection_is_exclusive_until_return() {
 #[test]
 fn inspection_after_restore() {
     let scripts = [
-        "import('dep')",
-        "Promise.resolve(9)",
-        "Promise.reject(-0)",
-        "({})",
+        include_str!("cases/pending_inspection_is_exclusive_until_return.js"),
+        include_str!("cases/inspection_after_restore.js"),
+        include_str!("cases/inspection_after_restore_2.js"),
+        include_str!("cases/inspection_after_restore_3.js"),
     ]
     .map(|s| program(Goal::Script, s));
     for policy in [Policy::default(), Policy::permissive()] {

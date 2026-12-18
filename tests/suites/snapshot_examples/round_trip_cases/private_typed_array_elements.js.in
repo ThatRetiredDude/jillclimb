@@ -1,0 +1,12 @@
+
+            const a = new {view}(1);
+            const bytes = new Uint8Array(a.buffer);
+            bytes.fill({SECRET});
+            const p = new Proxy(a, {{}});
+            const hidden = new Proxy(a, {{
+                getOwnPropertyDescriptor() {{ return {{ configurable: true }}; }}
+            }});
+            const result = {probe};
+            bytes.fill(0);
+            result
+        

@@ -49,26 +49,27 @@ fn fails(args: &[&str], input: &str, cause: &str) {
 /// All batch modes run a whole script and print its completion.
 #[test]
 fn input_modes() {
-    let source = "let n = 6;\nn * 7";
+    let source = include_str!("cases/input_modes.js");
     let path = PathBuf::from(std::env::var_os("TEST_TMPDIR").unwrap()).join("input.js");
     std::fs::write(path, source).unwrap();
     succeeds(&["input.js"], "", "42\n");
     fails(&["--source-bytes", "0", "input.js"], "", "--source-bytes");
     succeeds(&["--eval", source], "", "42\n");
-    succeeds(&["-e", "-1"], "", "-1\n");
+    succeeds(&["-e", include_str!("cases/negative_one.js")], "", "-1\n");
     succeeds(&["-"], source, "42\n");
     succeeds(&[], source, "42\n");
-    fails(&["input.js", "-e", "1"], "", "cannot be used");
+    fails(
+        &["input.js", "-e", include_str!("cases/one.raw.js")],
+        "",
+        "cannot be used",
+    );
     fails(&["missing.js"], "", "cannot open");
 }
 
 /// Lines share state across guest exceptions and syntax errors.
 #[test]
 fn repl() {
-    let output = run(
-        &["--repl"],
-        "let n = 6;\nthrow 1;\nlet = ;\nn * 7\n.exit\nprint(0)\n",
-    );
+    let output = run(&["--repl"], include_str!("cases/repl.raw.js"));
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"42\n");
     let errors = String::from_utf8(output.stderr).unwrap();
@@ -79,10 +80,7 @@ fn repl() {
 /// A later REPL turn can handle a rejection from an earlier script.
 #[test]
 fn repl_rejection() {
-    let output = run(
-        &["--repl"],
-        "let p = Promise.reject(42);\np.catch(n => print(n)); undefined\n",
-    );
+    let output = run(&["--repl"], include_str!("cases/repl_rejection.raw.js"));
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"42\n");
     assert_eq!(output.stderr, b"unhandled promise rejection\n");
@@ -92,38 +90,39 @@ fn repl_rejection() {
 #[test]
 fn jobs() {
     succeeds(
-        &[
-            "-q",
-            "-e",
-            "print('a', true, 3n); Promise.resolve(42).then(n => console.log(n))",
-        ],
+        &["-q", "-e", include_str!("cases/jobs.js")],
         "",
         "a true 3n\n42\n",
     );
     succeeds(
-        &["--module", "-e", "print(await Promise.resolve(42))"],
+        &["--module", "-e", include_str!("cases/jobs_2.js")],
         "",
         "42\n",
     );
     fails(
-        &["--module", "-e", "await new Promise(() => {})"],
+        &["--module", "-e", include_str!("cases/jobs_3.js")],
         "",
         "pending",
     );
     fails(
-        &["-e", "Promise.reject(1); 42"],
+        &["-e", include_str!("cases/jobs_4.js")],
         "",
         "unhandled promise rejection",
     );
-    fails(&["-e", "throw new TypeError()"], "", "TypeError");
+    fails(&["-e", include_str!("cases/jobs_5.js")], "", "TypeError");
 }
 
 /// Resource policy controls work without implicitly granting string compilation.
 #[test]
 fn grants() {
-    fails(&["-e", "eval('42')"], "", "capability");
+    fails(&["-e", include_str!("cases/grants.js")], "", "capability");
     succeeds(
-        &["--allow-eval", "--bounded", "-e", "eval('42')"],
+        &[
+            "--allow-eval",
+            "--bounded",
+            "-e",
+            include_str!("cases/grants.js"),
+        ],
         "",
         "42\n",
     );
@@ -138,10 +137,27 @@ fn quotas() {
         args.push("unlimited".to_owned());
     }
     let args: Vec<_> = args.iter().map(String::as_str).collect();
-    succeeds(&args, "1", "1\n");
-    fails(&["--fuel", "0", "-e", "1"], "", "Fuel");
-    fails(&["--memory-bytes", "0", "-e", "1"], "", "MemoryBytes");
-    fails(&["--parse-work", "0"], "1", "ParseWork");
+    succeeds(&args, include_str!("cases/one.raw.js"), "1\n");
+    fails(
+        &["--fuel", "0", "-e", include_str!("cases/one.raw.js")],
+        "",
+        "Fuel",
+    );
+    fails(
+        &[
+            "--memory-bytes",
+            "0",
+            "-e",
+            include_str!("cases/one.raw.js"),
+        ],
+        "",
+        "MemoryBytes",
+    );
+    fails(
+        &["--parse-work", "0"],
+        include_str!("cases/one.raw.js"),
+        "ParseWork",
+    );
     fails(&["--fuel", "unknown"], "", "nonnegative integer");
 }
 
@@ -149,39 +165,67 @@ fn quotas() {
 #[test]
 fn source_limits() {
     succeeds(&["--source-bytes", "0"], "", "");
-    succeeds(&["--source-bytes", "4"], "'é'", "é\n");
-    succeeds(&["--repl", "--source-bytes", "4"], "'é'\r\n'é'\n", "é\né\n");
-    fails(&["--source-bytes", "3", "-e", "'é'"], "", "--source-bytes");
-    fails(&["--source-bytes", "3"], "'é'", "--source-bytes");
+    succeeds(
+        &["--source-bytes", "4"],
+        include_str!("cases/source_limits.raw.js"),
+        "é\n",
+    );
+    succeeds(
+        &["--repl", "--source-bytes", "4"],
+        &format!(include_str!("cases/source_limits_2.js.in"), cr = '\r'),
+        "é\né\n",
+    );
     fails(
-        &["--source-bytes", "8"],
-        "print(1);print(2)",
+        &[
+            "--source-bytes",
+            "3",
+            "-e",
+            include_str!("cases/source_limits.raw.js"),
+        ],
+        "",
         "--source-bytes",
     );
-    let source = format!("{}42", " ".repeat(1 << 20));
+    fails(
+        &["--source-bytes", "3"],
+        include_str!("cases/source_limits.raw.js"),
+        "--source-bytes",
+    );
+    fails(
+        &["--source-bytes", "8"],
+        include_str!("cases/source_limits_3.raw.js"),
+        "--source-bytes",
+    );
+    let source = format!(
+        include_str!("cases/source_limits.js.in"),
+        " ".repeat(1 << 20)
+    );
     succeeds(&[], &source, "42\n");
 }
 
 /// The host checks each generated buffer even when the outer script fits.
 #[test]
 fn compilation_buffers() {
-    let eval = "eval(' '.repeat(128) + '42')";
+    let eval = include_str!("cases/compilation_buffers.raw.js");
     fails(
         &["--allow-eval", "--source-bytes", "129"],
         eval,
         "--source-bytes",
     );
     succeeds(&["--allow-eval", "--source-bytes", "130"], eval, "42\n");
-    fails(&["--bytecode-bytes", "0"], "1", "--bytecode-bytes");
+    fails(
+        &["--bytecode-bytes", "0"],
+        include_str!("cases/one.raw.js"),
+        "--bytecode-bytes",
+    );
     fails(
         &["--allow-eval", "--bytecode-bytes", "16384"],
-        "eval(' '.repeat(16384) + '42')",
+        include_str!("cases/compilation_buffers_2.raw.js"),
         "--bytecode-bytes",
     );
     for limit in ["unlimited", &usize::MAX.to_string()] {
         succeeds(
             &["--source-bytes", limit, "--bytecode-bytes", limit],
-            "1",
+            include_str!("cases/one.raw.js"),
             "1\n",
         );
     }

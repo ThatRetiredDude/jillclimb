@@ -1,0 +1,1 @@
+import {{Derived}} from './1.mjs';const d=new Derived();const it=d.walk({a});log+='Y'+it.next().value;Promise.resolve().then(()=>{{log+='R'+it.next({b}).value}});globalThis.finish=()=>{{log+='F'+d.read()}}

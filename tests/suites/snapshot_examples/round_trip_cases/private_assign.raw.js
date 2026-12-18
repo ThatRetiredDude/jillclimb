@@ -1,0 +1,1 @@
+!Object.hasOwn(Object.assign({}, hidden), '0')

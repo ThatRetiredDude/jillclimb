@@ -1,0 +1,1 @@
+let finish; const p = new Promise((resolve,reject) => {{ finish={settle}; }}); async function f(emit,n) {{ try {{ return emit(await p); }} catch(e) {{ return emit(e,true); }} finally {{ emit(await n); }} }} f(probe,{a}).then(probe,e=>probe(-e)); Promise.resolve().then(() => finish({b})); probe({c})

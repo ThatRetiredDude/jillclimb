@@ -1,0 +1,1 @@
+import {{cell,get}} from './1.mjs';const alias=get();alias.n={a};Promise.resolve().then(()=>{{alias.n+={b};log+=alias===cell;log+=cell.n}});globalThis.finish=()=>{{log+='F'+get().n}}

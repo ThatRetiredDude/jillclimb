@@ -1,0 +1,13 @@
+let a = child(), b = child(), item = new a.String("ab");
+let aliased = new b.WeakRef(item), contents = new a.Uint8Array(4);
+let view = new b.DataView(contents.buffer);
+let key = a.Symbol.for("key");
+b[key] = item;
+let fn = a.Function("let n=0; return () => [globalThis, ++n]")();
+let gen = b.eval("(function*(){ yield 1; return globalThis })()");
+new a.RegExp("(p)").exec("p");
+new b.RegExp("(q)").exec("q");
+let mapped = a.Function("x", "return [arguments, ()=>x]")(item);
+let strict = b.Function("x", "\"use strict\"; return arguments")(item);
+view.setUint8(1, 27);
+fn()[1] === 1 && gen.next().value === 1;

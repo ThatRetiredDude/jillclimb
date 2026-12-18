@@ -1,0 +1,1 @@
+function* g(n=1) {{ let f = () => ++n; yield f; return f(); }} let it = g({a}), read = it.next().value; Promise.resolve().then(() => probe(read())) .then(() => probe(it.next().value)).then(() => probe(read())); probe(read())

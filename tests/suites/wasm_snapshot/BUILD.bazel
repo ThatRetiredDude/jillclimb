@@ -3,6 +3,10 @@ load("//build:rust.bzl", "host_test")
 host_test(
     name = "wasm_snapshot",
     src = "test.rs",
+    compile_data = glob([
+        "cases/*.wat",
+        "cases/*.wat.in",
+    ]),
     deps = [
         "//tests/suites/wasm_host",
         "//willclimb",

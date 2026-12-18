@@ -1,0 +1,8 @@
+const text = 'a' + '\u0301'.repeat(128 * {n}) + 'bc';
+         const cursors = Array.from({{length: {n}}}, (_, i) => {{
+           const parts = new Intl.Segmenter('en').segment(text);
+           const it = parts[Symbol.iterator]();
+           it.next();
+           if (i % 2 === 0) it.next();
+           return it;
+         }});

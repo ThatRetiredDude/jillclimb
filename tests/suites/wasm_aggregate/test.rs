@@ -14,18 +14,7 @@ use willclimb_task::{List, Task};
 /// NaN payloads without converting the bytes through host floats.
 #[test]
 fn data_bits() {
-    let source = wat(r#"
-      (module
-        (type $a (array f32))
-        (type $b (array (mut f64)))
-        (data $bytes "\01\00\80\7f\fe\00\00\00\00\00\f0\ff")
-        (func (export "read") (result f32 f64)
-          (local $dest (ref null $b))
-          (array.get $a (array.new_data $a $bytes (i32.const 0) (i32.const 1)) (i32.const 0))
-          (local.set $dest (array.new_default $b (i32.const 1)))
-          (array.init_data $b $bytes (local.get $dest) (i32.const 0) (i32.const 4) (i32.const 1))
-          (array.get $b (local.get $dest) (i32.const 0))))
-    "#);
+    let source = wat(include_str!("cases/data_bits.wat"));
     let host = Local::default();
     let module = parse(&host, &source, Limits::default()).unwrap();
     let mut store = Store::new(&host, Policy::default());
@@ -75,7 +64,7 @@ fn mismatched_composites() {
     let host = Local::default();
     let module = parse(
         &host,
-        &wat("(module (type (func)) (type (struct)) (type (array i32)))"),
+        &wat(include_str!("cases/mismatched_composites.wat")),
         Limits::default(),
     )
     .unwrap();
@@ -111,7 +100,12 @@ fn mismatched_composites() {
 #[test]
 fn stack_boundaries() {
     let host = Local::default();
-    let module = parse(&host, &wat("(module (func block end))"), Limits::default()).unwrap();
+    let module = parse(
+        &host,
+        &wat(include_str!("cases/stack_boundaries.wat")),
+        Limits::default(),
+    )
+    .unwrap();
     let mut task = Task::new(&host, Policy::default());
     let mut stack = Stack::new(&host);
     run(stack.values.push(&mut task, Value::I32(5))).unwrap();
@@ -138,18 +132,7 @@ fn stack_boundaries() {
 /// the reader's signedness, not the sign of the original input.
 #[test]
 fn packed_extensions() {
-    let source = wat(r#"
-      (module
-        (type $s (struct (field i8)))
-        (type $a (array i16))
-        (memory 1)
-        (data (i32.const 0) "\80")
-        (func (export "read") (result i32 i32 i32 i32)
-          (struct.get_s $s 0 (struct.new $s (i32.const 255)))
-          (array.get_u $a (array.new $a (i32.const -1) (i32.const 1)) (i32.const 0))
-          (i16x8.extract_lane_s 0 (v128.load8x8_s (i32.const 0)))
-          (i16x8.extract_lane_u 0 (v128.load8x8_u (i32.const 0)))))
-    "#);
+    let source = wat(include_str!("cases/packed_extensions.wat"));
     let host = Local::default();
     let module = parse(&host, &source, Limits::default()).unwrap();
     let mut store = Store::new(&host, Policy::default());
@@ -164,12 +147,9 @@ fn packed_extensions() {
 /// A narrow comparison refreshes the same lane regardless of the outcome.
 #[test]
 fn compare_exchange_refreshes_mirror_on_both_outcomes() {
-    let source = wat(r#"
-        (module
-          (memory (export "memory") 1 1 shared)
-          (func (export "compare") (param i64 i64) (result i64)
-            i32.const 8 local.get 0 local.get 1 i64.atomic.rmw8.cmpxchg_u))
-    "#);
+    let source = wat(include_str!(
+        "cases/compare_exchange_refreshes_mirror_on_both_outcomes.wat"
+    ));
     let host = Local::default();
     let module = parse(&host, &source, Limits::default()).unwrap();
     let mut store = Store::new(&host, Policy::default());

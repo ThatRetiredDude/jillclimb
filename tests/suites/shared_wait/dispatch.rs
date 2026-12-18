@@ -118,18 +118,9 @@ fn eval(realm: &Realm<'_, Probe<'_>>, source: &str) -> Value {
 
 fn setup(realm: &Realm<'_, Probe<'_>>) {
     for (key, source) in [
-        (
-            0,
-            "var a = new Int32Array(new SharedArrayBuffer(8)), log = ''; a.buffer",
-        ),
-        (
-            1,
-            "var b = new BigInt64Array(new SharedArrayBuffer(8)); b.buffer",
-        ),
-        (
-            2,
-            "var c = new Int32Array(new SharedArrayBuffer(8)); c.buffer",
-        ),
+        (0, include_str!("dispatch_cases/setup.js")),
+        (1, include_str!("dispatch_cases/setup_2.js")),
+        (2, include_str!("dispatch_cases/setup_3.js")),
     ] {
         let Some(id) = drive(pin!(realm.execute_object(&script(source)))).unwrap() else {
             panic!("expected buffer")
@@ -187,26 +178,13 @@ fn restored_witness_races_notification() {
 }
 
 fn exercise_witness(stack: usize) {
-    let prepare = script(
-        "var mem = new SharedArrayBuffer(8);
-         var all = new Int32Array(mem), part = new Int32Array(mem,4,1);
-         var seen = 0, reply = '';
-         var arm = (v => () => {
-            seen = 0;
-            reply = '';
-            let r = Atomics.waitAsync(v,0,0);
-            if (r.async) r.value.then(result => {seen++; reply=result;});
-            else reply = r.value;
-            return r.async;
-         })(part);
-         mem",
-    );
-    let reset = script("Atomics.store(all,1,0)");
-    let wait = script("arm()");
-    let notify = script("Atomics.store(all,1,7); Atomics.notify(all,1,1)");
-    let pending = script("seen===0 && reply===''");
-    let delivered = script("seen===1 && reply==='ok' && part[0]===7");
-    let changed = script("seen===0 && reply==='not-equal' && part[0]===7");
+    let prepare = script(include_str!("dispatch_cases/exercise_witness.js"));
+    let reset = script(include_str!("dispatch_cases/exercise_witness_2.js"));
+    let wait = script(include_str!("dispatch_cases/exercise_witness_3.js"));
+    let notify = script(include_str!("dispatch_cases/exercise_witness_4.js"));
+    let pending = script(include_str!("dispatch_cases/exercise_witness_5.js"));
+    let delivered = script(include_str!("dispatch_cases/exercise_witness_6.js"));
+    let changed = script(include_str!("dispatch_cases/exercise_witness_7.js"));
     for policy in [Policy::default(), Policy::permissive()] {
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let mut slots = [WaitSlot::default()];
@@ -271,7 +249,11 @@ fn exercise_witness(stack: usize) {
             assert_eq!(try_eval(&receiver, &wait).unwrap(), Value::Boolean(true));
             assert_eq!(try_eval(&distinct, &notify).unwrap(), Value::Number(0.0));
             assert_eq!(
-                try_eval(&sender, &script("Atomics.notify(all,0)")).unwrap(),
+                try_eval(
+                    &sender,
+                    &script(include_str!("dispatch_cases/exercise_witness_8.js"))
+                )
+                .unwrap(),
                 Value::Number(0.0)
             );
             assert!(!next_job(&receiver));
@@ -362,19 +344,25 @@ fn local_and_remote_delivery() {
                 Err(BindError::AlreadyBound)
             ));
         }
-        eval(&left, "Atomics.waitAsync(a,0,0).value.then(v=>log+='1'+v)");
+        eval(
+            &left,
+            include_str!("dispatch_cases/local_and_remote_delivery.js"),
+        );
         eval(
             &right,
-            "Atomics.waitAsync(b,0,0n).value.then(v=>log+='2'+v)",
+            include_str!("dispatch_cases/local_and_remote_delivery_2.js"),
         );
-        eval(&left, "Atomics.waitAsync(b,0,0n).value.then(v=>log+='3'+v)");
-        eval(&right, "Atomics.waitAsync(c,0,0).value.then(v=>log+='4'+v)");
-        let wake = script(
-            "Promise.resolve().then(()=>log+='A');
-             var n = Atomics.notify(b,0,2);
-             Promise.resolve().then(()=>log+='B');
-             n===2 && log==='' && Atomics.notify(a,1)===0 && Atomics.notify(c,0)===1",
+        eval(
+            &left,
+            include_str!("dispatch_cases/local_and_remote_delivery_3.js"),
         );
+        eval(
+            &right,
+            include_str!("dispatch_cases/local_and_remote_delivery_4.js"),
+        );
+        let wake = script(include_str!(
+            "dispatch_cases/local_and_remote_delivery_5.js"
+        ));
         thread::scope(|threads| {
             let value = threads
                 .spawn(|| execute(&left, &wake).unwrap())
@@ -390,16 +378,34 @@ fn local_and_remote_delivery() {
             ));
         }
         jobs(&left, 3);
-        assert_eq!(eval(&left, "log==='A1okB'"), Value::Boolean(true));
         assert_eq!(
-            eval(&right, "log==='' && Atomics.notify(a,0)===1"),
+            eval(
+                &left,
+                include_str!("dispatch_cases/local_and_remote_delivery_6.js")
+            ),
+            Value::Boolean(true)
+        );
+        assert_eq!(
+            eval(
+                &right,
+                include_str!("dispatch_cases/local_and_remote_delivery_7.js")
+            ),
             Value::Boolean(true)
         );
         jobs(&right, 4);
-        assert_eq!(eval(&right, "log==='2ok4ok'"), Value::Boolean(true));
+        assert_eq!(
+            eval(
+                &right,
+                include_str!("dispatch_cases/local_and_remote_delivery_8.js")
+            ),
+            Value::Boolean(true)
+        );
         jobs(&left, 2);
         assert_eq!(
-            eval(&left, "log==='A1okB3ok' && Atomics.notify(b,0)===0"),
+            eval(
+                &left,
+                include_str!("dispatch_cases/local_and_remote_delivery_9.js")
+            ),
             Value::Boolean(true)
         );
     }
@@ -409,7 +415,9 @@ fn local_and_remote_delivery() {
 /// evaluation and a dropped realm must leave no externally reachable signal.
 #[test]
 fn explicit_membership_and_cleanup() {
-    let wait = script("try {Atomics.waitAsync(a,0,0).async} catch(e){false}");
+    let wait = script(include_str!(
+        "dispatch_cases/explicit_membership_and_cleanup.js"
+    ));
     for policy in [Policy::default(), Policy::permissive()] {
         let mut slots = [WaitSlot::default()];
         let queue = WaitQueue::new(&mut slots);
@@ -451,7 +459,13 @@ fn explicit_membership_and_cleanup() {
             setup(&owner);
             assert_eq!(execute(&owner, &wait).unwrap(), Value::Boolean(true));
             drop(owner);
-            assert_eq!(eval(&observer, "Atomics.notify(a,0)"), Value::Number(0.0));
+            assert_eq!(
+                eval(
+                    &observer,
+                    include_str!("dispatch_cases/explicit_membership_and_cleanup_2.js")
+                ),
+                Value::Number(0.0)
+            );
         }
         let mut owner = Realm::new(&host, &policy);
         owner.join_wait_queue(&queue).unwrap();
@@ -461,9 +475,21 @@ fn explicit_membership_and_cleanup() {
             execute(&owner, &wait),
             Err(ExecutionError::Fault(Fault::Capacity))
         ));
-        assert_eq!(eval(&observer, "Atomics.notify(a,0)"), Value::Number(0.0));
+        assert_eq!(
+            eval(
+                &observer,
+                include_str!("dispatch_cases/explicit_membership_and_cleanup_2.js")
+            ),
+            Value::Number(0.0)
+        );
         assert_eq!(execute(&observer, &wait).unwrap(), Value::Boolean(true));
-        assert_eq!(eval(&observer, "Atomics.notify(a,0)"), Value::Number(1.0));
+        assert_eq!(
+            eval(
+                &observer,
+                include_str!("dispatch_cases/explicit_membership_and_cleanup_2.js")
+            ),
+            Value::Number(1.0)
+        );
     }
 }
 
@@ -471,7 +497,9 @@ fn explicit_membership_and_cleanup() {
 /// external wait, including a notification already selected for delivery.
 #[test]
 fn cancellation_before_guest_mutation_retires_registrations() {
-    let wait = script("Atomics.waitAsync(a,0,0).async");
+    let wait = script(include_str!(
+        "dispatch_cases/cancellation_before_guest_mutation_retires_registrations.js"
+    ));
     for policy in [Policy::default(), Policy::permissive()] {
         let mut slots = [WaitSlot::default()];
         let queue = WaitQueue::new(&mut slots);
@@ -495,12 +523,23 @@ fn cancellation_before_guest_mutation_retires_registrations() {
             let mut owner = Realm::new(&host, &policy);
             owner.join_wait_queue(&queue).unwrap();
             setup(&owner);
-            let Value::Object(object) = eval(&owner, "({ x: 1 })") else {
+            let Value::Object(object) = eval(
+                &owner,
+                include_str!(
+                    "dispatch_cases/cancellation_before_guest_mutation_retires_registrations_2.js"
+                ),
+            ) else {
                 panic!("expected ordinary object")
             };
             assert_eq!(execute(&owner, &wait).unwrap(), Value::Boolean(true));
             if matches!(boundary, Boundary::Clock) {
-                assert_eq!(eval(&peer, "Atomics.notify(a,0)"), Value::Number(1.0));
+                assert_eq!(
+                    eval(
+                        &peer,
+                        include_str!("dispatch_cases/explicit_membership_and_cleanup_2.js")
+                    ),
+                    Value::Number(1.0)
+                );
             }
             host.cancel();
             match boundary {
@@ -526,13 +565,25 @@ fn cancellation_before_guest_mutation_retires_registrations() {
                 )),
             }
             host.reset_cancellation();
-            assert_eq!(eval(&peer, "Atomics.notify(a,0)"), Value::Number(0.0));
+            assert_eq!(
+                eval(
+                    &peer,
+                    include_str!("dispatch_cases/explicit_membership_and_cleanup_2.js")
+                ),
+                Value::Number(0.0)
+            );
             assert_eq!(execute(&peer, &wait).unwrap(), Value::Boolean(true));
             assert!(matches!(
                 ready_job(&owner),
                 Err(ExecutionError::Fault(Fault::Cancelled))
             ));
-            assert_eq!(eval(&peer, "Atomics.notify(a,0)"), Value::Number(1.0));
+            assert_eq!(
+                eval(
+                    &peer,
+                    include_str!("dispatch_cases/explicit_membership_and_cleanup_2.js")
+                ),
+                Value::Number(1.0)
+            );
         }
     }
 }
@@ -541,18 +592,12 @@ fn cancellation_before_guest_mutation_retires_registrations() {
 /// ID can name a different store in each host. Wakes stay on that store.
 #[test]
 fn restored_import_waits_on_its_own_grant() {
-    let prepare = script(
-        "var view = new Int32Array(new SharedArrayBuffer(8)), trace = '';
-         var first, second, release;
-         import('dep').then(m => { first = m; trace += '1'; });
-         import('dep').then(m => { second = m; trace += '2'; });
-         view.buffer",
-    );
-    let modules = [module(
-        "trace += 'P'; await new Promise(resolve => { release = resolve; });
-         trace += 'W'; export const reply = await Atomics.waitAsync(view,1,0).value;
-         export const digit = Atomics.load(view,1); trace += 'R';",
-    )];
+    let prepare = script(include_str!(
+        "dispatch_cases/restored_import_waits_on_its_own_grant.js"
+    ));
+    let modules = [module(include_str!(
+        "dispatch_cases/restored_import_waits_on_its_own_grant_2.js"
+    ))];
     for policy in [Policy::default(), Policy::permissive()] {
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let mut slots = [WaitSlot::default(), WaitSlot::default()];
@@ -580,15 +625,33 @@ fn restored_import_waits_on_its_own_grant() {
             let mut restored = restore_realm(&fresh, &policy, &checkpoint, &output);
             let restored_buffer = restored.trusted_restored_object(buffer.id()).unwrap();
             for (realm, buffer) in [(&live, buffer), (&restored, restored_buffer)] {
-                assert_eq!(eval(realm, "trace === 'P'"), Value::Boolean(true));
+                assert_eq!(
+                    eval(
+                        realm,
+                        include_str!("dispatch_cases/restored_import_waits_on_its_own_grant_3.js")
+                    ),
+                    Value::Boolean(true)
+                );
                 jillclimb_host::run(realm.bind_shared(buffer, SharedId::new(0))).unwrap();
             }
             for realm in [&mut live, &mut restored] {
                 realm.join_wait_queue(&queue).unwrap();
                 assert!(module_job(realm, &modules, &loader).unwrap());
-                assert_eq!(eval(realm, "release()"), Value::Undefined);
+                assert_eq!(
+                    eval(
+                        realm,
+                        include_str!("dispatch_cases/restored_import_waits_on_its_own_grant_4.js")
+                    ),
+                    Value::Undefined
+                );
                 jobs(realm, 1);
-                assert_eq!(eval(realm, "trace === 'PW'"), Value::Boolean(true));
+                assert_eq!(
+                    eval(
+                        realm,
+                        include_str!("dispatch_cases/restored_import_waits_on_its_own_grant_5.js")
+                    ),
+                    Value::Boolean(true)
+                );
                 assert!(matches!(
                     realm.snapshot(&mut Output::new(encoding)),
                     Err(SnapshotError::Busy)
@@ -601,7 +664,11 @@ fn restored_import_waits_on_its_own_grant() {
             for (realm, other, name, digit) in
                 [(&live, &restored, "a", 7), (&restored, &live, "c", 41)]
             {
-                let source = format!("Atomics.store({name},1,{digit}); Atomics.notify({name},1)");
+                let source = format!(
+                    include_str!("dispatch_cases/restored_import_waits_on_its_own_grant.js.in"),
+                    name = name,
+                    digit = digit
+                );
                 let selected = thread::scope(|s| s.spawn(|| eval(&peer, &source)).join().unwrap());
                 assert_eq!(selected, Value::Number(1.0));
                 assert!(!next_job(other));
@@ -610,11 +677,14 @@ fn restored_import_waits_on_its_own_grant() {
                 assert_eq!(
                     eval(
                         realm,
-                        "trace === 'PWR12' && first === second && first.reply === 'ok'"
+                        include_str!("dispatch_cases/restored_import_waits_on_its_own_grant_6.js")
                     ),
                     Value::Boolean(true)
                 );
-                assert_eq!(eval(realm, "first.digit"), Value::Number(f64::from(digit)));
+                assert_eq!(
+                    eval(realm, include_str!("dispatch_cases/read_first_digit.js")),
+                    Value::Number(f64::from(digit))
+                );
                 assert!(!realm.has_unhandled_rejection().unwrap());
             }
         }
@@ -632,14 +702,12 @@ fn selected_wait_preserves_the_import_fifo() {
         Rejections,
         Ready,
     }
-    let modules = [module("export const digit = await 2;")];
-    let register = script(
-        "var trace = 0, waiting = Atomics.waitAsync(a,0,0).value;
-         waiting.then(() => { trace = trace * 10 + 3 });
-         Promise.resolve().then(() => { trace = 1 });
-         import('dep').then(m => { trace = trace * 10 + m.digit });
-         waiting;",
-    );
+    let modules = [module(include_str!(
+        "dispatch_cases/selected_wait_preserves_the_import_fifo.js"
+    ))];
+    let register = script(include_str!(
+        "dispatch_cases/selected_wait_preserves_the_import_fifo_2.js"
+    ));
     for policy in [Policy::default(), Policy::permissive()] {
         let mut slots = [WaitSlot::default()];
         let queue = WaitQueue::new(&mut slots);
@@ -668,11 +736,20 @@ fn selected_wait_preserves_the_import_fifo() {
             let Value::Object(wait) = try_eval(&owner, &register).unwrap() else {
                 panic!("expected a pending wait");
             };
-            assert_eq!(eval(&peer, "Atomics.notify(a,0)"), Value::Number(1.0));
+            assert_eq!(
+                eval(
+                    &peer,
+                    include_str!("dispatch_cases/explicit_membership_and_cleanup_2.js")
+                ),
+                Value::Number(1.0)
+            );
             assert!(owner.has_ready_job().unwrap());
             assert!(owner.pending_module(|_| ()).unwrap().is_none());
             assert!(next_job(&owner));
-            assert_eq!(eval(&owner, "trace"), Value::Number(1.0));
+            assert_eq!(
+                eval(&owner, include_str!("dispatch_cases/read_trace.js")),
+                Value::Number(1.0)
+            );
             assert!(owner.has_ready_job().unwrap());
             assert_eq!(owner.pending_module(|_| ()).unwrap(), Some(()));
             assert!(matches!(
@@ -697,7 +774,12 @@ fn selected_wait_preserves_the_import_fifo() {
                 assert_eq!(loader.requests.load(Ordering::Relaxed), 0);
                 host.reset_cancellation();
                 assert_eq!(
-                    eval(&peer, "Atomics.waitAsync(a,0,0).async"),
+                    eval(
+                        &peer,
+                        include_str!(
+                            "dispatch_cases/cancellation_before_guest_mutation_retires_registrations.js"
+                        )
+                    ),
                     Value::Boolean(true)
                 );
                 assert!(matches!(
@@ -705,7 +787,13 @@ fn selected_wait_preserves_the_import_fifo() {
                     Err(ExecutionError::Fault(Fault::Cancelled))
                 ));
                 drop(owner);
-                assert_eq!(eval(&peer, "Atomics.notify(a,0)"), Value::Number(1.0));
+                assert_eq!(
+                    eval(
+                        &peer,
+                        include_str!("dispatch_cases/explicit_membership_and_cleanup_2.js")
+                    ),
+                    Value::Number(1.0)
+                );
                 continue;
             }
             assert!(module_job(&owner, &modules, &loader).unwrap());
@@ -724,11 +812,17 @@ fn selected_wait_preserves_the_import_fifo() {
                 owner.promise_result(wait).unwrap(),
                 Some(Value::String(_))
             ));
-            assert_eq!(eval(&owner, "trace"), Value::Number(12.0));
+            assert_eq!(
+                eval(&owner, include_str!("dispatch_cases/read_trace.js")),
+                Value::Number(12.0)
+            );
             assert!(owner.has_ready_job().unwrap());
             jobs(&owner, 1);
             assert!(!owner.has_ready_job().unwrap());
-            assert_eq!(eval(&owner, "trace"), Value::Number(123.0));
+            assert_eq!(
+                eval(&owner, include_str!("dispatch_cases/read_trace.js")),
+                Value::Number(123.0)
+            );
             assert!(!owner.has_unhandled_rejection().unwrap());
         }
     }

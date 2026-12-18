@@ -23,59 +23,7 @@ use jillclimb_snapshot_examples::{Encoding, Output};
 const ENGINES: [&str; 3] = ["NODE", "BUN", "QJS"];
 const PROBE: ExtensionId = ExtensionId::new(1);
 
-const DRIVER: &str = r#"
-function value(v) {
-    if (v === undefined) return 'undefined';
-    if (v === null) return 'null';
-    if (typeof v === 'boolean') return String(v);
-    if (typeof v === 'number') {
-        if (Number.isNaN(v)) return 'NaN';
-        const bits = new DataView(new ArrayBuffer(8));
-        bits.setFloat64(0, v);
-        return 'f64:' + bits.getUint32(0).toString(16).padStart(8, '0')
-                      + bits.getUint32(4).toString(16).padStart(8, '0');
-    }
-    if (typeof v === 'string') {
-        let result = 'utf16:';
-        for (let i = 0; i < v.length; ++i) {
-            result += v.charCodeAt(i).toString(16).padStart(4, '0');
-        }
-        return result;
-    }
-    throw new Error('unexpected oracle value');
-}
-
-// Select the eval context independently of each CLI's own strictness.
-const directive = strict ? "'use strict';" : '';
-const evaluate = Function('source', 'probe', directive + 'return eval(source)');
-function run(index, source) {
-    let calls = 0;
-    function probe(arg, fail) {
-        console.log(index + ' call:' + value(arg));
-        ++calls;
-        if (fail === true) throw arg;
-        return calls;
-    }
-    let result;
-    try {
-        result = evaluate(source, probe);
-    } catch (e) {
-        if (e instanceof SyntaxError) {
-            // These templates have the same early errors as function bodies.
-            // A runtime SyntaxError, such as invalid JSON, is a guest throw.
-            try {
-                Function(directive + source);
-            } catch (early) {
-                if (early instanceof SyntaxError) return 'error:SyntaxError';
-                throw early;
-            }
-        }
-        if (e instanceof Error) return 'throw:' + e.name;
-        return 'throw:' + value(e);
-    }
-    return 'normal:' + value(result);
-}
-"#;
+const DRIVER: &str = include_str!("differential_cases/driver.js");
 
 #[derive(Default)]
 struct Recorder {
@@ -218,10 +166,29 @@ impl Sequence {
             let binary = self.choose(operators);
             let unary = self.choose(&["!", "+", "-", "~", "void"]);
             value = match self.draw() % 4 {
-                0 => format!("{unary} ({value})"),
-                1 => format!("{rhs} {binary} ({value})"),
-                2 => format!("({value}) {binary} {rhs}"),
-                _ => format!("{value} {binary} {rhs}"),
+                0 => format!(
+                    include_str!("differential_cases/unary.js.in"),
+                    unary = unary,
+                    value = value
+                ),
+                1 => format!(
+                    include_str!("differential_cases/group_right.js.in"),
+                    rhs = rhs,
+                    binary = binary,
+                    value = value
+                ),
+                2 => format!(
+                    include_str!("differential_cases/group_left.js.in"),
+                    value = value,
+                    binary = binary,
+                    rhs = rhs
+                ),
+                _ => format!(
+                    include_str!("differential_cases/binary.js.in"),
+                    value = value,
+                    binary = binary,
+                    rhs = rhs
+                ),
             };
         }
         value
@@ -237,19 +204,68 @@ fn programs(seed: u32) -> Vec<String> {
         let c = seq.number();
         let arithmetic = seq.expression(&["+", "-", "*", "/", "%"]);
         inputs.extend([
-            format!("{a} + {b} * {c};"),
-            format!("{a} - {b} - {c};"),
-            format!("-({a} * {b}) % {c};"),
-            format!("{a} / {b} / {c};"),
-            format!("{a} / ({b} - {c});"),
-            format!("!+({a} % {b});"),
-            format!("~(-{a} / {b});"),
-            format!("void ({a} * {b});"),
-            format!("-{a} ** {b};"),
-            format!("{a}; {{ {arithmetic}; }} {{ ; }}"),
-            format!("0x{a:x} + 0o{b:o} * 0b{c:b};"),
-            format!("1_{a}.0_1e-1;"),
-            format!("0{a:o};"),
+            format!(
+                include_str!("differential_cases/multiply_add.js.in"),
+                a = a,
+                b = b,
+                c = c
+            ),
+            format!(
+                include_str!("differential_cases/subtract_chain.js.in"),
+                a = a,
+                b = b,
+                c = c
+            ),
+            format!(
+                include_str!("differential_cases/remainder.js.in"),
+                a = a,
+                b = b,
+                c = c
+            ),
+            format!(
+                include_str!("differential_cases/divide_chain.js.in"),
+                a = a,
+                b = b,
+                c = c
+            ),
+            format!(
+                include_str!("differential_cases/divide_group.js.in"),
+                a = a,
+                b = b,
+                c = c
+            ),
+            format!(
+                include_str!("differential_cases/logical_not.js.in"),
+                a = a,
+                b = b
+            ),
+            format!(
+                include_str!("differential_cases/bitwise_not.js.in"),
+                a = a,
+                b = b
+            ),
+            format!(include_str!("differential_cases/void.js.in"), a = a, b = b),
+            format!(
+                include_str!("differential_cases/invalid_power.js.in"),
+                a = a,
+                b = b
+            ),
+            format!(
+                include_str!("differential_cases/blocks.js.in"),
+                a = a,
+                arithmetic = arithmetic
+            ),
+            format!(
+                include_str!("differential_cases/radix.js.in"),
+                a = a,
+                b = b,
+                c = c
+            ),
+            format!(
+                include_str!("differential_cases/decimal_separator.js.in"),
+                a = a
+            ),
+            format!(include_str!("differential_cases/octal.js.in"), a = a),
         ]);
     }
     // Append domains so prior seeds and case indices remain replayable.
@@ -266,11 +282,36 @@ fn programs(seed: u32) -> Vec<String> {
                 "+", "-", "*", "/", "%", "<", ">", "<=", ">=", "==", "!=", "===", "!==", "&", "|",
                 "^", "<<", ">>", ">>>", "&&", "||",
             ]),
-            format!("{a} / {b} >>> -{c};"),
-            format!("-{a} >> {c} ^ {b} & ~{c};"),
-            format!("({a} < {b} || {c} == false) && ({a} !== null);"),
-            format!(r"({a} || {b}) && '\uD800\u{unit:04x}\uDC00';"),
-            format!(r"'\u{{{scalar:x}}}' === '\u{lead:04x}\u{trail:04x}';"),
+            format!(
+                include_str!("differential_cases/unsigned_shift.js.in"),
+                a = a,
+                b = b,
+                c = c
+            ),
+            format!(
+                include_str!("differential_cases/signed_shift.js.in"),
+                a = a,
+                c = c,
+                b = b
+            ),
+            format!(
+                include_str!("differential_cases/logical_chain.js.in"),
+                a = a,
+                b = b,
+                c = c
+            ),
+            format!(
+                include_str!("differential_cases/logical_surrogate.js.in"),
+                a = a,
+                b = b,
+                unit = unit
+            ),
+            format!(
+                include_str!("differential_cases/scalar_escape.js.in"),
+                scalar = scalar,
+                lead = lead,
+                trail = trail
+            ),
         ]);
     }
     for _ in 0..16 {
@@ -279,16 +320,57 @@ fn programs(seed: u32) -> Vec<String> {
         let c = seq.number();
         let unit = seq.draw();
         inputs.extend([
-            format!("{a} * ;"),
-            format!("'use strict'; 0{a:o};"),
-            format!("({a} ? null : {b}) ?? {c};"),
-            format!("{a}; if ({b} < {c}) throw -{a};"),
-            format!(r"throw '\uD800\u{unit:04x}';"),
-            format!("try {{ throw {a}; }} catch {{ {b}; }} finally {{ {c}; }}"),
-            format!("try {{ throw {a}; }} finally {{ if ({c}) throw {b}; }}"),
-            format!("do {{ {a}; if ({b}) continue; {c}; }} while (false);"),
-            format!("switch ({a}) {{ case {b}: {c}; break; default: {a}; case {c}: {b}; }}"),
-            format!("out: {{ try {{ {a}; break out; }} finally {{ if ({c}) throw {b}; }} }}"),
+            format!(
+                include_str!("differential_cases/missing_operand.js.in"),
+                a = a
+            ),
+            format!(include_str!("differential_cases/strict_octal.js.in"), a = a),
+            format!(
+                include_str!("differential_cases/coalesce.js.in"),
+                a = a,
+                b = b,
+                c = c
+            ),
+            format!(
+                include_str!("differential_cases/conditional_throw.js.in"),
+                a = a,
+                b = b,
+                c = c
+            ),
+            format!(
+                include_str!("differential_cases/throw_surrogate.js.in"),
+                unit = unit
+            ),
+            format!(
+                include_str!("differential_cases/catch.js.in"),
+                a = a,
+                b = b,
+                c = c
+            ),
+            format!(
+                include_str!("differential_cases/finally_throw.js.in"),
+                a = a,
+                c = c,
+                b = b
+            ),
+            format!(
+                include_str!("differential_cases/continue_loop.js.in"),
+                a = a,
+                b = b,
+                c = c
+            ),
+            format!(
+                include_str!("differential_cases/switch.js.in"),
+                a = a,
+                b = b,
+                c = c
+            ),
+            format!(
+                include_str!("differential_cases/labeled_break.js.in"),
+                a = a,
+                c = c,
+                b = b
+            ),
         ]);
     }
     // Each decimal digit of t records one observable effect in evaluation order.
@@ -297,16 +379,48 @@ fn programs(seed: u32) -> Vec<String> {
         let b = seq.number();
         let stop = seq.draw() % 4;
         inputs.extend([
-            format!("let t=0; {a} && (t=1); {b} || (t=t*10+2); (t=t*10+3)+(t=t*10+4); t"),
-            format!("let t=0; try {{ t=1; throw {b}; }} catch(e) {{ t=t*10+(e?2:3); }} finally {{ t=t*10+4; }} t"),
-            format!("let t=1; for(let i=0;i<3;i++) {{ try {{ if(i=={stop}) continue; t=t*10+i; }} finally {{ t=t*10+4; }} }} t"),
-            format!("let t=1; switch({stop}) {{ case (t=t*10+2,0): t=t*10+3; default: t=t*10+4; case (t=t*10+5,1): t=t*10+6; }} t"),
-            format!("let x={a}; {{ let x={b}; x++; }} x"),
-            format!("const x={a}; x={b};"),
-            format!("let x={a}?x:{b}; x"),
-            format!("let x={stop}; x += x++ + ++x; x"),
-            format!("let x={stop}?null:false; let y={a}; x ??= y++; x ||= (y+=2); x &&= y; y"),
-            format!("typeof missing{a}"),
+            format!(
+                include_str!("differential_cases/short_circuit_order.js.in"),
+                a = a,
+                b = b
+            ),
+            format!(include_str!("differential_cases/catch_order.js.in"), b = b),
+            format!(
+                include_str!("differential_cases/continue_order.js.in"),
+                stop = stop
+            ),
+            format!(
+                include_str!("differential_cases/switch_order.js.in"),
+                stop = stop
+            ),
+            format!(
+                include_str!("differential_cases/shadow.js.in"),
+                a = a,
+                b = b
+            ),
+            format!(
+                include_str!("differential_cases/reassign_const.js.in"),
+                a = a,
+                b = b
+            ),
+            format!(
+                include_str!("differential_cases/self_initializer.js.in"),
+                a = a,
+                b = b
+            ),
+            format!(
+                include_str!("differential_cases/increment.js.in"),
+                stop = stop
+            ),
+            format!(
+                include_str!("differential_cases/logical_assign.js.in"),
+                stop = stop,
+                a = a
+            ),
+            format!(
+                include_str!("differential_cases/typeof_missing.js.in"),
+                a = a
+            ),
         ]);
     }
     for _ in 0..4 {
@@ -315,30 +429,101 @@ fn programs(seed: u32) -> Vec<String> {
         let index = seq.draw() % 4;
         let unit = seq.draw();
         inputs.extend([
-            format!("let o={{x:{a}}}, p=o; p.x += {b}; o.x;"),
-            format!("let o={{x:{a}}}, p={{__proto__:o}}; p.x+={b}; p.x-o.x"),
-            format!("let o={{'01':{a}, 1:{b}}}; o['01']-o[1]"),
-            format!("({{1_0:{a}, 0xff:{b}}})[255]"),
-            format!("let t=0; let o={{[++t]:{a}+(++t),[++t]:{b}+(++t)}}; o[1]-o[3]"),
-            format!("let x=[{a},,{b},]; x[{index}]"),
-            format!("let x=[,{a},,]; x.length"),
-            format!("let x=[{a},{b}]; x.length=1; x[1]"),
-            format!("let x=[]; x[{index}]={a}; x.length"),
-            format!("let x=[{a},{b}],i=0; x[i++] += i; x[0]"),
-            format!("let o={{v:{a}}}; o.v += o.v = {b}; o.v"),
-            format!("let o=null,t={a}; o?.[t++]; t"),
-            format!("let o=null,t={a}; o?.x.y(t++); t"),
-            format!("let t={a}; try {{ null[t++] = ++t; }} catch {{}} t"),
-            format!("null[{index}]"),
-            format!("({a})()"),
-            format!("JSON.parse('[{a},{b}]')[{index}]"),
-            format!("JSON.parse('[{a},]')"),
-            format!(r"JSON.parse('{{\x22x\x22:{a},\x22x\x22:{b}}}').x"),
-            format!(r"'\uD800\u{unit:04x}\uDC00'[{index}]"),
-            format!(r"'\uD800\u{unit:04x}\uDC00'.length"),
-            format!(r"('A\u030A' + {a}).normalize('NFC')"),
-            format!(r"'abc'.normalize('x{a}')"),
-            format!("let p=[{a}]; p.length = -1"),
+            format!(include_str!("differential_cases/alias.js.in"), a = a, b = b),
+            format!(
+                include_str!("differential_cases/inherit.js.in"),
+                a = a,
+                b = b
+            ),
+            format!(
+                include_str!("differential_cases/key_spelling.js.in"),
+                a = a,
+                b = b
+            ),
+            format!(
+                include_str!("differential_cases/numeric_key.js.in"),
+                a = a,
+                b = b
+            ),
+            format!(
+                include_str!("differential_cases/key_order.js.in"),
+                a = a,
+                b = b
+            ),
+            format!(
+                include_str!("differential_cases/sparse_array.js.in"),
+                a = a,
+                b = b,
+                index = index
+            ),
+            format!(
+                include_str!("differential_cases/sparse_length.js.in"),
+                a = a
+            ),
+            format!(
+                include_str!("differential_cases/shrink_length.js.in"),
+                a = a,
+                b = b
+            ),
+            format!(
+                include_str!("differential_cases/grow_length.js.in"),
+                index = index,
+                a = a
+            ),
+            format!(
+                include_str!("differential_cases/index_order.js.in"),
+                a = a,
+                b = b
+            ),
+            format!(
+                include_str!("differential_cases/assign_order.js.in"),
+                a = a,
+                b = b
+            ),
+            format!(
+                include_str!("differential_cases/optional_index.js.in"),
+                a = a
+            ),
+            format!(
+                include_str!("differential_cases/optional_call.js.in"),
+                a = a
+            ),
+            format!(include_str!("differential_cases/null_assign.js.in"), a = a),
+            format!(
+                include_str!("differential_cases/null_index.js.in"),
+                index = index
+            ),
+            format!(include_str!("differential_cases/number_call.js.in"), a = a),
+            format!(
+                include_str!("differential_cases/json_array.js.in"),
+                a = a,
+                b = b,
+                index = index
+            ),
+            format!(include_str!("differential_cases/json_invalid.js.in"), a = a),
+            format!(
+                include_str!("differential_cases/json_duplicate.js.in"),
+                a = a,
+                b = b
+            ),
+            format!(
+                include_str!("differential_cases/surrogate_index.js.in"),
+                unit = unit,
+                index = index
+            ),
+            format!(
+                include_str!("differential_cases/surrogate_length.js.in"),
+                unit = unit
+            ),
+            format!(include_str!("differential_cases/normalize.js.in"), a = a),
+            format!(
+                include_str!("differential_cases/normalize_invalid.js.in"),
+                a = a
+            ),
+            format!(
+                include_str!("differential_cases/negative_length.js.in"),
+                a = a
+            ),
         ]);
     }
     for _ in 0..4 {
@@ -346,14 +531,41 @@ fn programs(seed: u32) -> Vec<String> {
         let b = seq.number();
         let index = seq.draw() % 3;
         inputs.extend([
-            format!("function f(x) {{ return () => ++x; }} let inc=f({a}); inc()+inc()"),
-            format!("function f(n) {{ return n ? n+f(n-1) : {a}; }} f({index})"),
-            format!("function C(x, ...xs) {{ this.get=()=>this.x; this.x=x+xs[0]; return 7; }} new C({a},{b}).get()"),
-            format!("let x={a}; function read() {{ return x; }} {{ let x={b}; read(); }}"),
-            format!("let xs=[]; for(let i=0;i<3;i++) xs[i]=()=>i; xs[{index}]()"),
-            format!("let t=1; function f() {{ try {{ throw {a}; }} finally {{ t=t*10+2; }} }} try {{ f(); }} catch(x) {{ t=t*10+3; }} t"),
-            format!("function f() {{ try {{ return {a}; }} finally {{ if({index}) return {b}; }} }} f()"),
-            format!("function f(x) {{ return this===void 0 ? x : {b}; }} f({a})"),
+            format!(include_str!("differential_cases/counter.js.in"), a = a),
+            format!(
+                include_str!("differential_cases/recursion.js.in"),
+                a = a,
+                index = index
+            ),
+            format!(
+                include_str!("differential_cases/constructor.js.in"),
+                a = a,
+                b = b
+            ),
+            format!(
+                include_str!("differential_cases/closure.js.in"),
+                a = a,
+                b = b
+            ),
+            format!(
+                include_str!("differential_cases/loop_binding.js.in"),
+                index = index
+            ),
+            format!(
+                include_str!("differential_cases/finally_catch.js.in"),
+                a = a
+            ),
+            format!(
+                include_str!("differential_cases/finally_return.js.in"),
+                a = a,
+                index = index,
+                b = b
+            ),
+            format!(
+                include_str!("differential_cases/receiver.js.in"),
+                b = b,
+                a = a
+            ),
         ]);
     }
     inputs
@@ -368,17 +580,65 @@ fn host_programs(seed: u32) -> Vec<String> {
         let c = seq.number();
         let unit = seq.draw();
         inputs.extend([
-            format!("probe({a}) + probe({b}) * probe({c})"),
-            format!("{a} && probe({b}); {c} || probe(null); probe(false)"),
-            format!("function f(x) {{ return () => probe(++x); }} let g=f({a}); g()+g()"),
-            format!("try {{ probe({a},true); }} catch (e) {{ probe(e); }} finally {{ probe({b}); }}"),
-            format!(r"probe({a}); probe('\uD800\u{unit:04x}', true)"),
-            format!("const p=Promise.resolve({a}); p.then(x=>probe(x)).then(n=>probe(n)); p.then(()=>probe({b})); probe({c})"),
-            format!("const p=new Promise((ok,no)=>{{probe({a}); ok({b}); no({c});}}); p.then(v=>probe(v)); probe(null)"),
-            format!("Promise.reject({a}).then(null,e=>probe(e)).then(n=>probe(n)); probe({b})"),
-            format!("Promise.resolve({a}).then(v=>probe(v,true)).then(null,e=>probe(e)); probe({c})"),
-            format!("Promise.resolve({{then:function(ok,no){{probe({a}); no({b}); ok({c});}}}}).then(null,e=>probe(e)); probe(false)"),
-            format!("Promise.resolve().then(()=>probe({b})); throw probe({a})"),
+            format!(
+                include_str!("differential_cases/probe_order.js.in"),
+                a = a,
+                b = b,
+                c = c
+            ),
+            format!(
+                include_str!("differential_cases/probe_logical.js.in"),
+                a = a,
+                b = b,
+                c = c
+            ),
+            format!(
+                include_str!("differential_cases/probe_closure.js.in"),
+                a = a
+            ),
+            format!(
+                include_str!("differential_cases/probe_throw.js.in"),
+                a = a,
+                b = b
+            ),
+            format!(
+                include_str!("differential_cases/probe_surrogate.js.in"),
+                a = a,
+                unit = unit
+            ),
+            format!(
+                include_str!("differential_cases/promise_chain.js.in"),
+                a = a,
+                b = b,
+                c = c
+            ),
+            format!(
+                include_str!("differential_cases/promise_executor.js.in"),
+                a = a,
+                b = b,
+                c = c
+            ),
+            format!(
+                include_str!("differential_cases/promise_reject.js.in"),
+                a = a,
+                b = b
+            ),
+            format!(
+                include_str!("differential_cases/promise_throw.js.in"),
+                a = a,
+                c = c
+            ),
+            format!(
+                include_str!("differential_cases/thenable.js.in"),
+                a = a,
+                b = b,
+                c = c
+            ),
+            format!(
+                include_str!("differential_cases/pending_throw.js.in"),
+                b = b,
+                a = a
+            ),
         ]);
     }
     inputs
@@ -394,55 +654,28 @@ fn generator_programs(seed: u32) -> Vec<String> {
         let c = seq.number();
         let second = seq.choose(&["next", "return", "throw"]);
         inputs.push(format!(
-            "const emit = probe; \
-             function* inner(v=0) {{ \
-                 try {{ return yield v; }} \
-                 catch (err) {{ emit(err); return yield err+1; }} \
-                 finally {{ emit(-v); yield v+1; }} \
-             }} \
-             function* outer(v) {{ \
-                 try {{ const out = yield* inner(v); emit(out); return out; }} \
-                 finally {{ emit(v*10); }} \
-             }} \
-             let it = outer({a}); \
-             function step(key,n) {{ \
-                 try {{ const r = it[key](n); emit(r.value); emit(r.done); }} \
-                 catch (err) {{ emit('caught'); emit(err); }} \
-             }} \
-             step('next', 0); \
-             Promise.resolve().then(() => step('{first}', {b})) \
-                 .then(() => step('{second}', {c})).then(() => step('next', 7)); \
-             emit(false)"
+            include_str!("differential_cases/generator_programs.js.in"),
+            a = a,
+            first = first,
+            b = b,
+            second = second,
+            c = c
         ));
         inputs.push(format!(
-            "let obj = {{x: {a}}}, current = obj; \
-             function* g(f) {{ \
-                 current.x += yield f(obj.x); \
-                 {{ let x = obj.x; const read = () => ++x; \
-                    const n = yield read(); return f(n+read()); }} \
-             }} \
-             let it = g(probe); probe(it.next().value); \
-             current = null; obj.x = {c}; \
-             Promise.resolve().then(() => probe(it.next({b}).value)) \
-                 .then(() => {{ probe(obj.x); probe(it.next({c}).value); }}); \
-             probe(-0)"
+            include_str!("differential_cases/generator_programs_2.js.in"),
+            a = a,
+            c = c,
+            b = b
         ));
         inputs.push(format!(
-            "function* g(n=1) {{ let f = () => ++n; yield f; return f(); }} \
-             let it = g({a}), read = it.next().value; \
-             Promise.resolve().then(() => probe(read())) \
-                 .then(() => probe(it.next().value)).then(() => probe(read())); \
-             probe(read())"
+            include_str!("differential_cases/generator_programs_3.js.in"),
+            a = a
         ));
         inputs.push(format!(
-            "let api = {{ *g(f,v) {{ yield this === api; \
-             try {{ return f(yield v); }} finally {{ f(v+1); }} }} }}; \
-             let x = api.g(probe,{a}), y = api.g(probe,{b}); \
-             probe(x.next().value); \
-             Promise.resolve().then(() => probe(y.next().value)) \
-                 .then(() => probe(x.next().value)).then(() => probe(y.return({c}).value)) \
-                 .then(() => probe(x.next({b}).value)); \
-             probe(true)"
+            include_str!("differential_cases/generator_programs_4.js.in"),
+            a = a,
+            b = b,
+            c = c
         ));
     }
     inputs
@@ -453,48 +686,45 @@ fn generator_programs(seed: u32) -> Vec<String> {
 fn async_generator_programs(seed: u32) -> Vec<String> {
     let mut seq = Sequence(seed);
     let mut inputs = Vec::new();
-    let results = "function done(r){probe(r.value);probe(r.done)} \
-                   function fail(e){probe('rejected');probe(e)} ";
+    let results = include_str!("differential_cases/async_generator_programs.raw.js");
     for op in ["next", "return", "throw"] {
         let a = seq.number();
         let b = seq.number();
         let c = seq.number();
         inputs.push(format!(
-            "{results} async function* g(n,f) {{ \
-                try {{ return f(yield n); }} \
-                catch(e) {{ f(e); return -e; }} finally {{ yield n+1; }} \
-             }} \
-             const it=g({a},probe); \
-             it.next().then(done,fail); it.{op}({b}).then(done,fail); \
-             it.next({c}).then(done,fail); probe(false)"
+            include_str!("differential_cases/async_generator_programs.js.in"),
+            results = results,
+            a = a,
+            op = op,
+            b = b,
+            c = c
         ));
     }
     for settle in ["resolve", "reject"] {
         let a = seq.number();
         let b = seq.number();
         inputs.push(format!(
-            "{results} let finish; \
-             const p=new Promise((resolve,reject)=>{{finish={settle}}}); \
-             async function* g() {{ \
-               try {{ yield await p; }} catch(e) {{ yield -e; }} return {b}; \
-             }} \
-             const it=g(); it.next().then(done,fail); it.next().then(done,fail); \
-             Promise.resolve().then(()=>finish({a})); probe(true)"
+            include_str!("differential_cases/async_generator_programs_2.js.in"),
+            results = results,
+            settle = settle,
+            b = b,
+            a = a
         ));
         inputs.push(format!(
-            "{results} async function* g() {{ probe(9); }} \
-             const it=g(); \
-             it.return({{then(resolve,reject){{probe(0);{settle}({a});}}}}).then(done,fail); \
-             probe({b})"
+            include_str!("differential_cases/async_generator_programs_3.js.in"),
+            results = results,
+            settle = settle,
+            a = a,
+            b = b
         ));
     }
     let a = seq.number();
     let b = seq.number();
     inputs.push(format!(
-        "{results} async function* inner(n) {{ yield n; return n+1; }} \
-         async function* outer(n) {{ const v=yield* inner(n); return v+1; }} \
-         const it=outer({a}); \
-         it.next().then(done,fail); it.next({b}).then(done,fail); probe(-0)"
+        include_str!("differential_cases/async_generator_programs_4.js.in"),
+        results = results,
+        a = a,
+        b = b
     ));
     inputs
 }
@@ -507,37 +737,32 @@ fn await_programs(seed: u32) -> Vec<String> {
         let b = seq.number();
         let c = seq.number();
         inputs.push(format!(
-            "let finish; \
-             const p = new Promise((resolve,reject) => {{ finish={settle}; }}); \
-             async function f(emit,n) {{ try {{ return emit(await p); }} \
-                 catch(e) {{ return emit(e,true); }} finally {{ emit(await n); }} }} \
-             f(probe,{a}).then(probe,e=>probe(-e)); \
-             Promise.resolve().then(() => finish({b})); probe({c})"
+            include_str!("differential_cases/await_programs.js.in"),
+            settle = settle,
+            a = a,
+            b = b,
+            c = c
         ));
         inputs.push(format!(
-            "const api = {{x:{a}, async sum(n) {{ \
-                 const read = () => this.x; \
-                 try {{ this.x += await n; }} catch(e) {{ probe(e); }} \
-                 return read(); \
-             }} }}; \
-             api.sum(Promise.{settle}({b})).then(n=>probe(n)); \
-             api.x={c}; probe(api.x)"
+            include_str!("differential_cases/await_programs_2.js.in"),
+            a = a,
+            settle = settle,
+            b = b,
+            c = c
         ));
         inputs.push(format!(
-            "const t = {{then(resolve,reject){{probe(1);{settle}({a});resolve(99);reject(0)}}}}; \
-             const f = async x => {{ probe(x); return await t; }}; \
-             f({b}).then(probe,e=>probe(-e)); \
-             f({c}).then(probe,e=>probe(-e)); \
-             probe(2)"
+            include_str!("differential_cases/await_programs_3.js.in"),
+            settle = settle,
+            a = a,
+            b = b,
+            c = c
         ));
         inputs.push(format!(
-            "function* g(n,emit) {{ try {{ return emit(yield n); }} finally {{emit(n+1)}} }} \
-             const it=g({a},probe); \
-             async function next() {{ try {{ \
-                 probe(it.next().value); \
-                 return it.next(await Promise.{settle}({b})).value; \
-             }} catch(e) {{return it.return(e).value;}} }} \
-             next().then(probe); probe({c})"
+            include_str!("differential_cases/await_programs_4.js.in"),
+            a = a,
+            settle = settle,
+            b = b,
+            c = c
         ));
     }
     inputs
@@ -683,13 +908,19 @@ fn utf16(units: &[u16]) -> String {
 }
 
 fn oracle(engine: &str, sources: &[String], strict: bool) -> Vec<String> {
-    let mut driver = format!("const strict = {strict};\n{DRIVER}");
+    let mut driver = format!(
+        include_str!("differential_cases/oracle_setup.js.in"),
+        strict = strict,
+        DRIVER = DRIVER
+    );
     for (index, source) in sources.iter().enumerate() {
         // Printable ASCII's Rust Debug escapes for strings are also valid JavaScript.
         assert!(source.bytes().all(|b| (b' '..=b'~').contains(&b)));
         writeln!(
             driver,
-            "console.log('{index} ' + run({index}, {source:?}));"
+            include_str!("differential_cases/oracle_run.js.in"),
+            index = index,
+            source = source
         )
         .unwrap();
     }
@@ -730,15 +961,14 @@ fn seed() -> u32 {
 #[test]
 fn oracle_controls() {
     let sources = [
-        "-0",
-        "0/0",
-        "'\\uD800'",
-        "throw 0",
-        "1 * ;",
-        "JSON.parse('[')",
-        "probe(null); throw probe(false)",
-        "Promise.resolve().then(() => probe(true)).then(() => probe(false)); \
-         Promise.resolve().then(() => probe(null)); probe(undefined)",
+        include_str!("differential_cases/oracle_controls.raw.js"),
+        include_str!("differential_cases/oracle_controls_2.raw.js"),
+        include_str!("differential_cases/oracle_controls_3.raw.js"),
+        include_str!("differential_cases/oracle_controls_4.raw.js"),
+        include_str!("differential_cases/oracle_controls_5.raw.js"),
+        include_str!("differential_cases/oracle_controls_6.raw.js"),
+        include_str!("differential_cases/oracle_controls_7.raw.js"),
+        include_str!("differential_cases/oracle_controls_8.raw.js"),
     ]
     .map(String::from);
     for engine in ENGINES {
@@ -766,16 +996,20 @@ fn computed_reference_effects() {
     // Pinned Node converts the key a second time when writing these results.
     // A changing key then writes a different property. Check the specification.
     for strict in [false, true] {
-        for write in ["o[k]++", "++o[k]", "o[k]+=1", "o[k]&&=2"] {
+        for write in [
+            include_str!("differential_cases/computed_reference_effects.js"),
+            include_str!("differential_cases/computed_reference_effects_2.js"),
+            include_str!("differential_cases/computed_reference_effects_3.js"),
+            include_str!("differential_cases/computed_reference_effects_4.js"),
+        ] {
             let source = format!(
-                "let n=0,k={{toString(){{return ++n}}}},o=[0,1];\
-                 {write}; n===1 && o[1]===2 && o.length===2"
+                include_str!("differential_cases/computed_reference_effects.js.in"),
+                write = write
             );
             assert_eq!(observe(&source, strict, false), "normal:true", "{source}");
         }
         // Pinned Bun and QuickJS-NG coerce the key even with a null base.
-        let source = "let n=0,k={toString(){n++;return 'x'}},o=null;\
-                      try {o[k]=++n; false} catch(e) {e instanceof TypeError && n===1}";
+        let source = include_str!("differential_cases/computed_reference_effects_5.js");
         assert_eq!(observe(source, strict, false), "normal:true", "{source}");
     }
 }
@@ -845,21 +1079,17 @@ fn seeded_async_completions() {
     let mut seq = Sequence(seed);
     let mut sources = Vec::new();
     for settle in ["resolve", "reject"] {
-        for completion in ["", "return other", "throw other"] {
+        for completion in [
+            "",
+            include_str!("differential_cases/seeded_async_completions.raw.js"),
+            include_str!("differential_cases/seeded_async_completions_2.raw.js"),
+        ] {
             let start = seq.number();
             sources.push(format!(
-                "let read; const shared={{}}, other={{}}; \
-                 const t={{get then(){{probe(1); return function(resolve,reject){{ \
-                   probe(this===t); {settle}(shared); reject(other); resolve(other); throw other; \
-                 }}}}}}; \
-                 async function f(){{let n={start}; read=()=>n; \
-                   try {{const x=await t; probe(x===shared); ++n; return x;}} \
-                   catch(e) {{probe(e===shared); --n; throw e;}} \
-                   finally {{probe(read()); await 0; n+=2; probe(read()); {completion}}} \
-                 }} \
-                 f().then(x=>probe(x===shared?1:x===other?2:0), \
-                          e=>probe(e===shared?-1:e===other?-2:0)); \
-                 Promise.resolve().then(()=>probe(false)); probe(2)"
+                include_str!("differential_cases/seeded_async_completions.js.in"),
+                settle = settle,
+                start = start,
+                completion = completion
             ));
         }
     }
@@ -1016,21 +1246,10 @@ fn seeded_json_jobs() {
         for fail in [false, true] {
             let json = format!("[{token}]");
             let source = format!(
-                "const box = JSON.parse({json:?}, (k,v,c) => k ? JSON.rawJSON(c.source) : v); \
-                 const raw = box[0], child = Object.create(raw), holder = {{raw}}; \
-                 const key = new Number({index}); \
-                 key[Symbol.toPrimitive] = hint => {{ \
-                     probe(hint); \
-                     const name = JSON.stringify({index}, (k,v) => {{ probe(v,{fail}); return v; }}); \
-                     holder[name] = box[0]; \
-                     return name; \
-                 }}; \
-                 Promise.resolve().then(() => {{ \
-                     probe(raw === box[0] && JSON.isRawJSON(raw) && !JSON.isRawJSON(child)); \
-                     try {{ probe(JSON.stringify(holder, [{index}, key, 'raw'])); }} \
-                     catch (e) {{ probe(e); }} \
-                 }}).then(() => probe(JSON.stringify([box[0], child]))); \
-                 probe(Reflect.defineProperty(raw, 'rawJSON', {{value:raw.rawJSON}}))"
+                include_str!("differential_cases/seeded_json_jobs.js.in"),
+                json = json,
+                index = index,
+                fail = fail
             );
             let text = |s: &str| utf16(&s.encode_utf16().collect::<Vec<_>>());
             let hint = text("string");
@@ -1063,25 +1282,10 @@ fn seeded_string_iterator_restores() {
         let low = 0xdc00 + seq.draw() % 1024;
         let high = 0xd800 + seq.draw() % 1024;
         let source = format!(
-            "const make = String.prototype[Symbol.iterator]; \
-             const receiver = {{ [Symbol.toPrimitive](hint) {{ \
-               probe(hint === 'string' && this === receiver); \
-               return '\\u{low:04x}\\u{high:04x}\\u{low:04x}\\u{high:04x}Z'; \
-             }} }}; \
-             const first = make.call(receiver), second = first; \
-             function step(it) {{ const r = it.next(); probe(r.value); probe(r.done); }} \
-             for (let i = 0; i < {park}; ++i) step(first); \
-             Promise.resolve().then(() => {{ \
-               receiver[Symbol.toPrimitive] = () => probe(7, true); \
-               for (const arg of [null, undefined]) {{ \
-                 try {{ make.call(arg); probe(false); }} catch (e) {{ probe(e instanceof TypeError); }} \
-               }} \
-               step(second); \
-             }}).then(() => {{ \
-               try {{ make.call(receiver); probe(false); }} catch (e) {{ probe(e === 7); }} \
-               for (let i = {park} + 1; i < 6; ++i) step(first); \
-               probe(first === second); \
-             }}); probe('park')"
+            include_str!("differential_cases/seeded_string_iterator_restores.js.in"),
+            low = low,
+            high = high,
+            park = park
         );
         let trace = observe(&source, false, true);
         // Twelve iterator fields, two receiver conversions, two type checks,
@@ -1112,20 +1316,13 @@ fn seeded_for_in_restores() {
             let own = seq.draw();
             let enumerable = seq.draw().is_multiple_of(2);
             sources.push(format!(
-                "const p={{3:31, '{key}':32, dup:33, z:34}}; \
-                 const o={{__proto__:p, 7:71, 1:11, dup:72, a:73, b:74, [Symbol()]:75}}; \
-                 Object.defineProperty(o,'{key}',{{enumerable:{enumerable}, value:76}}); \
-                 function* scan() {{ \
-                   try {{for(const k in o) {{probe(k); yield o[k]}}}} \
-                   catch(e) {{probe('catch'); probe(e)}} finally {{probe('end')}} \
-                 }} \
-                 const it=scan(); \
-                 for(let i=0;i<{park};i++) probe(it.next().value); \
-                 Promise.resolve().then(()=>{{ \
-                   p.z={inherit}; o.b={own}; \
-                   const r=it.{close}(99); probe(r.done); probe(r.value); \
-                   for(const v of it) probe(v); probe('done'); \
-                 }}); probe('park')"
+                include_str!("differential_cases/seeded_for_in_restores.js.in"),
+                key = key,
+                enumerable = enumerable,
+                park = park,
+                inherit = inherit,
+                own = own,
+                close = close
             ));
         }
     }
@@ -1142,28 +1339,10 @@ fn parked_assignments_in_for_in() {
         let writes = resume == "next";
         let thrown = resume == "throw";
         sources.push(format!(
-            "let x=1,y=2,read,closed=0; const o={{a:1,b:2}}; \
-             function* walk() {{ \
-                 outer: for(const k in o) {{ \
-                     if(k==='b') return 9; \
-                     for(const j in o) {{ \
-                         read=()=>k+j; \
-                         try {{ x += y += yield read(); }} \
-                         finally {{ ++closed; probe(read()); probe(x); probe(y); }} \
-                         continue outer; \
-                     }} \
-                 }} \
-             }} \
-             const it=walk(),r=it.next(),alias=read; \
-             if(r.done || r.value!=='aa') throw 11; \
-             Promise.resolve().then(()=>{{ \
-                 x=41;y=42; let ok=false; \
-                 try {{ const s=it.{resume}(4); \
-                       ok=!{thrown} && s.done && s.value===({writes}?9:4); }} \
-                 catch(e) {{ ok={thrown} && e===4; }} \
-                 probe(ok && closed===1 && alias===read && alias()==='aa' \
-                       && x===({writes}?7:41) && y===({writes}?6:42)); \
-             }}); probe(r.value)"
+            include_str!("differential_cases/parked_assignments_in_for_in.js.in"),
+            resume = resume,
+            thrown = thrown,
+            writes = writes
         ));
     }
     let seed = seed();

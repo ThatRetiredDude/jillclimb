@@ -1,0 +1,1 @@
+let n=0,k={{toString(){{return ++n}}}},o=[0,1];{write}; n===1 && o[1]===2 && o.length===2

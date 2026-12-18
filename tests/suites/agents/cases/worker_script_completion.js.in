@@ -1,0 +1,9 @@
+$262.agent.start(`(async () => {{
+            await 0;
+            $262.agent.report(9);
+            $262.agent.leaving();
+            {end};
+        }})()`);
+        let msg;
+        while ((msg = $262.agent.getReport()) === null) $262.agent.sleep(1);
+        msg === '9';

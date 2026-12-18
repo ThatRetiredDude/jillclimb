@@ -1,0 +1,1 @@
+export const api={{__proto__:{{x:{a}}},get(){{return super.x}}}};import.meta.read=api.get;export function invoke(){{return import.meta.read()}}

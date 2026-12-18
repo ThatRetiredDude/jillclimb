@@ -1,0 +1,11 @@
+
+        const mod = new WebAssembly.Module(new Uint8Array({bytes:?}));
+        const {{good, bad, take, tag, tab}} = new WebAssembly.Instance(mod).exports;
+        let count = 0;
+        const later = {{ valueOf() {{ count++; return 42; }} }};
+        function rejects(f, error) {{
+            try {{ f(); }} catch (e) {{ return e instanceof error; }}
+            return false;
+        }}
+        {script}
+        

@@ -1,0 +1,18 @@
+
+        const good = new Uint8Array({valid:?}), bad = new Uint8Array({invalid:?});
+        for (const options of [{{builtins: ["js-string"]}}, {{importedStringConstants: "strings"}}]) {{
+            for (let i = 0; i < 3; ++i) {{
+                if (!WebAssembly.validate(good, options) || WebAssembly.validate(bad, options)) throw i;
+            }}
+        }}
+        for (const options of [{{builtins: ["js-string"]}},
+                               {{importedStringConstants: "strings"}},
+                               {{builtins: ["js-string", "js-string"]}}]) {{
+            try {{ new WebAssembly.Module(bad, options); throw 1; }}
+            catch (error) {{
+                if (!(error instanceof WebAssembly.CompileError) ||
+                    error.message !== "incompatible WebAssembly built-in") throw error;
+            }}
+        }}
+        WebAssembly.validate(bad)
+        

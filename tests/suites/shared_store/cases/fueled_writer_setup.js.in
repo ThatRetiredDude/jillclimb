@@ -1,0 +1,5 @@
+var b = new Uint8Array(new SharedArrayBuffer({SIZE})),
+             half = b.length / 2, last = b.length - 1,
+             local = new Uint8Array(b.length).fill(2),
+             left = b.subarray(0, half);
+         b.buffer

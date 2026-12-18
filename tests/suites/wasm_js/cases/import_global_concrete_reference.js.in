@@ -1,0 +1,9 @@
+
+        const use = new WebAssembly.Module(new Uint8Array({bytes:?}));
+        function read(g) {{
+            return new WebAssembly.Instance(use,
+                {{m: {{g, get next() {{ count++; return good; }} }} }}).exports.g.value;
+        }}
+        rejects(() => read(bad), WebAssembly.LinkError) && count === 0 &&
+            read(good) === good && read(null) === null && count === 2
+        

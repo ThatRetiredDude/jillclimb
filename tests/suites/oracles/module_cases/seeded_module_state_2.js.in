@@ -1,0 +1,1 @@
+export const data=import.meta;data.count={b};export function get(){{return import.meta}}

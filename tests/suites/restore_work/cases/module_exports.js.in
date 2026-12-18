@@ -1,0 +1,1 @@
+export {{ value as item{i:04} }};

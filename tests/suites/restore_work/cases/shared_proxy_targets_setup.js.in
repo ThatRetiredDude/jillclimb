@@ -1,0 +1,9 @@
+let ctor = function() {{ this.value = 42; }}, call = () => 7;
+         for (let i = 0; i < {n}; i++) {{
+           ctor = ctor.bind(null); delete ctor.name;
+           call = call.bind(null); delete call.name;
+         }}
+         const handler = {{}}, proxies = [];
+         for (let i = 0; i <= {n}; i++) {{
+           proxies.push(new Proxy(ctor, handler), new Proxy(call, handler));
+         }}

@@ -1,0 +1,1 @@
+let xs=[]; for(let i=0;i<3;i++) xs[i]=()=>i; xs[{index}]()

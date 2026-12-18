@@ -15,8 +15,7 @@ use jillclimb::{
 use jillclimb_host::{Local, run};
 use jillclimb_shared_probe::{Action, Probe, Purpose};
 
-const SETUP: &str = "var b = new SharedArrayBuffer(8), s = new BigInt64Array(b), \
-    u = new BigUint64Array(b), n = new Uint32Array(b), trace = 0; b";
+const SETUP: &str = include_str!("cases/setup.js");
 
 #[derive(Clone, Copy)]
 enum Interrupt {
@@ -93,38 +92,40 @@ fn competing_write_during_reservation() {
     for policy in [Policy::default(), Policy::permissive()] {
         for (operation, expected) in [
             (
-                "Atomics.add(s,idx,v)",
-                "trace===12 && result===-1n && s[0]===0n",
+                include_str!("cases/competing_write_during_reservation.js"),
+                include_str!("cases/competing_write_during_reservation_2.js"),
             ),
             (
-                "Atomics.compareExchange(s,idx,v,false)",
-                "trace===12 && result===-1n && s[0]===-1n",
+                include_str!("cases/competing_write_during_reservation_3.js"),
+                include_str!("cases/competing_write_during_reservation_4.js"),
             ),
             (
-                "Atomics.exchange(u,idx,v)",
-                "trace===12 && result===18446744073709551615n && u[0]===1n",
+                include_str!("cases/competing_write_during_reservation_5.js"),
+                include_str!("cases/competing_write_during_reservation_6.js"),
             ),
             // A load and a failed guest comparison linearize at the read.
             (
-                "Atomics.load(s,idx)",
-                "trace===1 && result===1n && s[0]===-1n",
+                include_str!("cases/competing_write_during_reservation_7.js"),
+                include_str!("cases/competing_write_during_reservation_8.js"),
             ),
             (
-                "Atomics.compareExchange(s,idx,false,v)",
-                "trace===12 && result===1n && s[0]===-1n",
+                include_str!("cases/competing_write_during_reservation_9.js"),
+                include_str!("cases/competing_write_during_reservation_10.js"),
             ),
             (
-                "Atomics.store(s,idx,'18446744073709551618')",
-                "trace===1 && result===18446744073709551618n && s[0]===2n",
+                include_str!("cases/competing_write_during_reservation_11.js"),
+                include_str!("cases/competing_write_during_reservation_12.js"),
             ),
         ] {
             stores(|probe, other| {
                 let realm = bind(probe, &policy, 0);
-                check(&realm, "n[0]=1; n[0]===1");
+                check(
+                    &realm,
+                    include_str!("cases/competing_write_during_reservation_13.js"),
+                );
                 let program = script(&format!(
-                    "var idx = {{valueOf() {{trace=trace*10+1; return 0;}}}}, \
-                     v = {{valueOf() {{trace=trace*10+2; return true;}}}}; \
-                     var result={operation}; result"
+                    include_str!("cases/competing_write_during_reservation.js.in"),
+                    operation = operation
                 ));
                 probe.arm(Purpose::BigInt, Action::Pause);
                 let mut pending = pin!(realm.execute(&program));
@@ -136,7 +137,10 @@ fn competing_write_during_reservation() {
                 thread::scope(|scope| {
                     scope.spawn(|| {
                         let rival = bind(other, &policy, 1);
-                        check(&rival, "n[0]===1 && Atomics.store(s,0,'-1')===-1n");
+                        check(
+                            &rival,
+                            include_str!("cases/competing_write_during_reservation_14.js"),
+                        );
                     });
                 });
                 assert!(matches!(run(pending), Ok(Value::BigInt(_))), "{operation}");
@@ -152,16 +156,22 @@ fn competing_write_during_reservation() {
 fn storage_failure_precedes_commit() {
     for policy in [Policy::default(), Policy::permissive()] {
         for operation in [
-            "Atomics.add(s,0,true)",
-            "Atomics.store(s,0,true)",
-            "Atomics.store(u,0,'18446744073709551618')",
+            include_str!("cases/storage_failure_precedes_commit.js"),
+            include_str!("cases/storage_failure_precedes_commit_2.js"),
+            include_str!("cases/storage_failure_precedes_commit_3.js"),
         ] {
-            let program = script(&format!("try {{ {operation} }} catch (_) {{ 1 }}"));
+            let program = script(&format!(
+                include_str!("cases/storage_failure_precedes_commit.js.in"),
+                operation = operation
+            ));
             for action in [Action::Refuse, Action::Short, Action::Long] {
                 stores(|probe, other| {
                     let realm = bind(probe, &policy, 0);
                     let observer = bind(other, &policy, 1);
-                    check(&observer, "n[0]=7; n[0]===7");
+                    check(
+                        &observer,
+                        include_str!("cases/storage_failure_precedes_commit_4.js"),
+                    );
                     probe.arm(Purpose::BigInt, action);
                     match (action, run(realm.execute(&program))) {
                         (Action::Refuse, Err(ExecutionError::Fault(Fault::Host(error)))) => {
@@ -173,7 +183,10 @@ fn storage_failure_precedes_commit() {
                         ) => {}
                         outcome => panic!("{operation}: {outcome:?}"),
                     }
-                    check(&observer, "Atomics.load(s,0)===7n");
+                    check(
+                        &observer,
+                        include_str!("cases/storage_failure_precedes_commit_5.js"),
+                    );
                 });
             }
         }
@@ -186,7 +199,9 @@ fn storage_failure_precedes_commit() {
 #[test]
 fn interruption_is_local_to_the_current_write() {
     for policy in [Policy::default(), Policy::permissive()] {
-        let program = script("Atomics.store(n,0,7); try { Atomics.add(s,0,true) } catch (_) { 1 }");
+        let program = script(include_str!(
+            "cases/interruption_is_local_to_the_current_write.js"
+        ));
         for signal in [
             Interrupt::Drop,
             Interrupt::Cancel,
@@ -202,7 +217,10 @@ fn interruption_is_local_to_the_current_write() {
                 {
                     let mut pending = pin!(realm.execute(&program));
                     suspend(pending.as_mut());
-                    check(&original, "n[0]===7");
+                    check(
+                        &original,
+                        include_str!("cases/interruption_is_local_to_the_current_write_2.js"),
+                    );
                     match signal {
                         Interrupt::Drop => {}
                         Interrupt::Cancel | Interrupt::CancelLookup => {
@@ -231,8 +249,14 @@ fn interruption_is_local_to_the_current_write() {
                         }
                     }
                 }
-                check(&original, "Atomics.load(s,0)===7n");
-                check(&substitute, "Atomics.load(s,0)===0n");
+                check(
+                    &original,
+                    include_str!("cases/storage_failure_precedes_commit_5.js"),
+                );
+                check(
+                    &substitute,
+                    include_str!("cases/interruption_is_local_to_the_current_write_3.js"),
+                );
             });
         }
     }
@@ -249,32 +273,47 @@ fn repeated_conflicts_discard_provisional_integers() {
         Refused,
     }
 
-    let update = script(
-        "var v = {valueOf() { trace++; return true; }}; \
-         try { var prior = Atomics.xor(u, 0, v); prior } catch (_) { 0 }",
-    );
+    let update = script(include_str!(
+        "cases/repeated_conflicts_discard_provisional_integers.js"
+    ));
     for policy in [Policy::default(), Policy::permissive()] {
         for last in [Last::Fresh, Last::Retained, Last::Refused] {
             stores(|probe, other| {
                 let realm = bind(probe, &policy, 0);
                 let rival = bind(other, &policy, 1);
-                let Value::BigInt(first) =
-                    run(realm.execute(&script("var saved = 5n; saved"))).unwrap()
-                else {
+                let Value::BigInt(first) = run(realm.execute(&script(include_str!(
+                    "cases/repeated_conflicts_discard_provisional_integers_2.js"
+                ))))
+                .unwrap() else {
                     panic!("missing retained integer")
                 };
-                check(&rival, "n[0] = 7; n[0] === 7");
+                check(
+                    &rival,
+                    include_str!("cases/repeated_conflicts_discard_provisional_integers_3.js"),
+                );
                 let mut pending = pin!(realm.execute(&update));
                 probe.arm(Purpose::BigInt, Action::Pause);
                 suspend(pending.as_mut());
-                check(&rival, "Atomics.store(n, 1, 2147483648) === 2147483648");
+                check(
+                    &rival,
+                    include_str!("cases/repeated_conflicts_discard_provisional_integers_4.js"),
+                );
                 probe.arm(Purpose::BigInt, Action::Pause);
                 suspend(pending.as_mut());
-                check(&rival, "n[0] === 7 && n[1] === 2147483648");
+                check(
+                    &rival,
+                    include_str!("cases/repeated_conflicts_discard_provisional_integers_5.js"),
+                );
                 if matches!(last, Last::Retained) {
-                    check(&rival, "n[1] = 0; n[0] = 5; n[0] === 5");
+                    check(
+                        &rival,
+                        include_str!("cases/repeated_conflicts_discard_provisional_integers_6.js"),
+                    );
                 } else {
-                    check(&rival, "n[0] = 8; n[0] === 8");
+                    check(
+                        &rival,
+                        include_str!("cases/repeated_conflicts_discard_provisional_integers_7.js"),
+                    );
                 }
                 if !matches!(last, Last::Fresh) {
                     probe.arm(Purpose::BigInt, Action::Refuse);
@@ -288,21 +327,43 @@ fn repeated_conflicts_discard_provisional_integers() {
                         assert_eq!(id.index(), first.index() + 1);
                         check(
                             &realm,
-                            "trace === 1 && saved === 5n && prior === 9223372036854775816n",
+                            include_str!(
+                                "cases/repeated_conflicts_discard_provisional_integers_8.js"
+                            ),
                         );
-                        check(&rival, "n[0] === 9 && n[1] === 2147483648");
+                        check(
+                            &rival,
+                            include_str!(
+                                "cases/repeated_conflicts_discard_provisional_integers_9.js"
+                            ),
+                        );
                     }
                     Last::Retained => {
                         assert_eq!(result.unwrap(), Value::BigInt(first));
-                        check(&realm, "trace === 1 && prior === saved");
-                        check(&rival, "n[0] === 4 && n[1] === 0");
+                        check(
+                            &realm,
+                            include_str!(
+                                "cases/repeated_conflicts_discard_provisional_integers_10.js"
+                            ),
+                        );
+                        check(
+                            &rival,
+                            include_str!(
+                                "cases/repeated_conflicts_discard_provisional_integers_11.js"
+                            ),
+                        );
                     }
                     Last::Refused => {
                         let Err(ExecutionError::Fault(Fault::Host(error))) = result else {
                             panic!("retry escaped refusal")
                         };
                         assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
-                        check(&rival, "n[0] === 8 && n[1] === 2147483648");
+                        check(
+                            &rival,
+                            include_str!(
+                                "cases/repeated_conflicts_discard_provisional_integers_12.js"
+                            ),
+                        );
                     }
                 }
             });

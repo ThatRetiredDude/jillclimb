@@ -50,22 +50,14 @@ impl ExtensionHost for Recorder {
 /// explicit grant restores its effect through aliases, a closure and two jobs.
 #[test]
 fn rebind_saved_callbacks() {
-    check_rebinding(
-        "let alias = record; Promise.resolve(3).then(alias).then(n => alias(n)); alias;",
-        0,
-    );
+    check_rebinding(include_str!("rebind_cases/rebind_saved_callbacks.js"), 0);
 }
 
 /// Capturing a host function before a yield never captures its grant.
 /// Resumption without rebinding must fail outside the guest handler.
 #[test]
 fn rebind_parked_callback() {
-    check_rebinding(
-        "function* g(f) { try { return f(yield 0); } catch(e) { return 99; } }
-         let it=g(record); it.next();
-         Promise.resolve(3).then(x=>it.next(x).value).then(record); record;",
-        1,
-    );
+    check_rebinding(include_str!("rebind_cases/rebind_parked_callback.js"), 1);
 }
 
 /// Clearing the global does not clear a parked alias. The first resumed
@@ -73,14 +65,14 @@ fn rebind_parked_callback() {
 #[test]
 fn rebind_awaited_callback() {
     for body in [
-        "(async()=>{try{return f(await 3)}catch(e){return 99}})().then(f);",
-        "async function* g(){try{const n=f(await 3); f(await n)}catch(e){return 99}}
-         g().next();",
-        "function C(){return {set length(n){if(n===1)f(this[0])}}}
-         Array.fromAsync.call(C, {0:3,length:1}, x=>{try{return f(x)}catch(e){return 99}});",
+        include_str!("rebind_cases/rebind_awaited_callback.js"),
+        include_str!("rebind_cases/rebind_awaited_callback_2.js"),
+        include_str!("rebind_cases/rebind_awaited_callback_3.js"),
     ] {
-        let source =
-            format!("(function(f){{record=null; {body} return record===null && f}})(record)");
+        let source = format!(
+            include_str!("rebind_cases/rebind_awaited_callback.js.in"),
+            body = body
+        );
         check_rebinding(&source, 1);
     }
 }
@@ -165,11 +157,9 @@ fn rebind_web_callable() {
     let policy = Policy::default();
     let compile_script =
         |text: &str| run(compile(&Local, text, CompileOptions::default(), &policy)).unwrap();
-    let init = compile_script("let alias = legacy;");
-    let shape = compile_script(
-        "!alias && alias === legacy && alias !== undefined && alias == null && typeof alias === 'undefined'",
-    );
-    let call = compile_script("alias(4)");
+    let init = compile_script(include_str!("rebind_cases/rebind_web_callable.js"));
+    let shape = compile_script(include_str!("rebind_cases/rebind_web_callable_2.js"));
+    let call = compile_script(include_str!("rebind_cases/rebind_web_callable_3.js"));
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         let host = Recorder {
             service: ExtensionId::new(3),
@@ -219,27 +209,8 @@ fn collection_capabilities() {
     for policy in [Policy::default(), Policy::permissive()] {
         let script =
             |text: &str| run(compile(&Local, text, CompileOptions::default(), &policy)).unwrap();
-        let setup = script(
-            "
-            let ref = new WeakRef(record), bucket = new WeakMap();
-            let registry = new FinalizationRegistry(record), weak = new WeakSet();
-            let m = new Map(), set = new Set();
-            let key = Symbol('key');
-            bucket.set(record, record); weak.add(key); weak.add(record);
-            registry.register(key, record, key);
-            registry.register(record, 5, key);
-            registry.register(record, 7, key);
-            m.set(record, 1); set.add(record); let it = m.keys();
-            it.next(); m.clear(); m.set(record, 2);
-            Promise.resolve(4).then(n=>bucket.get(ref.deref())(n));",
-        );
-        let check = script(
-            "
-            ref.deref() === record && it.next().value === record
-            && typeof ref.deref() === 'undefined' && set.has(record)
-            && weak.has(record) && weak.has(key) && m.get(record) === 2
-            && registry.unregister(key) && !registry.unregister(key)",
-        );
+        let setup = script(include_str!("rebind_cases/collection_capabilities.js"));
+        let check = script(include_str!("rebind_cases/collection_capabilities_2.js"));
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let host = Recorder {
                 service: ExtensionId::new(76),
@@ -284,13 +255,5 @@ fn collection_capabilities() {
 /// Changing the source property never grants the lost host authority.
 #[test]
 fn rebind_wrapped_iterator() {
-    check_rebinding(
-        "const use = record.bind(null);
-         const i = {next() {try {return {value:use(3)}} catch(e) {return {value:99}}}};
-         const wrapped = Iterator.from(i);
-         i.next = 0;
-         Promise.resolve().then(()=>wrapped.next().value).then(use);
-         record;",
-        0,
-    );
+    check_rebinding(include_str!("rebind_cases/rebind_wrapped_iterator.js"), 0);
 }

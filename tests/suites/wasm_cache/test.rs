@@ -14,23 +14,7 @@ use willclimb::{
 /// reconstructs every typed section and resolves imports for each new store.
 #[test]
 fn round_trip() {
-    let source = wat(r#"
-        (module
-          (type $box (struct (field i32)))
-          (import "env" "echo" (func $echo (param i32) (result i32)))
-          (tag (param i32))
-          (global i32 (i32.const 0))
-          (memory 1)
-          (data (i32.const 0) "x")
-          (table 1 funcref)
-          (elem (i32.const 0) $echo)
-          (func (export "call") (param i32) (result i32)
-            (local $wrapped (ref null $box))
-            (local.set $wrapped (struct.new $box (local.get 0)))
-            (if (result i32) (local.get 0)
-              (then (call $echo (struct.get $box 0 (local.get $wrapped))))
-              (else (i32.load8_u (i32.const 0))))))
-    "#);
+    let source = wat(include_str!("cases/round_trip.wat"));
     let host = Local::default();
     let (version, bytes, layout) = {
         let module = parse(&host, &source, Limits::default()).unwrap();
@@ -68,7 +52,7 @@ fn round_trip() {
 #[test]
 fn cache_identity() {
     let host = Local::default();
-    let source = wat("(module (func block end))");
+    let source = wat(include_str!("cases/cache_identity.wat"));
     let module = parse(&host, &source, Limits::default()).unwrap();
     let cached = export_cache(&module);
     let check = |image: CacheImage<'_>, expected| {
@@ -112,7 +96,10 @@ fn cache_admission() {
     let host = Local::default();
     for (source, expected) in [
         (b"not wasm".to_vec(), ParseError::Malformed),
-        (wat("(module (func (result i32)))"), ParseError::Invalid),
+        (
+            wat(include_str!("cases/missing_result.wat")),
+            ParseError::Invalid,
+        ),
     ] {
         let cached = CacheImage {
             version: MODULE_VERSION,
@@ -124,7 +111,7 @@ fn cache_admission() {
             Some(CacheError::Module(expected))
         );
     }
-    let source = wat("(module (func))");
+    let source = wat(include_str!("cases/cache_admission.wat"));
     let module = parse(&host, &source, Limits::default()).unwrap();
     let cached = export_cache(&module);
     for (bytes, work) in [
@@ -145,8 +132,8 @@ fn cache_admission() {
 #[test]
 fn exact_reservation() {
     let source = wat(&format!(
-        "(module {})",
-        "(global i32 (i32.const 1))".repeat(33)
+        include_str!("cases/exact_reservation.wat.in"),
+        include_str!("cases/global.wat").repeat(33)
     ));
     let host = Local::default();
     let module = parse(&host, &source, Limits::default()).unwrap();

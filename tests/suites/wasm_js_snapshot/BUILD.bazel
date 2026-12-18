@@ -1,9 +1,14 @@
-load("//build/compile_fail:test.bzl", "compile_fail_test")
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "wasm_js_snapshot",
     src = "test.rs",
+    compile_data = glob([
+        "cases/*.js",
+        "cases/*.js.in",
+        "cases/*.wat",
+    ]),
     deps = [
         "//extensions/wasm",
         "//jillclimb",

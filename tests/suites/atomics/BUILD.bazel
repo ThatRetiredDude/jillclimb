@@ -23,6 +23,10 @@ host_test(
 host_test(
     name = "shared_memory_test",
     src = "shared_memory.rs",
+    compile_data = glob([
+        "shared_memory_cases/*.js",
+        "shared_memory_cases/*.js.in",
+    ]),
     deps = [
         "//jillclimb",
         "//tests/conformance/host",

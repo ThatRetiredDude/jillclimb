@@ -1,0 +1,2 @@
+var fresh = new SharedArrayBuffer(8); var v = new Int32Array(fresh);
+         v[0] = {initial}; v[1] = -2147483647; offer(null, fresh) === fresh

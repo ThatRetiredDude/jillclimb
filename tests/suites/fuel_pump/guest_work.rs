@@ -59,13 +59,9 @@ fn restore_forward_prototypes() {
     let script = |s: &str| run(compile(&host, s, CompileOptions::default(), &policy)).unwrap();
     let [flat, chain] = [false, true].map(|linked| {
         let setup = script(&format!(
-            "let first = {{}}, tail = first;
-             for (let i = 0; i < {N}; ++i) {{
-                 const next = {{}};
-                 Object.setPrototypeOf(tail, {linked} ? next : null);
-                 tail = next;
-             }}
-             tail.marker = 42;"
+            include_str!("guest_work_cases/restore_forward_prototypes.js.in"),
+            N = N,
+            linked = linked
         ));
         let realm = Realm::new(&host, &policy);
         run(realm.execute(&setup)).unwrap();
@@ -79,7 +75,10 @@ fn restore_forward_prototypes() {
             saved.budget().used(Resource::Fuel)
         );
         assert_eq!(
-            run(restored.execute(&script("first.marker === 42"))).unwrap(),
+            run(restored.execute(&script(include_str!(
+                "guest_work_cases/restore_forward_prototypes.js"
+            ))))
+            .unwrap(),
             Value::Boolean(linked)
         );
         checks
@@ -146,13 +145,8 @@ fn refilled<T>(host: &Metered, operation: impl Future<Output = T>) -> (T, usize)
 #[test]
 fn stringify_shared_strings() {
     resume(
-        r#"let reads = 0;
-           const word = "a".repeat(255) + "💡\n";
-           const values = Array(128).fill(word);
-           Object.defineProperty(values, 0, { get() { ++reads; return word; } });"#,
-        r#"const result = JSON.stringify(values);
-           result.length === 1 + 128 * 262 && reads === 1 &&
-           result.endsWith('💡\\n"]')"#,
+        include_str!("guest_work_cases/stringify_shared_strings_setup.js"),
+        include_str!("guest_work_cases/stringify_shared_strings_check.js"),
     );
 }
 
@@ -161,13 +155,8 @@ fn stringify_shared_strings() {
 #[test]
 fn overlapping_replacements() {
     resume(
-        r#"let calls = 0, reads = 0;
-           const hit = {0: "x", length: 1, get index() { ++reads; return 0; }};
-           const rx = /x/g;
-           rx.exec = () => ++calls <= 64 ? hit : null;
-           const template = "a".repeat(1024) + "$&";"#,
-        r#""xy".replace(rx, template) === "a".repeat(1024) + "xy" &&
-           calls === 65 && reads === 64"#,
+        include_str!("guest_work_cases/overlapping_replacements_setup.js"),
+        include_str!("guest_work_cases/overlapping_replacements_check.js"),
     );
 }
 
@@ -176,15 +165,8 @@ fn overlapping_replacements() {
 #[test]
 fn overlapping_named_getters() {
     resume(
-        r#"let calls = 0, reads = 0;
-           const groups = { get word() { return ++reads; } };
-           const hit = {0: "x", length: 1, index: 0, groups};
-           const rx = /x/g;
-           rx.exec = () => ++calls <= 3 ? hit : null;
-           const prefix = "a".repeat(4160), suffix = "$<" + "b".repeat(4700);
-           const template = prefix + "$<word>$<word>" + suffix;
-           const expected = prefix + "12" + suffix + "y";"#,
-        r#""xy".replace(rx, template) === expected && calls === 4 && reads === 6"#,
+        include_str!("guest_work_cases/overlapping_named_getters_setup.js"),
+        include_str!("guest_work_cases/overlapping_named_getters_check.js"),
     );
 }
 
@@ -194,11 +176,10 @@ fn overlapping_named_getters() {
 fn missing_named_captures() {
     resume(
         &format!(
-            r#"const rx = /(?<a>x){}/g;
-                   const template = "$<missing>".repeat(512) + "$<a>";"#,
+            include_str!("guest_work_cases/missing_named_captures_setup.js.in"),
             "()".repeat(63)
         ),
-        r#""xy".replace(rx, template) === "xy" && rx.lastIndex === 0 && RegExp.$1 === "x""#,
+        include_str!("guest_work_cases/missing_named_captures_check.js"),
     );
 }
 
@@ -207,12 +188,8 @@ fn missing_named_captures() {
 #[test]
 fn distinct_locales() {
     resume(
-        r#"let reads = 0;
-           const tags = Array.from({length: 64}, (_, i) => "en-x-" + i);
-           tags.push({toString(){ ++reads; return "EN-x-0"; }});"#,
-        r#"const names = Intl.getCanonicalLocales(tags);
-           names.length === 64 && names[0] === "en-x-0" &&
-           names[63] === "en-x-63" && reads === 1"#,
+        include_str!("guest_work_cases/distinct_locales_setup.js"),
+        include_str!("guest_work_cases/distinct_locales_check.js"),
     );
 }
 
@@ -221,9 +198,8 @@ fn distinct_locales() {
 #[test]
 fn empty_string_replacements() {
     resume(
-        r#"const input = "x".repeat(128), template = "$&".repeat(256);"#,
-        r#"input.replaceAll("", template) === input &&
-           input.replaceAll("", template + "💡") === "💡x".repeat(128) + "💡""#,
+        include_str!("guest_work_cases/empty_string_replacements_setup.js"),
+        include_str!("guest_work_cases/empty_string_replacements_check.js"),
     );
 }
 
@@ -232,14 +208,8 @@ fn empty_string_replacements() {
 #[test]
 fn numeric_typed_sort() {
     resume(
-        r#"const input = new Float64Array(1024).fill(7);
-           input[0] = NaN; input[1] = 0; input[1023] = -0;
-           function sorted(a) {
-             return Object.is(a[0], -0) && Object.is(a[1], 0) &&
-                    a[2] === 7 && a[1022] === 7 && Number.isNaN(a[1023]);
-           }"#,
-        r#"sorted(input.toSorted()) && Number.isNaN(input[0]) &&
-           input.sort() === input && sorted(input)"#,
+        include_str!("guest_work_cases/numeric_typed_sort_setup.js"),
+        include_str!("guest_work_cases/numeric_typed_sort_check.js"),
     );
 }
 
@@ -247,10 +217,8 @@ fn numeric_typed_sort() {
 #[test]
 fn zip_keyed_publication() {
     resume(
-        "let reads = 0;
-         const source = {}, input = {get next() { ++reads; return null; }};
-         for (let i = 0; i < 256; ++i) source['k' + i] = input;",
-        "const helper = Iterator.zipKeyed(source); reads === 256",
+        include_str!("guest_work_cases/zip_keyed_publication_setup.js"),
+        include_str!("guest_work_cases/zip_keyed_publication_check.js"),
     );
 }
 
@@ -261,11 +229,11 @@ fn zip_keyed_growth() {
     let host = Metered::default();
     let policy = Policy::permissive();
     let compile = |s: &str| run(compile(&host, s, CompileOptions::default(), &policy)).unwrap();
-    let code = compile("Iterator.zipKeyed(source)");
+    let code = compile(include_str!("guest_work_cases/zip_keyed_growth.js"));
     let [small, large] = [384, 768].map(|n| {
         let setup = compile(&format!(
-            "const source = {{}}, input = {{next() {{}}}};
-             for (let i = 0; i < {n}; ++i) source['k' + i] = input;"
+            include_str!("guest_work_cases/zip_keyed_growth.js.in"),
+            n = n
         ));
         let realm = Realm::new(&host, &policy);
         run(realm.execute(&setup)).unwrap();
@@ -284,18 +252,8 @@ fn zip_keyed_growth() {
 #[test]
 fn proxy_key_validation() {
     resume(
-        r#"const keys = Array.from({length: 128}, (_, i) => "name" + i);
-           const target = Object.preventExtensions(Object.fromEntries(keys.map(k => [k, 1])));
-           let calls = 0, list = keys;
-           const proxy = new Proxy(target, { ownKeys(){ ++calls; return list; } });
-           function rejects(extra) {
-             list = extra;
-             try { Reflect.ownKeys(proxy); return false; }
-             catch (e) { return e instanceof TypeError; }
-           }"#,
-        r#"Reflect.ownKeys(proxy)[127] === "name127" &&
-           rejects(["a", "a"]) && rejects([...keys, keys[0]]) &&
-           rejects([...keys, "extra"]) && calls === 4"#,
+        include_str!("guest_work_cases/proxy_key_validation_setup.js"),
+        include_str!("guest_work_cases/proxy_key_validation_check.js"),
     );
 }
 
@@ -304,9 +262,8 @@ fn proxy_key_validation() {
 #[test]
 fn hidden_for_in() {
     resume(
-        r#"const o = Object.create({name127: 0, visible: 1});
-           for (let i = 0; i < 128; i++) Object.defineProperty(o, "name" + i, { value: i });"#,
-        r#"let seen = ""; for (const k in o) seen += k; seen === "visible""#,
+        include_str!("guest_work_cases/hidden_for_in_setup.js"),
+        include_str!("guest_work_cases/hidden_for_in_check.js"),
     );
 }
 
@@ -315,10 +272,8 @@ fn hidden_for_in() {
 #[test]
 fn guest_compilation() {
     resume(
-        r#"const comment = "/*" + "x".repeat(12288) + "*/";
-           const text = comment + "42";
-           const body = comment + "return '💡\uD800' + x;";"#,
-        r#"eval(text) === 42 && Function("x", body)(7) === "💡\uD8007""#,
+        include_str!("guest_work_cases/guest_compilation_setup.js"),
+        include_str!("guest_work_cases/guest_compilation_check.js"),
     );
 }
 
@@ -327,11 +282,8 @@ fn guest_compilation() {
 #[test]
 fn function_source() {
     let largest = resume(
-        r#"const body = "/*" + ("x".repeat(229) + "💡\uD800").repeat(1408) + "*/";
-           const f = Function(body);
-           const expected = "function anonymous(\n) {\n" + body + "\n}";
-           f.toString();"#,
-        "f.toString() === expected",
+        include_str!("guest_work_cases/function_source_setup.js"),
+        include_str!("guest_work_cases/function_source_check.js"),
     );
     assert!(largest < 4096, "largest refill: {largest}");
 }
@@ -346,13 +298,9 @@ fn shared_reaction_tail() {
     let script = |s: &str| run(compile(&host, s, CompileOptions::default(), &policy)).unwrap();
     let [flat, deep] = [false, true].map(|nested| {
         let setup = script(&format!(
-            "let resolve, calls = 0;
-             const p = new Promise(r => {{ resolve = r; }});
-             const plain = x => {{ calls += x; }};
-             let handler = plain;
-             for (let i = 0; i < {N}; i++) handler = new Proxy(handler, {{}});
-             for (let i = 0; i < {N}; i++) p.then(new Proxy({nested} ? handler : plain, {{}}));
-             resolve(1);"
+            include_str!("guest_work_cases/shared_reaction_tail.js.in"),
+            N = N,
+            nested = nested
         ));
         let realm = Realm::new(&host, &policy);
         run(realm.execute(&setup)).unwrap();
@@ -366,7 +314,10 @@ fn shared_reaction_tail() {
             saved.budget().used(Resource::Fuel)
         );
         assert_eq!(
-            run(copy.execute(&script("calls === 0"))).unwrap(),
+            run(copy.execute(&script(include_str!(
+                "guest_work_cases/shared_reaction_tail.js"
+            ))))
+            .unwrap(),
             Value::Boolean(true)
         );
         for _ in 0..N {
@@ -374,7 +325,11 @@ fn shared_reaction_tail() {
         }
         assert!(!run(copy.run_next_job()).unwrap());
         assert_eq!(
-            run(copy.execute(&script(&format!("calls === {N}")))).unwrap(),
+            run(copy.execute(&script(&format!(
+                include_str!("guest_work_cases/shared_reaction_tail_2.js.in"),
+                N = N
+            ))))
+            .unwrap(),
             Value::Boolean(true)
         );
         checks
@@ -387,12 +342,8 @@ fn shared_reaction_tail() {
 #[test]
 fn shared_reaction_handler() {
     resume(
-        r#"let resolve, calls = 0;
-           const p = new Promise(r => { resolve = r; });
-           let handler = x => { calls += x; };
-           for (let i = 0; i < 96; i++) handler = new Proxy(handler, {});
-           for (let i = 0; i < 96; i++) p.then(handler);"#,
-        "resolve(1); calls === 0",
+        include_str!("guest_work_cases/shared_reaction_handler_setup.js"),
+        include_str!("guest_work_cases/shared_reaction_handler_check.js"),
     );
 }
 
@@ -401,10 +352,8 @@ fn shared_reaction_handler() {
 #[test]
 fn late_reaction_handler() {
     resume(
-        r#"let calls = 0, handler = x => { calls += x; };
-           const p = Promise.resolve(1);
-           for (let i = 0; i < 4224; i++) handler = new Proxy(handler, {});"#,
-        "p.then(handler); calls === 0",
+        include_str!("guest_work_cases/late_reaction_handler_setup.js"),
+        include_str!("guest_work_cases/late_reaction_handler_check.js"),
     );
 }
 
@@ -413,15 +362,8 @@ fn late_reaction_handler() {
 #[test]
 fn nested_variants() {
     resume(
-        r#"let reads = 0;
-           const v = "abcde-" + Array.from({length: 96}, (_, i) => 10000 + i).reverse().join("-");
-           const options = {get variants() { reads++; return v; }};
-           const names = new Intl.DisplayNames("en", {type: "language"});"#,
-        r#"const base = new Intl.Locale("en", options);
-           const transformed = Intl.getCanonicalLocales("en-t-fr-" + v);
-           reads === 1 && base.toString().startsWith("en-10000-") &&
-           transformed[0].startsWith("en-t-fr-10000-") &&
-           names.of("en-" + v).startsWith("en-10000-")"#,
+        include_str!("guest_work_cases/nested_variants_setup.js"),
+        include_str!("guest_work_cases/nested_variants_check.js"),
     );
 }
 
@@ -430,14 +372,8 @@ fn nested_variants() {
 #[test]
 fn locale_variants() {
     resume(
-        r#"const tag = "en-abcde-" + Array.from({length: 128}, (_, i) => 10000 + i).join("-");
-           const bad = tag + "-AbCdE";
-           function rejects(f) {
-             try { f(bad); return false; } catch (e) { return e instanceof RangeError; }
-           }"#,
-        r#"new Intl.Locale(tag).language === "en" &&
-           Intl.getCanonicalLocales(tag).length === 1 &&
-           rejects(t => new Intl.Locale(t)) && rejects(Intl.getCanonicalLocales)"#,
+        include_str!("guest_work_cases/locale_variants_setup.js"),
+        include_str!("guest_work_cases/locale_variants_check.js"),
     );
 }
 
@@ -453,16 +389,8 @@ fn resume_bounded(setup: &str, exercise: &str) {
 #[test]
 fn json_strings() {
     resume_bounded(
-        r#"const name = 'k'.repeat(8192), token = '"' + '💡\\n'.repeat(2048) + '\\ud800"';
-           const json = '{"' + name + '":1,"' + name + '":' + token + '}';
-           let reads = 0, visits = 0;"#,
-        r#"const obj = JSON.parse({toString(){ ++reads; return json; }}, (k, v, ctx) => {
-               ++visits;
-               if (k && (k !== name || ctx.source !== token)) throw 1;
-               return v;
-           });
-           reads === 1 && visits === 2 && obj[name].length === 6145 &&
-           obj[name].charCodeAt(6144) === 0xd800"#,
+        include_str!("guest_work_cases/json_strings_setup.js"),
+        include_str!("guest_work_cases/json_strings_check.js"),
     );
 }
 
@@ -471,13 +399,8 @@ fn json_strings() {
 #[test]
 fn json_reviver_records() {
     resume_bounded(
-        r#"const text = '{"first":1e+0,' + '"other":0,'.repeat(4096) + '"other":-0}';
-           let visits = '';"#,
-        r#"const value = JSON.parse(text, (k, v, ctx) => {
-               visits += k + ':' + (ctx.source ?? '') + ';';
-               return v;
-           });
-           visits === 'first:1e+0;other:-0;:;' && value.first === 1 && Object.is(value.other, -0)"#,
+        include_str!("guest_work_cases/json_reviver_records_setup.js"),
+        include_str!("guest_work_cases/json_reviver_records_check.js"),
     );
 }
 
@@ -486,9 +409,8 @@ fn json_reviver_records() {
 #[test]
 fn json_numbers() {
     resume_bounded(
-        r#"const zeros = '0'.repeat(8192), n = '-12345.' + zeros + 'e-' + zeros + '2';
-           const tiny = '-1e-' + '9'.repeat(8192);"#,
-        "JSON.parse(n) === -123.45 && Object.is(JSON.parse(tiny), -0)",
+        include_str!("guest_work_cases/json_numbers_setup.js"),
+        include_str!("guest_work_cases/json_numbers_check.js"),
     );
 }
 
@@ -497,11 +419,8 @@ fn json_numbers() {
 #[test]
 fn json_containers() {
     resume_bounded(
-        r#"const rows = '['.repeat(1536) + '0' + ']'.repeat(1536);
-           const list = '[0,' + 'null,'.repeat(1536) + 'true]';"#,
-        r#"const a = JSON.parse(list);
-           a.length === 1538 && a[0] === 0 && a[1536] === null && a[1537] &&
-           JSON.parse(rows).length === 1"#,
+        include_str!("guest_work_cases/json_containers_setup.js"),
+        include_str!("guest_work_cases/json_containers_check.js"),
     );
 }
 
@@ -510,11 +429,8 @@ fn json_containers() {
 #[test]
 fn json_syntax() {
     resume_bounded(
-        r#"const bad = ' '.repeat(8192) + '"💡\ud800"x';
-           let visits = 0, rejected = false;"#,
-        r#"try { JSON.parse(bad, () => { ++visits; }); }
-           catch (e) { rejected = e instanceof SyntaxError && e.message === 'invalid JSON at byte 8201'; }
-           rejected && visits === 0 && JSON.parse("42") === 42"#,
+        include_str!("guest_work_cases/json_syntax_setup.js"),
+        include_str!("guest_work_cases/json_syntax_check.js"),
     );
 }
 
@@ -522,8 +438,8 @@ fn json_syntax() {
 #[test]
 fn json_raw_primitive() {
     resume_bounded(
-        r#"const text = '"' + '\\u0041'.repeat(2048) + '"';"#,
-        "JSON.rawJSON(text).rawJSON === text",
+        include_str!("guest_work_cases/json_raw_primitive_setup.js"),
+        include_str!("guest_work_cases/json_raw_primitive_check.js"),
     );
 }
 
@@ -591,10 +507,8 @@ fn json_truncated_utf8() {
 #[test]
 fn string_trim() {
     resume_bounded(
-        r#"const spaces = "\uFEFF ".repeat(4096), middle = "z".repeat(8192);
-           const text = spaces + middle + spaces;"#,
-        r#"spaces.trim() === "" && text.trimStart().length === 16384 &&
-           text.trimEnd().length === 16384 && text.trim() === middle"#,
+        include_str!("guest_work_cases/string_trim_setup.js"),
+        include_str!("guest_work_cases/string_trim_check.js"),
     );
 }
 
@@ -602,11 +516,8 @@ fn string_trim() {
 #[test]
 fn string_case() {
     resume_bounded(
-        r#"const unchanged = "a".repeat(8192), accents = "\u0301".repeat(8192);
-           const word = "AΣ" + accents, expected = "aς" + accents;
-           const sharp = "ß".repeat(4096);"#,
-        r#"unchanged.toLowerCase() === unchanged && word.toLowerCase() === expected &&
-           sharp.toUpperCase().length === 8192"#,
+        include_str!("guest_work_cases/string_case_setup.js"),
+        include_str!("guest_work_cases/string_case_check.js"),
     );
 }
 
@@ -614,12 +525,8 @@ fn string_case() {
 #[test]
 fn string_locale_case() {
     resume_bounded(
-        r#"let calls = 0;
-           const locales = {length: 1, get 0(){ ++calls; return "tr"; }};
-           const marks = "\u0323".repeat(8192);
-           const input = "I" + marks + "\u0307", expected = "i" + marks;"#,
-        r#"input.toLocaleLowerCase(locales) === expected && calls === 1 &&
-           expected.toLocaleUpperCase("tr").charAt(0) === "İ""#,
+        include_str!("guest_work_cases/string_locale_case_setup.js"),
+        include_str!("guest_work_cases/string_locale_case_check.js"),
     );
 }
 
@@ -627,8 +534,8 @@ fn string_locale_case() {
 #[test]
 fn string_is_well_formed() {
     resume_bounded(
-        r#"const pairs = "💡".repeat(8192), broken = pairs + "\ud800";"#,
-        "pairs.isWellFormed() && !broken.isWellFormed()",
+        include_str!("guest_work_cases/string_is_well_formed_setup.js"),
+        include_str!("guest_work_cases/string_is_well_formed_check.js"),
     );
 }
 
@@ -636,10 +543,8 @@ fn string_is_well_formed() {
 #[test]
 fn string_to_well_formed() {
     resume_bounded(
-        r#"const part = "x".repeat(255) + "💡";
-           const broken = (part + "\ud800").repeat(64);
-           const fixed = (part + "\ufffd").repeat(64);"#,
-        "broken.toWellFormed() === fixed && fixed.toWellFormed() === fixed",
+        include_str!("guest_work_cases/string_to_well_formed_setup.js"),
+        include_str!("guest_work_cases/string_to_well_formed_check.js"),
     );
 }
 
@@ -647,9 +552,8 @@ fn string_to_well_formed() {
 #[test]
 fn string_repeat() {
     resume_bounded(
-        r#"const word = "💡!";"#,
-        r#"const result = word.repeat(8192);
-           result.length === 24576 && result.endsWith(word) && result === word.repeat(8192)"#,
+        include_str!("guest_work_cases/string_repeat_setup.js"),
+        include_str!("guest_work_cases/string_repeat_check.js"),
     );
 }
 
@@ -657,10 +561,8 @@ fn string_repeat() {
 #[test]
 fn string_pad() {
     resume_bounded(
-        r#"let calls = 0;
-           const filler = { toString(){ ++calls; return "💡"; } };"#,
-        r#"const left = "x".padStart(16384, filler), right = "x".padEnd(16384, filler);
-           calls === 2 && left.endsWith("\ud83dx") && right.endsWith("\ud83d")"#,
+        include_str!("guest_work_cases/string_pad_setup.js"),
+        include_str!("guest_work_cases/string_pad_check.js"),
     );
 }
 
@@ -672,7 +574,10 @@ fn label_chain(count: usize) -> String {
         write!(text, "l{i:04}:").unwrap();
     }
     text.push_str("42");
-    format!("const labels = '{text}';")
+    format!(
+        include_str!("guest_work_cases/label_chain.js.in"),
+        text = text
+    )
 }
 
 /// Doubling distinct, nested labels must not quadruple the work of checking
@@ -682,7 +587,7 @@ fn eval_label_growth() {
     let host = Metered::default();
     let policy = Policy::default();
     let script = |s: &str| run(compile(&host, s, CompileOptions::default(), &policy)).unwrap();
-    let code = script("eval(labels) === 42");
+    let code = script(include_str!("guest_work_cases/eval_label_growth.js"));
     let [small, large] = [256, 512].map(|n| {
         let realm = Realm::new(&host, &policy);
         run(realm.execute(&script(&label_chain(n)))).unwrap();
@@ -697,19 +602,17 @@ fn eval_label_growth() {
 /// changing the completion value, budget or snapshot.
 #[test]
 fn eval_label_refills() {
-    resume(&label_chain(256), "eval(labels) === 42");
+    resume(
+        &label_chain(256),
+        include_str!("guest_work_cases/eval_label_growth.js"),
+    );
 }
 
 fn bound_chain(wrappers: usize, depth: usize) -> String {
     format!(
-        "function Base() {{}}
-         const item = new Base();
-         let chain = Function.prototype, outer = Base;
-         for (let i = 0; i < {depth}; ++i) chain = Object.create(chain);
-         for (let i = 0; i < {wrappers}; ++i) {{
-             outer = Function.prototype.bind.call(outer, null);
-             Object.setPrototypeOf(outer, Object.create(chain));
-         }}"
+        include_str!("guest_work_cases/bound_chain.js.in"),
+        depth = depth,
+        wrappers = wrappers
     )
 }
 
@@ -720,7 +623,7 @@ fn bound_instanceof_growth() {
     let host = Metered::default();
     let policy = Policy::default();
     let script = |s: &str| run(compile(&host, s, CompileOptions::default(), &policy)).unwrap();
-    let code = script("item instanceof outer");
+    let code = script(include_str!("guest_work_cases/bound_instanceof_growth.js"));
     let [small, large] = [96, 192].map(|n| {
         let setup = script(&bound_chain(n, n));
         let realm = Realm::new(&host, &policy);
@@ -738,7 +641,7 @@ fn bound_instanceof_growth() {
 fn bound_instanceof_refill() {
     let largest = resume(
         &bound_chain(4, 4224),
-        "item instanceof outer && Function.prototype[Symbol.hasInstance].call(outer, item)",
+        include_str!("guest_work_cases/bound_instanceof_refill_check.js"),
     );
     assert!(largest < 4096, "largest refill: {largest}");
 }
@@ -748,27 +651,8 @@ fn bound_instanceof_refill() {
 #[test]
 fn bound_instanceof_effects() {
     resume(
-        r#"const base = function(){}, inner = base.bind(null);
-           const middle = inner.bind(null), outer = middle.bind(null);
-           const reads = [];
-           const proxy = new Proxy({}, {get(t, k, r) {
-             reads.push(r);
-             return undefined;
-           }});
-           const shared = {};
-           Object.defineProperty(middle, Symbol.hasInstance, {get() {
-             reads.push(this);
-             Object.setPrototypeOf(shared, proxy);
-             return undefined;
-           }});
-           Object.setPrototypeOf(inner, shared);
-           Object.setPrototypeOf(outer, shared);
-           Object.defineProperty(base, Symbol.hasInstance, {value(x) {
-             reads.push(this);
-             return x === 42;
-           }});"#,
-        "42 instanceof outer && reads.length === 3 &&
-         reads[0] === middle && reads[1] === inner && reads[2] === base",
+        include_str!("guest_work_cases/bound_instanceof_effects_setup.js"),
+        include_str!("guest_work_cases/bound_instanceof_effects_check.js"),
     );
 }
 
@@ -777,12 +661,8 @@ fn bound_instanceof_effects() {
 #[test]
 fn bound_instanceof_inherited_prototype() {
     resume(
-        r#"const target = () => {}, outer = target.bind(null);
-           const proto = {}, item = Object.create(proto);
-           let chain = {prototype: proto};
-           for (let i = 0; i < 4224; ++i) chain = Object.create(chain);
-           Object.setPrototypeOf(target, chain);"#,
-        "item instanceof outer",
+        include_str!("guest_work_cases/bound_instanceof_inherited_prototype_setup.js"),
+        include_str!("guest_work_cases/bound_instanceof_growth.js"),
     );
 }
 
@@ -793,11 +673,12 @@ fn mapped_arguments() {
     let names: String = (0..128).map(|i| format!("arg{i:03},")).collect();
     resume(
         &format!(
-            "let calls = 0; function f(x,{names}x) {{
-            arguments[0] = 1; arguments[1] = 2; arguments[129] = 3;
-            return x === 3 && arg000 === 2 && arg127 === 7;
-        }}"
+            include_str!("guest_work_cases/mapped_arguments_setup.js.in"),
+            names = names
         ),
-        &format!("f(++calls,{}7) && calls === 1", "7,".repeat(128)),
+        &format!(
+            include_str!("guest_work_cases/mapped_arguments_check.js.in"),
+            "7,".repeat(128)
+        ),
     );
 }

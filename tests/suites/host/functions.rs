@@ -26,21 +26,25 @@ fn eval(realm: &Realm<'_, Local>, source: &str) -> Value {
 #[test]
 fn retained_closures() {
     let realm = Realm::new(&Local, &Policy::default());
-    let Value::Object(inc) = eval(
-        &realm,
-        "function make(s){ return (n) => s+=n; } let inc=make(2); inc;",
-    ) else {
+    let Value::Object(inc) = eval(&realm, include_str!("functions_cases/retained_closures.js"))
+    else {
         panic!("expected function")
     };
     assert_eq!(
         run(realm.call(inc, Value::Undefined, &[Value::Number(3.0)])).unwrap(),
         Value::Number(5.0)
     );
-    assert_eq!(eval(&realm, "inc(4)"), Value::Number(9.0));
     assert_eq!(
         eval(
             &realm,
-            "function both(f){ return f(10) + f(20); } both(inc)"
+            include_str!("functions_cases/retained_closures_2.js")
+        ),
+        Value::Number(9.0)
+    );
+    assert_eq!(
+        eval(
+            &realm,
+            include_str!("functions_cases/retained_closures_3.js")
         ),
         Value::Number(58.0)
     );
@@ -54,16 +58,7 @@ fn receivers_and_constructors() {
     assert_eq!(
         eval(
             &realm,
-            r#"
-        function C(x,...xs) {
-            if (new.target !== C) throw 1;
-            this.get = () => this.n;
-            this.n = x + xs[0] + xs.length;
-            return 44;
-        }
-        const c=new C(3,4);
-        c.get();
-    "#
+            include_str!("functions_cases/receivers_and_constructors.js")
         ),
         Value::Number(8.0)
     );
@@ -76,12 +71,12 @@ fn cross_program_unwind() {
     let realm = Realm::new(&Local, &Policy::default());
     eval(
         &realm,
-        "let trace=0;function f(){try{throw 6;}finally{trace=1;}}",
+        include_str!("functions_cases/cross_program_unwind.js"),
     );
     assert_eq!(
         eval(
             &realm,
-            "function g(){f()}try{g()}catch(x){trace=trace*10+x} trace;"
+            include_str!("functions_cases/cross_program_unwind_2.js")
         ),
         Value::Number(16.0)
     );
@@ -96,7 +91,7 @@ fn guest_frame_limit() {
     let realm = Realm::new(&Local, &policy);
     let program = run(compile(
         &Local,
-        "function recur(){try{return recur()}catch(e){return 7}}recur();",
+        include_str!("functions_cases/guest_frame_limit.js"),
         CompileOptions::default(),
         &policy,
     ))
@@ -117,21 +112,15 @@ fn guest_frame_limit() {
 fn promise_jobs() {
     let realm = Realm::new(&Local, &Policy::default());
     assert_eq!(
-        eval(
-            &realm,
-            r#"
-        let log=0;
-        const p=new Promise(resolve => { log=1; resolve(2); });
-        p.then(n => {log=log*10+n;return 4;}).then(n => { log=log*10+n; });
-        p.then(() => { log=log*10+3; });
-        log;
-    "#
-        ),
+        eval(&realm, include_str!("functions_cases/promise_jobs.js")),
         Value::Number(1.0)
     );
     for n in [12.0, 123.0, 1234.0] {
         assert!(run(realm.run_next_job()).unwrap());
-        assert_eq!(eval(&realm, "log;"), Value::Number(n));
+        assert_eq!(
+            eval(&realm, include_str!("functions_cases/promise_jobs_2.js")),
+            Value::Number(n)
+        );
     }
     assert!(!run(realm.run_next_job()).unwrap());
 }
@@ -141,19 +130,17 @@ fn promise_jobs() {
 #[test]
 fn promise_rejection() {
     let realm = Realm::new(&Local, &Policy::default());
-    eval(
-        &realm,
-        r#"
-        let result;
-        const reason={};
-        const thenable={then:function(yes,no){no(reason);yes(1);}};
-        Promise.resolve(thenable).then(null, e=> {result=(e===reason);});
-    "#,
-    );
+    eval(&realm, include_str!("functions_cases/promise_rejection.js"));
     assert!(run(realm.run_next_job()).unwrap());
     assert!(run(realm.run_next_job()).unwrap());
     assert!(!run(realm.run_next_job()).unwrap());
-    assert_eq!(eval(&realm, "result;"), Value::Boolean(true));
+    assert_eq!(
+        eval(
+            &realm,
+            include_str!("functions_cases/promise_rejection_2.js")
+        ),
+        Value::Boolean(true)
+    );
 }
 
 /// Native forwarding can enter another native function and resume a guest
@@ -162,16 +149,7 @@ fn promise_rejection() {
 fn forwarded_call() {
     let realm = Realm::new(&Local, &Policy::default());
     assert_eq!(
-        eval(
-            &realm,
-            r#"
-        function read(x, y) { 'use strict'; return this.base+x+y; }
-        const object={base:6};
-        const has = Object.prototype.hasOwnProperty;
-        if (!has.call(object,'base')) throw 1;
-        read.call.call(read,object,10,18);
-    "#
-        ),
+        eval(&realm, include_str!("functions_cases/forwarded_call.js")),
         Value::Number(34.0)
     );
 }
@@ -182,20 +160,7 @@ fn forwarded_call() {
 fn native_callbacks() {
     let realm = Realm::new(&Local, &Policy::default());
     assert_eq!(
-        eval(
-            &realm,
-            r#"
-        let order = 0;
-        let sentinel = {};
-        const values = [1,2,3];
-        if (!values.some(v=> {order=order*10+v;return v===2;})) throw 1;
-        try {
-            values.every(v => [3].some(w => {order = order*10+w;throw sentinel;}));
-            throw 2;
-        } catch(x) {if(x!==sentinel)throw 3;}
-        order;
-    "#
-        ),
+        eval(&realm, include_str!("functions_cases/native_callbacks.js")),
         Value::Number(123.0)
     );
 }
@@ -211,7 +176,12 @@ fn compiler_deadlines() {
     assert_eq!(child.remaining(), Some(Duration::ZERO));
     let options = CompileOptions::default();
     assert!(matches!(
-        run(compile(&child, "function", options, &policy)),
+        run(compile(
+            &child,
+            include_str!("functions_cases/compiler_deadlines.raw.js"),
+            options,
+            &policy
+        )),
         Err(CompileError::Fault(Fault::Cancelled))
     ));
     assert!(matches!(
@@ -226,10 +196,21 @@ fn compiler_deadlines() {
     let fresh = Deadline::default();
     assert_eq!(fresh.remaining(), None);
     assert!(matches!(
-        run(compile(&fresh, "function", options, &policy)),
+        run(compile(
+            &fresh,
+            include_str!("functions_cases/compiler_deadlines.raw.js"),
+            options,
+            &policy
+        )),
         Err(CompileError::Syntax { .. })
     ));
-    let code = run(compile(&fresh, "6 * 7", options, &policy)).unwrap();
+    let code = run(compile(
+        &fresh,
+        include_str!("functions_cases/compiler_deadlines_2.js"),
+        options,
+        &policy,
+    ))
+    .unwrap();
     let realm = Realm::new(&Local, &policy);
     assert_eq!(run(realm.execute(&code)).unwrap(), Value::Number(42.0));
 }

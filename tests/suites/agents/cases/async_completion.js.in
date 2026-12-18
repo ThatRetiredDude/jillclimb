@@ -1,0 +1,2 @@
+$262.agent.start(`$262.agent.receiveBroadcast(async () => {{ {body} }});`);
+             $262.agent.broadcast(new SharedArrayBuffer(0)); true;

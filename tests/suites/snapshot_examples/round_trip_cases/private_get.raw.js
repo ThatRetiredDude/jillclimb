@@ -1,0 +1,1 @@
+new Proxy(a, {get() {}})[0] === undefined

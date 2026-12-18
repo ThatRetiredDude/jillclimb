@@ -1,0 +1,1 @@
+typeof first === "symbol";

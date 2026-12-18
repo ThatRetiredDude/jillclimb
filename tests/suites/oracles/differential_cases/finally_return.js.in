@@ -1,0 +1,1 @@
+function f() {{ try {{ return {a}; }} finally {{ if({index}) return {b}; }} }} f()

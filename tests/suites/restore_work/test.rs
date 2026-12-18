@@ -151,11 +151,8 @@ fn shared_raw_json() {
     let setup = |n| {
         measure(
             Goal::Script,
-            &format!(
-                r#"const digit = JSON.rawJSON('7'); const text = '"' + 'x'.repeat(4096) + '"';
-           const raw = Array.from({{length: {n}}}, () => JSON.rawJSON(text));"#
-            ),
-            "digit.rawJSON === '7' && raw[0] !== raw[1] && raw.every(r => JSON.isRawJSON(r) && Object.isFrozen(r) && r.rawJSON === text)",
+            &format!(include_str!("cases/shared_raw_json_setup.js.in"), n = n),
+            include_str!("cases/shared_raw_json_check.js"),
         )
     };
     let pair = setup(2);
@@ -171,18 +168,10 @@ fn shared_proxy_targets() {
         measure(
             Goal::Script,
             &format!(
-                "let ctor = function() {{ this.value = 42; }}, call = () => 7;
-         for (let i = 0; i < {n}; i++) {{
-           ctor = ctor.bind(null); delete ctor.name;
-           call = call.bind(null); delete call.name;
-         }}
-         const handler = {{}}, proxies = [];
-         for (let i = 0; i <= {n}; i++) {{
-           proxies.push(new Proxy(ctor, handler), new Proxy(call, handler));
-         }}"
+                include_str!("cases/shared_proxy_targets_setup.js.in"),
+                n = n
             ),
-            "new proxies[0]().value === 42 && proxies[1]() === 7 &&
-         (() => { try { new proxies[1](); } catch (e) { return e instanceof TypeError; } })()",
+            include_str!("cases/shared_proxy_targets_check.js"),
         )
     });
 }
@@ -194,16 +183,10 @@ fn shared_segment_boundaries() {
         measure(
             Goal::Script,
             &format!(
-                r#"const text = 'a' + '\u0301'.repeat(128 * {n}) + 'bc';
-         const cursors = Array.from({{length: {n}}}, (_, i) => {{
-           const parts = new Intl.Segmenter('en').segment(text);
-           const it = parts[Symbol.iterator]();
-           it.next();
-           if (i % 2 === 0) it.next();
-           return it;
-         }});"#
+                include_str!("cases/shared_segment_boundaries_setup.js.in"),
+                n = n
             ),
-            "cursors.every((it, i) => it.next().value.segment === (i % 2 ? 'b' : 'c'))",
+            include_str!("cases/shared_segment_boundaries_check.js"),
         )
     });
 }
@@ -215,12 +198,8 @@ fn shared_patterns() {
     let setup = |n| {
         measure(
             Goal::Script,
-            &format!(
-                r#"const pattern = "x".repeat(1024);
-           const rs = Array.from({{length: {n}}}, (_, i) => new RegExp(pattern, i % 2 ? "g" : "i"));
-           rs[0].lastIndex = 42;"#
-            ),
-            r#"rs[0].lastIndex === 42 && rs[1].lastIndex === 0 && rs[1].global && rs[0].ignoreCase"#,
+            &format!(include_str!("cases/shared_patterns_setup.js.in"), n = n),
+            include_str!("cases/shared_patterns_check.js"),
         )
     };
     let pair = setup(2);
@@ -238,15 +217,13 @@ fn reentrant_class_fields() {
         measure(
             Goal::Script,
             &format!(
-                "function make(i) {{
-                   return class {{
-                     [(i && make(i - 1), 'first')] = i;
-                     second = this.first + 1;
-                   }};
-                 }}
-                 const Outer = make({n});"
+                include_str!("cases/reentrant_class_fields_setup.js.in"),
+                n = n
             ),
-            &format!("new Outer().second === {n} + 1"),
+            &format!(
+                include_str!("cases/reentrant_class_fields_check.js.in"),
+                n = n
+            ),
         )
     });
 }
@@ -258,11 +235,10 @@ fn unfinished_enumeration() {
         measure(
             Goal::Script,
             &format!(
-                "const obj = Object.create(null);
-         for (let i = 0; i < {n}; i++) obj['key' + i] = i;
-         let first; for (const k in obj) {{ first = k; break; }}"
+                include_str!("cases/unfinished_enumeration_setup.js.in"),
+                n = n
             ),
-            "first === Object.keys(obj)[0]",
+            include_str!("cases/unfinished_enumeration_check.js"),
         )
     });
 }
@@ -274,17 +250,8 @@ fn zip_keyed_restore() {
     growth(384, |n| {
         measure(
             Goal::Script,
-            &format!(
-                "let calls = 0;
-                 const input = {{next() {{ return {{value: calls++}}; }}}};
-                 const symbol = Symbol('k0'), source = {{[symbol]: input}};
-                 for (let i = 0; i < {n}; ++i) source['k' + i] = input;
-                 const helper = Iterator.zipKeyed(source);"
-            ),
-            &format!(
-                "const row = helper.next().value;
-                 row[symbol] === {n} && Object.keys(row).every((k, i) => k === 'k' + i && row[k] === i)"
-            ),
+            &format!(include_str!("cases/zip_keyed_restore_setup.js.in"), n = n),
+            &format!(include_str!("cases/zip_keyed_restore_check.js.in"), n = n),
         )
     });
 }
@@ -296,10 +263,10 @@ fn template_sites() {
         measure(
             Goal::Script,
             &format!(
-                "const seen = new Set(); function tag(s) {{ seen.add(s); }} {}",
+                include_str!("cases/template_sites_setup.js.in"),
                 "tag`x`;".repeat(n)
             ),
-            &format!("seen.size === {n}"),
+            &format!(include_str!("cases/template_sites_check.js.in"), n = n),
         )
     });
 }
@@ -309,16 +276,23 @@ fn template_sites() {
 #[test]
 fn private_method_brands() {
     let receivers = |fields| {
-        let mut source = String::from("class C { static #answer = 42;");
+        let mut source = String::from(include_str!("cases/private_method_brands.raw.js"));
         for i in 0..fields {
-            source.push_str(&format!("static #f{i};"));
+            source.push_str(&format!(
+                include_str!("cases/private_method_brands.js.in"),
+                i = i
+            ));
         }
-        source.push_str("#read() { return C.#answer; } read() { return this.#read(); } }");
+        source.push_str(include_str!("cases/private_method_brands_2.raw.js"));
         let work = |n| {
             measure(
                 Goal::Script,
-                &format!("{source} const a = Array.from({{length: {n}}}, () => new C());"),
-                "a.every(o => o.read() === 42) && new C().read() === 42",
+                &format!(
+                    include_str!("cases/private_method_brands_setup.js.in"),
+                    source = source,
+                    n = n
+                ),
+                include_str!("cases/private_method_brands_check.js"),
             )
             .checks
         };
@@ -335,16 +309,8 @@ fn private_members() {
     growth(256, |n| {
         measure(
             Goal::Script,
-            &format!(
-                "const obj = {{}};
-         class Base {{ constructor() {{ return obj; }} }}
-         let last;
-         for (let i = 0; i < {n}; i++) {{
-           last = class extends Base {{ #x = i; static read(o) {{ return o.#x; }} }};
-           new last();
-         }}"
-            ),
-            &format!("!last || last.read(obj) === {n} - 1"),
+            &format!(include_str!("cases/private_members_setup.js.in"), n = n),
+            &format!(include_str!("cases/private_members_check.js.in"), n = n),
         )
     });
 }
@@ -355,11 +321,8 @@ fn registered_symbols() {
     growth(256, |n| {
         measure(
             Goal::Script,
-            &format!(
-                "const keys = Array.from({{length: {n}}}, (_, i) => 'name' + i);
-         const symbols = keys.map(k => Symbol.for(k));"
-            ),
-            "keys.every((k, i) => Symbol.for(k) === symbols[i])",
+            &format!(include_str!("cases/registered_symbols_setup.js.in"), n = n),
+            include_str!("cases/registered_symbols_check.js"),
         )
     });
 }
@@ -375,8 +338,11 @@ fn distinct_captures() {
         }
         measure(
             Goal::Script,
-            &format!("const rx = new RegExp('{pattern}');"),
-            &format!("Object.keys(rx.exec('').groups || {{}}).length === {n}"),
+            &format!(
+                include_str!("cases/distinct_captures_setup.js.in"),
+                pattern = pattern
+            ),
+            &format!(include_str!("cases/distinct_captures_check.js.in"), n = n),
         )
     });
 }
@@ -387,10 +353,14 @@ fn module_exports() {
     growth(128, |n| {
         let mut source = String::new();
         for i in 0..n {
-            source.push_str(&format!("export {{ value as item{i:04} }};\n"));
+            source.push_str(&format!(include_str!("cases/module_exports.js.in"), i = i));
         }
-        source.push_str("const value = 42; globalThis.answer = value;");
-        measure(Goal::Module, &source, "answer === 42")
+        source.push_str(include_str!("cases/module_exports.raw.js"));
+        measure(
+            Goal::Module,
+            &source,
+            include_str!("cases/module_exports_check.js"),
+        )
     });
 }
 
@@ -400,12 +370,8 @@ fn parked_owners() {
     growth(256, |n| {
         measure(
             Goal::Script,
-            &format!(
-                "function* g(i) {{ yield i; return i + 1; }}
-         const generators = [];
-         for (let i = 0; i < {n}; i++) {{ const it = g(i); it.next(); generators.push(it); }}"
-            ),
-            "generators.every((it, i) => it.next().value === i + 1)",
+            &format!(include_str!("cases/parked_owners_setup.js.in"), n = n),
+            include_str!("cases/parked_owners_check.js"),
         )
     });
 }
@@ -418,12 +384,11 @@ fn shared_bytecode() {
         measure(
             Goal::Script,
             &format!(
-                "function unused(x) {{ {} return x; }}
-         function* g() {{ let x = 42; yield; return x; }}
-         const a = Array.from({{length: {n}}}, () => g()); a.forEach(it => it.next());",
-                "x++;".repeat(128)
+                include_str!("cases/shared_bytecode_setup.js.in"),
+                "x++;".repeat(128),
+                n = n
             ),
-            "a.every(it => it.next().value === 42)",
+            include_str!("cases/shared_bytecode_check.js"),
         )
     };
     let one = setup(1);
@@ -439,19 +404,15 @@ fn shared_bytecode() {
 #[test]
 fn interleaved_programs() {
     let first = format!(
-        "function* g(o) {{ with(o) {{ {} x = yield 1; return x; }} }}",
+        include_str!("cases/interleaved_programs.js.in"),
         "x;".repeat(160)
     );
     let setup = |n| {
         measure_after(
             Some(&first),
             Goal::Script,
-            &format!(
-                "function* h() {{ yield 2; return 3; }}
-                 const a = Array.from({{length: {n}}}, (_, i) => i % 2 ? h() : g({{x: 0}}));
-                 a.forEach(it => it.next());"
-            ),
-            "a.every((it, i) => it.next(42).value === (i % 2 ? 3 : 42))",
+            &format!(include_str!("cases/interleaved_programs_2.js.in"), n = n),
+            include_str!("cases/interleaved_programs.js"),
         )
     };
     let two = setup(2);
@@ -469,16 +430,11 @@ fn mapped_arguments() {
         measure(
             Goal::Script,
             &format!(
-                "function f(x,{names}x) {{ return [arguments, () => ++x]; }}
-                 const pairs = Array.from({{length: 4}}, () => f(0,{}7));",
-                "1,".repeat(n)
+                include_str!("cases/mapped_arguments_setup.js.in"),
+                "1,".repeat(n),
+                names = names
             ),
-            &format!(
-                "pairs.every(([a, next]) => {{
-                a[0] = 3; a[{0}] = 4; return next() === 5 && a[{0}] === 5 && a[0] === 3;
-            }})",
-                n + 1
-            ),
+            &format!(include_str!("cases/mapped_arguments_check.js.in"), n + 1),
         )
     });
 }
@@ -491,11 +447,11 @@ fn shared_mapped_arguments() {
         measure(
             Goal::Script,
             &format!(
-                "function f(y,{}x) {{ return [arguments, () => y]; }}
-                 const pairs = Array.from({{length: {n}}}, () => f(42));",
-                "x,".repeat(n * 4)
+                include_str!("cases/shared_mapped_arguments_setup.js.in"),
+                "x,".repeat(n * 4),
+                n = n
             ),
-            "pairs.every(([a, read]) => { a[0] = 7; return read() === 7; })",
+            include_str!("cases/shared_mapped_arguments_check.js"),
         )
     });
 }
@@ -509,11 +465,14 @@ fn overlapping_string_views() {
             measure(
                 Goal::Script,
                 &format!(
-                    "const text = 'abc💡'.repeat({}); let last = text;
-                     for (let i = 1; i <= {count}; ++i) last = text.slice(i, -i);",
-                    32 * n
+                    include_str!("cases/overlapping_string_views_setup.js.in"),
+                    32 * n,
+                    count = count
                 ),
-                &format!("last === text.slice({count}, text.length - {count})"),
+                &format!(
+                    include_str!("cases/overlapping_string_views_check.js.in"),
+                    count = count
+                ),
             )
             .checks
         };
@@ -533,16 +492,17 @@ fn colliding_string_views() {
             measure(
                 Goal::Script,
                 &format!(
-                    r#"const unrelated = "z".repeat({padding});
-                    const a = "\ua2ff\u4093".repeat({}), text = a + "\0\ud800" + a;
-                    let last = text;
-                    for (let i = 0; i < {count}; ++i) last = text.slice(2*i, 2*(i+{n}));"#,
-                    n - 1
+                    include_str!("cases/colliding_string_views_setup.js.in"),
+                    n - 1,
+                    padding = padding,
+                    count = count,
+                    n = n
                 ),
                 &format!(
-                    "last === ({count} ? text.slice({}, {}) : text)",
+                    include_str!("cases/colliding_string_views_check.js.in"),
                     2 * n - 2,
-                    4 * n - 2
+                    4 * n - 2,
+                    count = count
                 ),
             )
             .checks

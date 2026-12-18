@@ -15,6 +15,10 @@ host_library(
 host_test(
     name = "rebind",
     src = "rebind.rs",
+    compile_data = glob([
+        "rebind_cases/*.js",
+        "rebind_cases/*.js.in",
+    ]),
     deps = [
         ":snapshot_examples",
         "//jillclimb",
@@ -25,6 +29,10 @@ host_test(
 host_test(
     name = "round_trip",
     src = "round_trip.rs",
+    compile_data = glob([
+        "round_trip_cases/*.js",
+        "round_trip_cases/*.js.in",
+    ]),
     deps = [
         ":snapshot_examples",
         "//jillclimb",
@@ -35,6 +43,7 @@ host_test(
 host_test(
     name = "regexp",
     src = "regexp.rs",
+    compile_data = glob(["regexp_cases/*.js"]),
     deps = [
         ":snapshot_examples",
         "//jillclimb",

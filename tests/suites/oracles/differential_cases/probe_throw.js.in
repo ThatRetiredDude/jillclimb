@@ -1,0 +1,1 @@
+try {{ probe({a},true); }} catch (e) {{ probe(e); }} finally {{ probe({b}); }}

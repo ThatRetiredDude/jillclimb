@@ -43,11 +43,9 @@ const INSPECT: ExtensionId = ExtensionId::new(3);
 const SAVE: ExtensionId = ExtensionId::new(4);
 const REPLAY: ExtensionId = ExtensionId::new(5);
 
-const LOCAL: &str =
-    "var block=new SharedArrayBuffer(9,{ maxByteLength: 15 }), bytes=new Uint8Array(block);
-     bytes.setFromHex('102030405060708090');";
-const EXPORTED: &str = "offer(null,block)===block && inspect(null,block)";
-const UNCHANGED: &str = "bytes.toHex()==='102030405060708090'";
+const LOCAL: &str = include_str!("cases/local.js");
+const EXPORTED: &str = include_str!("cases/exported.raw.js");
+const UNCHANGED: &str = include_str!("cases/unchanged.js");
 
 struct Services<'a> {
     unused: Mutex<Option<&'a mut [AtomicU64]>>,
@@ -202,19 +200,27 @@ fn scenarios(test: impl Fn(&Services<'_>, &Policy)) {
 fn distribute_during_guest_execution() {
     scenarios(|host, policy| {
         let sender = host.realm(policy);
-        check(&sender, &format!("{LOCAL} {EXPORTED} && {UNCHANGED}"));
+        check(
+            &sender,
+            &format!(
+                include_str!("cases/distribute_during_guest_execution.js.in"),
+                LOCAL = LOCAL,
+                EXPORTED = EXPORTED,
+                UNCHANGED = UNCHANGED
+            ),
+        );
         let receiver = host.realm(policy);
         check(
             &receiver,
-            "var other=new SharedArrayBuffer(9,{ maxByteLength: 15 }), alias=new Uint8Array(other);
-             alias.fill(255);
-             joinBlock(null,other)===other && inspect(null,other)
-               && alias.toHex()==='102030405060708090'",
+            include_str!("cases/distribute_during_guest_execution.js"),
         );
-        check(&receiver, "other.grow(13); alias[8]=17; alias[12]=19; true");
+        check(
+            &receiver,
+            include_str!("cases/distribute_during_guest_execution_2.js"),
+        );
         check(
             &sender,
-            "block.byteLength===13 && bytes.toHex()==='10203040506070801100000013'",
+            include_str!("cases/distribute_during_guest_execution_3.js"),
         );
     });
 }
@@ -225,16 +231,13 @@ fn distribute_during_guest_execution() {
 fn argument_is_a_direct_shared_object() {
     scenarios(|host, policy| {
         let realm = host.realm(policy);
-        check(&realm,
-           "let block=new SharedArrayBuffer(8);
-            let trapped=false, proxy=new Proxy(block,{ get(){trapped=true} });
-            let reject=x=>{try{inspect(null,x);return false}catch(e){return e instanceof TypeError}};
-            !inspect(null,block) && reject(null) && reject(3) && reject(proxy)
-              && reject(Object.create(SharedArrayBuffer.prototype))
-              && reject(new ArrayBuffer(8)) && reject(new Uint8Array(block)) && !trapped");
         check(
             &realm,
-            "try{inspect(block);false}catch(e){e instanceof TypeError}",
+            include_str!("cases/argument_is_a_direct_shared_object.js"),
+        );
+        check(
+            &realm,
+            include_str!("cases/argument_is_a_direct_shared_object_2.js"),
         );
         assert!(host.shared.get().is_none());
     });
@@ -249,22 +252,23 @@ fn rejected_grants_are_uncatchable() {
         check(&sender, &format!("{LOCAL} {EXPORTED}"));
         for (source, reason) in [
             (
-                "save(null,block); replay(null,block)",
+                include_str!("cases/rejected_grants_are_uncatchable.js"),
                 BindingError::WrongArgument,
             ),
             (
-                "joinBlock(null,new SharedArrayBuffer(9))",
+                include_str!("cases/rejected_grants_are_uncatchable_2.js"),
                 BindingError::Incompatible,
             ),
             (
-                "var v=new Int32Array(block,0,1); v[0]=0;
-              Atomics.waitAsync(v,0,0); joinBlock(null,block)",
+                include_str!("cases/rejected_grants_are_uncatchable_3.js"),
                 BindingError::PendingWait,
             ),
         ] {
             let realm = host.realm(policy);
             let program = script(&format!(
-                "{LOCAL} try{{ {source}; bytes[0]=55; }}catch(e){{ 123; }}"
+                include_str!("cases/rejected_grants_are_uncatchable.js.in"),
+                LOCAL = LOCAL,
+                source = source
             ));
             let error = immediate(&realm, &program).unwrap_err();
             let ExecutionError::Fault(fault) = error else {
@@ -286,8 +290,8 @@ fn rejected_grants_are_uncatchable() {
 #[test]
 fn suspended_attachment() {
     let transfer = script(&format!(
-        "{LOCAL}
-         try{{ joinBlock(null,block); bytes[2]=42; bytes[1]===17; }} catch(e){{ false; }}"
+        include_str!("cases/suspended_attachment.js.in"),
+        LOCAL = LOCAL
     ));
     for action in [
         Resume::Complete,
@@ -311,7 +315,7 @@ fn suspended_attachment() {
                     immediate(&receiver, &transfer),
                     Err(ExecutionError::Busy)
                 ));
-                check(&sender, "bytes[1]=17; bytes[2]===48");
+                check(&sender, include_str!("cases/suspended_attachment.js"));
                 if action != Resume::Drop {
                     thread::scope(|scope| {
                         thread::Builder::new()
@@ -347,9 +351,9 @@ fn suspended_attachment() {
             check(
                 &sender,
                 if action == Resume::Complete {
-                    "bytes.toHex()==='10112a405060708090'"
+                    include_str!("cases/suspended_attachment_2.js")
                 } else {
-                    "bytes.toHex()==='101130405060708090'"
+                    include_str!("cases/suspended_attachment_3.js")
                 },
             );
         });
@@ -393,23 +397,13 @@ fn restored_grants_preserve_the_neighbor_in_both_orders() {
 }
 
 fn restored_grants(initial: i32, order: ResumeOrder) {
-    let setup = script(
-        "var block = new SharedArrayBuffer(8), cells = new Int32Array(block);
-         cells[0] = 73; var xor = false;
-         var join = (f => () => f(null, block))(joinBlock);
-         joinBlock",
-    );
-    let step = script(
-        "try {
-            if (join() !== block) throw 1;
-            xor ? Atomics.xor(cells, 0, 3) : Atomics.add(cells, 0, 7);
-         } catch (e) { -1; }",
-    );
-    let inspect = script("cells[0]");
-    let adjacent = script("cells[1]");
+    let setup = script(include_str!("cases/restored_grants.js"));
+    let step = script(include_str!("cases/restored_grants_2.js"));
+    let inspect = script(include_str!("cases/restored_grants_3.js"));
+    let adjacent = script(include_str!("cases/restored_grants_4.js"));
     let offer = format!(
-        "var fresh = new SharedArrayBuffer(8); var v = new Int32Array(fresh);
-         v[0] = {initial}; v[1] = -2147483647; offer(null, fresh) === fresh"
+        include_str!("cases/restored_grants.js.in"),
+        initial = initial
     );
     for policy in [Policy::default(), Policy::permissive()] {
         for encoding in [Encoding::Fixed, Encoding::Varint] {
@@ -450,7 +444,7 @@ fn restored_grants(initial: i32, order: ResumeOrder) {
                 restored
                     .bind_function(restored_callback, Some(JOIN))
                     .unwrap();
-                check(&restored, "xor = true; cells[0] === 73");
+                check(&restored, include_str!("cases/restored_grants_5.js"));
                 let pair = {
                     let mut a = pin!(original.execute(&step));
                     let mut b = pin!(restored.execute(&step));
@@ -509,10 +503,7 @@ fn restored_grants(initial: i32, order: ResumeOrder) {
 /// offset view. Revocation before resumption must prevent the atomic update.
 #[test]
 fn resumed_module_checks_shared_grant() {
-    let source = "const tail = new Uint8Array(block, 1);
-                  await 0;
-                  try { if (Atomics.add(tail, 0, 2) !== 255) throw 1; }
-                  catch (error) { throw 2; }";
+    let source = include_str!("cases/resumed_module_checks_shared_grant.js");
     let options = CompileOptions {
         goal: Goal::Module,
         strict: false,
@@ -531,13 +522,24 @@ fn resumed_module_checks_shared_grant() {
             let sender = host.realm(policy);
             check(&sender, &format!("{LOCAL} {EXPORTED}"));
             let receiver = host.realm(policy);
-            check(&receiver, &format!("{LOCAL} joinBlock(null,block)===block"));
+            check(
+                &receiver,
+                &format!(
+                    include_str!("cases/resumed_module_checks_shared_grant.js.in"),
+                    LOCAL = LOCAL
+                ),
+            );
             let Value::Object(promise) = immediate(&receiver, &code).unwrap() else {
                 panic!("expected a module evaluation promise")
             };
             assert_eq!(receiver.promise_result(promise).unwrap(), None);
             thread::scope(|scope| {
-                scope.spawn(|| check(&sender, "bytes[1]=255; bytes[1]===255"));
+                scope.spawn(|| {
+                    check(
+                        &sender,
+                        include_str!("cases/resumed_module_checks_shared_grant_2.js"),
+                    )
+                });
             });
             host.revoked.store(revoke, SeqCst);
             let resumed = next_job(&receiver);
@@ -549,10 +551,16 @@ fn resumed_module_checks_shared_grant() {
                     )))
                 ));
                 host.revoked.store(false, SeqCst);
-                check(&sender, "bytes.toHex()==='10ff30405060708090'");
+                check(
+                    &sender,
+                    include_str!("cases/resumed_module_checks_shared_grant_3.js"),
+                );
             } else {
                 assert!(resumed.unwrap());
-                check(&sender, "bytes.toHex()==='100130405060708090'");
+                check(
+                    &sender,
+                    include_str!("cases/resumed_module_checks_shared_grant_4.js"),
+                );
                 assert_eq!(receiver.promise_result(promise).unwrap(), None);
                 assert!(next_job(&receiver).unwrap());
                 assert_eq!(
@@ -560,7 +568,10 @@ fn resumed_module_checks_shared_grant() {
                     Some(Value::Undefined)
                 );
                 assert!(!next_job(&receiver).unwrap());
-                check(&sender, "bytes.toHex()==='100130405060708090'");
+                check(
+                    &sender,
+                    include_str!("cases/resumed_module_checks_shared_grant_4.js"),
+                );
             }
         });
     }
@@ -570,7 +581,7 @@ fn resumed_module_checks_shared_grant() {
 /// The peer can still read the whole block, including the last partial word.
 #[test]
 fn cancel_between_module_jobs() {
-    let source = "await 0; Atomics.xor(bytes, 8, 255);";
+    let source = include_str!("cases/cancel_between_module_jobs.js");
     let options = CompileOptions {
         goal: Goal::Module,
         strict: false,
@@ -581,7 +592,13 @@ fn cancel_between_module_jobs() {
             let peer = host.realm(policy);
             check(&peer, &format!("{LOCAL} {EXPORTED}"));
             let worker = host.realm(policy);
-            check(&worker, &format!("{LOCAL} joinBlock(null,block)===block"));
+            check(
+                &worker,
+                &format!(
+                    include_str!("cases/resumed_module_checks_shared_grant.js.in"),
+                    LOCAL = LOCAL
+                ),
+            );
             let Value::Object(root) = immediate(&worker, &code).unwrap() else {
                 panic!("expected a module evaluation promise");
             };
@@ -600,7 +617,7 @@ fn cancel_between_module_jobs() {
                 Err(ExecutionError::Fault(Fault::Cancelled))
             ));
             let expected = if commit {
-                "bytes.toHex()==='10203040506070806f'"
+                include_str!("cases/cancel_between_module_jobs_2.js")
             } else {
                 UNCHANGED
             };
@@ -619,21 +636,23 @@ fn restored_module_needs_a_fresh_grant_and_remaining_fuel() {
         goal: Goal::Module,
         strict: false,
     };
-    let source = "const attach = joinBlock, tail = new Uint8Array(block, 1);
-                  await 0;
-                  try {
-                      if (attach(null, block) !== block) throw 1;
-                      if (Atomics.add(tail, 7, 1) !== 255) throw 2;
-                  } catch (error) { throw 3; }";
+    let source = include_str!("cases/restored_module_needs_a_fresh_grant_and_remaining_fuel.js");
     let code = run(compile(&Local, source, options, &Policy::default())).unwrap();
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         scenarios(|host, policy| {
             let peer = host.realm(policy);
             check(&peer, &format!("{LOCAL} {EXPORTED}"));
             let original = host.realm(policy);
-            let Value::Object(callback) =
-                immediate(&original, &script(&format!("{LOCAL} joinBlock"))).unwrap()
-            else {
+            let Value::Object(callback) = immediate(
+                &original,
+                &script(&format!(
+                    include_str!(
+                        "cases/restored_module_needs_a_fresh_grant_and_remaining_fuel.js.in"
+                    ),
+                    LOCAL = LOCAL
+                )),
+            )
+            .unwrap() else {
                 panic!("expected the installed callback")
             };
             let Value::Object(root) = immediate(&original, &code).unwrap() else {
@@ -677,10 +696,22 @@ fn restored_module_needs_a_fresh_grant_and_remaining_fuel() {
                 assert_eq!(worker.promise_result(root).unwrap(), None);
                 assert!(worker.has_ready_job().unwrap());
                 thread::scope(|s| {
-                    s.spawn(|| check(&peer, "bytes[8]=255; bytes[8]===255"));
+                    s.spawn(|| {
+                        check(
+                            &peer,
+                            include_str!(
+                                "cases/restored_module_needs_a_fresh_grant_and_remaining_fuel_2.js"
+                            ),
+                        )
+                    });
                 });
                 assert!(next_job(worker).unwrap());
-                check(&peer, "bytes.toHex()==='102030405060708000'");
+                check(
+                    &peer,
+                    include_str!(
+                        "cases/restored_module_needs_a_fresh_grant_and_remaining_fuel_3.js"
+                    ),
+                );
                 assert!(next_job(worker).unwrap());
                 assert!(!worker.has_ready_job().unwrap());
                 assert_eq!(worker.promise_result(root).unwrap(), Some(Value::Undefined));

@@ -1,0 +1,1 @@
+make(Function.bind(null))();

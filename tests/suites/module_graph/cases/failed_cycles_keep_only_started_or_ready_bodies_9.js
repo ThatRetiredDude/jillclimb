@@ -1,0 +1,2 @@
+trace += "E";
+throw token;

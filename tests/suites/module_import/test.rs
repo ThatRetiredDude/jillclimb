@@ -36,18 +36,7 @@ fn arguments_throw_synchronously() {
     let instance = Realm::new(&Local, &Policy::default());
     let value = evaluate(
         &instance,
-        "
-        let log = 0, marker = {};
-        function fail() { throw marker; }
-        try { import(fail(), log = 100); }
-        catch (e) { if (e === marker) log++; }
-        let specifier = { toString() { log = 100; } };
-        try { import(specifier, fail()); }
-        catch (e) { if (e === marker) log++; }
-        try { import(unknown, log = 100); }
-        catch (e) { if (e instanceof ReferenceError) log++; }
-        log;
-    ",
+        include_str!("cases/arguments_throw_synchronously.js"),
     );
     assert_eq!(value, Value::Number(3.0));
     assert!(!next_job(&instance));
@@ -59,25 +48,7 @@ fn arguments_throw_synchronously() {
 fn phase_arguments() {
     let instance = Realm::new(&Local, &Policy::default());
     assert_eq!(
-        evaluate(
-            &instance,
-            "
-            let trace = '', marker = {};
-            let spec = { toString() { throw 12; } };
-            function fail() { throw marker; }
-            if (false) import.source('unused');
-            false && import.defer('unused');
-            try { import.source(fail()); }
-            catch (e) { if (e === marker) trace += 'a'; }
-            try { import.defer(fail(), trace = 'unexpected'); }
-            catch (e) { if (e === marker) trace += 'b'; }
-            try { import.defer(spec, fail()); }
-            catch (e) { if (e === marker) trace += 'c'; }
-            try { import.source(absentName); }
-            catch (e) { if (e instanceof ReferenceError) trace += 'd'; }
-            trace === 'abcd';
-            "
-        ),
+        evaluate(&instance, include_str!("cases/phase_arguments.js")),
         Value::Boolean(true)
     );
     assert!(!next_job(&instance));
@@ -89,33 +60,14 @@ fn phase_arguments() {
 fn phase_rejection_order() {
     let instance = Realm::new(&Local, &Policy::default());
     assert_eq!(
-        evaluate(
-            &instance,
-            "
-        let trace = '', marker = {}, intrinsic = Promise;
-        let source = { [Symbol.toPrimitive](hint) { trace += hint; throw marker; } };
-        let deferred = { toString() { trace += 'c'; return 'dep'; } };
-        let options = { get with() { trace += 'd'; return {
-            get first() { trace += 'e'; return 1; },
-            get last() { trace += 'f'; throw marker; }
-        }; } };
-        Promise = function() { throw 1; };
-        let a = import.source(source);
-        let b = import.defer((trace += 'a', deferred), (trace += 'b', options),);
-        a.catch(e => { if (e === marker) trace += 'A'; });
-        b.catch(e => { if (e === marker) trace += 'B'; });
-        import.source(Symbol()).catch(e => { if (e instanceof TypeError) trace += 'C'; });
-        import.defer('dep', null).catch(e => { if (e instanceof TypeError) trace += 'D'; });
-        a instanceof intrinsic && b instanceof intrinsic && trace === 'stringabcdef';
-    "
-        ),
+        evaluate(&instance, include_str!("cases/phase_rejection_order.js")),
         Value::Boolean(true)
     );
     for _ in 0..4 {
         assert!(next_job(&instance));
     }
     assert_eq!(
-        evaluate(&instance, "trace === 'stringabcdefABCD'"),
+        evaluate(&instance, include_str!("cases/phase_rejection_order_2.js")),
         Value::Boolean(true)
     );
     assert!(!next_job(&instance));
@@ -126,10 +78,10 @@ fn phase_rejection_order() {
 #[test]
 fn live_phases_cannot_request_ordinary_loads() {
     for source in [
-        "try { import.source('dep'); } catch(e) {}",
-        "import.source({ toString() { return 'dep'; }, get with() { throw 1; } })",
-        "import.defer('dep')",
-        "(() => import.defer({toString(){return 'dep'}}, {get with(){return {}}}))()",
+        include_str!("cases/live_phases_cannot_request_ordinary_loads.js"),
+        include_str!("cases/live_phases_cannot_request_ordinary_loads_2.js"),
+        include_str!("cases/live_phases_cannot_request_ordinary_loads_3.js"),
+        include_str!("cases/live_phases_cannot_request_ordinary_loads_4.js"),
     ] {
         for goal in [Goal::Module, Goal::Script] {
             let options = CompileOptions {
@@ -166,21 +118,15 @@ fn rejection_timing_and_identity() {
     let instance = Realm::new(&Local, &Policy::default());
     let result = evaluate(
         &instance,
-        "
-        let trace = '', marker = {}, intrinsic = Promise;
-        let spec = { [Symbol.toPrimitive](hint) { trace += hint; throw marker; } };
-        let options = { get with() { trace += 'unexpected'; } };
-        Promise = function(){ throw 1; };
-        let p = import((trace += 'a', spec), (trace += 'b', options),);
-        if (!(p instanceof intrinsic)) throw 2;
-        p.catch(e => { if (e === marker) trace += '!'; });
-        trace === 'abstring';
-    ",
+        include_str!("cases/rejection_timing_and_identity.js"),
     );
     assert_eq!(result, Value::Boolean(true));
     assert!(next_job(&instance));
     assert_eq!(
-        evaluate(&instance, "trace === 'abstring!'"),
+        evaluate(
+            &instance,
+            include_str!("cases/rejection_timing_and_identity_2.js")
+        ),
         Value::Boolean(true)
     );
     assert!(!next_job(&instance));
@@ -191,24 +137,11 @@ fn rejection_timing_and_identity() {
 #[test]
 fn attribute_collection() {
     let instance = Realm::new(&Local, &Policy::default());
-    let result = evaluate(
-        &instance,
-        "
-        let trace = '', reason = {};
-        let spec = { toString(){ trace += 'a'; return 'dep'; } };
-        let attrs = {
-            get first() { trace += 'c'; return false; },
-            get last() { trace += 'd'; throw reason; }
-        };
-        let opts = Object.create({ get with() { if (this === opts) trace += 'b'; return attrs; } });
-        import(spec, opts).catch(e => { if (e === reason) trace += '!'; });
-        trace === 'abcd';
-    ",
-    );
+    let result = evaluate(&instance, include_str!("cases/attribute_collection.js"));
     assert_eq!(result, Value::Boolean(true));
     assert!(next_job(&instance));
     assert_eq!(
-        evaluate(&instance, "trace === 'abcd!'"),
+        evaluate(&instance, include_str!("cases/attribute_collection_2.js")),
         Value::Boolean(true)
     );
     assert!(!next_job(&instance));
@@ -219,26 +152,13 @@ fn attribute_collection() {
 #[test]
 fn invalid_inputs() {
     let instance = Realm::new(&Local, &Policy::default());
-    evaluate(
-        &instance,
-        "
-        let types = 0, raw = 0;
-        function typed(e) { if (e instanceof TypeError) types++; }
-        import('dep', null).catch(typed);
-        import('dep', 0).catch(typed);
-        import('dep', {with: 'json'}).catch(typed);
-        import('dep', {with: {invalid: 'value'}}).catch(typed);
-        import(Symbol()).catch(typed);
-        import({ toString() { throw 42; } }).catch(e => raw += e);
-        import('dep', { get with() { throw 17; } }).catch(e => raw += e);
-    ",
-    );
+    evaluate(&instance, include_str!("cases/invalid_inputs.js"));
     for _ in 0..7 {
         assert!(next_job(&instance));
     }
     assert!(!next_job(&instance));
     assert_eq!(
-        evaluate(&instance, "types === 5 && raw === 59"),
+        evaluate(&instance, include_str!("cases/invalid_inputs_2.js")),
         Value::Boolean(true)
     );
 }
@@ -248,10 +168,10 @@ fn invalid_inputs() {
 #[test]
 fn no_ambient_loader() {
     for source in [
-        "try { import('dep'); } catch(e) {}",
-        "import('dep', { get assert() { throw 1; } });",
-        "import('dep', { with: Object.create({ inherited: true }) });",
-        "(()=>import('dep', { with: { get [Symbol()]() { throw 2; } } }))();",
+        include_str!("cases/no_ambient_loader.js"),
+        include_str!("cases/no_ambient_loader_2.js"),
+        include_str!("cases/no_ambient_loader_3.js"),
+        include_str!("cases/no_ambient_loader_4.js"),
     ] {
         for policy in [Policy::default(), Policy::permissive()] {
             for goal in [Goal::Module, Goal::Script] {
@@ -294,13 +214,7 @@ fn no_ambient_loader() {
 #[test]
 fn snapshot_rejected_import() {
     let policy = Policy::default();
-    let program = script(
-        "
-        let reason={}, seen;
-        function f(){ return import('dep', { get with(){ throw reason; } }); }
-        let pending=f().catch(e => { seen=e; });
-    ",
-    );
+    let program = script(include_str!("cases/snapshot_rejected_import.js"));
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         let instance = Realm::new(&Local, &policy);
         run(instance.execute(&program)).unwrap();
@@ -315,7 +229,10 @@ fn snapshot_rejected_import() {
         .unwrap();
         for realm in [&instance, &restored] {
             assert!(next_job(realm));
-            assert_eq!(evaluate(realm, "seen===reason"), Value::Boolean(true));
+            assert_eq!(
+                evaluate(realm, include_str!("cases/snapshot_rejected_import_2.js")),
+                Value::Boolean(true)
+            );
             assert!(!next_job(realm));
         }
     }
@@ -325,7 +242,7 @@ fn snapshot_rejected_import() {
 /// exception or a promise rejection, even under an otherwise unlimited preset.
 #[test]
 fn limits_bypass_handlers() {
-    let program = script("try { import({ toString() { throw 1; } }).catch(() => 0); } catch(e) {}");
+    let program = script(include_str!("cases/limits_bypass_handlers.js"));
     for mut policy in [Policy::default(), Policy::permissive()] {
         policy.set(Resource::Frames, Limit::Finite(1));
         let instance = Realm::new(&Local, &policy);
@@ -344,16 +261,7 @@ fn bounded_stack() {
         .stack_size(64 * 1024)
         .spawn(|| {
             let instance = Realm::new(&Local, &Policy::permissive());
-            let value = evaluate(
-                &instance,
-                "
-                let left=256;
-                let attrs = { get key() { if (--left) go(); return null; } };
-                let spec = { toString() { return 'dep'; } };
-                function go() { return import(spec, { get with() { return attrs; } }); }
-                go(); left;
-            ",
-            );
+            let value = evaluate(&instance, include_str!("cases/bounded_stack.js"));
             assert_eq!(value, Value::Number(0.0));
         })
         .unwrap()
@@ -366,26 +274,10 @@ fn bounded_stack() {
 #[test]
 fn proxy_attributes() {
     let instance = Realm::new(&Local, &Policy::default());
-    evaluate(&instance, "
-        let log='', reason={}, ok=false;
-        let attrs=new Proxy({}, {
-            ownKeys() { log+='K'; return [Symbol(),'hidden','a','b']; },
-            getOwnPropertyDescriptor(t,k) { log+='D'+k; return {configurable:true,enumerable:k!=='hidden'}; },
-            get(t,k,r) {
-                if(r!==attrs) throw 1;
-                log+='G'+k;
-                if (k==='b') throw reason;
-                return 13;
-            }
-        });
-        let options=new Proxy({}, {
-            get(t,k,r) { if(r!==options || k!=='with') throw 2; log+='W'; return attrs; }
-        });
-        import('dep',options).catch(e=>{ ok=e===reason; });
-    ");
+    evaluate(&instance, include_str!("cases/proxy_attributes.js"));
     assert!(next_job(&instance));
     assert_eq!(
-        evaluate(&instance, "ok && log === 'WKDhiddenDaGaDbGb'"),
+        evaluate(&instance, include_str!("cases/proxy_attributes_2.js")),
         Value::Boolean(true)
     );
     assert!(!next_job(&instance));

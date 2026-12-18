@@ -14,19 +14,9 @@ use willclimb::{
     Error, Extern, HostError, Limit, Limits, Policy, Reference, Resource, Store, Trap, Value, parse,
 };
 
-const ADD: &str = r#"(module
-    (global (export "count") (mut i32) (i32.const 0))
-    (func (export "add") (param i32 i32) (result i32)
-        global.get 0 i32.const 1 i32.add global.set 0
-        local.get 0 local.get 1 i32.add))"#;
+const ADD: &str = include_str!("example_cases/add.wat");
 
-const CALL: &str = r#"(module
-    (import "app" "echo" (func $echo (param i32) (result i32)))
-    (memory 0 1)
-    (func (export "run") (result i32)
-        i32.const 41 call $echo
-        i32.const 1 memory.grow drop
-        i32.const 1 i32.add))"#;
+const CALL: &str = include_str!("example_cases/call.wat");
 
 fn poll<F>(task: Pin<&mut F>) -> Poll<F::Output>
 where
@@ -186,10 +176,7 @@ fn interrupt() {
 #[test]
 fn trap_and_call_again() {
     let host = Local::default();
-    let source = wat(r#"(module
-        (global (mut i32) (i32.const 0))
-        (func (export "write") (param i32) local.get 0 global.set 0 unreachable)
-        (func (export "read") (result i32) global.get 0))"#);
+    let source = wat(include_str!("example_cases/trap_and_call_again.wat"));
     let module = parse(&host, &source, Limits::default()).unwrap();
     let mut store = Store::new(&host, Policy::default());
     let instance = run(store.instantiate(&module, |_, _, _| None)).unwrap();
@@ -268,9 +255,7 @@ fn failed_growth() {
         capacity_bytes: 65_536,
         ..Local::default()
     };
-    let bytes = wat(r#"(module
-        (memory (export "mem") i64 0)
-        (func (export "grow") (param i64) (result i64) local.get 0 memory.grow))"#);
+    let bytes = wat(include_str!("example_cases/failed_growth.wat"));
     let module = parse(&host, &bytes, Limits::default()).unwrap();
     let mut store = Store::new(&host, Policy::default());
     let instance = run(store.instantiate(&module, |_, _, _| None)).unwrap();
@@ -342,15 +327,7 @@ fn host_type_checks() {
     let host = Local::default();
     let module = parse(
         &host,
-        &wat(r#"(module
-    (type $s (struct))
-    (import "host" "result" (func $result (param i32) (result f64)))
-    (global (export "g") i32 (i32.const 0))
-    (func (export "accept") (param anyref))
-    (func (export "struct") (result (ref $s)) struct.new $s)
-    (func (export "echo") (param i32) (result f64) local.get 0 call $result)
-    (func (export "null") ref.null exn throw_ref)
- )"#),
+        &wat(include_str!("example_cases/host_type_checks.wat")),
         Limits::default(),
     )
     .unwrap();
@@ -404,8 +381,7 @@ fn cancel_during_growth() {
     let host = Local::default();
     let module = parse(
         &host,
-        &wat(r#"(module (memory 0 1)
-    (func (export "grow") (result i32) i32.const 1 memory.grow))"#),
+        &wat(include_str!("example_cases/cancel_during_growth.wat")),
         Limits::default(),
     )
     .unwrap();
@@ -460,17 +436,8 @@ fn stepped_credit() {
 /// and stack growth as separate blocks with the equivalent explicit type.
 #[test]
 fn consecutive_blocks() {
-    let dispatch = |block: &str| {
-        let bytes = wat(&format!(
-            r#"(module (type $void (func))
-              (func (export "dispatch") (param i32) (result i32)
-                {} local.get 0 br_table 0 1 15
-                end i32.const 20 return
-                end i32.const 21 return
-                {} i32.const 22))"#,
-            block.repeat(16),
-            "end ".repeat(14),
-        ));
+    let dispatch = |source: &str| {
+        let bytes = wat(source);
         let host = Local::default();
         let module = parse(&host, &bytes, Limits::default()).unwrap();
         let mut policy = Policy::default();
@@ -509,5 +476,8 @@ fn consecutive_blocks() {
         assert_eq!(poll(task), Poll::Ready(Err(Error::Cancelled)));
         (spent, grants)
     };
-    assert_eq!(dispatch("block "), dispatch("block (type $void) "));
+    assert_eq!(
+        dispatch(include_str!("example_cases/empty_block.wat")),
+        dispatch(include_str!("example_cases/typed_block.wat"))
+    );
 }

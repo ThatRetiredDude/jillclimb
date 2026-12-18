@@ -1,0 +1,1 @@
+try {{ {operation} }} catch (_) {{ 1 }}

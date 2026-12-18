@@ -1,0 +1,4 @@
+var conversions = 0, calls = 0, needle = 'aaaaaaaab';
+                var s = 'a'.repeat(32) + 'b', expected = 'x' + 'a'.repeat(24) + 'x';
+                var n = {{ toString() {{ ++conversions; return needle; }} }};
+                {check} && conversions === 1

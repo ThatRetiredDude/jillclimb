@@ -33,26 +33,17 @@ fn granted_job_checkpoint() {
             .result
     };
     assert!(matches!(
-        eval(
-            r"
-        const log = [];
-        let buffer = new ArrayBuffer(1);
-        Promise.resolve().then(() => { log.push(1); detachArrayBuffer(buffer); })
-            .then(() => log.push(3));
-        Promise.resolve().then(() => log.push(2));
-        if (buffer.byteLength !== 1 || log.length) throw 0;
-        runQueuedPromiseJobs();
-        runQueuedPromiseJobs();
-        log.join() === '1,2,3' && buffer.byteLength === 0
-    "
-        ),
+        eval(include_str!("cases/granted_job_checkpoint.js")),
         Ok(Observed::Boolean(true))
     ));
     assert!(matches!(
-        eval("Promise.resolve().then(() => { throw 1 }); runQueuedPromiseJobs()"),
+        eval(include_str!("cases/granted_job_checkpoint_2.js")),
         Err(Error::UnhandledRejection)
     ));
-    assert!(matches!(engine.script("typeof runQueuedPromiseJobs === 'undefined' && typeof detachArrayBuffer === 'undefined'"), Ok(Observed::Boolean(true))));
+    assert!(matches!(
+        engine.script(include_str!("cases/granted_job_checkpoint_3.js")),
+        Ok(Observed::Boolean(true))
+    ));
 }
 
 /// Compilation alone never invokes code. A single session shares declarations,
@@ -61,18 +52,20 @@ fn granted_job_checkpoint() {
 fn fresh_realms() {
     let engine = Subject::new().unwrap();
     let options = CompileOptions::default();
-    let code = engine.compile("var x = eval('42')", options).unwrap();
+    let code = engine
+        .compile(include_str!("cases/fresh_realms.js"), options)
+        .unwrap();
     assert!(matches!(
-        engine.parse("let =", options),
+        engine.parse(include_str!("cases/fresh_realms_2.raw.js"), options),
         Err(Error::Syntax(_))
     ));
     let result = engine.run(Grants::default(), |realm| {
         realm.execute(&code)?;
-        realm.script("x")
+        realm.script(include_str!("cases/read_x.js"))
     });
     assert!(matches!(result.result.unwrap(), Observed::Number(42.0)));
     assert!(matches!(
-        engine.script("x"),
+        engine.script(include_str!("cases/read_x.js")),
         Err(Error::Throw(Some(ErrorKind::Reference), _))
     ));
 }
@@ -84,14 +77,7 @@ fn deterministic_sources() {
     let engine = Subject::new().unwrap();
     let sample = || {
         let pair = engine
-            .script(
-                r"
-                if (Date.now() !== 0 || Date.now() !== 1) throw 0;
-                const a = Math.random(), b = Math.random();
-                if (a === b) throw 1;
-                JSON.stringify([a, b])
-                ",
-            )
+            .script(include_str!("cases/deterministic_sources.js"))
             .unwrap();
         let Observed::String(units) = pair else {
             panic!("expected a pair of random numbers")
@@ -106,13 +92,9 @@ fn deterministic_sources() {
 #[test]
 fn print_stream() {
     let engine = Subject::new().unwrap();
-    let run = engine.run(Grants { print: true }, |realm| realm.script(r#"
-        print();
-        var a = {toString:function () { print(1); return ' a '; }, valueOf:function () { throw 0; }};
-        var b = {toString:function () { print(2); return 'b'; }};
-        print(a, b, undefined, [1, 2], '\uD800');
-        print('hidden', {toString:function () { throw 3; }});
-    "#));
+    let run = engine.run(Grants { print: true }, |realm| {
+        realm.script(include_str!("cases/print_stream.js"))
+    });
     assert!(
         matches!(run.result, Err(Error::Throw(None, Observed::Number(3.0)))),
         "{run:?}"
@@ -121,7 +103,7 @@ fn print_stream() {
     expected.extend([0xd800, 10]);
     assert_eq!(run.output, expected);
     assert!(matches!(
-        engine.script("print()"),
+        engine.script(include_str!("cases/print_stream_2.js")),
         Err(Error::Throw(Some(ErrorKind::Reference), _))
     ));
 }
@@ -132,16 +114,12 @@ fn print_stream() {
 fn assert_count() {
     let engine = Subject::new().unwrap();
     for (source, count, passed) in [
-        ("assert(assert(true));", 2, true),
-        ("if(false)assert(true);", 0, true),
-        (
-            "assert(true); try {assert(false)} catch (e) {} assert(true);",
-            1,
-            false,
-        ),
-        ("assert();", 0, false),
-        ("assert(1);", 0, false),
-        ("assert(true,false);", 0, false),
+        (include_str!("cases/assert_count.js"), 2, true),
+        (include_str!("cases/assert_count_2.js"), 0, true),
+        (include_str!("cases/assert_count_3.js"), 1, false),
+        (include_str!("cases/assert_count_4.js"), 0, false),
+        (include_str!("cases/assert_count_5.js"), 0, false),
+        (include_str!("cases/assert_count_6.js"), 0, false),
     ] {
         let run = engine.run(Grants::default(), |realm| {
             realm.install_assert()?;
@@ -162,7 +140,7 @@ fn assert_count() {
 fn primitives() {
     let engine = Subject::new().unwrap();
     engine.run(Grants::default(),|realm|{
-        let Observed::Object(id) = realm.script("(function (a) { return a; })")? else {
+        let Observed::Object(id) = realm.script(include_str!("cases/primitives.js"))? else {
             panic!("expected callable")
         };
         for n in [-0.0, f64::from_bits(1), f64::MAX] {
@@ -171,8 +149,8 @@ fn primitives() {
             };
             assert_eq!(value.to_bits(), n.to_bits());
         }
-        assert!(matches!(realm.script("-4294967297n")?, Observed::BigInt{negative:true,words} if words == [1,1]));
-        assert!(matches!(realm.script("'🤍'")?, Observed::String(words) if words == [0xd83e,0xdd0d]));
+        assert!(matches!(realm.script(include_str!("cases/primitives_2.js"))?, Observed::BigInt{negative:true,words} if words == [1,1]));
+        assert!(matches!(realm.script(include_str!("cases/primitives_3.js"))?, Observed::String(words) if words == [0xd83e,0xdd0d]));
         Ok(())
     }).result.unwrap();
 }
@@ -183,20 +161,22 @@ fn primitives() {
 fn phases() {
     let engine = Subject::new().unwrap();
     assert!(matches!(
-        engine.script("let foo; let foo;"),
+        engine.script(include_str!("cases/phases.js")),
         Err(Error::Syntax(_))
     ));
     assert!(matches!(
-        engine.script("throw new SyntaxError()"),
+        engine.script(include_str!("cases/phases_2.js")),
         Err(Error::Throw(Some(ErrorKind::Syntax), _))
     ));
     assert!(matches!(
-        engine.script("throw { name: 'SyntaxError' }"),
+        engine.script(include_str!("cases/phases_3.js")),
         Err(Error::Throw(None, _))
     ));
     let source = " ".repeat(1_048_577);
     assert!(matches!(
-        Subject::with_parse_work(4).unwrap().script("false"),
+        Subject::with_parse_work(4)
+            .unwrap()
+            .script(include_str!("cases/phases_4.js")),
         Err(Error::Quota(Resource::ParseWork))
     ));
     assert!(matches!(engine.script(&source), Ok(Observed::Undefined)));
@@ -207,12 +187,12 @@ fn phases() {
 #[test]
 fn modules() {
     let engine = Subject::new().unwrap();
-    let source = "import { x } from './a'; if (x !== 42) throw x;";
+    let source = include_str!("cases/modules.js");
     for (name, module) in [
-        ("./a", "export const x = 42;"),
-        ("./b", "export const x = 42;"),
-        ("./a", "export const y = 42;"),
-        ("./a", "export const x = 0;"),
+        ("./a", include_str!("cases/modules_2.js")),
+        ("./b", include_str!("cases/modules_2.js")),
+        ("./a", include_str!("cases/modules_3.js")),
+        ("./a", include_str!("cases/modules_4.js")),
     ] {
         let result = engine
             .run(Grants::default(), |realm| {
@@ -247,17 +227,20 @@ fn module_settlement() {
             .run(Grants::default(), |s| s.module(source, &[]))
             .result
     };
-    let pending = module("await new Promise(() => {});");
+    let pending = module(include_str!("cases/module_settlement.js"));
     assert!(matches!(pending, Err(Error::PendingModule)), "{pending:?}");
     assert!(matches!(
-        module("await 0; throw -0;"),
+        module(include_str!("cases/module_settlement_2.js")),
         Err(Error::Throw(None, Observed::Number(n))) if n.to_bits() == (-0.0_f64).to_bits()
     ));
     assert!(matches!(
-        module("await Promise.reject(new RangeError());"),
+        module(include_str!("cases/module_settlement_3.js")),
         Err(Error::Throw(Some(ErrorKind::Range), Observed::Object(_)))
     ));
-    assert!(matches!(module("await 42;"), Ok(Observed::Undefined)));
+    assert!(matches!(
+        module(include_str!("cases/module_settlement_4.js")),
+        Ok(Observed::Undefined)
+    ));
 }
 
 /// Static fixture cycles share live bindings. Neither an explicit
@@ -265,18 +248,14 @@ fn module_settlement() {
 #[test]
 fn static_grant() {
     let engine = Subject::new().unwrap();
-    let root = "import {read} from './child';
-        export let n = 0;
-        Promise.resolve().then(() => n++);
-        await 0;
-        if (read() !== 1) throw n;";
-    let child = "import {n} from './root.mjs'; export const read = () => n;";
+    let root = include_str!("cases/static_grant.js");
+    let child = include_str!("cases/static_grant_2.js");
     let run = engine.run(Grants::default(), |s| s.module(root, &[("./child", child)]));
     assert!(matches!(run.result, Ok(Observed::Undefined)), "{run:?}");
     let run = engine.run(Grants::default(), |s| {
         s.module(
-            "await 1; try { await import('./dep.js'); } catch (e) {}",
-            &[("./dep.js", "1;")],
+            include_str!("cases/static_grant_3.js"),
+            &[("./dep.js", include_str!("cases/static_grant_4.js"))],
         )
     });
     assert!(
@@ -291,12 +270,18 @@ fn static_grant() {
 fn static_data_imports_stay_denied() {
     let engine = Subject::new().unwrap();
     for source in [
-        "import './a.json';",
-        "import './a.json' with {type:'json'};",
-        "import './a.json' with {type:'text'};",
+        include_str!("cases/static_data_imports_stay_denied.js"),
+        include_str!("cases/static_data_imports_stay_denied_2.js"),
+        include_str!("cases/static_data_imports_stay_denied_3.js"),
     ] {
         let run = engine.run(Grants::default(), |s| {
-            s.module(source, &[("./a.json", "true")])
+            s.module(
+                source,
+                &[(
+                    "./a.json",
+                    include_str!("cases/static_data_imports_stay_denied_4.js"),
+                )],
+            )
         });
         assert!(
             matches!(run.result, Err(Error::Denied(Capability::ModuleLoader))),
@@ -311,8 +296,7 @@ fn static_data_imports_stay_denied() {
 fn resumed_module_quota() {
     let engine = Subject::with_fuel(200_000).unwrap();
     let run = engine.run(Grants { print: true }, |s| {
-        let source =
-            "await 1; print('ready'); try { while (true) {} } catch (e) { print('caught'); }";
+        let source = include_str!("cases/resumed_module_quota.js");
         s.module(source, &[])
     });
     assert!(
@@ -320,7 +304,10 @@ fn resumed_module_quota() {
         "{run:?}"
     );
     assert_eq!(run.output, b"ready\n".map(u16::from));
-    assert!(matches!(engine.script("42"), Ok(Observed::Number(42.0))));
+    assert!(matches!(
+        engine.script(include_str!("cases/resumed_module_quota_2.js")),
+        Ok(Observed::Number(42.0))
+    ));
 }
 
 /// Wall expiry cannot satisfy a negative or a late host completion.
@@ -329,7 +316,10 @@ fn resumed_module_quota() {
 fn expired_observations() {
     let subject = Subject::with_timeout(Duration::ZERO).unwrap();
     let options = CompileOptions::default();
-    for source in ["function", "42"] {
+    for source in [
+        include_str!("cases/expired_observations.raw.js"),
+        include_str!("cases/resumed_module_quota_2.js"),
+    ] {
         assert!(matches!(
             subject.parse(source, options),
             Err(Error::Timeout)
@@ -341,7 +331,7 @@ fn expired_observations() {
     }
     let run = subject.run(Grants::default(), |session| {
         assert!(matches!(
-            session.script("throw 1"),
+            session.script(include_str!("cases/expired_observations_2.js")),
             Err(Error::Fault(Fault::Cancelled))
         ));
         Ok(42)
@@ -361,15 +351,17 @@ fn resumed_module_timeout() {
     let subject = Subject::with_timeout(Duration::from_secs(2)).unwrap();
     let run = subject.run(Grants { print: true }, |session| {
         session.module(
-            "import { ready } from './dep.js'; await 1; print(ready); \
-             try { while (true) {} } catch (_) { print('caught'); } finally { print('late'); }",
-            &[("./dep.js", "export const ready = 'ready';")],
+            include_str!("cases/resumed_module_timeout.js"),
+            &[(
+                "./dep.js",
+                include_str!("cases/resumed_module_timeout_2.js"),
+            )],
         )
     });
     assert!(matches!(run.result, Err(Error::Timeout)), "{run:?}");
     assert_eq!(run.output, b"ready\n".map(u16::from));
     assert!(matches!(
-        subject.script("6 * 7"),
+        subject.script(include_str!("cases/resumed_module_timeout_3.js")),
         Ok(Observed::Number(42.0))
     ));
 }
@@ -380,7 +372,9 @@ fn resumed_module_timeout() {
 fn timed_out_call_preserves_its_position() {
     let subject = Subject::with_timeout(Duration::from_secs(2)).unwrap();
     let run = subject.run(Grants::default(), |session| {
-        let Observed::Object(callee) = session.script("(n => { while (n === 2) {} return n; })")?
+        let Observed::Object(callee) = session.script(include_str!(
+            "cases/timed_out_call_preserves_its_position.js"
+        ))?
         else {
             panic!("missing callable")
         };
@@ -400,14 +394,19 @@ fn synchronous_module_jobs() {
     let engine = Subject::new().unwrap();
     engine
         .run(Grants::default(), |s| {
-            let sync =
-                "globalThis.n = 0; Promise.resolve().then(() => n++); new Promise(() => {});";
+            let sync = include_str!("cases/synchronous_module_jobs.js");
             assert!(matches!(s.module(sync, &[])?, Observed::Undefined));
-            assert!(matches!(s.script("n")?, Observed::Number(0.0)));
-            s.jobs()?;
-            assert!(matches!(s.script("n")?, Observed::Number(1.0)));
             assert!(matches!(
-                s.script("new Promise(() => {})")?,
+                s.script(include_str!("cases/read_n.js"))?,
+                Observed::Number(0.0)
+            ));
+            s.jobs()?;
+            assert!(matches!(
+                s.script(include_str!("cases/read_n.js"))?,
+                Observed::Number(1.0)
+            ));
+            assert!(matches!(
+                s.script(include_str!("cases/synchronous_module_jobs_2.raw.js"))?,
                 Observed::Object(_)
             ));
             Ok(())
@@ -422,15 +421,29 @@ fn synchronous_module_jobs() {
 fn only_the_reported_module_rejection_is_exempt() {
     let subject = Subject::new().unwrap();
     let grants = Grants { print: true };
-    for prefix in ["", "await 0;"] {
+    for prefix in [
+        "",
+        include_str!("cases/only_the_reported_module_rejection_is_exempt.js"),
+    ] {
         for (extra, detached) in [
             ("", false),
-            ("Promise.reject(reason).catch(() => {});", false),
-            ("Promise.reject(reason);", true),
-            ("Promise.resolve().then(() => {throw reason;});", true),
+            (
+                include_str!("cases/only_the_reported_module_rejection_is_exempt_2.js"),
+                false,
+            ),
+            (
+                include_str!("cases/only_the_reported_module_rejection_is_exempt_3.js"),
+                true,
+            ),
+            (
+                include_str!("cases/only_the_reported_module_rejection_is_exempt_4.js"),
+                true,
+            ),
         ] {
             let source = format!(
-                "{prefix} const reason = new TypeError(); {extra} print('before'); throw reason;"
+                include_str!("cases/only_the_reported_module_rejection_is_exempt.js.in"),
+                prefix = prefix,
+                extra = extra
             );
             let run = subject.run(grants, |s| {
                 let completion = s.module(&source, &[]);
@@ -464,7 +477,7 @@ fn only_the_reported_module_rejection_is_exempt() {
 fn rejected_module_token_is_session_local() {
     let subject = Subject::new().unwrap();
     let mut token = None;
-    let source = "await 0; throw 7;";
+    let source = include_str!("cases/rejected_module_token_is_session_local.js");
     let first = subject.run(Grants::default(), |s| {
         token = s.module(source, &[]).err();
         Ok(Observed::Number(42.0))
@@ -489,12 +502,18 @@ fn inspect_a_module_rejection_without_replacing_it() {
     let subject = Subject::new().unwrap();
     for forward in [true, false] {
         let run = subject.run(Grants::default(), |s| {
-            let Observed::Object(equal) =
-                s.script("var reason = new TypeError(); x => x === reason")?
+            let Observed::Object(equal) = s.script(include_str!(
+                "cases/inspect_a_module_rejection_without_replacing_it.js"
+            ))?
             else {
                 panic!("missing comparison function")
             };
-            let error = s.module("await 0; throw reason;", &[]).unwrap_err();
+            let error = s
+                .module(
+                    include_str!("cases/inspect_a_module_rejection_without_replacing_it_2.js"),
+                    &[],
+                )
+                .unwrap_err();
             let Error::ModuleRejection(root) = &error else {
                 panic!("missing module rejection {error:?}")
             };
@@ -530,21 +549,29 @@ fn inspect_a_module_rejection_without_replacing_it() {
 fn final_rejection_state_and_terminal_faults() {
     let subject = Subject::new().unwrap();
     let late = subject.run(Grants::default(), |s| {
-        s.script("let p = Promise.reject(0);")?;
+        s.script(include_str!(
+            "cases/final_rejection_state_and_terminal_faults.js"
+        ))?;
         s.jobs()?;
-        s.script("p.catch(() => 0);")?;
+        s.script(include_str!(
+            "cases/final_rejection_state_and_terminal_faults_2.js"
+        ))?;
         s.jobs()
     });
     late.result.unwrap();
     let run = subject.run(Grants::default(), |s| {
         s.install_assert()?;
-        s.script("assert(true); Promise.reject(0); try {assert(false)} catch (_) {}")
+        s.script(include_str!(
+            "cases/final_rejection_state_and_terminal_faults_3.js"
+        ))
     });
     assert!(matches!(run.result, Err(Error::Assertion)));
     assert!(run.withheld().is_none());
     assert_eq!(run.assertions, 1);
     let cancelled = subject.run(Grants::default(), |s| {
-        s.script("Promise.reject(0)")?;
+        s.script(include_str!(
+            "cases/final_rejection_state_and_terminal_faults_4.js"
+        ))?;
         Err::<(), _>(Error::Fault(Fault::Cancelled))
     });
     assert!(matches!(
@@ -558,7 +585,7 @@ fn final_rejection_state_and_terminal_faults() {
 /// completion. At the boundary, passive inspections cost no guest fuel.
 #[test]
 fn execution_credit_boundary() {
-    let script = "let i = 0; while (i < 256) i++; i;";
+    let script = include_str!("cases/execution_credit_boundary.js");
     let mut low = 0;
     let mut high = 1_000_000;
     while high - low > 1 {
@@ -584,11 +611,13 @@ fn jobs() {
     let engine = Subject::new().unwrap();
     engine
         .run(Grants::default(), |realm| {
-            let initial =
-                realm.script("var n = 0; Promise.resolve(1).then(function(v){n=v;}); n;")?;
+            let initial = realm.script(include_str!("cases/jobs.js"))?;
             assert!(matches!(initial, Observed::Number(0.0)));
             realm.jobs()?;
-            assert!(matches!(realm.script("n")?, Observed::Number(1.0)));
+            assert!(matches!(
+                realm.script(include_str!("cases/read_n.js"))?,
+                Observed::Number(1.0)
+            ));
             Ok(())
         })
         .result
@@ -602,28 +631,20 @@ fn detached_job_assertions() {
     let engine = Subject::new().unwrap();
     let code = engine
         .compile(
-            r#"
-            var calls = 0;
-            Promise.resolve().then(() => {
-                assert(++calls === 1);
-                Promise.resolve().then(() => {
-                    try { assert(condition); }
-                    catch (e) { assert(true); }
-                    calls++;
-                }).catch(() => assert(true));
-            });
-            calls;
-            "#,
+            include_str!("cases/detached_job_assertions.js"),
             CompileOptions::default(),
         )
         .unwrap();
     for condition in [false, true] {
         let run = engine.run(Grants::default(), |session| {
             session.install_assert()?;
-            session.script(&format!("var condition = {condition};"))?;
+            session.script(&format!(
+                include_str!("cases/detached_job_assertions.js.in"),
+                condition = condition
+            ))?;
             assert!(matches!(session.execute(&code)?, Observed::Number(0.0)));
             session.jobs()?;
-            session.script("calls")
+            session.script(include_str!("cases/read_calls.js"))
         });
         if condition {
             assert_eq!(run.assertions, 2);
@@ -642,9 +663,15 @@ fn queued_assertion_cannot_hide_behind_a_completion() {
     let subject = Subject::new().unwrap();
     let grants = Grants { print: true };
     for fail in [false, true] {
-        let completion = if fail { "throw -0;" } else { "-0;" };
-        let script =
-            format!("print(1); Promise.resolve().then(() => {{print(2); throw 3;}}); {completion}");
+        let completion = if fail {
+            include_str!("cases/queued_assertion_cannot_hide_behind_a_completion.js")
+        } else {
+            include_str!("cases/queued_assertion_cannot_hide_behind_a_completion_2.js")
+        };
+        let script = format!(
+            include_str!("cases/queued_assertion_cannot_hide_behind_a_completion.js.in"),
+            completion = completion
+        );
         for drain in [false, true] {
             let run = subject.run(grants, |s| {
                 let result = s.script(&script);
@@ -680,14 +707,20 @@ fn an_exempt_root_does_not_exempt_runnable_jobs() {
     let subject = Subject::new().unwrap();
     for ready in [false, true] {
         let run = subject.run(Grants::default(), |s| {
-            let root = s.module("await 0; throw 7", &[]);
+            let root = s.module(
+                include_str!("cases/an_exempt_root_does_not_exempt_runnable_jobs.js"),
+                &[],
+            );
             assert!(matches!(root, Err(Error::ModuleRejection(_))));
             let p = if ready {
-                "Promise.resolve()"
+                include_str!("cases/an_exempt_root_does_not_exempt_runnable_jobs_2.raw.js")
             } else {
-                "new Promise(() => {})"
+                include_str!("cases/synchronous_module_jobs_2.raw.js")
             };
-            s.script(&format!("{p}.then(() => 0)"))?;
+            s.script(&format!(
+                include_str!("cases/an_exempt_root_does_not_exempt_runnable_jobs.js.in"),
+                p = p
+            ))?;
             root
         });
         let original = if ready {
@@ -709,7 +742,7 @@ fn an_exempt_root_does_not_exempt_runnable_jobs() {
 #[test]
 fn object_scope() {
     let engine = Subject::new().unwrap();
-    let source = "(e => e.message)";
+    let source = include_str!("cases/object_scope.js");
     let Observed::Object(stale) = engine.script(source).unwrap() else {
         panic!("expected guest function")
     };
@@ -717,7 +750,7 @@ fn object_scope() {
         let Observed::Object(local) = realm.script(source)? else {
             panic!("expected guest function")
         };
-        let Err(Error::Throw(Some(ErrorKind::Range),Observed::Object(thrown))) = realm.script("throw new RangeError('example');") else {
+        let Err(Error::Throw(Some(ErrorKind::Range),Observed::Object(thrown))) = realm.script(include_str!("cases/object_scope_2.js")) else {
             panic!("expected branded error")
         };
         assert!(matches!(realm.call(&stale,&[]),Err(Error::Setup(_))));
@@ -734,9 +767,7 @@ fn streaming() {
     let engine = Subject::new().unwrap();
     let run = engine.run(Grants::default(), |session| {
         session.install_streaming_print()?;
-        session.script(
-            "print(); print('a', {toString(){print('b'); return 'c';}}); print('d', Symbol());",
-        )
+        session.script(include_str!("cases/streaming.js"))
     });
     assert!(
         matches!(run.result, Err(Error::Throw(Some(ErrorKind::Type), _))),
@@ -754,8 +785,8 @@ fn streaming() {
 fn transcript_limit() {
     let engine = Subject::new().unwrap();
     let run = engine.run(Grants { print: true }, |realm| {
-        realm.script("var row = 'x'.repeat(32767); for (var i=0; i<32; i++) print(row);")?;
-        realm.script("try {print();} catch(e) {}")
+        realm.script(include_str!("cases/transcript_limit.js"))?;
+        realm.script(include_str!("cases/transcript_limit_2.js"))
     });
     assert!(
         matches!(run.result, Err(Error::OutputLimit)),
@@ -777,18 +808,21 @@ fn transcript_limit() {
 #[test]
 fn reached_fixtures() {
     let engine = Subject::new().unwrap();
-    let fixtures = [("./unused.js", "export const = ;")];
+    let fixtures = [("./unused.js", include_str!("cases/reached_fixtures.raw.js"))];
     engine
         .run(Grants::default(), |s| s.module("", &fixtures))
         .result
         .unwrap();
     let run = engine.run(Grants::default(), |s| {
-        s.module("import './unused.js';", &fixtures)
+        s.module(include_str!("cases/reached_fixtures_2.js"), &fixtures)
     });
     assert!(matches!(run.result, Err(Error::Link(ErrorKind::Syntax))));
     for names in [["./x", "./x"], ["./x", "./../y"], ["./root.mjs", "./y"]] {
         let run = engine.run(Grants::default(), |s| {
-            s.module("let =", &names.map(|name| (name, "")))
+            s.module(
+                include_str!("cases/fresh_realms_2.raw.js"),
+                &names.map(|name| (name, "")),
+            )
         });
         assert!(matches!(run.result, Err(Error::Setup(_))));
     }
@@ -800,7 +834,7 @@ fn reached_fixtures() {
 fn failed_prelude() {
     let engine = Subject::new().unwrap();
     let run = engine.run(Grants::default(), |realm| {
-        realm.script("const print = 1;")?;
+        realm.script(include_str!("cases/failed_prelude.js"))?;
         realm.install_streaming_print()
     });
     assert!(matches!(run.result, Err(Error::Setup(_))), "{run:?}");
@@ -810,15 +844,7 @@ fn failed_prelude() {
 /// program uses the receiving session's fuel and cannot bypass a hard limit.
 #[test]
 fn upstream_fuel_follows_the_session() {
-    let source = r"
-        const b = new ArrayBuffer(1, {maxByteLength: 1048576});
-        const view = new Uint8Array(b);
-        for (let i = 0; i < 50; i++) {
-            b.resize(1048576);
-            view[0]++;
-            b.resize(1);
-        }
-        view[0];";
+    let source = include_str!("cases/upstream_fuel_follows_the_session.js");
     let options = CompileOptions::default();
     let upstream = Subject::new().unwrap();
     let compiled = upstream.compile(source, options).unwrap();
@@ -846,11 +872,7 @@ fn upstream_memory_and_fuel_are_independent() {
     let upstream = Subject::new().unwrap();
     let program = upstream
         .compile(
-            r"try {
-                const a = new Uint8Array(67108865);
-                a[67108864] = 37;
-                a[67108864];
-            } catch (_) { -1; }",
+            include_str!("cases/upstream_memory_and_fuel_are_independent.js"),
             CompileOptions::default(),
         )
         .unwrap();
@@ -869,21 +891,27 @@ fn upstream_memory_and_fuel_are_independent() {
 #[test]
 fn profile_fuel() {
     assert!(matches!(
-        Subject::with_fuel(0).unwrap().script("1"),
+        Subject::with_fuel(0)
+            .unwrap()
+            .script(include_str!("cases/profile_fuel.js")),
         Err(Error::Quota(Resource::Fuel))
     ));
     let subject = Subject::new().unwrap();
-    let long = "const a = 'x'.repeat(300000), b = a + 'b';
-        for (let i = 0; i < 200; ++i) if (!(a < b)) throw 1;
-        3;";
+    let long = include_str!("cases/profile_fuel_2.js");
     assert!(matches!(subject.script(long), Ok(Observed::Number(3.0))));
     let source = " ".repeat(1_048_577);
     assert!(matches!(subject.script(&source), Ok(Observed::Undefined)));
 
     let bounded = Subject::with_fuel(50_000_001).unwrap();
-    assert!(matches!(bounded.script("1+2"), Ok(Observed::Number(3.0))));
     assert!(matches!(
-        subject.script(&format!("{}3", " ".repeat(1 << 20))),
+        bounded.script(include_str!("cases/profile_fuel_3.js")),
+        Ok(Observed::Number(3.0))
+    ));
+    assert!(matches!(
+        subject.script(&format!(
+            include_str!("cases/profile_fuel.js.in"),
+            " ".repeat(1 << 20)
+        )),
         Ok(Observed::Number(3.0))
     ));
 }
@@ -892,19 +920,18 @@ fn profile_fuel() {
 #[test]
 fn module_checkpoint_parent() {
     let engine = Subject::new().unwrap();
-    for checkpoint in ["", "Promise.resolve().then(() => runQueuedPromiseJobs());"] {
+    for checkpoint in ["", include_str!("cases/nested_checkpoint.js")] {
         let child = format!(
-            "globalThis.allowed = true; {checkpoint}
-             await 0;
-             Promise.resolve().then(() => 0).then(() => {{ globalThis.observed = allowed; }});"
+            include_str!("cases/checkpoint_child.js.in"),
+            checkpoint = checkpoint
         );
         let run = engine.run(Grants::default(), |s| {
             s.install_iterator_shell()?;
             s.module(
-                "import './child'; globalThis.allowed = false;",
+                include_str!("cases/checkpoint_parent.js"),
                 &[("./child", &child)],
             )?;
-            s.script("observed === false && !allowed")
+            s.script(include_str!("cases/checkpoint_observed.js"))
         });
         assert!(
             matches!(run.result, Ok(Observed::Boolean(true))),
@@ -917,13 +944,19 @@ fn module_checkpoint_parent() {
 #[test]
 fn module_checkpoint_rejection() {
     let engine = Subject::new().unwrap();
-    for checkpoint in ["", "Promise.resolve().then(() => runQueuedPromiseJobs());"] {
-        let slow = format!("{checkpoint} await 0; await 0; throw 1;");
+    for checkpoint in ["", include_str!("cases/nested_checkpoint.js")] {
+        let slow = format!(
+            include_str!("cases/checkpoint_slow.js.in"),
+            checkpoint = checkpoint
+        );
         let run = engine.run(Grants::default(), |s| {
             s.install_iterator_shell()?;
             s.module(
-                "import './slow'; import './fast';",
-                &[("./slow", &slow), ("./fast", "await 0; throw 2;")],
+                include_str!("cases/checkpoint_imports.js"),
+                &[
+                    ("./slow", &slow),
+                    ("./fast", include_str!("cases/checkpoint_fast.js")),
+                ],
             )
         });
         assert!(

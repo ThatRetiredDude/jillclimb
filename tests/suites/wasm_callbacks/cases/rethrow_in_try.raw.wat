@@ -1,0 +1,1 @@
+(module (tag (param i32)) (func try rethrow 0 catch_all end))

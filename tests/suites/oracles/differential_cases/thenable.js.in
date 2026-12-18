@@ -1,0 +1,1 @@
+Promise.resolve({{then:function(ok,no){{probe({a}); no({b}); ok({c});}}}}).then(null,e=>probe(e)); probe(false)

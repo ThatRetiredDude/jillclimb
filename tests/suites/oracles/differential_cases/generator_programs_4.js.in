@@ -1,0 +1,1 @@
+let api = {{ *g(f,v) {{ yield this === api; try {{ return f(yield v); }} finally {{ f(v+1); }} }} }}; let x = api.g(probe,{a}), y = api.g(probe,{b}); probe(x.next().value); Promise.resolve().then(() => probe(y.next().value)) .then(() => probe(x.next().value)).then(() => probe(y.return({c}).value)) .then(() => probe(x.next({b}).value)); probe(true)

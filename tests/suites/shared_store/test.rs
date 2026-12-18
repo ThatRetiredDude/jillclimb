@@ -74,7 +74,10 @@ fn only_explicit_compatible_grants_replace_storage() {
         let block = SharedMemory::new(&mut words, 7, Some(13)).unwrap();
         let services = Probe::new(&block, &block);
         let realm = Realm::new(&services, &policy);
-        for setup in ["({})", "new ArrayBuffer(7)"] {
+        for setup in [
+            include_str!("cases/only_explicit_compatible_grants_replace_storage.js"),
+            include_str!("cases/only_explicit_compatible_grants_replace_storage_2.js"),
+        ] {
             let id = object(&realm, setup);
             assert!(matches!(
                 jillclimb_host::run(realm.bind_shared(id, KEY)),
@@ -82,9 +85,9 @@ fn only_explicit_compatible_grants_replace_storage() {
             ));
         }
         for setup in [
-            "new SharedArrayBuffer(7)",
-            "new SharedArrayBuffer(7, {maxByteLength: 12})",
-            "new SharedArrayBuffer(8, {maxByteLength: 13})",
+            include_str!("cases/only_explicit_compatible_grants_replace_storage_3.js"),
+            include_str!("cases/only_explicit_compatible_grants_replace_storage_4.js"),
+            include_str!("cases/only_explicit_compatible_grants_replace_storage_5.js"),
         ] {
             let id = object(&realm, setup);
             assert!(matches!(
@@ -94,9 +97,7 @@ fn only_explicit_compatible_grants_replace_storage() {
         }
         let id = object(
             &realm,
-            "let b = new SharedArrayBuffer(7, {maxByteLength: 13});
-            let bytes = new Uint8Array(b), fixed = new Uint8Array(b, 0, 7);
-            bytes[0] = 71; b",
+            include_str!("cases/only_explicit_compatible_grants_replace_storage_6.js"),
         );
         let denied = jillclimb_host::run(realm.bind_shared(id, SharedId::new(7))).unwrap_err();
         assert!(matches!(
@@ -104,19 +105,29 @@ fn only_explicit_compatible_grants_replace_storage() {
             BindError::Fault(Fault::MissingCapability(Capability::SharedMemory))
         ));
         assert!(denied.source().is_some());
-        assert_eq!(eval(&realm, "bytes[0]"), Value::Number(71.0));
+        assert_eq!(
+            eval(
+                &realm,
+                include_str!("cases/only_explicit_compatible_grants_replace_storage_7.js")
+            ),
+            Value::Number(71.0)
+        );
         jillclimb_host::run(realm.bind_shared(id, KEY)).unwrap();
         assert!(matches!(
             jillclimb_host::run(realm.bind_shared(id, KEY)),
             Err(BindError::AlreadyBound)
         ));
-        assert_eq!(eval(&realm, "fixed[0]"), Value::Number(0.0));
         assert_eq!(
             eval(
                 &realm,
-                "bytes[6] = 203; b.grow(13); b.grow(13);
-            fixed.length === 7 && bytes.length === 13 && bytes[6] === 203 &&
-            bytes[7] === 0 && bytes[8] === 0 && bytes[12] === 0"
+                include_str!("cases/only_explicit_compatible_grants_replace_storage_8.js")
+            ),
+            Value::Number(0.0)
+        );
+        assert_eq!(
+            eval(
+                &realm,
+                include_str!("cases/only_explicit_compatible_grants_replace_storage_9.js")
             ),
             Value::Boolean(true)
         );
@@ -124,7 +135,7 @@ fn only_explicit_compatible_grants_replace_storage() {
         assert_eq!(
             eval(
                 &realm,
-                "try { b.grow(9); false } catch (e) { e instanceof RangeError }"
+                include_str!("cases/only_explicit_compatible_grants_replace_storage_10.js")
             ),
             Value::Boolean(true)
         );
@@ -143,7 +154,7 @@ fn colliding_buffers_require_independent_grants() {
     let [first, second] = [&a, &b].map(|realm| {
         object(
             realm,
-            "let bytes = new Uint8Array(new SharedArrayBuffer(1)); bytes[0] = 7; bytes.buffer",
+            include_str!("cases/colliding_buffers_require_independent_grants.js"),
         )
     });
     assert_eq!(first.id(), second.id());
@@ -151,10 +162,28 @@ fn colliding_buffers_require_independent_grants() {
         jillclimb_host::run(b.bind_shared(first, KEY)),
         Err(BindError::Fault(Fault::InvalidState))
     ));
-    assert_eq!(eval(&b, "bytes[0]"), Value::Number(7.0));
+    assert_eq!(
+        eval(
+            &b,
+            include_str!("cases/only_explicit_compatible_grants_replace_storage_7.js")
+        ),
+        Value::Number(7.0)
+    );
     jillclimb_host::run(b.bind_shared(second, KEY)).unwrap();
-    assert_eq!(eval(&b, "bytes[0]"), Value::Number(0.0));
-    assert_eq!(eval(&a, "bytes[0]"), Value::Number(7.0));
+    assert_eq!(
+        eval(
+            &b,
+            include_str!("cases/only_explicit_compatible_grants_replace_storage_7.js")
+        ),
+        Value::Number(0.0)
+    );
+    assert_eq!(
+        eval(
+            &a,
+            include_str!("cases/only_explicit_compatible_grants_replace_storage_7.js")
+        ),
+        Value::Number(7.0)
+    );
 }
 
 /// A pending isolated waiter belongs to its original block until resolved.
@@ -167,14 +196,19 @@ fn registration_cannot_be_orphaned_by_a_grant() {
     let realm = Realm::new(&services, &Policy::default());
     let id = object(
         &realm,
-        "let b = new SharedArrayBuffer(8); let a = new Int32Array(b);
-        Atomics.waitAsync(a, 0, 0); b",
+        include_str!("cases/registration_cannot_be_orphaned_by_a_grant.js"),
     );
     assert!(matches!(
         jillclimb_host::run(realm.bind_shared(id, KEY)),
         Err(BindError::PendingWait)
     ));
-    assert_eq!(eval(&realm, "Atomics.notify(a, 0)"), Value::Number(1.0));
+    assert_eq!(
+        eval(
+            &realm,
+            include_str!("cases/registration_cannot_be_orphaned_by_a_grant_2.js")
+        ),
+        Value::Number(1.0)
+    );
     jillclimb_host::run(realm.bind_shared(id, KEY)).unwrap();
 }
 
@@ -182,8 +216,12 @@ fn registration_cannot_be_orphaned_by_a_grant() {
 /// fails outside guest handlers and cannot mutate either allocation.
 #[test]
 fn changing_registry_cannot_redirect_existing_authority() {
-    let setup = script("let b = new SharedArrayBuffer(4); let v = new Int32Array(b); b");
-    let modify = script("try { v[0] = 99; } catch (e) { 33; }");
+    let setup = script(include_str!(
+        "cases/changing_registry_cannot_redirect_existing_authority.js"
+    ));
+    let modify = script(include_str!(
+        "cases/changing_registry_cannot_redirect_existing_authority_2.js"
+    ));
     for policy in [Policy::default(), Policy::permissive()] {
         for redirect in [true, false] {
             let mut one = [AtomicU64::new(0)];
@@ -194,7 +232,13 @@ fn changing_registry_cannot_redirect_existing_authority() {
             let realm = Realm::new(&services, &policy);
             let id = run(pin!(realm.execute_object(&setup))).unwrap().unwrap();
             jillclimb_host::run(realm.bind_shared(id, KEY)).unwrap();
-            assert_eq!(eval(&realm, "v[0] = 11"), Value::Number(11.0));
+            assert_eq!(
+                eval(
+                    &realm,
+                    include_str!("cases/changing_registry_cannot_redirect_existing_authority_3.js")
+                ),
+                Value::Number(11.0)
+            );
             if redirect {
                 services.retarget();
             } else {
@@ -222,7 +266,10 @@ fn cancellation_at_grant_admission_is_terminal() {
         let block = SharedMemory::new(&mut words, 4, None).unwrap();
         let services = Probe::new(&block, &block);
         let realm = Realm::new(&services, &policy);
-        let id = object(&realm, "new SharedArrayBuffer(4)");
+        let id = object(
+            &realm,
+            include_str!("cases/cancellation_at_grant_admission_is_terminal.js"),
+        );
         services.cancel_lookup();
         assert!(matches!(
             jillclimb_host::run(realm.bind_shared(id, KEY)),
@@ -242,7 +289,9 @@ fn cancellation_at_grant_admission_is_terminal() {
 /// both headers, while the restored object's private allocation still exists.
 #[test]
 fn restored_policy_bounds_the_binding_peak() {
-    let setup = script("let b = new SharedArrayBuffer(1, {maxByteLength: 65537}); b");
+    let setup = script(include_str!(
+        "cases/restored_policy_bounds_the_binding_peak.js"
+    ));
     let mut words = jillclimb_host::storage::<AtomicU64>(8193).unwrap();
     let backing = size_of_val(words.as_slice());
     for capacity in [None, Some(0), Some(31)] {
@@ -306,9 +355,12 @@ fn paused_evaluation_excludes_shared_binding() {
     std::thread::Builder::new()
         .stack_size(128 * 1024)
         .spawn(|| {
-            let setup =
-                script("let b = new SharedArrayBuffer(1), v = new Uint8Array(b); v[0] = 7; b");
-            let allocate = script("new ArrayBuffer(3); v[0]");
+            let setup = script(include_str!(
+                "cases/paused_evaluation_excludes_shared_binding.js"
+            ));
+            let allocate = script(include_str!(
+                "cases/paused_evaluation_excludes_shared_binding_2.js"
+            ));
             for policy in [Policy::default(), Policy::permissive()] {
                 let mut words = [AtomicU64::new(0)];
                 let block = SharedMemory::new(&mut words, 1, None).unwrap();
@@ -325,7 +377,13 @@ fn paused_evaluation_excludes_shared_binding() {
                 ));
                 assert_eq!(run(task).unwrap(), Value::Number(7.0));
                 jillclimb_host::run(realm.bind_shared(id, KEY)).unwrap();
-                assert_eq!(eval(&realm, "v[0]"), Value::Number(0.0));
+                assert_eq!(
+                    eval(
+                        &realm,
+                        include_str!("cases/paused_evaluation_excludes_shared_binding_3.js")
+                    ),
+                    Value::Number(0.0)
+                );
             }
         })
         .unwrap()
@@ -337,25 +395,19 @@ fn paused_evaluation_excludes_shared_binding() {
 /// suspension. Immediate results need neither a clock nor a waiter queue.
 #[test]
 fn shared_words_do_not_grant_scheduling() {
-    let setup = script(
-        "let b = new SharedArrayBuffer(8), a = new Int32Array(b);
-        let wide = new BigInt64Array(b); b",
-    );
-    let immediate = script(
-        "let bad = Atomics.waitAsync(a, 0, 1);
-        let zero = Atomics.waitAsync(wide, 0, 0n, -1);
-        let blocked = false;
-        try { Atomics.wait(a, 0, 1, 0); } catch (e) { blocked = e instanceof TypeError; }
-        !bad.async && bad.value === 'not-equal' && !zero.async && zero.value === 'timed-out' &&
-            blocked && Atomics.notify(wide, 0) === 0 && Atomics.isLockFree(4)",
-    );
+    let setup = script(include_str!(
+        "cases/shared_words_do_not_grant_scheduling.js"
+    ));
+    let immediate = script(include_str!(
+        "cases/shared_words_do_not_grant_scheduling_2.js"
+    ));
     for policy in [Policy::default(), Policy::permissive()] {
         let mut words = [AtomicU64::new(0)];
         let block = SharedMemory::new(&mut words, 8, None).unwrap();
         let services = Probe::new(&block, &block);
         for pending in [
-            "try { Atomics.waitAsync(a, 0, 0); } catch (e) { 17; }",
-            "try { Atomics.waitAsync(wide, 0, 0n, 10); } catch (e) { 17; }",
+            include_str!("cases/shared_words_do_not_grant_scheduling_3.js"),
+            include_str!("cases/shared_words_do_not_grant_scheduling_4.js"),
         ] {
             let realm = Realm::new(&services, &policy);
             let id = run(pin!(realm.execute_object(&setup))).unwrap().unwrap();
@@ -378,28 +430,9 @@ fn shared_words_do_not_grant_scheduling() {
 /// requires no job slot, while synchronous denial still observes conversions.
 #[test]
 fn shared_wait_samples_after_conversion() {
-    let source = script(
-        r"
-        let order = '';
-        const i = {valueOf() {order += 'i'; return 1;}};
-        const v = {valueOf() {order += 'v'; return 4294967295;}};
-        const t = {valueOf() {
-            order += 't';
-            Atomics.store(wide, 0, -1n);
-            return -Infinity;
-        }};
-        let first = Atomics.waitAsync(a, i, v, t);
-        let second = Atomics.waitAsync(wide, 0, 18446744073709551615n, -0);
-        let third = Atomics.waitAsync(a, 1, 0, 0);
-        let rejected = false;
-        try {Atomics.wait(a, i, v, t);}
-        catch (e) {rejected = e instanceof TypeError;}
-        let count = Atomics.notify(a, 0, {valueOf() {order += 'n'; return Infinity;}});
-        order === 'ivtivtn' && rejected && !first.async && first.value === 'timed-out' &&
-            !second.async && second.value === 'timed-out' &&
-            !third.async && third.value === 'not-equal' && count === 0;
-        ",
-    );
+    let source = script(include_str!(
+        "cases/shared_wait_samples_after_conversion.js"
+    ));
     for mut policy in [Policy::default(), Policy::permissive()] {
         policy.set(Resource::Jobs, Limit::Finite(0));
         let mut words = [AtomicU64::new(0)];
@@ -408,11 +441,11 @@ fn shared_wait_samples_after_conversion() {
         let realm = Realm::new(&host, &policy);
         let a = object(
             &realm,
-            "const a = new Int32Array(new SharedArrayBuffer(8)); a.buffer",
+            include_str!("cases/shared_wait_samples_after_conversion_2.js"),
         );
         let b = object(
             &realm,
-            "const wide = new BigInt64Array(new SharedArrayBuffer(8)); wide.buffer",
+            include_str!("cases/shared_wait_samples_after_conversion_3.js"),
         );
         jillclimb_host::run(realm.bind_shared(a, KEY)).unwrap();
         jillclimb_host::run(realm.bind_shared(b, SharedId::new(1))).unwrap();
@@ -420,7 +453,9 @@ fn shared_wait_samples_after_conversion() {
             run(pin!(realm.execute(&source))).unwrap(),
             Value::Boolean(true)
         );
-        let wait = script("try { Atomics.waitAsync(a, 1, -1, NaN); } catch (e) { 17; }");
+        let wait = script(include_str!(
+            "cases/shared_wait_samples_after_conversion_4.js"
+        ));
         assert!(matches!(
             run(pin!(realm.execute(&wait))),
             Err(ExecutionError::Fault(Fault::MissingCapability(
@@ -451,31 +486,34 @@ fn restore_reconnects_shared_views() {
         let policy = Policy::default();
         let original = Realm::new(&host, &policy);
         let peer = Realm::new(&host, &policy);
-        let setup = "const b = new SharedArrayBuffer(8, {maxByteLength: 16});
-                     const a = new Int32Array(b), fixed = new Int32Array(b, 0, 2); b";
+        let setup = include_str!("cases/restore_reconnects_shared_views_setup.js");
         for realm in [&original, &peer] {
             run(realm.bind_shared(object(realm, setup), SharedId::new(1))).unwrap();
         }
         let alias = object(
             &original,
-            "const alias = new Int32Array(new SharedArrayBuffer(8, {maxByteLength: 16})); alias.buffer",
+            include_str!("cases/restore_reconnects_shared_views.js"),
         );
         run(original.bind_shared(alias, KEY)).unwrap();
         eval(
             &original,
-            "const local = new Uint8Array([19]);
-             let observed = 0; a[0] = 111;
-             Promise.resolve().then(() => { observed = alias[0]; });",
+            include_str!("cases/restore_reconnects_shared_views_2.js"),
         );
         let mut data = Output::new(encoding);
         let saved = original.snapshot(&mut data).unwrap();
-        eval(&peer, "a[0] = 42");
+        eval(
+            &peer,
+            include_str!("cases/restore_reconnects_shared_views_3.js"),
+        );
         let mut later = Output::new(encoding);
         original.snapshot(&mut later).unwrap();
         assert_eq!(data.bytes(), later.bytes());
         drop(original);
 
-        eval(&peer, "b.grow(16); a[3] = 7");
+        eval(
+            &peer,
+            include_str!("cases/restore_reconnects_shared_views_4.js"),
+        );
         let receiver = Probe::new(&block, &block).with_escrow();
         let restored = run(Realm::restore(
             &receiver,
@@ -494,13 +532,17 @@ fn restore_reconnects_shared_views() {
         assert_eq!(
             eval(
                 &restored,
-                "alias[3] += 1;
-                 observed === 42 && local[0] === 19 && fixed[0] === 42 &&
-                 a.length === 4 && fixed.length === 2 && a[3] === 8"
+                include_str!("cases/restore_reconnects_shared_views_5.js")
             ),
             Value::Boolean(true)
         );
-        assert_eq!(eval(&peer, "a[3]"), Value::Number(8.0));
+        assert_eq!(
+            eval(
+                &peer,
+                include_str!("cases/restore_reconnects_shared_views_6.js")
+            ),
+            Value::Number(8.0)
+        );
     }
 }
 
@@ -520,10 +562,13 @@ fn restore_requires_fresh_compatible_authority() {
     let realm = Realm::new(&host, &policy);
     let id = object(
         &realm,
-        "const v = new Int32Array(new SharedArrayBuffer(4)); v.buffer",
+        include_str!("cases/restore_requires_fresh_compatible_authority.js"),
     );
     run(realm.bind_shared(id, KEY)).unwrap();
-    eval(&realm, "v[0] = 11");
+    eval(
+        &realm,
+        include_str!("cases/changing_registry_cannot_redirect_existing_authority_3.js"),
+    );
     let mut data = Output::new(Encoding::Fixed);
     let saved = realm.snapshot(&mut data).unwrap();
     let mut extra = data.bytes().to_vec();
@@ -585,7 +630,13 @@ fn restore_requires_fresh_compatible_authority() {
         ));
     }
     let recovered = run(Realm::restore(&host, &policy, &saved, &mut data.input())).unwrap();
-    assert_eq!(eval(&recovered, "v[0]"), Value::Number(11.0));
+    assert_eq!(
+        eval(
+            &recovered,
+            include_str!("cases/paused_evaluation_excludes_shared_binding_3.js")
+        ),
+        Value::Number(11.0)
+    );
     drop(recovered);
     drop(realm);
     assert_eq!(spare[0].load(SeqCst), 0);
@@ -601,13 +652,7 @@ fn with_fueled_writer(test: impl FnOnce(&Probe<'_>, &Realm<'_, Probe<'_>>, &Real
     let peer = Realm::new(&host, &policy);
     let buffer = object(
         &peer,
-        &format!(
-            "var b = new Uint8Array(new SharedArrayBuffer({SIZE})),
-             half = b.length / 2, last = b.length - 1,
-             local = new Uint8Array(b.length).fill(2),
-             left = b.subarray(0, half);
-         b.buffer"
-        ),
+        &format!(include_str!("cases/fueled_writer_setup.js.in"), SIZE = SIZE),
     );
     run(peer.bind_shared(buffer, KEY)).unwrap();
     let mut out = Output::new(Encoding::Fixed);
@@ -653,32 +698,32 @@ fn shared_transfers_preserve_progress_at_fuel_waits() {
 
         for (operation, partial, completed) in [
             (
-                "b.fill(2)",
-                "b[0] === 2 && b[last] === 0 && (b[0] = 7)",
-                "b[0] === 7 && b[last] === 2",
+                include_str!("cases/fill_two.js"),
+                include_str!("cases/shared_write_wait.js"),
+                include_str!("cases/shared_write_done.js"),
             ),
             (
-                "b.set(local)",
-                "b[0] === 2 && b[last] === 0 && (b[0] = 7)",
-                "b[0] === 7 && b[last] === 2",
+                include_str!("cases/set_local.js"),
+                include_str!("cases/shared_write_wait.js"),
+                include_str!("cases/shared_write_done.js"),
             ),
             (
-                "b.reverse()",
-                "b[0] === 0 && b[half-1] === 5 && (b[0] = 7)",
-                "b[0] === 7 && b[half] === 5 && b[last] === 1",
+                include_str!("cases/reverse.js"),
+                include_str!("cases/reverse_wait.js"),
+                include_str!("cases/reverse_done.js"),
             ),
             (
-                "b.copyWithin(half-1, 0, half)",
-                "b[last-1] === 5 && b[half] === 0 && (b[last-1] = 7)",
-                "b[last-1] === 7 && b[half] === 1",
+                include_str!("cases/copy_within.js"),
+                include_str!("cases/copy_within_wait.js"),
+                include_str!("cases/copy_within_done.js"),
             ),
             (
-                "b.set(left, half-1)",
-                "b[half] === 1 && b[last-1] === 0 && (b[half] = 7)",
-                "b[half] === 7 && b[last-1] === 5",
+                include_str!("cases/set_left.js"),
+                include_str!("cases/set_left_wait.js"),
+                include_str!("cases/set_left_done.js"),
             ),
         ] {
-            eval(peer, "b.fill(0); b.fill(1, 0, half); b[half-1] = 5");
+            eval(peer, include_str!("cases/initialize_transfer.js"));
             let probe = script(partial);
             let mut observed = false;
             transfer(host, realm, operation, |_| {
@@ -705,18 +750,18 @@ fn shared_transfers_preserve_progress_at_fuel_waits() {
 #[test]
 fn shared_reads_span_fuel_grants() {
     with_fueled_writer(|host, realm, peer| {
-        let update = script("b[0] = b[half-1] = b[0]+1");
+        let update = script(include_str!("cases/update_shared_edges.js"));
         let mut missing = Vec::new();
         for operation in [
-            "local.set(left); local[0] !== local[half-1]",
-            "b.set(left, half); b[half] !== b[last]",
-            "var copy = new Uint8Array(left); copy[0] !== copy[half-1]",
-            "var copy = left.toReversed(); copy[0] !== copy[half-1]",
-            "var copy = left.with(1, 9); copy[0] !== copy[half-1]",
-            "var copy = left.slice(); copy[0] !== copy[half-1]",
-            "var copy = new Uint8Array(b.buffer.slice(0, half)); copy[0] !== copy[half-1]",
+            include_str!("cases/read_set_local.js"),
+            include_str!("cases/read_set_shared.js"),
+            include_str!("cases/read_constructor.js"),
+            include_str!("cases/read_reversed.js"),
+            include_str!("cases/read_with.js"),
+            include_str!("cases/read_slice.js"),
+            include_str!("cases/read_buffer_slice.js"),
         ] {
-            eval(peer, "b.fill(0)");
+            eval(peer, include_str!("cases/clear_shared.js"));
             let outcome = transfer(host, realm, operation, |_| {
                 run(peer.execute(&update)).unwrap();
             })
@@ -737,9 +782,9 @@ fn shared_reads_span_fuel_grants() {
 #[test]
 fn cancelled_shared_fill_preserves_prefix() {
     with_fueled_writer(|host, realm, peer| {
-        let progress = script("b.indexOf(0)");
+        let progress = script(include_str!("cases/first_untouched.js"));
         let mut stopped = None;
-        let result = transfer(host, realm, "b.fill(1)", |granted| {
+        let result = transfer(host, realm, include_str!("cases/fill_one.js"), |granted| {
             let frontier = run(peer.execute(&progress)).unwrap();
             let Value::Number(n) = frontier else {
                 panic!("expected a byte index");

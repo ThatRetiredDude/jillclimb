@@ -1,0 +1,1 @@
+Promise.resolve().then(() => probe(true)).then(() => probe(false)); Promise.resolve().then(() => probe(null)); probe(undefined)

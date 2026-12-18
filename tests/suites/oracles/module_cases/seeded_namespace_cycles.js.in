@@ -1,0 +1,1 @@
+import * as first from './1.mjs';let m=first;for(let i=0;i<{count};i++){{log+='D'+m.n;m.add(1);m=m.next}}log+=m===first;Promise.resolve().then(()=>{{first.next.add({b});log+='J'+first.next.n}});globalThis.finish=()=>log+='F'+m.n+'N'+m.next.n

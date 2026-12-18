@@ -328,13 +328,7 @@ fn script(realm: &Realm<'_, Services>, source: &str) -> Value {
 /// dropping the caller's source and cache does not change its identity.
 #[test]
 fn pending_request_is_lazy_and_owned() {
-    let source = r"
-        let seen=0;
-        Promise.resolve().then(() => seen++);
-        let pending=import({ toString() { seen+=10; return '\ud800'; } },
-            { get with() { seen+=100; return {}; } });
-        seen;
-    ";
+    let source = include_str!("cases/pending_request_is_lazy_and_owned.js");
     let code = program(Goal::Script, source);
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Services::new();
@@ -373,7 +367,13 @@ fn pending_request_is_lazy_and_owned() {
                 .unwrap(),
             Some(())
         );
-        assert_eq!(script(&realm, "seen"), Value::Number(111.0));
+        assert_eq!(
+            script(
+                &realm,
+                include_str!("cases/pending_request_is_lazy_and_owned_2.js")
+            ),
+            Value::Number(111.0)
+        );
     }
 }
 
@@ -381,9 +381,9 @@ fn pending_request_is_lazy_and_owned() {
 /// presents the inspected identity again when asking for a fresh grant.
 #[test]
 fn referrer_identity() {
-    let imports = "import('dep'); import('dep')";
+    let imports = include_str!("cases/referrer_identity.js");
     let registry = [
-        program(Goal::Module, "export const x = 1"),
+        program(Goal::Module, include_str!("cases/referrer_identity_2.js")),
         program(Goal::Module, imports),
         program(Goal::Module, imports),
     ];
@@ -417,7 +417,10 @@ fn restore_requires_a_fresh_grant() {
     let policy = Policy::default();
     let host = Services::new();
     let realm = Realm::new(&host, &policy);
-    script(&realm, "import('dep')");
+    script(
+        &realm,
+        include_str!("cases/restore_requires_a_fresh_grant.js"),
+    );
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         let mut output = Output::new(encoding);
         let checkpoint = realm.snapshot(&mut output).unwrap();
@@ -459,8 +462,14 @@ fn restore_requires_a_fresh_grant() {
 #[test]
 fn import_permission_is_fixed_across_fuel_waits() {
     let registry = [
-        program(Goal::Module, "export const x=42"),
-        program(Goal::Module, "export const a=1,b=2; import('dep')"),
+        program(
+            Goal::Module,
+            include_str!("cases/import_permission_is_fixed_across_fuel_waits.js"),
+        ),
+        program(
+            Goal::Module,
+            include_str!("cases/import_permission_is_fixed_across_fuel_waits_2.js"),
+        ),
     ];
     let host = Services::new();
     let loader = Loader::default();
@@ -524,22 +533,16 @@ fn import_permission_is_fixed_across_fuel_waits() {
 /// therefore resolve the same name to different authorized modules.
 #[test]
 fn generated_referrers() {
-    let define = r#"
-        globalThis.loads = 0;
-        globalThis.a = eval('()=>import("dep")');
-        globalThis.b = Function('return import("dep")');
-        globalThis.nested = eval("()=>(0,eval)('()=>import(\"dep\")')");
-    "#;
-    let invoke = r#"
-        let values = [];
-        let other = Reflect.apply(Function, null, ['return import("dep")']);
-        a().then(v => values[0] = v);
-        b().then(v => values[1] = v);
-        nested()().then(v => values[2] = v);
-        other().then(v => values[3] = v);
-    "#;
-    let definitions = [program(Goal::Module, "loads++; export const n=111;")];
-    let callers = [program(Goal::Module, "loads+=10; export const n=222;")];
+    let define = include_str!("cases/generated_referrers.js");
+    let invoke = include_str!("cases/generated_referrers_2.js");
+    let definitions = [program(
+        Goal::Module,
+        include_str!("cases/generated_referrers_3.js"),
+    )];
+    let callers = [program(
+        Goal::Module,
+        include_str!("cases/generated_referrers_4.js"),
+    )];
     let host = Services {
         strings: true,
         ..Services::new()
@@ -597,13 +600,7 @@ fn generated_referrers() {
                     drain(r, &[], &loader);
                     assert_eq!(loader.calls.load(Relaxed), 4);
                     assert_eq!(
-                        script(
-                            r,
-                            "
-                        loads===11 && values[0].n===111 && values[3].n===222 &&
-                        values[0]===values[1] && values[0]===values[2] && values[0]!==values[3]
-                    "
-                        ),
+                        script(r, include_str!("cases/generated_referrers_5.js")),
                         Value::Boolean(true)
                     );
                 }
@@ -620,14 +617,14 @@ fn tail_forwarding_preserves_the_defining_source() {
         strings: true,
         ..Services::new()
     };
-    let source = r#"
-        'use strict';
-        globalThis.make = f => Reflect.apply(f, null, ['return import("dep")']);
-    "#;
+    let source = include_str!("cases/tail_forwarding_preserves_the_defining_source.js");
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&host, &policy);
         script(&realm, source);
-        script(&realm, "make(Function.bind(null))()");
+        script(
+            &realm,
+            include_str!("cases/tail_forwarding_preserves_the_defining_source_2.js"),
+        );
         assert_eq!(
             realm
                 .pending_module(|request| request.referrer().source() == Some(source))
@@ -647,10 +644,16 @@ fn detached_generator_has_no_loader_authority() {
     };
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&host, &policy);
-        let Value::Object(ctor) = script(&realm, "Function") else {
+        let Value::Object(ctor) = script(
+            &realm,
+            include_str!("cases/detached_generator_has_no_loader_authority.js"),
+        ) else {
             panic!()
         };
-        let body = script(&realm, r#""return Function('return import(\"dep\")')""#);
+        let body = script(
+            &realm,
+            include_str!("cases/detached_generator_has_no_loader_authority_2.js"),
+        );
         let Value::Object(first) = run(pin!(realm.call(ctor, Value::Undefined, &[body]))).unwrap()
         else {
             panic!()
@@ -672,8 +675,8 @@ fn detached_generator_has_no_loader_authority() {
 #[test]
 fn promise_job_source_survives_restore() {
     check_job_source(
-        "",
-        r#"Promise.resolve("globalThis.read = () => import('dep')").then(eval)"#,
+        include_str!("cases/empty.js"),
+        include_str!("cases/promise_job_source_survives_restore.js"),
     );
 }
 
@@ -681,8 +684,8 @@ fn promise_job_source_survives_restore() {
 #[test]
 fn promise_job_source_follows_settlement() {
     check_job_source(
-        "var settle; new Promise(r => settle = r).then(eval)",
-        r#"settle("globalThis.read = () => import('dep')")"#,
+        include_str!("cases/register_dormant_reaction.js"),
+        include_str!("cases/settle_with_import.js"),
     );
 }
 
@@ -690,8 +693,8 @@ fn promise_job_source_follows_settlement() {
 #[test]
 fn promise_job_thenable_uses_issuing_source() {
     check_job_source(
-        "",
-        r#"Promise.resolve({then: eval.bind(null, "globalThis.read = () => import('dep')")})"#,
+        include_str!("cases/empty.js"),
+        include_str!("cases/promise_job_thenable_uses_issuing_source.js"),
     );
 }
 
@@ -716,7 +719,7 @@ fn check_job_source(before: &str, enqueue: &str) {
         .unwrap();
         for realm in [&live, &restored] {
             assert!(run_job(realm).unwrap());
-            script(realm, "read()");
+            script(realm, include_str!("cases/read_import.js"));
             assert_eq!(
                 realm
                     .pending_module(|request| request.referrer().source() == Some(enqueue))
@@ -737,7 +740,10 @@ fn ready_job_requires_a_source_record() {
     };
     let policy = Policy::default();
     let realm = Realm::new(&host, &policy);
-    script(&realm, "eval('Promise.resolve().then(eval)')");
+    script(
+        &realm,
+        include_str!("cases/ready_job_requires_a_source_record.js"),
+    );
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         let mut image = Output::new(encoding);
         let checkpoint = realm.snapshot(&mut image).unwrap();
@@ -789,18 +795,18 @@ fn promise_job_cannot_borrow_checkpoint_authority() {
         }
     )))
     .unwrap();
-    let promise = script(
-        &realm,
-        r#"Promise.resolve("globalThis.read = () => import('dep')")"#,
-    );
-    let handler = script(&realm, "eval.bind(null)");
-    let Value::Object(then) = script(&realm, "Promise.prototype.then") else {
+    let promise = script(&realm, include_str!("cases/promise_with_import.js"));
+    let handler = script(&realm, include_str!("cases/bind_eval.js"));
+    let Value::Object(then) = script(&realm, include_str!("cases/promise_then.js")) else {
         panic!()
     };
     run(pin!(realm.call(then, promise, &[handler]))).unwrap();
-    script(&realm, "checkpoint()");
+    script(&realm, include_str!("cases/run_checkpoint.js"));
     assert!(matches!(
-        run(pin!(realm.execute(&program(Goal::Script, "read()")))),
+        run(pin!(realm.execute(&program(
+            Goal::Script,
+            include_str!("cases/read_import.js")
+        )))),
         Err(ExecutionError::Fault(Fault::MissingCapability(
             Capability::ModuleLoader
         )))
@@ -814,7 +820,7 @@ fn imports_exhaust_the_job_quota() {
     let host = Services::new();
     let code = program(
         Goal::Script,
-        "try { import('a'); import('b'); } catch (e) {}",
+        include_str!("cases/imports_exhaust_the_job_quota.js"),
     );
     for mut policy in [Policy::default(), Policy::permissive()] {
         for limit in 0..=2 {
@@ -846,15 +852,12 @@ fn repeated_loads_share_live_bindings() {
     let programs = [
         program(
             Goal::Module,
-            "
-            import * as ns from 'self';
-            import {x} from 'leaf';
-            export const same=ns;
-            export let count=x;
-            export function advance() { return ++count; }
-        ",
+            include_str!("cases/repeated_loads_share_live_bindings.js"),
         ),
-        program(Goal::Module, "globalThis.effects++; export const x=40"),
+        program(
+            Goal::Module,
+            include_str!("cases/repeated_loads_share_live_bindings_2.js"),
+        ),
     ];
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Services::new();
@@ -862,13 +865,7 @@ fn repeated_loads_share_live_bindings() {
         let loader = Loader::default();
         script(
             &realm,
-            "
-            globalThis.effects=0;
-            let a,b,c;
-            const load = s => import(s);
-            load('dep').then(m=>a=m);
-            load('de'+'p').then(m=>b=m);
-        ",
+            include_str!("cases/repeated_loads_share_live_bindings_3.js"),
         );
         assert_eq!(loader.calls.load(Relaxed), 0);
         drain(&realm, &programs, &loader);
@@ -877,11 +874,14 @@ fn repeated_loads_share_live_bindings() {
         assert_eq!(
             script(
                 &realm,
-                "effects===1 && a===b && a.same===a && a.advance()===41 && b.count===41"
+                include_str!("cases/repeated_loads_share_live_bindings_4.js")
             ),
             Value::Boolean(true)
         );
-        script(&realm, "load('dep').then(m=>c=m)");
+        script(
+            &realm,
+            include_str!("cases/repeated_loads_share_live_bindings_5.js"),
+        );
         loader.deny.store(true, Relaxed);
         assert!(matches!(
             run(pin!(realm.run_next_module_job(&programs, &loader))),
@@ -890,7 +890,10 @@ fn repeated_loads_share_live_bindings() {
             )))
         ));
         loader.deny.store(false, Relaxed);
-        let changed = [program(Goal::Module, "globalThis.effects=99")];
+        let changed = [program(
+            Goal::Module,
+            include_str!("cases/repeated_loads_share_live_bindings_6.js"),
+        )];
         assert!(matches!(
             run(pin!(realm.run_next_module_job(&changed, &loader))),
             Err(ExecutionError::Fault(Fault::InvalidState))
@@ -901,7 +904,7 @@ fn repeated_loads_share_live_bindings() {
         assert_eq!(
             script(
                 &realm,
-                "c===a && c.advance()===42 && b.count===42 && effects===1"
+                include_str!("cases/repeated_loads_share_live_bindings_7.js")
             ),
             Value::Boolean(true)
         );
@@ -914,12 +917,24 @@ fn repeated_loads_share_live_bindings() {
 fn cached_import_requires_the_original_dependencies() {
     for shared in [false, true] {
         let registry = [
-            program(Goal::Module, "export {x} from 'leaf'"),
-            program(Goal::Module, "effects++; export const x=41"),
+            program(
+                Goal::Module,
+                include_str!("cases/cached_import_requires_the_original_dependencies.js"),
+            ),
+            program(
+                Goal::Module,
+                include_str!("cases/cached_import_requires_the_original_dependencies_2.js"),
+            ),
         ];
         let changed = [
-            program(Goal::Module, "export {x} from 'leaf'"),
-            program(Goal::Module, "effects++; export const x=92"),
+            program(
+                Goal::Module,
+                include_str!("cases/cached_import_requires_the_original_dependencies.js"),
+            ),
+            program(
+                Goal::Module,
+                include_str!("cases/cached_import_requires_the_original_dependencies_3.js"),
+            ),
         ];
         let policy = Policy::default();
         let host = Services::new();
@@ -930,10 +945,13 @@ fn cached_import_requires_the_original_dependencies() {
         };
         script(
             &live,
-            "let effects=0, a, b; const load=()=>import('dep'); load().then(m=>a=m)",
+            include_str!("cases/cached_import_requires_the_original_dependencies_4.js"),
         );
         drain(&live, &registry, &loader);
-        script(&live, "load().then(m=>b=m)");
+        script(
+            &live,
+            include_str!("cases/cached_import_requires_the_original_dependencies_5.js"),
+        );
         let mut image = Output::new(Encoding::Varint);
         let saved = live.snapshot(&mut image).unwrap();
         let restored = run(pin!(Realm::restore(
@@ -951,7 +969,10 @@ fn cached_import_requires_the_original_dependencies() {
             assert_eq!(realm.pending_module(|_| ()).unwrap(), Some(()));
             drain(realm, &registry, &loader);
             assert_eq!(
-                script(realm, "effects===1 && a===b && b.x===41"),
+                script(
+                    realm,
+                    include_str!("cases/cached_import_requires_the_original_dependencies_6.js")
+                ),
                 Value::Boolean(true)
             );
         }
@@ -965,9 +986,18 @@ fn cached_import_rechecks_transitive_grants() {
     let host = Services::new();
     let realm = Realm::new(&host, &Policy::default());
     let mut registry = [
-        program(Goal::Module, "export {x} from 'leaf'"),
-        program(Goal::Module, "export {x} from 'other'"),
-        program(Goal::Module, "export const x=41"),
+        program(
+            Goal::Module,
+            include_str!("cases/cached_import_requires_the_original_dependencies.js"),
+        ),
+        program(
+            Goal::Module,
+            include_str!("cases/cached_import_rechecks_transitive_grants.js"),
+        ),
+        program(
+            Goal::Module,
+            include_str!("cases/cached_import_rechecks_transitive_grants_2.js"),
+        ),
     ];
     let mut loader = Loader {
         other: Some(ModuleResolution::Module(ModuleKey(2))),
@@ -975,18 +1005,30 @@ fn cached_import_rechecks_transitive_grants() {
     };
     script(
         &realm,
-        "let a, failed; const load=()=>import('dep'); load().then(m=>a=m)",
+        include_str!("cases/cached_import_rechecks_transitive_grants_3.js"),
     );
     drain(&realm, &registry, &loader);
-    script(&realm, "load().catch(e=>failed=e instanceof SyntaxError)");
-    registry[2] = program(Goal::Module, "export const x=92");
+    script(
+        &realm,
+        include_str!("cases/cached_import_rechecks_transitive_grants_4.js"),
+    );
+    registry[2] = program(
+        Goal::Module,
+        include_str!("cases/cached_import_rechecks_transitive_grants_5.js"),
+    );
     assert!(matches!(
         run_load(&realm, &registry, &loader),
         Err(ExecutionError::Fault(Fault::InvalidState))
     ));
     loader.other = Some(ModuleResolution::Rejected(ErrorKind::Syntax));
     drain(&realm, &registry, &loader);
-    assert_eq!(script(&realm, "failed && a.x===41"), Value::Boolean(true));
+    assert_eq!(
+        script(
+            &realm,
+            include_str!("cases/cached_import_rechecks_transitive_grants_6.js")
+        ),
+        Value::Boolean(true)
+    );
 }
 
 /// A grant cannot merge distinct instances or split one instance in
@@ -994,9 +1036,18 @@ fn cached_import_rechecks_transitive_grants() {
 #[test]
 fn cached_grants_preserve_dependency_aliases() {
     let registry = [
-        program(Goal::Module, "import 'leaf'; import 'other'"),
-        program(Goal::Module, "effects++"),
-        program(Goal::Module, "effects++"),
+        program(
+            Goal::Module,
+            include_str!("cases/cached_grants_preserve_dependency_aliases.js"),
+        ),
+        program(
+            Goal::Module,
+            include_str!("cases/cached_grants_preserve_dependency_aliases_2.js"),
+        ),
+        program(
+            Goal::Module,
+            include_str!("cases/cached_grants_preserve_dependency_aliases_2.js"),
+        ),
     ];
     let select = |index| Loader {
         other: Some(ModuleResolution::Module(ModuleKey(index))),
@@ -1007,10 +1058,13 @@ fn cached_grants_preserve_dependency_aliases() {
         let realm = Realm::new(&host, &Policy::default());
         script(
             &realm,
-            "let effects=0, a, b; const load=()=>import('dep'); load().then(m=>a=m)",
+            include_str!("cases/cached_import_requires_the_original_dependencies_4.js"),
         );
         drain(&realm, &registry, &select(initial));
-        script(&realm, "load().then(m=>b=m)");
+        script(
+            &realm,
+            include_str!("cases/cached_import_requires_the_original_dependencies_5.js"),
+        );
         assert!(matches!(
             run_load(&realm, &registry, &select(changed)),
             Err(ExecutionError::Fault(Fault::InvalidState))
@@ -1023,7 +1077,10 @@ fn cached_grants_preserve_dependency_aliases() {
         ));
         drain(&realm, &registry, &select(initial));
         assert_eq!(
-            script(&realm, "a===b && effects"),
+            script(
+                &realm,
+                include_str!("cases/cached_grants_preserve_dependency_aliases_3.js")
+            ),
             Value::Number(f64::from(initial))
         );
     }
@@ -1036,25 +1093,24 @@ fn namespace_then_assimilation() {
     let host = Services::new();
     let programs = [program(
         Goal::Module,
-        "
-        trace += 'M';
-        export let then = resolve => resolve(1);
-        Promise.resolve().then(() => {
-            trace += 'A';
-            then = resolve => { trace += 'T'; resolve(2); };
-        });
-    ",
+        include_str!("cases/namespace_then_assimilation.js"),
     )];
     let loader = Loader::default();
     let policy = Policy::default();
     let realm = Realm::new(&host, &policy);
     script(
         &realm,
-        r"let received, trace=''; import('\ud800').then(v => { trace+='D'; received=v; })",
+        include_str!("cases/namespace_then_assimilation_2.js"),
     );
     assert!(run(pin!(realm.run_next_module_job(&programs, &loader))).unwrap());
-    assert_eq!(script(&realm, "received"), Value::Undefined);
-    let finished = "trace === 'MATD' && received === 2";
+    assert_eq!(
+        script(
+            &realm,
+            include_str!("cases/namespace_then_assimilation_3.js")
+        ),
+        Value::Undefined
+    );
+    let finished = include_str!("cases/namespace_then_assimilation_4.js");
     let target = Services::new();
     target.enabled.set(false);
     loop {
@@ -1089,38 +1145,39 @@ fn guest_rejection_and_failed_evaluation() {
     let broken = [
         program(
             Goal::Module,
-            "import {missing} from 'leaf'; globalThis.effects++",
+            include_str!("cases/guest_rejection_and_failed_evaluation.js"),
         ),
-        program(Goal::Module, "export let other; globalThis.effects++"),
+        program(
+            Goal::Module,
+            include_str!("cases/guest_rejection_and_failed_evaluation_2.js"),
+        ),
     ];
     script(
         &realm,
-        "
-        globalThis.effects=0;
-        let a,b,load=s=>import(s);
-        load('syntax').catch(e=>a=e);
-        load('dep').catch(e=>b=e);
-    ",
+        include_str!("cases/guest_rejection_and_failed_evaluation_3.js"),
     );
     drain(&realm, &broken, &loader);
     assert_eq!(
         script(
             &realm,
-            "effects===0 && a instanceof SyntaxError && b instanceof SyntaxError"
+            include_str!("cases/guest_rejection_and_failed_evaluation_4.js")
         ),
         Value::Boolean(true)
     );
     let throws = [program(
         Goal::Module,
-        "globalThis.effects++; throw { reason:7 }",
+        include_str!("cases/guest_rejection_and_failed_evaluation_5.js"),
     )];
     script(
         &realm,
-        "load('dep').catch(e=>a=e);load('dep').catch(e=>b=e)",
+        include_str!("cases/guest_rejection_and_failed_evaluation_6.js"),
     );
     drain(&realm, &throws, &loader);
     assert_eq!(
-        script(&realm, "effects===1 && a===b && b.reason===7"),
+        script(
+            &realm,
+            include_str!("cases/guest_rejection_and_failed_evaluation_7.js")
+        ),
         Value::Boolean(true)
     );
 }
@@ -1129,12 +1186,18 @@ fn guest_rejection_and_failed_evaluation() {
 /// original request intact. A suspended operation excludes host re-entry.
 #[test]
 fn suspended_resolver_reentry_and_retry() {
-    let programs = [program(Goal::Module, "export const n=1")];
+    let programs = [program(
+        Goal::Module,
+        include_str!("cases/suspended_resolver_reentry_and_retry.js"),
+    )];
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Services::new();
         let loader = Loader::default();
         let realm = Realm::new(&host, &policy);
-        script(&realm, "let got; import('dep').then(m=>got=m.n)");
+        script(
+            &realm,
+            include_str!("cases/suspended_resolver_reentry_and_retry_2.js"),
+        );
         let mut cx = Context::from_waker(Waker::noop());
         loader.fail.store(true, Relaxed);
         let Err(ExecutionError::Fault(Fault::Host(error))) =
@@ -1166,8 +1229,17 @@ fn suspended_resolver_reentry_and_retry() {
         }
         assert_eq!(realm.pending_module(|_| ()).unwrap(), Some(()));
         drain(&realm, &programs, &loader);
-        assert_eq!(script(&realm, "got"), Value::Number(1.0));
-        script(&realm, "import('dep')");
+        assert_eq!(
+            script(
+                &realm,
+                include_str!("cases/suspended_resolver_reentry_and_retry_3.js")
+            ),
+            Value::Number(1.0)
+        );
+        script(
+            &realm,
+            include_str!("cases/restore_requires_a_fresh_grant.js"),
+        );
         loader.suspend.store(true, Relaxed);
         let mut future = pin!(realm.run_next_module_job(&programs, &loader));
         assert!(future.as_mut().poll(&mut cx).is_pending());
@@ -1182,12 +1254,18 @@ fn suspended_resolver_reentry_and_retry() {
 /// Switching providers affects the next realm, not a suspended job.
 #[test]
 fn replacing_the_import_provider() {
-    let programs = [program(Goal::Module, "globalThis.loads++")];
+    let programs = [program(
+        Goal::Module,
+        include_str!("cases/replacing_the_import_provider.js"),
+    )];
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Services::new();
         let realm = Realm::new(&host, &policy);
         let loader = Loader::default();
-        script(&realm, "globalThis.loads = 0; import('dep')");
+        script(
+            &realm,
+            include_str!("cases/replacing_the_import_provider_2.js"),
+        );
         loader.suspend.store(true, Relaxed);
         let mut job = pin!(realm.run_next_module_job(&programs, &loader));
         let mut cx = Context::from_waker(Waker::noop());
@@ -1195,7 +1273,13 @@ fn replacing_the_import_provider() {
         host.replaced.store(true, Relaxed);
         assert!(run(job).unwrap());
         drain(&realm, &programs, &loader);
-        assert_eq!(script(&realm, "loads"), Value::Number(1.0));
+        assert_eq!(
+            script(
+                &realm,
+                include_str!("cases/replacing_the_import_provider_3.js")
+            ),
+            Value::Number(1.0)
+        );
     }
 }
 
@@ -1203,14 +1287,23 @@ fn replacing_the_import_provider() {
 #[test]
 fn import_permission_through_linking() {
     let programs = [
-        program(Goal::Module, "import 'self'; export {x} from 'leaf'"),
-        program(Goal::Module, "export const x=42"),
+        program(
+            Goal::Module,
+            include_str!("cases/import_permission_through_linking.js"),
+        ),
+        program(
+            Goal::Module,
+            include_str!("cases/import_permission_is_fixed_across_fuel_waits.js"),
+        ),
     ];
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Services::new();
         let loader = Loader::default();
         let realm = Realm::new(&host, &policy);
-        script(&realm, "let got; import('dep').then(m=>got=m.x)");
+        script(
+            &realm,
+            include_str!("cases/import_permission_through_linking_2.js"),
+        );
         loader.suspend_link.store(true, Relaxed);
         let mut job = pin!(realm.run_next_module_job(&programs, &loader));
         let mut cx = Context::from_waker(Waker::noop());
@@ -1219,7 +1312,13 @@ fn import_permission_through_linking() {
         assert!(run(job).unwrap());
         drain(&realm, &programs, &loader);
         assert_eq!(loader.links.load(Relaxed), 2);
-        assert_eq!(script(&realm, "got"), Value::Number(42.0));
+        assert_eq!(
+            script(
+                &realm,
+                include_str!("cases/suspended_resolver_reentry_and_retry_3.js")
+            ),
+            Value::Number(42.0)
+        );
     }
 }
 
@@ -1228,8 +1327,14 @@ fn import_permission_through_linking() {
 #[test]
 fn module_limit_counts_reachable_programs() {
     let records = [
-        program(Goal::Module, "export {x} from 'leaf'"),
-        program(Goal::Module, "export const x=42"),
+        program(
+            Goal::Module,
+            include_str!("cases/cached_import_requires_the_original_dependencies.js"),
+        ),
+        program(
+            Goal::Module,
+            include_str!("cases/import_permission_is_fixed_across_fuel_waits.js"),
+        ),
     ];
     let host = Services::new();
     let loader = Loader::default();
@@ -1239,7 +1344,7 @@ fn module_limit_counts_reachable_programs() {
             let realm = Realm::new(&host, &policy);
             script(
                 &realm,
-                "let got; import('dep'); import('dep').then(m=>got=m.x)",
+                include_str!("cases/module_limit_counts_reachable_programs.js"),
             );
             if count < 2 {
                 assert!(matches!(
@@ -1248,7 +1353,13 @@ fn module_limit_counts_reachable_programs() {
                 ));
             } else {
                 drain(&realm, &records, &loader);
-                assert_eq!(script(&realm, "got"), Value::Number(42.0));
+                assert_eq!(
+                    script(
+                        &realm,
+                        include_str!("cases/suspended_resolver_reentry_and_retry_3.js")
+                    ),
+                    Value::Number(42.0)
+                );
             }
         }
     }
@@ -1282,7 +1393,10 @@ fn compare(live: &Realm<'_, Services>, restored: &Realm<'_, Services>, encoding:
 /// before its module. Restore keeps the original FIFO, snapshot and fuel.
 #[test]
 fn shared_delivery_restore_work() {
-    let programs = [program(Goal::Module, "export const n = 42")];
+    let programs = [program(
+        Goal::Module,
+        include_str!("cases/shared_delivery_restore_work.js"),
+    )];
     let measure = |scopes, deliveries| {
         let host = Services::new();
         let loader = Loader::default();
@@ -1291,11 +1405,9 @@ fn shared_delivery_restore_work() {
         script(
             &realm,
             &format!(
-                "let capture, next = 0;
-                 for (let i = 0; i < {scopes}; i++) capture = () => i;
-                 for (let i = 0; i < {deliveries}; i++) {{
-                     import('dep').then(m => {{ if (i === next && m.n === 42) ++next; }});
-                 }}"
+                include_str!("cases/shared_delivery_restore_work.js.in"),
+                scopes = scopes,
+                deliveries = deliveries
             ),
         );
         for _ in 0..deliveries {
@@ -1317,7 +1429,13 @@ fn shared_delivery_restore_work() {
             assert!(run_job(&copy).unwrap());
         }
         assert!(!run_job(&copy).unwrap());
-        assert_eq!(script(&copy, "next"), Value::Number(f64::from(deliveries)));
+        assert_eq!(
+            script(
+                &copy,
+                include_str!("cases/shared_delivery_restore_work_2.js")
+            ),
+            Value::Number(f64::from(deliveries))
+        );
         checks
     };
     // Subtract the cost of the same queue without the unrelated prefix.
@@ -1331,7 +1449,7 @@ fn shared_delivery_restore_work() {
 fn import_awaits_shared_notification() {
     let programs = [program(
         Goal::Module,
-        "log+='M'; export const result=await Atomics.waitAsync(view,0,0).value; log+='R';",
+        include_str!("cases/import_awaits_shared_notification.js"),
     )];
     for policy in [Policy::default(), Policy::permissive()] {
         for encoding in [Encoding::Fixed, Encoding::Varint] {
@@ -1339,10 +1457,7 @@ fn import_awaits_shared_notification() {
             let live = Realm::new(&host, &policy);
             script(
                 &live,
-                "var view=new Int32Array(new SharedArrayBuffer(4)), log='', first, second;
-                 import('dep').then(m=>{first=m; log+='A';});
-                 import('dep').then(m=>{second=m; log+='B';});
-                 Promise.resolve().then(()=>{log+='P';});",
+                include_str!("cases/import_awaits_shared_notification_2.js"),
             );
             let loader = Loader::default();
             assert!(run_load(&live, &programs, &loader).unwrap());
@@ -1359,7 +1474,10 @@ fn import_awaits_shared_notification() {
             for instance in [&live, &restored] {
                 loader.deny.store(true, Relaxed);
                 assert_eq!(
-                    script(instance, "Atomics.notify(new Int32Array(view.buffer),0)"),
+                    script(
+                        instance,
+                        include_str!("cases/import_awaits_shared_notification_3.js")
+                    ),
                     Value::Number(1.0)
                 );
                 for result in [run_load(instance, &programs, &loader), run_job(instance)] {
@@ -1375,7 +1493,7 @@ fn import_awaits_shared_notification() {
                 assert_eq!(
                     script(
                         instance,
-                        "log==='MPRAB' && first===second && first.result==='ok'"
+                        include_str!("cases/import_awaits_shared_notification_4.js")
                     ),
                     Value::Boolean(true)
                 );
@@ -1392,7 +1510,7 @@ fn import_awaits_shared_notification() {
 fn asynchronous_imports_share_one_evaluation() {
     let programs = [program(
         Goal::Module,
-        "globalThis.calls++; export const n=await new Promise(r=>{globalThis.wake=r;});",
+        include_str!("cases/asynchronous_imports_share_one_evaluation.js"),
     )];
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Services::new();
@@ -1400,12 +1518,14 @@ fn asynchronous_imports_share_one_evaluation() {
         let realm = Realm::new(&host, &policy);
         let Value::Object(p) = script(
             &realm,
-            "globalThis.calls=0; const get=()=>import('dep');
-             const p=get(),q=get(); let seen; p.then(m=>{seen=m.n;}); p",
+            include_str!("cases/asynchronous_imports_share_one_evaluation_2.js"),
         ) else {
             panic!("missing import promise")
         };
-        let Value::Object(q) = script(&realm, "q") else {
+        let Value::Object(q) = script(
+            &realm,
+            include_str!("cases/asynchronous_imports_share_one_evaluation_3.js"),
+        ) else {
             panic!("missing second promise")
         };
         assert!(run_load(&realm, &programs, &loader).unwrap());
@@ -1417,10 +1537,16 @@ fn asynchronous_imports_share_one_evaluation() {
             )))
         ));
         loader.deny.store(false, Relaxed);
-        script(&realm, "Promise.prototype.then=()=>{ throw 17; }");
+        script(
+            &realm,
+            include_str!("cases/asynchronous_imports_share_one_evaluation_4.js"),
+        );
         assert!(run_load(&realm, &programs, &loader).unwrap());
         assert!(!run_job(&realm).unwrap());
-        script(&realm, "wake(42)");
+        script(
+            &realm,
+            include_str!("cases/asynchronous_imports_share_one_evaluation_5.js"),
+        );
         // Resume the body, then settle its top-level evaluation promise.
         for _ in 0..2 {
             assert!(run_job(&realm).unwrap());
@@ -1432,10 +1558,25 @@ fn asynchronous_imports_share_one_evaluation() {
         assert_eq!(realm.promise_result(q).unwrap(), None);
         assert!(run_job(&realm).unwrap());
         assert_eq!(realm.promise_result(q).unwrap(), Some(namespace));
-        assert_eq!(script(&realm, "seen"), Value::Undefined);
+        assert_eq!(
+            script(
+                &realm,
+                include_str!("cases/pending_request_is_lazy_and_owned_2.js")
+            ),
+            Value::Undefined
+        );
         assert!(run_job(&realm).unwrap());
-        assert_eq!(script(&realm, "seen"), Value::Number(42.0));
-        let Value::Object(third) = script(&realm, "get()") else {
+        assert_eq!(
+            script(
+                &realm,
+                include_str!("cases/pending_request_is_lazy_and_owned_2.js")
+            ),
+            Value::Number(42.0)
+        );
+        let Value::Object(third) = script(
+            &realm,
+            include_str!("cases/asynchronous_imports_share_one_evaluation_6.js"),
+        ) else {
             panic!("missing third promise")
         };
         assert!(run_load(&realm, &programs, &loader).unwrap());
@@ -1443,7 +1584,13 @@ fn asynchronous_imports_share_one_evaluation() {
         assert!(run_job(&realm).unwrap());
         assert_eq!(realm.promise_result(third).unwrap(), Some(namespace));
         assert_eq!(loader.calls.load(Relaxed), 4);
-        assert_eq!(script(&realm, "calls"), Value::Number(1.0));
+        assert_eq!(
+            script(
+                &realm,
+                include_str!("cases/asynchronous_imports_share_one_evaluation_7.js")
+            ),
+            Value::Number(1.0)
+        );
         assert!(!run_job(&realm).unwrap());
     }
 }
@@ -1457,11 +1604,12 @@ fn asynchronous_import_reads_live_then_once() {
     let realm = Realm::new(&host, &Policy::default());
     let programs = [program(
         Goal::Module,
-        "export let then=r=>r(11); await 0;
-         Promise.resolve().then(()=>{then=r=>r(22);});
-         globalThis.change=()=>{then=r=>r(33);};",
+        include_str!("cases/asynchronous_import_reads_live_then_once.js"),
     )];
-    let Value::Object(p) = script(&realm, "import('dep')") else {
+    let Value::Object(p) = script(
+        &realm,
+        include_str!("cases/restore_requires_a_fresh_grant.js"),
+    ) else {
         panic!("missing promise")
     };
     assert!(run_load(&realm, &programs, &loader).unwrap());
@@ -1470,7 +1618,10 @@ fn asynchronous_import_reads_live_then_once() {
         assert!(run_job(&realm).unwrap());
         assert_eq!(realm.promise_result(p).unwrap(), None);
     }
-    script(&realm, "change()");
+    script(
+        &realm,
+        include_str!("cases/asynchronous_import_reads_live_then_once_2.js"),
+    );
     assert!(run_job(&realm).unwrap());
     assert_eq!(realm.promise_result(p).unwrap(), Some(Value::Number(22.0)));
     assert!(!run_job(&realm).unwrap());
@@ -1481,22 +1632,28 @@ fn asynchronous_import_reads_live_then_once() {
 #[test]
 fn asynchronous_import_rejections() {
     for body in [
-        "if(false) await 0; throw marker;",
-        "await Promise.reject(marker);",
+        include_str!("cases/asynchronous_import_rejections.js"),
+        include_str!("cases/asynchronous_import_rejections_2.js"),
     ] {
         let programs = [program(
             Goal::Module,
-            &format!("globalThis.calls++; {body}"),
+            &format!(
+                include_str!("cases/asynchronous_import_rejections.js.in"),
+                body = body
+            ),
         )];
         let host = Services::new();
         let loader = Loader::default();
         let realm = Realm::new(&host, &Policy::default());
         let reason = script(
             &realm,
-            "globalThis.calls=0; const get=()=>import('dep'); globalThis.marker={}",
+            include_str!("cases/asynchronous_import_rejections_3.js"),
         );
         for _ in 0..2 {
-            let Value::Object(p) = script(&realm, "get()") else {
+            let Value::Object(p) = script(
+                &realm,
+                include_str!("cases/asynchronous_imports_share_one_evaluation_6.js"),
+            ) else {
                 panic!("missing promise")
             };
             assert!(run_load(&realm, &programs, &loader).unwrap());
@@ -1506,7 +1663,13 @@ fn asynchronous_import_rejections() {
                 matches!(realm.promise_result(p), Err(ExecutionError::Exception(v)) if v == reason)
             );
         }
-        assert_eq!(script(&realm, "calls"), Value::Number(1.0));
+        assert_eq!(
+            script(
+                &realm,
+                include_str!("cases/asynchronous_imports_share_one_evaluation_7.js")
+            ),
+            Value::Number(1.0)
+        );
     }
 }
 
@@ -1516,7 +1679,7 @@ fn asynchronous_import_rejections() {
 fn asynchronous_import_quota() {
     let programs = [program(
         Goal::Module,
-        "try {await new Promise(r=>{globalThis.wake=r;});} catch(e){}",
+        include_str!("cases/asynchronous_import_quota.js"),
     )];
     let host = Services::new();
     let loader = Loader::default();
@@ -1524,9 +1687,12 @@ fn asynchronous_import_quota() {
         for count in [1, 2] {
             policy.set(Resource::Jobs, Limit::Finite(count));
             let realm = Realm::new(&host, &policy);
-            script(&realm, "const get=()=>import('dep')");
+            script(&realm, include_str!("cases/asynchronous_import_quota_2.js"));
             for _ in 0..2 {
-                script(&realm, "get()");
+                script(
+                    &realm,
+                    include_str!("cases/asynchronous_imports_share_one_evaluation_6.js"),
+                );
                 assert!(run_load(&realm, &programs, &loader).unwrap());
             }
             if count == 2 {
@@ -1542,7 +1708,7 @@ fn asynchronous_import_quota() {
                         &mut out.input()
                     )))
                     .unwrap();
-                    script(&copy, "wake()");
+                    script(&copy, include_str!("cases/asynchronous_import_quota_3.js"));
                     assert!(run_job(&copy).unwrap());
                     assert!(matches!(
                         run_job(&copy),
@@ -1550,7 +1716,7 @@ fn asynchronous_import_quota() {
                     ));
                 }
             }
-            script(&realm, "wake()");
+            script(&realm, include_str!("cases/asynchronous_import_quota_3.js"));
             assert!(run_job(&realm).unwrap());
             let result = run_job(&realm);
             if count == 1 {
@@ -1577,22 +1743,29 @@ fn asynchronous_import_snapshots() {
     let other = Services::new();
     other.enabled.set(false);
     let loader = Loader::default();
-    for tail in ["export const n=42;", "throw reason;"] {
+    for tail in [
+        include_str!("cases/asynchronous_import_snapshots.js"),
+        include_str!("cases/asynchronous_import_snapshots_2.js"),
+    ] {
         let programs = [program(
             Goal::Module,
-            &format!("globalThis.calls++; await new Promise(r=>{{globalThis.wake=r;}}); {tail}"),
+            &format!(
+                include_str!("cases/asynchronous_import_snapshots.js.in"),
+                tail = tail
+            ),
         )];
         for policy in [Policy::default(), Policy::permissive()] {
             for encoding in [Encoding::Fixed, Encoding::Varint] {
                 let realm = Realm::new(&host, &policy);
                 script(
                     &realm,
-                    "globalThis.calls=0; globalThis.reason={};
-                     const get=()=>import('dep'); let a,b;
-                     const got=x=>{a=x;}; get().then(got,got);",
+                    include_str!("cases/asynchronous_import_snapshots_3.js"),
                 );
                 assert!(run_load(&realm, &programs, &loader).unwrap());
-                script(&realm, "const next=x=>{b=x;}; get().then(next,next);");
+                script(
+                    &realm,
+                    include_str!("cases/asynchronous_import_snapshots_4.js"),
+                );
                 assert!(run_load(&realm, &programs, &loader).unwrap());
                 for turn in 0..7 {
                     let mut out = Output::new(encoding);
@@ -1607,7 +1780,10 @@ fn asynchronous_import_snapshots() {
                     for instance in [&realm, &copy] {
                         if turn == 0 {
                             assert!(!run_job(instance).unwrap());
-                            script(instance, "wake()");
+                            script(
+                                instance,
+                                include_str!("cases/asynchronous_import_quota_3.js"),
+                            );
                         } else {
                             assert!(run_job(instance).unwrap());
                         }
@@ -1616,12 +1792,18 @@ fn asynchronous_import_snapshots() {
                 }
                 assert!(!run_job(&realm).unwrap());
                 let condition = if tail.starts_with("throw") {
-                    "a===reason"
+                    include_str!("cases/asynchronous_import_snapshots_5.js")
                 } else {
-                    "a.n===42"
+                    include_str!("cases/asynchronous_import_snapshots_6.js")
                 };
                 assert_eq!(
-                    script(&realm, &format!("calls===1 && a===b && {condition}")),
+                    script(
+                        &realm,
+                        &format!(
+                            include_str!("cases/asynchronous_import_snapshots_2.js.in"),
+                            condition = condition
+                        )
+                    ),
                     Value::Boolean(true)
                 );
             }
@@ -1631,36 +1813,18 @@ fn asynchronous_import_snapshots() {
 
 fn pending_cycle(realm: &Realm<'_, Services>, n: u32) -> [Program<Vec<u8>>; 2] {
     let programs = [
-        program(
-            Goal::Module,
-            "import * as leaf from 'leaf'; export {leaf};
-             export let count = start; export function bump() { return ++count; }
-             globalThis.link = leaf; effects += 'M';
-             await new Promise(r => { globalThis.wake = r; });
-             leaf.root.bump(); effects += 'R';",
-        ),
-        program(
-            Goal::Module,
-            "export * as root from 'self'; export {count as alias} from 'self';",
-        ),
+        program(Goal::Module, include_str!("cases/pending_cycle.js")),
+        program(Goal::Module, include_str!("cases/pending_cycle_2.js")),
     ];
     script(
         realm,
-        &format!(
-            "var start = {n}, effects = '', first, second;
-             const load = () => import('dep');
-             load().then(m => {{ first = m; effects += 'A'; }});
-             load().then(m => {{ second = m; effects += 'B'; }});"
-        ),
+        &format!(include_str!("cases/pending_cycle.js.in"), n = n),
     );
     let loader = Loader::default();
     assert!(run_load(realm, &programs, &loader).unwrap());
     assert_eq!(loader.calls.load(Relaxed), 1);
     assert_eq!(
-        script(
-            realm,
-            "effects === 'M' && link.root.leaf === link && link.alias === start"
-        ),
+        script(realm, include_str!("cases/pending_cycle_3.js")),
         Value::Boolean(true)
     );
     programs
@@ -1718,7 +1882,10 @@ fn restored_cyclic_imports() {
             .unwrap();
             for instance in [&live, &copy] {
                 let loader = Loader::default();
-                let changed = [program(Goal::Module, "effects += 'X'")];
+                let changed = [program(
+                    Goal::Module,
+                    include_str!("cases/restored_cyclic_imports.js"),
+                )];
                 assert!(matches!(
                     run_load(instance, &changed, &loader),
                     Err(ExecutionError::Fault(Fault::InvalidState))
@@ -1729,11 +1896,7 @@ fn restored_cyclic_imports() {
 
                 assert!(!run_job(instance).unwrap());
                 assert_eq!(
-                    script(
-                        instance,
-                        "wake(); effects === 'M' && link.root.bump() === 41 &&
-                         link.alias === 41 && !Reflect.set(link, 'alias', 17)"
-                    ),
+                    script(instance, include_str!("cases/restored_cyclic_imports_2.js")),
                     Value::Boolean(true)
                 );
             }
@@ -1757,12 +1920,7 @@ fn restored_cyclic_imports() {
                 drain(instance, &[], &loader);
                 assert_eq!(loader.calls.load(Relaxed), 0);
                 assert_eq!(
-                    script(
-                        instance,
-                        "effects === 'MRAB' && first === second && link.root === first &&
-                         first.leaf === link && first.count === 42 && link.alias === 42 &&
-                         link.root.bump() === 43 && second.leaf.alias === 43"
-                    ),
+                    script(instance, include_str!("cases/restored_cyclic_imports_3.js")),
                     Value::Boolean(true)
                 );
             }
@@ -1826,7 +1984,13 @@ fn cyclic_module_image_binding() {
                     Err(SnapshotError::Codec(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof
                 ));
                 let restored = open(bytes).unwrap();
-                assert_eq!(script(&restored, "link.alias"), Value::Number(value));
+                assert_eq!(
+                    script(
+                        &restored,
+                        include_str!("cases/cyclic_module_image_binding.js")
+                    ),
+                    Value::Number(value)
+                );
             }
         }
     }
@@ -1841,13 +2005,22 @@ fn asynchronous_import_link_validation() {
     let loader = Loader::default();
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&host, &policy);
-        let Value::Object(a) = script(&realm, "import('dep')") else {
+        let Value::Object(a) = script(
+            &realm,
+            include_str!("cases/restore_requires_a_fresh_grant.js"),
+        ) else {
             panic!("missing import")
         };
-        let Value::Object(b) = script(&realm, r"import('\ud800')") else {
+        let Value::Object(b) = script(
+            &realm,
+            include_str!("cases/asynchronous_import_link_validation.js"),
+        ) else {
             panic!("missing import")
         };
-        for source in ["export const a=await 0;", "export const b=await 1;"] {
+        for source in [
+            include_str!("cases/asynchronous_import_link_validation_2.js"),
+            include_str!("cases/asynchronous_import_link_validation_3.js"),
+        ] {
             assert!(run_load(&realm, &[program(Goal::Module, source)], &loader).unwrap());
         }
         for ready in [false, true] {
@@ -1960,7 +2133,7 @@ fn bounded_module_stack() {
 fn import_permission_at_admission() {
     let code = program(
         Goal::Script,
-        "try { import('dep'); true } catch(e) { false }",
+        include_str!("cases/import_permission_at_admission.js"),
     );
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Services::new();
@@ -1979,27 +2152,46 @@ fn import_permission_at_admission() {
 /// guest outcome of a completed import and requires consent to reuse it.
 #[test]
 fn restored_evaluations_reuse_namespaces_and_thrown_values() {
-    let setup = r"
-        globalThis.effects = 0;
-        let status = '', results = [];
-        const load = () => import('dep').then(
-            value => { status += '+'; results.push(value); },
-            reason => { status += '-'; results.push(reason); });
-        load();
-    ";
+    let setup = include_str!("cases/restored_evaluations_reuse_namespaces_and_thrown_values.js");
     for (body, status, check) in [
         (
-            "export let n=42; export function inc(){n++}",
+            include_str!("cases/restored_evaluations_reuse_namespaces_and_thrown_values_2.js"),
             "++",
-            "first.inc(); second.n===43",
+            include_str!("cases/restored_evaluations_reuse_namespaces_and_thrown_values_3.js"),
         ),
-        ("throw -0", "--", "Object.is(first,-0)"),
-        ("throw NaN", "--", "Number.isNaN(first)"),
-        ("throw 1099511627776n", "--", "first===1099511627776n"),
-        ("throw { n:42 }", "--", "first.n===42"),
-        ("throw Symbol('reason')", "--", "typeof first==='symbol'"),
+        (
+            include_str!("cases/restored_evaluations_reuse_namespaces_and_thrown_values_4.js"),
+            "--",
+            include_str!("cases/restored_evaluations_reuse_namespaces_and_thrown_values_5.js"),
+        ),
+        (
+            include_str!("cases/restored_evaluations_reuse_namespaces_and_thrown_values_6.js"),
+            "--",
+            include_str!("cases/restored_evaluations_reuse_namespaces_and_thrown_values_7.js"),
+        ),
+        (
+            include_str!("cases/restored_evaluations_reuse_namespaces_and_thrown_values_8.js"),
+            "--",
+            include_str!("cases/restored_evaluations_reuse_namespaces_and_thrown_values_9.js"),
+        ),
+        (
+            include_str!("cases/restored_evaluations_reuse_namespaces_and_thrown_values_10.js"),
+            "--",
+            include_str!("cases/restored_evaluations_reuse_namespaces_and_thrown_values_11.js"),
+        ),
+        (
+            include_str!("cases/restored_evaluations_reuse_namespaces_and_thrown_values_12.js"),
+            "--",
+            include_str!("cases/restored_evaluations_reuse_namespaces_and_thrown_values_13.js"),
+        ),
     ] {
-        let registry = [program(Goal::Module, &format!("effects++; {body}"))];
+        let registry = [program(
+            Goal::Module,
+            &format!(
+                include_str!("cases/restored_evaluations_reuse_namespaces_and_thrown_values.js.in"),
+                body = body
+            ),
+        )];
         for policy in [Policy::default(), Policy::permissive()] {
             let host = Services::new();
             let initial = Realm::new(&host, &policy);
@@ -2025,7 +2217,12 @@ fn restored_evaluations_reuse_namespaces_and_thrown_values() {
                     .unwrap();
                     let fresh = Loader::default();
                     drain(&restored, &registry, &fresh);
-                    script(&restored, "load()");
+                    script(
+                        &restored,
+                        include_str!(
+                            "cases/restored_evaluations_reuse_namespaces_and_thrown_values_14.js"
+                        ),
+                    );
                     fresh.deny.store(true, Relaxed);
                     assert!(matches!(
                         run(pin!(restored.run_next_module_job(&registry, &fresh))),
@@ -2038,8 +2235,10 @@ fn restored_evaluations_reuse_namespaces_and_thrown_values() {
                     drain(&restored, &registry, &fresh);
                     assert_eq!(fresh.calls.load(Relaxed), 2);
                     let expect = format!(
-                        "let first = results[0], second = results[1];
-                         effects === 1 && status === '{status}' && Object.is(first,second)"
+                        include_str!(
+                            "cases/restored_evaluations_reuse_namespaces_and_thrown_values_2.js.in"
+                        ),
+                        status = status
                     );
                     assert_eq!(script(&restored, &expect), Value::Boolean(true), "{body}");
                     assert_eq!(script(&restored, check), Value::Boolean(true), "{body}");
@@ -2058,20 +2257,40 @@ fn settled_imports_require_their_evaluation_shape() {
     let host = Services::new();
     let loader = Loader::default();
     for (source, started, bypassed) in [
-        ("if(false) await 0; export let n=1;", true, false),
-        ("await 0; throw 13;", true, false),
-        ("export async function nested(){await 0;}", false, false),
-        ("import 'leaf'; await 0;", false, true),
+        (
+            include_str!("cases/settled_imports_require_their_evaluation_shape.js"),
+            true,
+            false,
+        ),
+        (
+            include_str!("cases/settled_imports_require_their_evaluation_shape_2.js"),
+            true,
+            false,
+        ),
+        (
+            include_str!("cases/settled_imports_require_their_evaluation_shape_3.js"),
+            false,
+            false,
+        ),
+        (
+            include_str!("cases/settled_imports_require_their_evaluation_shape_4.js"),
+            false,
+            true,
+        ),
     ] {
         let registry = [
             program(Goal::Module, source),
-            program(Goal::Module, "throw 23;"),
+            program(
+                Goal::Module,
+                include_str!("cases/settled_imports_require_their_evaluation_shape_5.js"),
+            ),
         ];
         for policy in [Policy::default(), Policy::permissive()] {
             let realm = Realm::new(&host, &policy);
-            let Value::Object(other) =
-                script(&realm, "var ticket=import('dep'); Promise.resolve()")
-            else {
+            let Value::Object(other) = script(
+                &realm,
+                include_str!("cases/settled_imports_require_their_evaluation_shape_6.js"),
+            ) else {
                 panic!("missing fulfilled promise")
             };
             drain(&realm, &registry, &loader);
@@ -2150,16 +2369,15 @@ fn settled_imports_require_their_evaluation_shape() {
 /// A resolver returning script code cannot consume the request either.
 #[test]
 fn typed_import_snapshots() {
-    let registry = [program(Goal::Module, "export default {}")];
-    let wrong_goal = [program(Goal::Script, "throw 42")];
-    let body = r"
-        let result;
-        Promise.all([
-            import('dep', {with:{type:'\uD800'}}),
-            import('dep'),
-            import('dep', {with:{type:'\uD800'}})
-        ]).then(([a,b,c]) => {result = a !== b && a === c;});
-    ";
+    let registry = [program(
+        Goal::Module,
+        include_str!("cases/typed_import_snapshots.js"),
+    )];
+    let wrong_goal = [program(
+        Goal::Script,
+        include_str!("cases/typed_import_snapshots_2.js"),
+    )];
+    let body = include_str!("cases/typed_import_snapshots_3.js");
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         let policy = Policy::default();
         let host = Services::new();
@@ -2213,7 +2431,10 @@ fn typed_import_snapshots() {
             assert!(run_load(&realm, &registry, &loader).unwrap());
         }
         drain(&realm, &registry, &loader);
-        assert_eq!(script(&realm, "result"), Value::Boolean(true));
+        assert_eq!(
+            script(&realm, include_str!("cases/typed_import_snapshots_4.js")),
+            Value::Boolean(true)
+        );
         assert_eq!(loader.calls.load(Relaxed), 3);
     }
 }
@@ -2225,11 +2446,11 @@ fn shared_graph_snapshots() {
     let registry = [
         program(
             Goal::Module,
-            "globalThis.loads++; export let x=1; export function inc(){x++}",
+            include_str!("cases/shared_graph_snapshots.js"),
         ),
         program(
             Goal::Module,
-            "import * as ns from 'self'; globalThis.ns=ns;",
+            include_str!("cases/shared_graph_snapshots_2.js"),
         ),
     ];
     for encoding in [Encoding::Fixed, Encoding::Varint] {
@@ -2240,12 +2461,9 @@ fn shared_graph_snapshots() {
             shared: true,
             ..Loader::default()
         };
-        script(&realm, "globalThis.loads=0");
+        script(&realm, include_str!("cases/shared_graph_snapshots_3.js"));
         run(pin!(realm.execute_module(ModuleKey(1), &registry, &loader))).unwrap();
-        script(
-            &realm,
-            "import('dep').then(m => {m.inc(); globalThis.same=m===ns})",
-        );
+        script(&realm, include_str!("cases/shared_graph_snapshots_4.js"));
         let mut image = Output::new(encoding);
         let checkpoint = realm.snapshot(&mut image).unwrap();
         let copy = run(pin!(Realm::restore(
@@ -2264,14 +2482,17 @@ fn shared_graph_snapshots() {
                 )))
             ));
             loader.deny.store(false, Relaxed);
-            let wrong = [program(Goal::Module, "globalThis.loads++")];
+            let wrong = [program(
+                Goal::Module,
+                include_str!("cases/replacing_the_import_provider.js"),
+            )];
             assert!(matches!(
                 run_load(r, &wrong, &loader),
                 Err(ExecutionError::Fault(Fault::InvalidState))
             ));
             drain(r, &registry, &loader);
             assert_eq!(
-                script(r, "same && loads===1 && ns.x===2"),
+                script(r, include_str!("cases/shared_graph_snapshots_5.js")),
                 Value::Boolean(true)
             );
         }
@@ -2290,23 +2511,21 @@ fn granted_static_requests_retain_their_identity() {
         ..Loader::default()
     };
     let registry = [
-        program(Goal::Module, "globalThis.loads++; export let count=1;"),
-        program(Goal::Module, "export const other=2;"),
         program(
             Goal::Module,
-            r"
-            import 'leaf';
-            import 'dep' with { type:'text', mode:'one' };
-            import 'dep' with { mode:'text' };
-            import 'dep' with { type:'json' };
-            import * as original from 'dep';
-            import 'd\u0065p' with { type:'text' };
-            Promise.all([import('dep', {with: {type:'text'}}), import('dep')])
-                .then(([a,b]) => globalThis.same = a===original && b===original);",
+            include_str!("cases/granted_static_requests_retain_their_identity.js"),
+        ),
+        program(
+            Goal::Module,
+            include_str!("cases/granted_static_requests_retain_their_identity_2.js"),
+        ),
+        program(
+            Goal::Module,
+            include_str!("cases/granted_static_requests_retain_their_identity_3.js"),
         ),
     ];
     let realm = Realm::new(&host, &policy);
-    script(&realm, "globalThis.loads=0");
+    script(&realm, include_str!("cases/shared_graph_snapshots_3.js"));
     for _ in 0..2 {
         run(pin!(realm.execute_module(ModuleKey(2), &registry, &loader))).unwrap();
     }
@@ -2327,7 +2546,13 @@ fn granted_static_requests_retain_their_identity() {
         ));
         assert_eq!(no_identity.calls.load(Relaxed), 1);
         drain(r, &registry, &loader);
-        assert_eq!(script(r, "same && loads===1"), Value::Boolean(true));
+        assert_eq!(
+            script(
+                r,
+                include_str!("cases/granted_static_requests_retain_their_identity_4.js")
+            ),
+            Value::Boolean(true)
+        );
     }
     assert_eq!(loader.calls.load(Relaxed), 4);
 }
@@ -2337,8 +2562,14 @@ fn granted_static_requests_retain_their_identity() {
 #[test]
 fn failed_shared_modules_keep_the_reason() {
     let registry = [
-        program(Goal::Module, "effects++; throw token;"),
-        program(Goal::Module, "import 'self'; effects+=10;"),
+        program(
+            Goal::Module,
+            include_str!("cases/failed_shared_modules_keep_the_reason.js"),
+        ),
+        program(
+            Goal::Module,
+            include_str!("cases/failed_shared_modules_keep_the_reason_2.js"),
+        ),
     ];
     let loader = Loader {
         shared: true,
@@ -2347,7 +2578,10 @@ fn failed_shared_modules_keep_the_reason() {
     let host = Services::new();
     let policy = Policy::default();
     let realm = Realm::new(&host, &policy);
-    let token = script(&realm, "globalThis.effects=0; globalThis.token={}");
+    let token = script(
+        &realm,
+        include_str!("cases/failed_shared_modules_keep_the_reason_3.js"),
+    );
     assert!(
         matches!(run(pin!(realm.execute_module(ModuleKey(1), &registry, &loader))),
         Err(jillclimb::ModuleError::Execution(ExecutionError::Exception(v))) if v == token)
@@ -2364,7 +2598,7 @@ fn failed_shared_modules_keep_the_reason() {
     for r in [&realm, &copy] {
         script(
             r,
-            "import('dep').catch(error => { globalThis.caught=error; })",
+            include_str!("cases/failed_shared_modules_keep_the_reason_4.js"),
         );
         drain(r, &registry, &loader);
         assert!(
@@ -2372,7 +2606,10 @@ fn failed_shared_modules_keep_the_reason() {
             Err(jillclimb::ModuleError::Execution(ExecutionError::Exception(v))) if v == token)
         );
         assert_eq!(
-            script(r, "caught===token && effects===1"),
+            script(
+                r,
+                include_str!("cases/failed_shared_modules_keep_the_reason_5.js")
+            ),
             Value::Boolean(true)
         );
     }
@@ -2383,9 +2620,18 @@ fn failed_shared_modules_keep_the_reason() {
 #[test]
 fn rejected_async_dependency_precedes_later_siblings() {
     let registry = [
-        program(Goal::Module, "await 0; effects++; throw token;"),
-        program(Goal::Module, "effects+=10;"),
-        program(Goal::Module, "import 'dep'; import 'leaf'; effects+=100;"),
+        program(
+            Goal::Module,
+            include_str!("cases/rejected_async_dependency_precedes_later_siblings.js"),
+        ),
+        program(
+            Goal::Module,
+            include_str!("cases/rejected_async_dependency_precedes_later_siblings_2.js"),
+        ),
+        program(
+            Goal::Module,
+            include_str!("cases/rejected_async_dependency_precedes_later_siblings_3.js"),
+        ),
     ];
     let loader = Loader {
         shared: true,
@@ -2394,8 +2640,14 @@ fn rejected_async_dependency_precedes_later_siblings() {
     let host = Services::new();
     let policy = Policy::default();
     let realm = Realm::new(&host, &policy);
-    let token = script(&realm, "globalThis.effects=0; globalThis.token={}");
-    script(&realm, "import('dep').catch(e => { globalThis.caught=e; })");
+    let token = script(
+        &realm,
+        include_str!("cases/failed_shared_modules_keep_the_reason_3.js"),
+    );
+    script(
+        &realm,
+        include_str!("cases/rejected_async_dependency_precedes_later_siblings_4.js"),
+    );
     drain(&realm, &registry, &loader);
     let mut image = Output::new(Encoding::Fixed);
     let checkpoint = realm.snapshot(&mut image).unwrap();
@@ -2412,13 +2664,22 @@ fn rejected_async_dependency_precedes_later_siblings() {
             Err(jillclimb::ModuleError::Execution(ExecutionError::Exception(v))) if v == token
         ));
         assert_eq!(
-            script(r, "caught===token && effects===1"),
+            script(
+                r,
+                include_str!("cases/failed_shared_modules_keep_the_reason_5.js")
+            ),
             Value::Boolean(true)
         );
         for _ in 0..2 {
             run(pin!(r.execute_module(ModuleKey(1), &registry, &loader))).unwrap();
         }
-        assert_eq!(script(r, "effects"), Value::Number(11.0));
+        assert_eq!(
+            script(
+                r,
+                include_str!("cases/rejected_async_dependency_precedes_later_siblings_5.js")
+            ),
+            Value::Number(11.0)
+        );
     }
 }
 
@@ -2426,9 +2687,12 @@ fn rejected_async_dependency_precedes_later_siblings() {
 /// request has no static match and the host ultimately denies it.
 #[test]
 fn funded_referrer_search() {
-    let mut source = String::from("const x = 1; import('dep');");
+    let mut source = String::from(include_str!("cases/funded_referrer_search.js"));
     for i in 0..256 {
-        source.push_str(&format!("export {{x as name{i}}};"));
+        source.push_str(&format!(
+            include_str!("cases/funded_referrer_search.js.in"),
+            i = i
+        ));
     }
     let registry = [program(Goal::Module, &source)];
     let host = Services::new();
@@ -2483,24 +2747,30 @@ fn funded_referrer_search() {
 /// Every instance creates a distinct `import.meta` even for identical source.
 #[test]
 fn metadata_restore_work() {
-    module_growth(Goal::Module, "import.meta; effects++");
+    module_growth(Goal::Module, include_str!("cases/metadata_restore_work.js"));
 }
 
 /// Loading the same specifier from different scripts records separate outcomes.
 #[test]
 fn history_restore_work() {
-    module_growth(Goal::Script, "import('dep')");
+    module_growth(
+        Goal::Script,
+        include_str!("cases/restore_requires_a_fresh_grant.js"),
+    );
 }
 
 fn module_growth(goal: Goal, source: &str) {
     let entry = program(goal, source);
-    let registry = [program(Goal::Module, "effects++")];
+    let registry = [program(
+        Goal::Module,
+        include_str!("cases/cached_grants_preserve_dependency_aliases_2.js"),
+    )];
     let loader = Loader::default();
     let policy = Policy::permissive();
     let [base, small, large] = [0, 512, 1024].map(|n| {
         let host = Services::new();
         let realm = Realm::new(&host, &policy);
-        script(&realm, "let effects=0");
+        script(&realm, include_str!("cases/module_growth.js"));
         for _ in 0..n {
             run(pin!(realm.execute(&entry))).unwrap();
             if goal == Goal::Script {
@@ -2519,7 +2789,13 @@ fn module_growth(goal: Goal, source: &str) {
         .unwrap();
         let checks = host.checks.load(Relaxed);
         compare(&realm, &restored, Encoding::Fixed);
-        assert_eq!(script(&restored, "effects"), Value::Number(f64::from(n)));
+        assert_eq!(
+            script(
+                &restored,
+                include_str!("cases/rejected_async_dependency_precedes_later_siblings_5.js")
+            ),
+            Value::Number(f64::from(n))
+        );
         checks
     });
     // Exclude the cost of the intrinsics. Doubling the number of records

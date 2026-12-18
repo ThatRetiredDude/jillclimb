@@ -1,0 +1,1 @@
+!Reflect.has(new Proxy(a, {has() {return false;}}), '0')

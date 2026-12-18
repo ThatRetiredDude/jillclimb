@@ -4,6 +4,10 @@ load("//tests/oracles:engines.bzl", "ENGINES", "PLATFORMS")
 host_test(
     name = "differential_test",
     src = "differential_test.rs",
+    compile_data = glob([
+        "differential_cases/*.js",
+        "differential_cases/*.js.in",
+    ]),
     data = ENGINES.values(),
     env = {name: "$(rootpath %s)" % target for name, target in ENGINES.items()},
     target_compatible_with = PLATFORMS,
@@ -17,6 +21,10 @@ host_test(
 host_test(
     name = "module_test",
     src = "module_test.rs",
+    compile_data = glob([
+        "module_cases/*.js",
+        "module_cases/*.js.in",
+    ]),
     data = ENGINES.values(),
     env = {name: "$(rootpath %s)" % target for name, target in ENGINES.items()},
     target_compatible_with = PLATFORMS,

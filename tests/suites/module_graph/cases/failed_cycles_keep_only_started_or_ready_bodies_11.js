@@ -1,0 +1,2 @@
+globalThis.trace = "";
+globalThis.token = {};

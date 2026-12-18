@@ -142,18 +142,7 @@ fn module_handlers_keep_result_identity() {
         goal: Goal::Module,
         strict: false,
     };
-    let source = "const id = started++;
-        try {
-            try { throw tokens[id]; }
-            catch (reason) { reads[id] = () => reason; await 0; throw reason; }
-            finally { order += id; await 0; }
-        } catch (reason) {
-            order += id;
-            if (reason !== tokens[id]) throw 0;
-            if (id) throw reason;
-            reason = tokens[1];
-            reads[2] = () => reason;
-        }";
+    let source = include_str!("cases/module_handlers_keep_result_identity.js");
     let module = run(pin!(compile(&Local, source, options, &Policy::default()))).unwrap();
     for policy in [Policy::default(), Policy::permissive()] {
         for codecs in [
@@ -161,8 +150,7 @@ fn module_handlers_keep_result_identity() {
             [Encoding::Varint, Encoding::Fixed],
         ] {
             let live = Realm::new(&Local, &policy);
-            let setup =
-                "const tokens = [{}, {}], reads = []; let order = '', started = 0; tokens[1]";
+            let setup = include_str!("cases/module_handlers_keep_result_identity_setup.js");
             let reason = execute(&live, setup);
             assert!(matches!(reason, Value::Object(_)));
             let start = || run(pin!(live.execute(&module))).unwrap();
@@ -192,9 +180,7 @@ fn module_handlers_keep_result_identity() {
                         assert!(matches!(realm.promise_result(b),
                             Err(ExecutionError::Exception(value)) if value == reason));
                         let result =
-                            "started === 2 && order === '0101' && tokens[0] !== tokens[1] &&
-                            reads[0]() === tokens[0] && reads[1]() === tokens[1] &&
-                            reads[1] !== reads[2] && reads[2]() === tokens[1]";
+                            include_str!("cases/module_handlers_keep_result_identity_2.js");
                         assert_eq!(execute(realm, result), Value::Boolean(true));
                     }
                     break;
@@ -230,7 +216,7 @@ fn reject_crossed_module_frames() {
         };
         let code = run(compile(
             &Local,
-            "{let x = await 42; throw x;}",
+            include_str!("cases/reject_crossed_module_frames.js"),
             options,
             &policy,
         ))
@@ -382,22 +368,13 @@ fn replay_steps(init: &str, checks: &[Check<'_>]) {
 #[test]
 fn start_yield_and_completion() {
     replay(
-        "
-        let log='';
-        function* g(n=2) {
-            try { n += yield () => n; return n; }
-            catch(e) { log+=e; }
-            finally { yield n; log+='f'; }
-        }
-        let a=g(), b=g(7), alias=b, c=g();
-        let read=b.next().value;
-        c.return(0).done && read()===7",
+        include_str!("cases/start_yield_and_completion_setup.js"),
         &[
-            "a.next().value()===2 && b===alias && alias.next(5).value===12 && read()===12",
-            "b.next().value===12 && b.next().done && c.next().done && log==='f'",
-            "a.throw('t').value===2 && log==='ft'",
-            "a.next().done && log==='ftf'",
-            "a.return(3).value===3 && read()===12",
+            include_str!("cases/start_yield_and_completion_check.js"),
+            include_str!("cases/start_yield_and_completion_check_2.js"),
+            include_str!("cases/start_yield_and_completion_check_3.js"),
+            include_str!("cases/start_yield_and_completion_check_4.js"),
+            include_str!("cases/start_yield_and_completion_check_5.js"),
         ],
     );
 }
@@ -407,43 +384,21 @@ fn start_yield_and_completion() {
 #[test]
 fn nested_catch_bindings_survive_rethrow() {
     replay_steps(
-        "
-        const first = {}, second = {};
-        function* nested() {
-            try {
-                try { yield first; }
-                catch (reason) {
-                    yield () => reason;
-                    throw reason;
-                } finally { yield 'cleanup'; }
-            } catch (reason) {
-                yield next => { const old = reason; reason = next; return old; };
-                return reason;
-            }
-        }
-        const g = nested();
-        const start = g.next();
-        !start.done && start.value === first",
+        include_str!("cases/nested_catch_bindings_survive_rethrow.js"),
         &[
-            Check::Script(
-                "const inner = g.throw(first);
-                 const read = inner.value;
-                 !inner.done && read() === first",
-            ),
-            Check::Script("const pending = g.next(); !pending.done && pending.value === 'cleanup'"),
-            Check::Script(
-                "const outer = g.next();
-                 const write = outer.value;
-                 let previous;
-                 Promise.resolve(second).then(v => { previous = write(v); });
-                 !outer.done && previous === undefined && read() === first",
-            ),
+            Check::Script(include_str!(
+                "cases/nested_catch_bindings_survive_rethrow_2.js"
+            )),
+            Check::Script(include_str!(
+                "cases/nested_catch_bindings_survive_rethrow_3.js"
+            )),
+            Check::Script(include_str!(
+                "cases/nested_catch_bindings_survive_rethrow_4.js"
+            )),
             Check::Jobs,
-            Check::Script(
-                "const result = g.next();
-                 result.done && result.value === second && previous === first &&
-                 read() === first && first !== second",
-            ),
+            Check::Script(include_str!(
+                "cases/nested_catch_bindings_survive_rethrow_5.js"
+            )),
         ],
     );
 }
@@ -453,20 +408,12 @@ fn nested_catch_bindings_survive_rethrow() {
 #[test]
 fn delegation_and_private_cursors() {
     replay(
-        "
-        function* g(obj) {
-            for(let p in obj) {
-                let n=Math.max(...[3,5], yield p);
-                yield* [n, 42n];
-            }
-        }
-        let source={a:1,b:2}, a=g(source);
-        a.next().value==='a'",
+        include_str!("cases/delegation_and_private_cursors_setup.js"),
         &[
-            "a.next(9).value===9",
-            "a.next().value===42n",
-            "a.next().value==='b'",
-            "a.return(2).value===2 && a.next().done",
+            include_str!("cases/delegation_and_private_cursors_check.js"),
+            include_str!("cases/delegation_and_private_cursors_check_2.js"),
+            include_str!("cases/delegation_and_private_cursors_check_3.js"),
+            include_str!("cases/delegation_and_private_cursors_check_4.js"),
         ],
     );
 }
@@ -476,47 +423,11 @@ fn delegation_and_private_cursors() {
 #[test]
 fn nested_spread_across_construction() {
     replay(
-        "
-        let trace = '';
-        const a = {}, b = {}, outer = [a], inner = [b];
-        const receiver = {
-            get method() {
-                trace += 'G';
-                return function(x, y, z) {
-                    trace += 'M';
-                    return [this, x, y, z];
-                };
-            }
-        };
-        function Original(x, y) {
-            trace += 'C';
-            this.args = [new.target, x, y];
-        }
-        let obj = receiver, C = Original;
-        function* invoke() {
-            try {
-                return obj.method(...outer, new C(...inner, yield 1), yield 2);
-            } finally { trace += 'F' }
-        }
-        const keep = invoke(), stop = invoke();
-        keep.next().value === 1 && stop.next().value === 1 && trace === 'GG'",
+        include_str!("cases/nested_spread_across_construction_setup.js"),
         &[
-            "obj = C = null;
-             outer[0] = b;
-             inner[0] = a;
-             const proto = {};
-             Original.prototype = proto;
-             const end = stop.return(9);
-             end.done && end.value === 9 && trace === 'GGF'",
-            "const pause = keep.next(3);
-             !pause.done && pause.value === 2 && trace === 'GGFC'",
-            "Original.prototype = null;
-             const done = keep.next(4), record = done.value;
-             done.done && trace === 'GGFCMF' &&
-             record[0] === receiver && record[1] === a && record[3] === 4 &&
-             Object.getPrototypeOf(record[2]) === proto &&
-             record[2].args[0] === Original &&
-             record[2].args[1] === b && record[2].args[2] === 3",
+            include_str!("cases/nested_spread_across_construction_check.js"),
+            include_str!("cases/nested_spread_across_construction_check_2.js"),
+            include_str!("cases/nested_spread_across_construction_check_3.js"),
         ],
     );
 }
@@ -526,35 +437,11 @@ fn nested_spread_across_construction() {
 #[test]
 fn parked_prototype_and_lexical_bindings() {
     replay(
-        "const receiver = {}, proto = { marker: 7 };
-         function Maker() {
-             const current = () => this, target = () => new.target;
-             return (function* () {
-                 const values = {
-                     *[Symbol.iterator]() { yield current(); yield target(); }
-                 };
-                 return { __proto__: yield current(), pair: [...values] };
-             })();
-         }
-         const plain = Maker.call(receiver), child = new Maker(), other = new Maker();
-         const p = plain.next(), c = child.next(), o = other.next();
-         const old = Maker.prototype;
-         Maker.prototype = {};
-         globalThis.Symbol = undefined;
-         !p.done && p.value === receiver && !c.done && !o.done &&
-         c.value !== o.value && Object.getPrototypeOf(c.value) === old",
+        include_str!("cases/parked_prototype_and_lexical_bindings_setup.js"),
         &[
-            "const first = child.next(proto);
-             first.done && first.value.marker === 7 &&
-             Object.getPrototypeOf(first.value) === proto &&
-             first.value.pair[0] === c.value && first.value.pair[1] === Maker",
-            "const second = plain.next(null);
-             second.done && Object.getPrototypeOf(second.value) === null &&
-             second.value.pair[0] === receiver && second.value.pair[1] === undefined",
-            "const last = other.next(8);
-             last.done && Object.getPrototypeOf(last.value) === Object.prototype &&
-             !Object.hasOwn(last.value, '__proto__') &&
-             last.value.pair[0] === o.value && last.value.pair[1] === Maker",
+            include_str!("cases/parked_prototype_and_lexical_bindings_check.js"),
+            include_str!("cases/parked_prototype_and_lexical_bindings_check_2.js"),
+            include_str!("cases/parked_prototype_and_lexical_bindings_check_3.js"),
         ],
     );
 }
@@ -564,26 +451,12 @@ fn parked_prototype_and_lexical_bindings() {
 #[test]
 fn delegated_collection_cursors() {
     replay(
-        "
-        let key={}, sym=Symbol(), log='';
-        let m=new Map(), s=new Set([key, sym]), cursor=m.entries(), tail=s.values();
-        function* walk() {
-            try { yield* cursor; yield* tail; }
-            finally { log+='f'; }
-        }
-        let it=walk(), links=new WeakMap([[it,cursor]]);
-        m.set(key,it); m.set(1,null);
-        let first=it.next().value;
-        first[0]===key && first[1]===it && log===''",
+        include_str!("cases/delegated_collection_cursors_setup.js"),
         &[
-            "cursor.next=()=>{ throw 'lost next'; };
-             m.clear(); m.set(sym,it); let second=it.next().value;
-             links.get(it)===cursor && second[0]===sym && second[1]===it",
-            "it.next().value===key && first[1]===second[1]",
-            "s.clear(); s.add(m); it.next().value===m && log===''",
-            "tail.return=function(v){ log+='r'; return {done:true,value:v}; };
-             let last=it.return(42);
-             last.done && last.value===42 && log==='rf' && it.next().done",
+            include_str!("cases/delegated_collection_cursors_check.js"),
+            include_str!("cases/delegated_collection_cursors_check_2.js"),
+            include_str!("cases/delegated_collection_cursors_check_3.js"),
+            include_str!("cases/delegated_collection_cursors_check_4.js"),
         ],
     );
 }
@@ -593,19 +466,10 @@ fn delegated_collection_cursors() {
 #[test]
 fn destructuring_keys_across_yield() {
     replay(
-        "
-        let first=Symbol('key'), second=Symbol('key'), name=first, log='';
-        let key={ [Symbol.toPrimitive](hint){ log+=hint; return name; } };
-        let src={ get [first](){ log+='v'; }, [second]:2 };
-        let dest={}, old=dest, rest;
-        function* write(){ ({[key]:dest[key]=yield 5, ...rest}=src); }
-        let g=write();
-        g.next().value===5 && log==='stringv'",
+        include_str!("cases/destructuring_keys_across_yield_setup.js"),
         &[
-            "name=second; dest={}; key=null; src[second]=42; true",
-            "g.next(9).done && old[second]===9 && !(first in old) &&
-             !(second in dest) && rest[second]===42 && !(first in rest) &&
-             log==='stringvstring'",
+            include_str!("cases/destructuring_keys_across_yield_check.js"),
+            include_str!("cases/destructuring_keys_across_yield_check_2.js"),
         ],
     );
 }
@@ -615,20 +479,10 @@ fn destructuring_keys_across_yield() {
 #[test]
 fn null_destructuring_destination() {
     replay(
-        "
-        let log='', dest=null, key={toString(){log+='k'; return 'x'}};
-        let it={
-            [Symbol.iterator](){return this},
-            next(){log+='n'; return {}},
-            get return(){log+='r'; throw 'close'}
-        };
-        function* write(){[dest[key]=yield 1]=it}
-        let g=write();
-        g.next().value===1 && log==='n'",
-        &["dest={};
-           let failed=false;
-           try { g.next(2); } catch(e) { failed=e instanceof TypeError; }
-           failed && log==='nr' && !('x' in dest) && g.next().done"],
+        include_str!("cases/null_destructuring_destination_setup.js"),
+        &[include_str!(
+            "cases/null_destructuring_destination_check.js"
+        )],
     );
 }
 
@@ -636,41 +490,40 @@ fn null_destructuring_destination() {
 /// done flags. Each close looks up return again and preserves a pending throw.
 #[test]
 fn nested_destructuring_of_one_iterator() {
-    let init = "
-        let log='', count=0, fail=false, dest={}, caught;
-        let it={
-            [Symbol.iterator](){return this},
-            get next(){
-                let id=++count;
-                log+=id;
-                return function(){
-                    if(id===1) return {value:this};
-                    log+='n';
-                    return {get value(){ if(fail) throw 'read'; return 7 }};
-                };
-            }
-        };
-        function* assign(){ [[dest[yield 2]]]=it }
-        let g=assign();
-        g.next().value===2 && log==='12'";
-    let replace = "
-        Object.defineProperty(it,'next',{get(){throw 'stale'}});
-        it.return=function(){
-            log+='r';
-            this.return=()=>{log+='R'; throw 'outer'};
-            throw 'first';
-        };
-        true";
+    let init = include_str!("cases/nested_destructuring_of_one_iterator_init.js");
+    let replace = include_str!("cases/nested_destructuring_of_one_iterator.js");
     for (resume, thrown, trace, wrote) in [
-        ("g.next('x')", "first", "12nrR", true),
-        ("fail=true; g.next('x')", "read", "12nr", false),
-        ("g.throw('original')", "original", "12rR", false),
-        ("g.return(9)", "first", "12rR", false),
+        (
+            include_str!("cases/nested_destructuring_of_one_iterator_2.js"),
+            "first",
+            "12nrR",
+            true,
+        ),
+        (
+            include_str!("cases/nested_destructuring_of_one_iterator_3.js"),
+            "read",
+            "12nr",
+            false,
+        ),
+        (
+            include_str!("cases/nested_destructuring_of_one_iterator_4.js"),
+            "original",
+            "12rR",
+            false,
+        ),
+        (
+            include_str!("cases/nested_destructuring_of_one_iterator_5.js"),
+            "first",
+            "12rR",
+            false,
+        ),
     ] {
         let check = format!(
-            "try {{ {resume}; }} catch(e) {{ caught=e; }}
-             caught==='{thrown}' && log==='{trace}' && g.next().done &&
-             ({wrote} ? dest.x===7 : !('x' in dest))"
+            include_str!("cases/nested_destructuring_of_one_iterator_check.js.in"),
+            resume = resume,
+            thrown = thrown,
+            trace = trace,
+            wrote = wrote
         );
         replay(init, &[replace, &check]);
     }
@@ -681,7 +534,7 @@ fn nested_destructuring_of_one_iterator() {
 fn stricter_limits() {
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);
-        execute(&realm, "function* g(){yield 42} let a=g(), b=g(); b.next()");
+        execute(&realm, include_str!("cases/stricter_limits.js"));
         let mut out = Output::new(Encoding::Fixed);
         let checkpoint = realm.snapshot(&mut out).unwrap();
         assert_eq!(checkpoint.budget().used(Resource::Frames), 2);
@@ -703,7 +556,7 @@ fn stricter_limits() {
                 let restored = result.unwrap();
                 let program = run(compile(
                     &Local,
-                    "try {a.next()} catch(e) {}",
+                    include_str!("cases/stricter_limits_2.js"),
                     CompileOptions::default(),
                     &policy,
                 ))
@@ -728,7 +581,7 @@ fn stricter_limits() {
         .unwrap();
         let program = run(compile(
             &Local,
-            "b.next()",
+            include_str!("cases/stricter_limits_3.js"),
             CompileOptions::default(),
             &policy,
         ))
@@ -743,11 +596,8 @@ fn stricter_limits() {
 fn malformed_frames() {
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);
-        let av = execute(
-            &realm,
-            "function* g(x){ { let y=x; yield y } } let a=g(1n), b=g(7n); a.next(); a",
-        );
-        let bv = execute(&realm, "b");
+        let av = execute(&realm, include_str!("cases/malformed_frames.js"));
+        let bv = execute(&realm, include_str!("cases/read_b.js"));
         let mut stream = Stream::default();
         let checkpoint = realm.snapshot(&mut stream).unwrap();
         let a = stream.frame(av);
@@ -795,7 +645,7 @@ fn malformed_frames() {
         ));
         let restored = run(Realm::restore(&Local, &policy, &checkpoint, &mut stream)).unwrap();
         assert_eq!(
-            execute(&restored, "a.next().done && b.next().value===7n"),
+            execute(&restored, include_str!("cases/malformed_frames_2.js")),
             Value::Boolean(true)
         );
     }
@@ -807,15 +657,8 @@ fn malformed_frames() {
 fn private_owner_and_slots() {
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);
-        let av = execute(
-            &realm,
-            "
-            let obj={x:1,y:2};
-            function* g(v) { for(let k in v) yield v; }
-            let a=g(obj), b=g(obj); a.next(); b.next(); a
-        ",
-        );
-        let bv = execute(&realm, "b");
+        let av = execute(&realm, include_str!("cases/private_owner_and_slots.js"));
+        let bv = execute(&realm, include_str!("cases/read_b.js"));
         let mut stream = Stream::default();
         let checkpoint = realm.snapshot(&mut stream).unwrap();
         let a = stream.frame(av);
@@ -857,7 +700,7 @@ fn private_owner_and_slots() {
         assert_eq!(
             execute(
                 &restored,
-                "a.next().value===b.next().value && a.next().done && b.next().done"
+                include_str!("cases/private_owner_and_slots_2.js")
             ),
             Value::Boolean(true)
         );
@@ -870,11 +713,9 @@ fn private_owner_and_slots() {
 fn saved_name_reference() {
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);
-        let owner = execute(
-            &realm,
-            "let x=1,y=7;function* g(){ x=yield y; } let a=g();a.next();a",
-        );
-        let Value::String(y) = execute(&realm, "'y'") else {
+        let owner = execute(&realm, include_str!("cases/saved_name_reference.js"));
+        let Value::String(y) = execute(&realm, include_str!("cases/saved_name_reference_2.js"))
+        else {
             panic!("expected name")
         };
         let mut stream = Stream::default();
@@ -902,7 +743,7 @@ fn saved_name_reference() {
         }
         let restored = run(Realm::restore(&Local, &policy, &checkpoint, &mut stream)).unwrap();
         assert_eq!(
-            execute(&restored, "a.next(9).done && x===9 && y===7"),
+            execute(&restored, include_str!("cases/saved_name_reference_3.js")),
             Value::Boolean(true)
         );
     }
@@ -913,7 +754,7 @@ fn saved_name_reference() {
 fn missing_frame_at_zero_usage() {
     let policy = Policy::permissive();
     let realm = Realm::new(&Local, &policy);
-    execute(&realm, "function* g(){} let a=g();a.next()");
+    execute(&realm, include_str!("cases/missing_frame_at_zero_usage.js"));
     let mut stream = Stream::default();
     let checkpoint = realm.snapshot(&mut stream).unwrap();
     assert_eq!(checkpoint.budget().used(Resource::Frames), 0);
@@ -934,40 +775,11 @@ fn missing_frame_at_zero_usage() {
 #[test]
 fn suspended_class_keys() {
     replay(
-        "
-        const token = Symbol('');
-        function* make(state) {
-            try {
-                class Inner {
-                    [(state.read = () => Inner, token)] = class { static seen = this.name };
-                    static before = (state.trace += 'A');
-                    static [yield 'method']() {}
-                    static [yield 'field'] = (state.trace += 'B');
-                    [(state.trace += 'K', 'last')]() {}
-                    static { state.trace += 'C' }
-                }
-            } catch (e) { state.trace += e.name }
-        }
-        function collision(state) {
-            return { toString() { state.trace += 'P'; return 'prototype' } };
-        }
-        function uninitialized(state) {
-            try { state.read(); return false }
-            catch (e) { return e instanceof ReferenceError }
-        }
-        const early = {trace: ''}, late = {trace: ''};
-        const a = make(early), b = make(late);
-        a.next().value === 'method' && b.next().value === 'method'
-        ",
+        include_str!("cases/suspended_class_keys_setup.raw.js"),
         &[
-            "uninitialized(early) && uninitialized(late) &&
-             a.next(collision(early)).done && b.next('ok').value === 'field'",
-            "early.trace === 'PTypeError' && uninitialized(early) &&
-             uninitialized(late) && b.next(collision(late)).done",
-            "const Saved = late.read(), nested = new Saved()[token];
-             late.trace === 'PKABTypeError' && Saved.before === 'PKA' &&
-             Saved === late.read() && Saved.name === 'Inner' && uninitialized(early) &&
-             nested.seen === '[]' && nested.toString() === 'class { static seen = this.name }'",
+            include_str!("cases/suspended_class_keys_check.js"),
+            include_str!("cases/suspended_class_keys_check_2.js"),
+            include_str!("cases/suspended_class_keys_check_3.js"),
         ],
     );
 }
@@ -976,32 +788,17 @@ fn suspended_class_keys() {
 /// initializes. Restore must also preserve the generator's argument aliases.
 #[test]
 fn suspended_private_eval_keys() {
-    let setup = "
-        function* define(n) {
-            return class C {
-                #x = 17;
-                [yield eval('o => #x in o ? o.#x + ++n + arguments[0] : C')]() {}
-            };
-        }
-        const one = define(3), two = define(7);
-        const f = one.next().value, g = two.next().value;
-        function pending(read) {
-            try { read({}); return false }
-            catch (e) { return e instanceof ReferenceError }
-        }
-        pending(f) && pending(g)";
+    let setup = include_str!("cases/suspended_private_eval_keys_setup.js");
     for mode in [
-        "const mapped = true;",
-        "'use strict'; const mapped = false;",
+        include_str!("cases/suspended_private_eval_keys.js"),
+        include_str!("cases/suspended_private_eval_keys_2.js"),
     ] {
         replay(
             &[mode, setup].concat(),
             &[
-                "const A = one.next('key').value, a = new A;
-                 f(a) === (mapped ? 25 : 24) && f({}) === A && pending(g)",
-                "const B = two.next('key').value, b = new B;
-                 g(b) === (mapped ? 33 : 32) && g(a) === B && f(b) === A",
-                "f(a) === (mapped ? 27 : 25) && g(b) === (mapped ? 35 : 33)",
+                include_str!("cases/suspended_private_eval_keys_check.js"),
+                include_str!("cases/suspended_private_eval_keys_check_2.js"),
+                include_str!("cases/suspended_private_eval_keys_check_3.js"),
             ],
         );
     }
@@ -1012,22 +809,11 @@ fn suspended_private_eval_keys() {
 #[test]
 fn suspended_method_and_receiver() {
     replay(
-        "
-        class Parent { read(){return this.id} }
-        class Child extends Parent {
-            #count=2;
-            constructor(){ super(); this.id=7; }
-            *walk(scale=this.#count) {
-                yield () => this.#count++;
-                return scale * (super.read()+this.#count);
-            }
-        }
-        let obj=new Child(), iter=obj.walk(); true
-        ",
+        include_str!("cases/suspended_method_and_receiver_setup.js"),
         &[
-            "let change=iter.next().value; change()===2",
-            "let answer=iter.next(); answer.done && answer.value===20",
-            "change()===3 && iter.next().done",
+            include_str!("cases/suspended_method_and_receiver_check.js"),
+            include_str!("cases/suspended_method_and_receiver_check_2.js"),
+            include_str!("cases/suspended_method_and_receiver_check_3.js"),
         ],
     );
 }
@@ -1039,23 +825,10 @@ fn queued_generator_resumes() {
     for policy in [Policy::default(), Policy::permissive()] {
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let live = Realm::new(&Local, &policy);
-            execute(
-                &live,
-                "
-                let log='';
-                function* g() {
-                    try { log+=yield 1; log+=yield 2; }
-                    catch (e) {log+=e;}
-                    finally {log+='f';}
-                }
-                let a=g(), alias=a; a.next();
-                Promise.resolve('n').then(v=>alias.next(v));
-                Promise.resolve('e').then(v=>a.throw(v));
-            ",
-            );
+            execute(&live, include_str!("cases/queued_generator_resumes.js"));
             for (remaining, observe) in [
-                (2, "log==='n' && a===alias"),
-                (1, "log==='nef' && alias.next().done"),
+                (2, include_str!("cases/queued_generator_resumes_2.js")),
+                (1, include_str!("cases/queued_generator_resumes_3.js")),
             ] {
                 let mut out = Output::new(encoding);
                 let checkpoint = live.snapshot(&mut out).unwrap();
@@ -1095,23 +868,10 @@ fn deep_delegation_unwinds_after_restore() {
         .stack_size(128 * 1024)
         .spawn(|| {
             replay(
-                "
-                const depth = 256;
-                let unwound = 0;
-                function* delegate(level) {
-                    try {
-                        if (level > 0) yield* delegate(level - 1);
-                        else yield outer;
-                    } finally {
-                        if (level !== unwound) throw 'out of order';
-                        ++unwound;
-                    }
-                }
-                const outer = delegate(depth - 1), alias = outer.next().value;
-                alias === outer && unwound === 0",
-                &["let caught;
-                     try { alias.throw(outer); } catch (reason) { caught = reason; }
-                     caught === outer && unwound === depth && outer.next().done"],
+                include_str!("cases/deep_delegation_unwinds_after_restore_setup.js"),
+                &[include_str!(
+                    "cases/deep_delegation_unwinds_after_restore_check.js"
+                )],
             );
         })
         .unwrap()
@@ -1124,22 +884,10 @@ fn deep_delegation_unwinds_after_restore() {
 #[test]
 fn resolved_symbol_key_survives_restore() {
     replay(
-        "let a=Symbol('x'), b=Symbol('x'), next=a, log='';
-         let key={ [Symbol.toPrimitive](hint){ log+=hint; return next } };
-         class Pair { [a]=2; [b]=3 }
-         let target=new Pair();
-         let p=new Proxy(target, {
-             get(t,k){ log+=k===a?'g':'?'; return t[k] },
-             set(t,k,v){ log+=k===a?'s':'?'; t[k]=v; return true },
-             ownKeys(){ return [b,a] }
-         });
-         function* edit(){ return p[key] += yield 1 }
-         let it=edit();
-         it.next().value===1 && log==='stringg'",
+        include_str!("cases/resolved_symbol_key_survives_restore_setup.js"),
         &[
-            "next=b; let keys=Reflect.ownKeys(p);
-             keys[0]===b && keys[1]===a && new Pair()[b]===3",
-            "it.next(7).value===9 && target[a]===9 && target[b]===3 && log==='stringgs'",
+            include_str!("cases/resolved_symbol_key_survives_restore_check.js"),
+            include_str!("cases/resolved_symbol_key_survives_restore_check_2.js"),
         ],
     );
 }
@@ -1149,31 +897,12 @@ fn resolved_symbol_key_survives_restore() {
 #[test]
 fn awaiting_writes_share_a_mutable_key() {
     replay_steps(
-        "const x=Symbol('k'), y=Symbol('k'), original={[x]:2, [y]:3};
-         let log='', base=original;
-         const key={name:x, [Symbol.toPrimitive](hint) {
-             if (hint!=='string') throw 1;
-             log+=this.name===x?'x':'y';
-             return this.name;
-         }};
-         let index=key;
-         async function add(){ return base[index] += await 4 }
-         async function set(){ return base[index] = await 5 }
-         Promise.resolve().then(()=>{
-             log+='m';
-             original[x]=100;
-             key.name=y;
-             base=index=null;
-         });
-         add().then(value=>{ log+='a'+value });
-         set().then(value=>{ log+='s'+value });
-         log==='x' && original[x]===2 && original[y]===3",
+        include_str!("cases/awaiting_writes_share_a_mutable_key.js"),
         &[
             Check::Jobs,
-            Check::Script(
-                "log==='xmya6s5' && original[x]===6 && original[y]===5
-                 && base===null && index===null && key.name===y",
-            ),
+            Check::Script(include_str!(
+                "cases/awaiting_writes_share_a_mutable_key_2.js"
+            )),
         ],
     );
 }
@@ -1183,16 +912,13 @@ fn awaiting_writes_share_a_mutable_key() {
 #[test]
 fn awaiting_write_to_null_skips_key_conversion() {
     replay_steps(
-        "const reason={}, key={toString(){ log+='k'; throw 1 }};
-         let log='';
-         async function set(value) {
-             try { null[key] = await value }
-             catch(e) { log+=e===reason?'r':e instanceof TypeError?'n':'?' }
-         }
-         set(1);
-         set(Promise.reject(reason));
-         log===''",
-        &[Check::Jobs, Check::Script("log==='nr'")],
+        include_str!("cases/awaiting_write_to_null_skips_key_conversion.js"),
+        &[
+            Check::Jobs,
+            Check::Script(include_str!(
+                "cases/awaiting_write_to_null_skips_key_conversion_2.js"
+            )),
+        ],
     );
 }
 
@@ -1202,14 +928,7 @@ fn awaiting_write_to_null_skips_key_conversion() {
 fn malformed_arguments() {
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);
-        execute(
-            &realm,
-            "
-            function f(x,y){ return {args:arguments, read:()=>x+'|'+y}; }
-            const a=f(17,17), b=f(17,17);
-            delete a.args[0];
-        ",
-        );
+        execute(&realm, include_str!("cases/malformed_arguments.js"));
         let mut stream = Stream::default();
         let checkpoint = realm.snapshot(&mut stream).unwrap();
         let cells: Vec<_> = stream.atoms.windows(5).enumerate().filter_map(|(at, row)| {
@@ -1266,10 +985,7 @@ fn malformed_arguments() {
 
         let restored = run(Realm::restore(&Local, &policy, &checkpoint, &mut stream)).unwrap();
         assert_eq!(
-            execute(
-                &restored,
-                "a.args[0]=1; a.args[1]=2; b.args[0]=3; a.read()==='17|2' && b.read()==='3|17'"
-            ),
+            execute(&restored, include_str!("cases/malformed_arguments_2.js")),
             Value::Boolean(true)
         );
     }
@@ -1281,13 +997,11 @@ fn malformed_arguments() {
 fn malformed_unmapped_callee() {
     let policy = Policy::default();
     let realm = Realm::new(&Local, &policy);
-    let Value::Object(f) = execute(
-        &realm,
-        "function f(){'use strict';return arguments} const args=f(); f",
-    ) else {
+    let Value::Object(f) = execute(&realm, include_str!("cases/malformed_unmapped_callee.js"))
+    else {
         panic!()
     };
-    let Value::Object(args) = execute(&realm, "args") else {
+    let Value::Object(args) = execute(&realm, include_str!("cases/read_args.js")) else {
         panic!()
     };
     let mut stream = Stream::default();
@@ -1318,10 +1032,7 @@ fn malformed_unmapped_callee() {
     }
     let copy = run(Realm::restore(&Local, &policy, &checkpoint, &mut stream)).unwrap();
     assert_eq!(
-        execute(
-            &copy,
-            "try { args.callee; false } catch(e) {e instanceof TypeError}"
-        ),
+        execute(&copy, include_str!("cases/malformed_unmapped_callee_2.js")),
         Value::Boolean(true)
     );
 }
@@ -1331,29 +1042,11 @@ fn malformed_unmapped_callee() {
 #[test]
 fn argument_aliases_survive_restore() {
     replay(
-        "function pair(x,x){
-             const args=arguments;
-             arguments=null;
-             return {args, read:()=>x, set:v=>x=v};
-         }
-         const a=pair(1,2), b=pair(3), c=pair(4,5), d=pair(6,7);
-         const later={a};
-         a.set(later); a.args.callee=0; a.args.length=0;
-         c.args[1]=88888888888888888888n;
-         a.args[1]===later && b.read()===undefined && c.read()===c.args[1]",
+        include_str!("cases/argument_aliases_survive_restore_setup.js"),
         &[
-            "b.set(42); b.args[1]=21;
-             c.set(d.args);
-             Object.defineProperty(c.args, '1', { writable: false });
-             Object.defineProperty(d.args, '1', {get(){return a.args[1]}});
-             delete a.args[1];
-             b.args[0]===3 && b.read()===42 && c.args[1]===d.args && d.read()===7",
-            "a.args[1]=c.args; c.set(a); d.set(99999999999999999999n);
-             a.args[0]===1 && a.args.callee===0 && a.args.length===0 &&
-             a.read().a===a && c.read()===a && c.args[1]===d.args &&
-             d.args[1]===c.args && d.read()===99999999999999999999n",
-            "Object.defineProperty(c.args,'1',{ writable: true }); c.args[1]=false;
-             a.read()===later && c.read()===a && d.args[1][1]===false",
+            include_str!("cases/argument_aliases_survive_restore_check.js"),
+            include_str!("cases/argument_aliases_survive_restore_check_2.js"),
+            include_str!("cases/argument_aliases_survive_restore_check_3.js"),
         ],
     );
 }
@@ -1364,7 +1057,7 @@ fn argument_aliases_survive_restore() {
 fn forged_generator_role() {
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);
-        execute(&realm, "let a=(async function*(){yield 42})();");
+        execute(&realm, include_str!("cases/forged_generator_role.js"));
         let mut stream = Stream::default();
         let checkpoint = realm.snapshot(&mut stream).unwrap();
         let frames = stream.frames(1);
@@ -1385,14 +1078,14 @@ fn forged_generator_role() {
             ));
         }
         let restored = run(Realm::restore(&Local, &policy, &checkpoint, &mut stream)).unwrap();
-        execute(
-            &restored,
-            "let result=0; a.next().then(v=>{result=v.value})",
-        );
+        execute(&restored, include_str!("cases/forged_generator_role_2.js"));
         assert!(run(restored.run_next_job()).unwrap());
         assert!(run(restored.run_next_job()).unwrap());
         assert!(!run(restored.run_next_job()).unwrap());
-        assert_eq!(execute(&restored, "result"), Value::Number(42.0));
+        assert_eq!(
+            execute(&restored, include_str!("cases/read_result.js")),
+            Value::Number(42.0)
+        );
     }
 }
 
@@ -1401,18 +1094,16 @@ fn forged_generator_role() {
 #[test]
 fn await_aliases_and_dormant_self_reference() {
     replay_steps(
-        "
-        let log='', gate=Promise.withResolvers();
-        const self=(async()=>{await 0; await self; log+='x'})();
-        const first=(async n=>{log+='a'; return n+await gate.promise})(3);
-        const second=(async()=>{try{return await gate.promise}finally{log+='b'}})();
-        first.then(n=>log+=n); second.then(n=>log+=n);
-        log==='a'",
+        include_str!("cases/await_aliases_and_dormant_self_reference.js"),
         &[
             Check::Jobs,
-            Check::Script("gate.resolve(4); log==='a'"),
+            Check::Script(include_str!(
+                "cases/await_aliases_and_dormant_self_reference_2.js"
+            )),
             Check::Jobs,
-            Check::Script("log==='ab74'"),
+            Check::Script(include_str!(
+                "cases/await_aliases_and_dormant_self_reference_3.js"
+            )),
         ],
     );
 }
@@ -1426,21 +1117,17 @@ fn await_handlers_are_private_and_paired() {
         let realm = Realm::new(&Local, &policy);
         let Value::Object(f) = execute(
             &realm,
-            "
-            let gate=Promise.withResolvers(), log='';
-            let wait=async x=>{await gate.promise; log+=x};
-            wait('a'); wait('b');
-            let f=()=>{log+='c'};
-            let bound=f.bind(null), proxy=new Proxy(f,{});
-            let weak=new WeakRef(f), registry=new FinalizationRegistry(f);
-            gate.promise.then(f); f",
+            include_str!("cases/await_handlers_are_private_and_paired.js"),
         ) else {
             panic!("missing guest handler")
         };
         let function = U32(f.index());
         for ready in [false, true] {
             if ready {
-                execute(&realm, "gate.resolve(3)");
+                execute(
+                    &realm,
+                    include_str!("cases/await_handlers_are_private_and_paired_2.js"),
+                );
             }
             let mut stream = Stream::default();
             let checkpoint = realm.snapshot(&mut stream).unwrap();
@@ -1491,13 +1178,22 @@ fn await_handlers_are_private_and_paired() {
             }
             let resumed = run(Realm::restore(&Local, &policy, &checkpoint, &mut stream)).unwrap();
             if !ready {
-                execute(&resumed, "gate.resolve(3)");
+                execute(
+                    &resumed,
+                    include_str!("cases/await_handlers_are_private_and_paired_2.js"),
+                );
             }
             for _ in 0..3 {
                 assert!(run(resumed.run_next_job()).unwrap());
             }
             assert!(!run(resumed.run_next_job()).unwrap());
-            assert_eq!(execute(&resumed, "log==='abc'"), Value::Boolean(true));
+            assert_eq!(
+                execute(
+                    &resumed,
+                    include_str!("cases/await_handlers_are_private_and_paired_3.js")
+                ),
+                Value::Boolean(true)
+            );
         }
     }
 }
@@ -1511,13 +1207,7 @@ fn queued_results_have_one_owner() {
         let realm = Realm::new(&Local, &policy);
         let Value::Object(marker) = execute(
             &realm,
-            "
-            let gate=Promise.withResolvers(), x={};
-            async function* make(){yield await gate.promise}
-            let g=make(), h=make();
-            let a=g.next(x), b=h.next(x), c=g.return(x);
-            let d=(async()=>await gate.promise)();
-            a.then(()=>{}); Promise.resolve().then(()=>{}); x",
+            include_str!("cases/queued_results_have_one_owner.js"),
         ) else {
             panic!("missing marker")
         };
@@ -1576,7 +1266,7 @@ fn queued_results_have_one_owner() {
         let resumed = run(Realm::restore(&Local, &ceiling, &checkpoint, &mut stream)).unwrap();
         let program = run(compile(
             &Local,
-            "try {gate.resolve(1)} catch(e) {}",
+            include_str!("cases/queued_results_have_one_owner_2.js"),
             CompileOptions::default(),
             &policy,
         ))
@@ -1593,25 +1283,14 @@ fn queued_results_have_one_owner() {
 #[test]
 fn executing_and_draining_requests() {
     replay_steps(
-        "
-        let gate=Promise.withResolvers(), item={}, got='', closed=0;
-        async function* make(n=4) {
-            try { n+=await gate.promise; yield n; }
-            finally { closed++; }
-        }
-        let a=make(), alias=a;
-        a.next().then(x=>{if(!x.done && x.value===7) got+='n'});
-        alias.return(item).then(x=>{if(x.done && x.value===item) got+='r'});
-        a.throw(item).catch(x=>{if(x===item) got+='t'});
-        a.next().then(x=>{if(x.done && x.value===undefined) got+='d'});
-        closed===0",
+        include_str!("cases/executing_and_draining_requests.js"),
         &[
-            Check::Script("gate.resolve(3); a===alias && got===''"),
+            Check::Script(include_str!("cases/executing_and_draining_requests_2.js")),
             Check::Jobs,
-            Check::Script("got==='nrtd' && closed===1"),
-            Check::Script("a.return(42).then(x=>{if(x.done&&x.value===42) got+='z'}); true"),
+            Check::Script(include_str!("cases/executing_and_draining_requests_3.js")),
+            Check::Script(include_str!("cases/executing_and_draining_requests_4.js")),
             Check::Jobs,
-            Check::Script("got==='nrtdz' && closed===1"),
+            Check::Script(include_str!("cases/executing_and_draining_requests_5.js")),
         ],
     );
 }
@@ -1621,26 +1300,10 @@ fn executing_and_draining_requests() {
 #[test]
 fn suspended_with_references() {
     replay(
-        "
-        let x = 11, object = { x: 7 }, make;
-        with (object) {
-            make = function*() {
-                'use strict';
-                x += yield 2;
-                return x;
-            };
-        }
-        let a = make(), b = make();
-        a.next().value === 2 && b.next().value === 2",
+        include_str!("cases/suspended_with_references_setup.js"),
         &[
-            "object.x = 99;
-             object[Symbol.unscopables] = { x: true };
-             let result = a.next(5);
-             result.done && result.value === 11 && x === 11 && object.x === 12",
-            "delete object.x;
-             let missing = false;
-             try { b.next(5); } catch (e) { missing = e instanceof ReferenceError; }
-             missing && b.next().done && x === 11 && !('x' in object)",
+            include_str!("cases/suspended_with_references_check.js"),
+            include_str!("cases/suspended_with_references_check_2.js"),
         ],
     );
 }
@@ -1650,20 +1313,10 @@ fn suspended_with_references() {
 #[test]
 fn parked_with_initializer_rechecks_only_the_iteration() {
     replay(
-        "
-        const object = { x: 2 };
-        function* run() {
-            var x = 1;
-            with (object) for (var x = (yield 9) in { key: true }) yield x;
-            return x;
-        }
-        const g = run();
-        g.next().value === 9",
+        include_str!("cases/parked_with_initializer_rechecks_only_the_iteration_setup.raw.js"),
         &[
-            "delete object.x;
-             object[Symbol.unscopables] = { x: true };
-             g.next(3).value === 'key' && object.x === 3",
-            "const last = g.next(); last.done && last.value === 'key' && object.x === 3",
+            include_str!("cases/parked_with_initializer_rechecks_only_the_iteration_check.js"),
+            include_str!("cases/parked_with_initializer_rechecks_only_the_iteration_check_2.js"),
         ],
     );
 }
@@ -1674,35 +1327,10 @@ fn parked_with_initializer_rechecks_only_the_iteration() {
 #[test]
 fn parked_completions_share_live_heap_links() {
     replay(
-        "
-        class Counter {
-            #n = 0;
-            mark(digit) {
-                this.#n = this.#n * 10 + digit;
-                return this.#n;
-            }
-        }
-        const Create = new Proxy(Counter.bind(null), {});
-        const cell = new Counter(), alias = cell;
-        const values = new Map([[cell, cell], ['other', cell]]).values();
-        const digit = /[24]/g;
-        let count = 0;
-        function* read(x) {
-            try { yield x; return null; }
-            finally {
-                if (yield values.next().value) count = x.mark(+digit.exec('42')[0]);
-            }
-        }
-        const a = read(alias), b = read(cell);
-        a.next().value === cell && b.next().value === cell &&
-        a.return(cell).value === alias && b.throw(alias).value === cell && count === 0",
+        include_str!("cases/parked_completions_share_live_heap_links_setup.js"),
         &[
-            "let caught = false;
-             try { b.next(true); } catch (err) { caught = err === cell; }
-             caught && b.next().done && count === 4 && digit.lastIndex === 1",
-            "const result = a.next(true);
-             result.done && result.value === alias && alias === cell && count === 42 &&
-             digit.lastIndex === 2 && values.next().done && Counter.prototype.mark.call(new Create(), 3) === 3",
+            include_str!("cases/parked_completions_share_live_heap_links_check.js"),
+            include_str!("cases/parked_completions_share_live_heap_links_check_2.js"),
         ],
     );
 }

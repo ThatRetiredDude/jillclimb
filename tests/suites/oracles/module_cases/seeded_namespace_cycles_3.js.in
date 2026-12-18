@@ -1,0 +1,1 @@
+import * as pair from './1.mjs';import * as leaf from './2.mjs';let alias=pair.group;log+=alias===leaf;log+=pair.n;Promise.resolve().then(()=>{{alias.add({b});log+='J'+pair.n}});globalThis.finish=()=>{{leaf.add(1);log+='F'+alias.n}}

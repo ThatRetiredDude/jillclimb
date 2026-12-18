@@ -1,0 +1,9 @@
+
+        const m = new WebAssembly.Module(new Uint8Array({bytes:?}));
+        const first = new WebAssembly.Instance(m);
+        for (const create of [() => new WebAssembly.Instance(m),
+                              () => new WebAssembly.Global({{value: "i32"}})]) {{
+            try {{ create(); throw 1; }} catch (e) {{ if (!(e instanceof RangeError)) throw e; }}
+        }}
+        first.exports.read()
+        

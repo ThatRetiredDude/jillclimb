@@ -1,0 +1,1 @@
+pairs.isWellFormed() && !broken.isWellFormed();

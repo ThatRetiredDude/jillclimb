@@ -1,0 +1,16 @@
+
+        const other = child(), owner = child(), stack = new {name}();
+        let log = '';
+        const callback = new Proxy(() => {{}}, {{
+            apply(_, receiver, args) {{
+                const realm = args[0] === 'a' ? globalThis : other;
+                log += receiver === undefined && args.length === 1 &&
+                    Object.getPrototypeOf(args) === realm.Array.prototype ? args[0] : '?';
+            }}
+        }});
+        stack.adopt('a', callback);
+        other.{name}.prototype.adopt.call(stack, 'b', callback.bind());
+        const moved = owner.{name}.prototype.move.call(stack);
+        Promise.resolve().then(() => {{ {dispose} }});
+        stack.disposed && !moved.disposed
+        

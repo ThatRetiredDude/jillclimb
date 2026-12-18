@@ -1,0 +1,2 @@
+late.revoke();
+trace === "";

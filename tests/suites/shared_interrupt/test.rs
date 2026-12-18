@@ -72,24 +72,10 @@ struct Trace {
 impl Trace {
     fn new() -> Self {
         Self {
-            a: program("var a = new SharedArrayBuffer(16); a"),
-            b: program("var b = new SharedArrayBuffer(16); b"),
-            setup: program(
-                "
-                var all = new Uint8Array(a), dst = new Uint8Array(a, 6, 4);
-                all.set([1,2,3,4,189,6,5,6,7,8,9,4,3,2,1,189]);
-            ",
-            ),
-            inspect: program(
-                "
-                var left = new DataView(a), right = new DataView(b);
-                left.getUint32(0) === 0x01020304 && left.getUint16(4) === 0xbd06
-                && left.getUint16(10) === 0x0904 && left.getUint32(12) === 0x030201bd
-                && right.getUint32(0) === 0 && right.getUint32(4) === 0
-                && right.getUint32(8) === 0 && right.getUint32(12) === 0
-                    ? left.getUint32(6) : -1
-            ",
-            ),
+            a: program(include_str!("cases/new.js")),
+            b: program(include_str!("cases/new_2.js")),
+            setup: program(include_str!("cases/new_3.js")),
+            inspect: program(include_str!("cases/new_4.js")),
         }
     }
 
@@ -171,15 +157,15 @@ fn ordered_publication() {
     ];
     let trace = Trace::new();
     let cases: [(&str, &[u32]); 7] = [
-        ("dst.setFromHex('01020304')", FORWARD),
-        ("dst.setFromBase64('AQIDBA==')", FORWARD),
-        ("dst.set(new Uint8Array(a, 0, 4))", FORWARD),
+        (include_str!("cases/ordered_publication.js"), FORWARD),
+        (include_str!("cases/ordered_publication_2.js"), FORWARD),
+        (include_str!("cases/ordered_publication_3.js"), FORWARD),
         (
-            "new Uint16Array(a, 6, 2).set(new Uint8Array(a, 6, 2))",
+            include_str!("cases/ordered_publication_4.js"),
             &[0x0506_0708, 0x0500_0708, 0x0500_0600],
         ),
         (
-            "all.copyWithin(6, 5, 9)",
+            include_str!("cases/ordered_publication_5.js"),
             &[
                 0x0506_0708,
                 0x0506_0707,
@@ -189,7 +175,7 @@ fn ordered_publication() {
             ],
         ),
         (
-            "all.copyWithin(6, 7, 11)",
+            include_str!("cases/ordered_publication_6.js"),
             &[
                 0x0506_0708,
                 0x0606_0708,
@@ -199,7 +185,7 @@ fn ordered_publication() {
             ],
         ),
         (
-            "dst.reverse()",
+            include_str!("cases/ordered_publication_7.js"),
             &[
                 0x0506_0708,
                 0x0806_0708,
@@ -210,7 +196,10 @@ fn ordered_publication() {
         ),
     ];
     for (code, states) in cases {
-        let op = program(&format!("try {{ {code}; true; }} catch (e) {{ false; }}"));
+        let op = program(&format!(
+            include_str!("cases/ordered_publication.js.in"),
+            code = code
+        ));
         let expected: Vec<_> = states
             .iter()
             .copied()

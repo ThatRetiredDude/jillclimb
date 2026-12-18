@@ -62,8 +62,13 @@ impl ModuleLoader for Loader {
                 goal: Goal::Module,
                 strict: false,
             };
-            let Err(CompileError::Syntax { .. }) =
-                compile(&Local, "export const", options, &Policy::default()).await
+            let Err(CompileError::Syntax { .. }) = compile(
+                &Local,
+                include_str!("cases/resolve.raw.js"),
+                options,
+                &Policy::default(),
+            )
+            .await
             else {
                 panic!("expected dependency syntax error")
             };
@@ -149,11 +154,8 @@ fn text_module_cycles_and_reuse() {
     let equivalent = run(compile(&Local, &identity, TextModule::OPTIONS, &policy)).unwrap();
     for program in [direct, cached, equivalent] {
         let mut sources = registry(&[
-            "import '1'; export {default as value} from '2';
-             import data from '2'; import * as ns from '2';
-             globalThis.read = () => ns.default === data && data;
-             globalThis.keys = Object.keys(ns).join();",
-            "import {value} from '0'; globalThis.early = value === undefined;",
+            include_str!("cases/text_module_cycles_and_reuse.js"),
+            include_str!("cases/text_module_cycles_and_reuse_2.js"),
         ]);
         sources.push(program);
         for encoding in [Encoding::Fixed, Encoding::Varint] {
@@ -171,7 +173,7 @@ fn text_module_cycles_and_reuse() {
             for instance in [&realm, &replay] {
                 let Value::String(id) = script(
                     instance,
-                    "early && !globalThis.executed && keys === 'default' && read()",
+                    include_str!("cases/text_module_cycles_and_reuse_3.js"),
                 ) else {
                     panic!("incorrect text module behavior")
                 };
@@ -271,25 +273,11 @@ fn json_module_cycles_and_reuse() {
         &mut export_cache(&direct),
     ))
     .unwrap();
-    let check = r#"early && read() === data && names === 'default'
-        && Object.getPrototypeOf(data) === Object.prototype
-        && Object.keys(data).join() === '__proto__,a,b,x'
-        && Object.hasOwn(data, '__proto__') && data.marker === undefined
-        && data.__proto__.marker === 42 && data.b === true
-        && data.x === '"; throw 1;//'
-        && Array.isArray(data.a) && data.a.length === 5 && data.a[0] === false
-        && data.a[1] === null && Object.is(data.a[2], -0) && data.a[3] === Infinity
-        && data.a[4][''] === '\u{1f408}\ud800'"#;
+    let check = include_str!("cases/json_module_cycles_and_reuse.js");
     for program in [direct, cached] {
         let mut sources = registry(&[
-            "import '1'; export {default as value} from '2';
-             import value from '2'; import * as ns from '2';
-             globalThis.data = value;
-             globalThis.read = () => ns.default;
-             globalThis.names = Object.keys(ns).join();",
-            "import {value} from '0'; globalThis.early = value === undefined;
-             JSON.parse = function () { throw 1; };
-             Object.defineProperty(Object.prototype, 'b', {set() { throw 2; }});",
+            include_str!("cases/json_module_cycles_and_reuse_2.js"),
+            include_str!("cases/json_module_cycles_and_reuse_3.js"),
         ]);
         sources.push(program);
         for encoding in [Encoding::Fixed, Encoding::Varint] {
@@ -297,7 +285,10 @@ fn json_module_cycles_and_reuse() {
             run(realm.execute_module(ModuleKey(0), &sources, &Loader::default())).unwrap();
             assert_eq!(script(&realm, check), Value::Boolean(true));
             assert_eq!(
-                script(&realm, "++data.__proto__.marker"),
+                script(
+                    &realm,
+                    include_str!("cases/json_module_cycles_and_reuse_4.js")
+                ),
                 Value::Number(43.0)
             );
             let mut out = Output::new(encoding);
@@ -311,7 +302,10 @@ fn json_module_cycles_and_reuse() {
             .unwrap();
             for instance in [&realm, &replay] {
                 assert_eq!(
-                    script(instance, "--read().__proto__.marker"),
+                    script(
+                        instance,
+                        include_str!("cases/json_module_cycles_and_reuse_5.js")
+                    ),
                     Value::Number(42.0)
                 );
                 assert_eq!(script(instance, check), Value::Boolean(true));
@@ -412,10 +406,7 @@ fn json_module_registers_follow_depth() {
     let flat = format!("[{}0]", "1,".repeat(width - 1));
     let nested = format!("{}7{}", "[".repeat(depth), "]".repeat(depth));
     let policy = Policy::default();
-    let mut sources = registry(&["import a from '1'; import b from '2';
-         globalThis.width = a.length;
-         let x = b, n = 0; while (Array.isArray(x)) { n++; x = x[0]; }
-         globalThis.depth = x === 7 && n;"]);
+    let mut sources = registry(&[include_str!("cases/json_module_registers_follow_depth.js")]);
     for (json, registers) in [(&flat, 3), (&nested, depth + 2)] {
         let program = run(JsonModule::new(json).compile(&Local, &JsonScratch, &policy)).unwrap();
         assert_eq!(
@@ -426,8 +417,20 @@ fn json_module_registers_follow_depth() {
     }
     let realm = Realm::new(&Local, &policy);
     run(realm.execute_module(ModuleKey(0), &sources, &Loader::default())).unwrap();
-    assert_eq!(script(&realm, "width"), Value::Number(512.0));
-    assert_eq!(script(&realm, "depth"), Value::Number(128.0));
+    assert_eq!(
+        script(
+            &realm,
+            include_str!("cases/json_module_registers_follow_depth_2.js")
+        ),
+        Value::Number(512.0)
+    );
+    assert_eq!(
+        script(
+            &realm,
+            include_str!("cases/json_module_registers_follow_depth_3.js")
+        ),
+        Value::Number(128.0)
+    );
 }
 
 /// Module awaits use FIFO jobs, preserve lexical cells and import.meta,
@@ -435,15 +438,9 @@ fn json_module_registers_follow_depth() {
 #[test]
 fn asynchronous_root() {
     let sources = registry(&[
-        "import { value, bump } from '1';
-         globalThis.first = import.meta;
-         globalThis.read = () => value;
-         { let x = await value; if (x !== 40 || first !== import.meta) throw 1;
-           bump(); if (await value !== 41) throw 2; bump(); }
-         ({ get then() { throw 'not a returned thenable'; } });",
-        "export let value = 40; export function bump() { ++value; }
-         export async function later() { await 0; }",
-        "await 99; throw 3;",
+        include_str!("cases/asynchronous_root.js"),
+        include_str!("cases/asynchronous_root_2.js"),
+        include_str!("cases/asynchronous_root_3.js"),
     ]);
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);
@@ -454,7 +451,10 @@ fn asynchronous_root() {
         };
         for count in [40.0, 41.0, 42.0] {
             assert_eq!(realm.promise_result(promise).unwrap(), None);
-            assert_eq!(script(&realm, "read()"), Value::Number(count));
+            assert_eq!(
+                script(&realm, include_str!("cases/asynchronous_root_4.js")),
+                Value::Number(count)
+            );
             assert!(run(realm.run_next_job()).unwrap());
         }
         assert_eq!(
@@ -470,15 +470,17 @@ fn asynchronous_root() {
 #[test]
 fn asynchronous_root_rejection() {
     for source in [
-        "if(false) await 1; throw marker;",
-        "await Promise.reject(marker); throw 42;",
-        "try { await { then(resolve, reject) { reject(1) } }; }
-         finally { await 0; throw marker; }",
+        include_str!("cases/asynchronous_root_rejection.js"),
+        include_str!("cases/asynchronous_root_rejection_2.js"),
+        include_str!("cases/asynchronous_root_rejection_3.js"),
     ] {
         let programs = registry(&[source]);
         for policy in [Policy::default(), Policy::permissive()] {
             let realm = Realm::new(&Local, &policy);
-            let marker = script(&realm, "globalThis.marker = {};");
+            let marker = script(
+                &realm,
+                include_str!("cases/asynchronous_root_rejection_4.js"),
+            );
             let Value::Object(promise) = run(realm.execute(&programs[0])).unwrap() else {
                 panic!("missing evaluation promise");
             };
@@ -502,17 +504,18 @@ fn asynchronous_root_rejection() {
 /// needs a job.
 #[test]
 fn await_catches_constructor_error() {
-    let programs = registry(&["
-        const p = Promise.resolve();
-        const reason = {};
-        Object.defineProperty(p, 'constructor', {get() { throw reason; }});
-        try { await p; } catch (error) { globalThis.caught = error === reason; }
-    "]);
+    let programs = registry(&[include_str!("cases/await_catches_constructor_error.js")]);
     let realm = Realm::new(&Local, &Policy::default());
     let Value::Object(result) = run(realm.execute(&programs[0])).unwrap() else {
         panic!("missing module promise");
     };
-    assert_eq!(script(&realm, "caught"), Value::Boolean(true));
+    assert_eq!(
+        script(
+            &realm,
+            include_str!("cases/await_catches_constructor_error_2.js")
+        ),
+        Value::Boolean(true)
+    );
     assert_eq!(realm.promise_result(result).unwrap(), None);
     assert!(run(realm.run_next_job()).unwrap());
     assert_eq!(
@@ -526,8 +529,7 @@ fn await_catches_constructor_error() {
 /// never reads a guest method or advances a parked evaluation.
 #[test]
 fn pending_module_and_explicit_resume() {
-    let programs =
-        registry(&["globalThis.answer = await new Promise(r => { globalThis.wake = r });"]);
+    let programs = registry(&[include_str!("cases/pending_module_and_explicit_resume.js")]);
     let realm = Realm::new(&Local, &Policy::default());
     let Value::Object(promise) = run(realm.execute(&programs[0])).unwrap() else {
         panic!("missing evaluation promise");
@@ -536,17 +538,26 @@ fn pending_module_and_explicit_resume() {
     assert_eq!(realm.promise_result(promise).unwrap(), None);
     script(
         &realm,
-        "Promise.prototype.then = () => { throw 1 }; wake(42)",
+        include_str!("cases/pending_module_and_explicit_resume_2.js"),
     );
     assert!(run(realm.run_next_job()).unwrap());
-    assert_eq!(script(&realm, "answer"), Value::Number(42.0));
+    assert_eq!(
+        script(
+            &realm,
+            include_str!("cases/pending_module_and_explicit_resume_3.js")
+        ),
+        Value::Number(42.0)
+    );
     assert_eq!(realm.promise_result(promise).unwrap(), None);
     assert!(run(realm.run_next_job()).unwrap());
     assert_eq!(
         realm.promise_result(promise).unwrap(),
         Some(Value::Undefined)
     );
-    let Value::Object(other) = script(&realm, "({ get then() { throw 2 } })") else {
+    let Value::Object(other) = script(
+        &realm,
+        include_str!("cases/pending_module_and_explicit_resume_4.js"),
+    ) else {
         panic!("missing ordinary object");
     };
     assert!(matches!(
@@ -560,11 +571,11 @@ fn pending_module_and_explicit_resume() {
 #[test]
 fn asynchronous_graph_admission() {
     let deps = registry(&[
-        "import '1'; import '2';",
-        "throw 42;",
-        "globalThis.ran=1;await 1;",
+        include_str!("cases/asynchronous_graph_admission.js"),
+        include_str!("cases/asynchronous_graph_admission_2.js"),
+        include_str!("cases/asynchronous_graph_admission_3.js"),
     ]);
-    let root = registry(&["try { await 1; } catch (e) {}"]);
+    let root = registry(&[include_str!("cases/asynchronous_graph_admission_4.js")]);
     for mut policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);
         assert!(matches!(
@@ -573,7 +584,13 @@ fn asynchronous_graph_admission() {
                 Value::Number(42.0)
             )))
         ));
-        assert_eq!(script(&realm, "globalThis.ran"), Value::Undefined);
+        assert_eq!(
+            script(
+                &realm,
+                include_str!("cases/asynchronous_graph_admission_5.js")
+            ),
+            Value::Undefined
+        );
         policy.set(Resource::Jobs, Limit::Finite(0));
         let realm = Realm::new(&Local, &policy);
         assert!(matches!(
@@ -590,7 +607,7 @@ fn queued_module_completion() {
     std::thread::Builder::new()
         .stack_size(128 * 1024)
         .spawn(|| {
-            let programs = registry(&["for (let i=0; i<128; ++i) await 0;"]);
+            let programs = registry(&[include_str!("cases/queued_module_completion.js")]);
             for policy in [Policy::default(), Policy::permissive()] {
                 let realm = Realm::new(&Local, &policy);
                 let Value::Object(promise) = run(realm.execute(&programs[0])).unwrap() else {
@@ -635,17 +652,8 @@ fn queued_module_completion() {
 #[test]
 fn restored_module_awaits() {
     let sources = registry(&[
-        "import * as ns from '1';
-         globalThis.read = () => ns.n;
-         let meta = import.meta, keys = '';
-         for (let key in {a:1, b:2}) {
-           keys += await key;
-           ns.bump();
-         }
-         try { await Promise.reject(meta); }
-         catch(e) { if (e !== import.meta || keys !== 'ab') throw 1; }
-         if (read() !== 42) throw 2;",
-        "export let n=40; export function bump(){n++}",
+        include_str!("cases/restored_module_awaits.js"),
+        include_str!("cases/restored_module_awaits_2.js"),
     ]);
     for policy in [Policy::default(), Policy::permissive()] {
         for encoding in [Encoding::Fixed, Encoding::Varint] {
@@ -667,7 +675,10 @@ fn restored_module_awaits() {
                 .unwrap();
                 for instance in [&realm, &copy] {
                     assert_eq!(instance.promise_result(promise).unwrap(), None);
-                    assert_eq!(script(instance, "read()"), Value::Number(n));
+                    assert_eq!(
+                        script(instance, include_str!("cases/asynchronous_root_4.js")),
+                        Value::Number(n)
+                    );
                     assert!(run(instance.run_next_job()).unwrap());
                 }
                 let mut original = Output::new(encoding);
@@ -696,16 +707,11 @@ fn restored_module_awaits() {
 #[test]
 fn live_imports() {
     let realm = Realm::new(&Local, &Policy::default());
-    script(&realm, "let step, read, runs=0;");
+    script(&realm, include_str!("cases/live_imports.js"));
     let sources = registry(&[
-        "import start, { count, bump } from '1'; import { count as other } from '01';
-         if (start !== 40 || runs !== 1) throw 1;
-         bump(); if (count !== 41 || other !== 41) throw 2;
-         let rejected=false; try { count=0; } catch(e) { rejected=true; }
-         if (!rejected || count !== 41) throw 3;
-         step=bump; read=()=>other;",
-        "runs++; export let count=40; export default count; export function bump(){return ++count;}",
-        "throw 999;",
+        include_str!("cases/live_imports_2.js"),
+        include_str!("cases/live_imports_3.js"),
+        include_str!("cases/live_imports_4.js"),
     ]);
     let loader = Loader::default();
     assert_eq!(
@@ -713,8 +719,14 @@ fn live_imports() {
         Value::Undefined
     );
     drop(sources);
-    assert_eq!(script(&realm, "step()"), Value::Number(42.0));
-    assert_eq!(script(&realm, "read()"), Value::Number(42.0));
+    assert_eq!(
+        script(&realm, include_str!("cases/live_imports_5.js")),
+        Value::Number(42.0)
+    );
+    assert_eq!(
+        script(&realm, include_str!("cases/asynchronous_root_4.js")),
+        Value::Number(42.0)
+    );
     assert_eq!(loader.requests.lock().unwrap().len(), 2);
 }
 
@@ -723,17 +735,19 @@ fn live_imports() {
 #[test]
 fn cyclic_order() {
     let realm = Realm::new(&Local, &Policy::default());
-    script(&realm, "let order=0;");
+    script(&realm, include_str!("cases/cyclic_order.js"));
     let sources = registry(&[
-        "import {value} from '1'; import '2'; import '3';
-         export function root(){return 4;} order=order*10+value;",
-        "import {root} from '0'; import '2'; export const value=root(); order=order*10+2;",
-        "import '0'; order=order*10+1;",
-        "order=order*10+3;",
+        include_str!("cases/cyclic_order_2.js"),
+        include_str!("cases/cyclic_order_3.js"),
+        include_str!("cases/cyclic_order_4.js"),
+        include_str!("cases/cyclic_order_5.js"),
     ]);
     let loader = Loader::default();
     run(realm.execute_module(ModuleKey(0), &sources, &loader)).unwrap();
-    assert_eq!(script(&realm, "order"), Value::Number(1234.0));
+    assert_eq!(
+        script(&realm, include_str!("cases/cyclic_order_6.js")),
+        Value::Number(1234.0)
+    );
     let requests = loader.requests.lock().unwrap();
     let observed: Vec<_> = requests
         .iter()
@@ -750,12 +764,12 @@ fn cyclic_order() {
 #[test]
 fn star_identity() {
     let sources = registry(&[
-        "import {x,picked} from '1'; if (x !== 7 || picked !== 9) throw 1;",
-        "export * from '2'; export * from '3'; export {picked} from '5';",
-        "import {original as temp} from '4'; export {temp as x}; export const picked=1;",
-        "export {original as x} from '4'; export const picked=2;",
-        "export * from '1'; export var original=7; var original;",
-        "export const picked=9;",
+        include_str!("cases/star_identity.js"),
+        include_str!("cases/star_identity_2.js"),
+        include_str!("cases/star_identity_3.js"),
+        include_str!("cases/star_identity_4.js"),
+        include_str!("cases/star_identity_5.js"),
+        include_str!("cases/star_identity_6.js"),
     ]);
     let realm = Realm::new(&Local, &Policy::default());
     run(realm.execute_module(ModuleKey(0), &sources, &Loader::default())).unwrap();
@@ -768,24 +782,33 @@ fn invalid_exports() {
     let mut policy = Policy::default();
     policy.set(Resource::Modules, Limit::Finite(4));
     let realm = Realm::new(&Local, &policy);
-    script(&realm, "let side=0;");
+    script(&realm, include_str!("cases/invalid_exports.js"));
     let loader = Loader::default();
     for texts in [
-        vec!["import {no} from '1';", "side=1;"],
-        vec!["side=1; export {no} from '1';", "export const yep=3;"],
         vec![
-            "import value from '1';",
-            "export * from '2';",
-            "export default 2;",
+            include_str!("cases/invalid_exports_2.js"),
+            include_str!("cases/invalid_exports_3.js"),
         ],
         vec![
-            "import {a} from '1';",
-            "export * from '2'; export * from '3';",
-            "side=1; export const a=1;",
-            "export const a=1;",
+            include_str!("cases/invalid_exports_4.js"),
+            include_str!("cases/invalid_exports_5.js"),
         ],
-        vec!["export {b as a} from '1';", "export {a as b} from '0';"],
-        vec!["import 'broken';"],
+        vec![
+            include_str!("cases/invalid_exports_6.js"),
+            include_str!("cases/invalid_exports_7.js"),
+            include_str!("cases/invalid_exports_8.js"),
+        ],
+        vec![
+            include_str!("cases/invalid_exports_9.js"),
+            include_str!("cases/invalid_exports_10.js"),
+            include_str!("cases/invalid_exports_11.js"),
+            include_str!("cases/invalid_exports_12.js"),
+        ],
+        vec![
+            include_str!("cases/invalid_exports_13.js"),
+            include_str!("cases/invalid_exports_14.js"),
+        ],
+        vec![include_str!("cases/invalid_exports_15.js")],
     ] {
         let result = run(realm.execute_module(ModuleKey(0), &registry(&texts), &loader));
         assert!(
@@ -795,16 +818,22 @@ fn invalid_exports() {
         let error = result.unwrap_err();
         assert_eq!(error.to_string(), "module linking failed with SyntaxError");
         assert!(std::error::Error::source(&error).is_none());
-        assert_eq!(script(&realm, "side"), Value::Number(0.0));
+        assert_eq!(
+            script(&realm, include_str!("cases/invalid_exports_16.js")),
+            Value::Number(0.0)
+        );
     }
     let ok = registry(&[
-        "import '1';",
-        "export * from '2'; export * from '3';",
-        "side=1; export const a=1;",
-        "export const a=1;",
+        include_str!("cases/invalid_exports_17.js"),
+        include_str!("cases/invalid_exports_10.js"),
+        include_str!("cases/invalid_exports_11.js"),
+        include_str!("cases/invalid_exports_12.js"),
     ]);
     run(realm.execute_module(ModuleKey(0), &ok, &loader)).unwrap();
-    assert_eq!(script(&realm, "side"), Value::Number(1.0));
+    assert_eq!(
+        script(&realm, include_str!("cases/invalid_exports_16.js")),
+        Value::Number(1.0)
+    );
 }
 
 /// Cyclic reads of a lexical binding before initialization throw at
@@ -812,10 +841,10 @@ fn invalid_exports() {
 #[test]
 fn temporal_dead_zone() {
     let realm = Realm::new(&Local, &Policy::default());
-    script(&realm, "let side=0;");
+    script(&realm, include_str!("cases/invalid_exports.js"));
     let sources = registry(&[
-        "import '1'; export let value=1; side=2;",
-        "import { value } from '0'; side=1; typeof value;",
+        include_str!("cases/temporal_dead_zone.js"),
+        include_str!("cases/temporal_dead_zone_2.js"),
     ]);
     let result = run(realm.execute_module(ModuleKey(0), &sources, &Loader::default()));
     let error = result.as_ref().unwrap_err();
@@ -825,7 +854,10 @@ fn temporal_dead_zone() {
         panic!("{result:?}");
     };
     assert_eq!(realm.error_kind(value).unwrap(), Some(ErrorKind::Reference));
-    assert_eq!(script(&realm, "side"), Value::Number(1.0));
+    assert_eq!(
+        script(&realm, include_str!("cases/invalid_exports_16.js")),
+        Value::Number(1.0)
+    );
 }
 
 /// Equivalent UTF-16 requests invoke the loader only once. Different
@@ -834,10 +866,8 @@ fn temporal_dead_zone() {
 fn attributes() {
     let realm = Realm::new(&Local, &Policy::default());
     let sources = registry(&[
-        r#"import "1" with { z: "first", a: "A" };
-           import "\x31" with { a: "A", "\u007a": "first" };
-           import "1" with { z: "other", a: "A" };"#,
-        "",
+        include_str!("cases/attributes.js"),
+        include_str!("cases/empty.js"),
     ]);
     let root = &sources[0];
     let names: Vec<_> = (0..root.sections().module_entries)
@@ -866,30 +896,53 @@ fn static_attribute_keys_precede_resolution() {
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);
         let loader = Loader::default();
-        script(&realm, "let effects = 0;");
+        script(
+            &realm,
+            include_str!("cases/static_attribute_keys_precede_resolution.js"),
+        );
         for key in ["", "A", "az", r"a\0", r"\ud83d", "🐉"] {
-            let root = format!("export * from '1' with {{ z:'ok', '{key}':'' }}; effects++;");
-            let sources = registry(&[&root, "effects++;"]);
+            let root = format!(
+                include_str!("cases/static_attribute_keys_precede_resolution.js.in"),
+                key = key
+            );
+            let sources = registry(&[
+                &root,
+                include_str!("cases/static_attribute_keys_precede_resolution_2.js"),
+            ]);
             assert!(matches!(
                 run(realm.execute_module(ModuleKey(0), &sources, &loader)),
                 Err(ModuleError::Link(ErrorKind::Syntax))
             ));
         }
         assert!(loader.requests.lock().unwrap().is_empty());
-        let denied = registry(&["import 'denied' with { a: 'ok' }; effects++;"]);
+        let denied = registry(&[include_str!(
+            "cases/static_attribute_keys_precede_resolution_3.js"
+        )]);
         assert!(matches!(
             run(realm.execute_module(ModuleKey(0), &denied, &loader)),
             Err(ModuleError::Execution(ExecutionError::Fault(
                 Fault::MissingCapability(Capability::ModuleLoader)
             )))
         ));
-        assert_eq!(script(&realm, "effects"), Value::Number(0.0));
+        assert_eq!(
+            script(
+                &realm,
+                include_str!("cases/static_attribute_keys_precede_resolution_4.js")
+            ),
+            Value::Number(0.0)
+        );
         let valid = registry(&[
-            r"import '1' with { '\ud83d\udc08': 'ok' }; effects *= 2;",
-            "effects += 21;",
+            include_str!("cases/static_attribute_keys_precede_resolution_5.js"),
+            include_str!("cases/static_attribute_keys_precede_resolution_6.js"),
         ]);
         run(realm.execute_module(ModuleKey(0), &valid, &loader)).unwrap();
-        assert_eq!(script(&realm, "effects"), Value::Number(42.0));
+        assert_eq!(
+            script(
+                &realm,
+                include_str!("cases/static_attribute_keys_precede_resolution_4.js")
+            ),
+            Value::Number(42.0)
+        );
         let requests = loader.requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[1].attributes, [("🐈".to_owned(), "ok".to_owned())]);
@@ -900,7 +953,10 @@ fn static_attribute_keys_precede_resolution() {
 /// shorter allowance must stop outside guest exception handling.
 #[test]
 fn static_attribute_check_obeys_fuel() {
-    let sources = registry(&["import '1' with { '🐉': '' };", ""]);
+    let sources = registry(&[
+        include_str!("cases/static_attribute_check_obeys_fuel.js"),
+        include_str!("cases/empty.js"),
+    ]);
     let loader = Loader::default();
     let realm = Realm::new(&Local, &Policy::default());
     assert!(matches!(
@@ -933,18 +989,18 @@ fn static_attribute_check_obeys_fuel() {
 fn explicit_authority() {
     let realm = Realm::new(&Local, &Policy::permissive());
     let loader = Loader::default();
-    let unknown = registry(&["import 'missing';"]);
+    let unknown = registry(&[include_str!("cases/explicit_authority.js")]);
     assert!(matches!(
         run(realm.execute_module(ModuleKey(0), &unknown, &loader)),
         Err(ModuleError::Execution(ExecutionError::Fault(
             Fault::MissingCapability(Capability::ModuleLoader)
         )))
     ));
-    let mut wrong = registry(&["import '1';"]);
+    let mut wrong = registry(&[include_str!("cases/invalid_exports_17.js")]);
     wrong.push(
         run(compile(
             &Local,
-            "42",
+            include_str!("cases/explicit_authority_2.js"),
             CompileOptions::default(),
             &Policy::default(),
         ))
@@ -962,7 +1018,10 @@ fn explicit_authority() {
             Fault::InvalidState
         )))
     ));
-    assert_eq!(script(&realm, "2"), Value::Number(2.0));
+    assert_eq!(
+        script(&realm, include_str!("cases/explicit_authority_3.js")),
+        Value::Number(2.0)
+    );
 }
 
 /// Fresh graphs cannot redirect old aliases. Two restored encodings
@@ -970,19 +1029,16 @@ fn explicit_authority() {
 #[test]
 fn snapshot_aliases() {
     let sources = registry(&[
-        "import {x, step} from '1'; read=()=>x; next=step;",
-        "export let x=40; export function step(){return ++x;}",
+        include_str!("cases/snapshot_aliases.js"),
+        include_str!("cases/snapshot_aliases_2.js"),
     ]);
     let loader = Loader::default();
     let policy = Policy::default();
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         let realm = Realm::new(&Local, &policy);
-        script(&realm, "let read,next;");
+        script(&realm, include_str!("cases/snapshot_aliases_3.js"));
         run(realm.execute_module(ModuleKey(0), &sources, &loader)).unwrap();
-        script(
-            &realm,
-            "let oldRead=read,oldNext=next; Promise.resolve(0).then(oldNext);",
-        );
+        script(&realm, include_str!("cases/snapshot_aliases_4.js"));
         run(realm.execute_module(ModuleKey(0), &sources, &loader)).unwrap();
         let mut output = Output::new(encoding);
         let checkpoint = realm.snapshot(&mut output).unwrap();
@@ -1009,13 +1065,31 @@ fn snapshot_aliases() {
         ))
         .unwrap();
         for realm in [&realm, &restored] {
-            assert_eq!(script(realm, "oldRead()"), Value::Number(40.0));
+            assert_eq!(
+                script(realm, include_str!("cases/snapshot_aliases_5.js")),
+                Value::Number(40.0)
+            );
             assert!(run(realm.run_next_job()).unwrap());
-            assert_eq!(script(realm, "oldRead()"), Value::Number(41.0));
-            assert_eq!(script(realm, "oldNext()"), Value::Number(42.0));
-            assert_eq!(script(realm, "read()"), Value::Number(40.0));
-            assert_eq!(script(realm, "next()"), Value::Number(41.0));
-            assert_eq!(script(realm, "oldRead()"), Value::Number(42.0));
+            assert_eq!(
+                script(realm, include_str!("cases/snapshot_aliases_5.js")),
+                Value::Number(41.0)
+            );
+            assert_eq!(
+                script(realm, include_str!("cases/snapshot_aliases_6.js")),
+                Value::Number(42.0)
+            );
+            assert_eq!(
+                script(realm, include_str!("cases/asynchronous_root_4.js")),
+                Value::Number(40.0)
+            );
+            assert_eq!(
+                script(realm, include_str!("cases/snapshot_aliases_7.js")),
+                Value::Number(41.0)
+            );
+            assert_eq!(
+                script(realm, include_str!("cases/snapshot_aliases_5.js")),
+                Value::Number(42.0)
+            );
             assert!(matches!(
                 run(realm.execute(&sources[0])),
                 Err(ExecutionError::Fault(Fault::MissingCapability(
@@ -1045,9 +1119,9 @@ fn deep_graph() {
         .stack_size(128 * 1024)
         .spawn(|| {
             let input = registry(&[
-                "import { n } from 'next'; if (n !== 42) throw 1;",
-                "export * from 'next';",
-                "export const n=42;",
+                include_str!("cases/deep_graph.js"),
+                include_str!("cases/deep_graph_2.js"),
+                include_str!("cases/deep_graph_3.js"),
             ]);
             let mut sources = vec![input[0].borrowed().unwrap()];
             for _ in 0..1024 {
@@ -1078,30 +1152,18 @@ fn deep_graph() {
 #[test]
 fn namespace_cycles() {
     let modules = registry(&[
-        "import * as a from '1'; import {self as b} from '1'; import * as c from '2';
-         if (a.self !== a || a.other !== c || c.a !== a || b !== a) throw 1;
-         if (Object.getPrototypeOf(a) !== null || Object.isExtensible(a)) throw 2;
-         if (a[Symbol.toStringTag] !== 'Module') throw 3;
-         let keys=Reflect.ownKeys(a);
-         if (keys.length !== 3 || keys[0] !== 'other' || keys[1] !== 'self' ||
-             keys[2] !== Symbol.toStringTag) throw 4;
-         let failed=false; try { a=b; } catch(e) { failed=true; }
-         if (!failed) throw 5;
-         saved=a;",
-        "export * as self from '1'; export * as other from '2';",
-        "import * as aa from '1'; export {aa as a};",
+        include_str!("cases/namespace_cycles.js"),
+        include_str!("cases/namespace_cycles_2.js"),
+        include_str!("cases/namespace_cycles_3.js"),
     ]);
     let realm = Realm::new(&Local, &Policy::default());
     let loader = Loader::default();
-    script(&realm, "let saved;");
+    script(&realm, include_str!("cases/namespace_cycles_4.js"));
     run(realm.execute_module(ModuleKey(0), &modules, &loader)).unwrap();
-    script(&realm, "let prior=saved;");
+    script(&realm, include_str!("cases/namespace_cycles_5.js"));
     run(realm.execute_module(ModuleKey(0), &modules, &loader)).unwrap();
     assert_eq!(
-        script(
-            &realm,
-            "saved!==prior && prior.other.a===prior && typeof a==='undefined'"
-        ),
+        script(&realm, include_str!("cases/namespace_cycles_6.js")),
         Value::Boolean(true)
     );
 }
@@ -1111,13 +1173,11 @@ fn namespace_cycles() {
 #[test]
 fn namespace_stars() {
     let modules = registry(&[
-        "import * as ns from '1'; import * as target from '4';
-         if (ns.same !== target || 'clash' in ns || 'default' in ns) throw 1;
-         if (Object.keys(ns).length !== 1 || Reflect.ownKeys(target).length !== 1) throw 2;",
-        "export * from '2'; export * from '3';",
-        "export * as same from '4'; export * as clash from '4'; export * as default from '4';",
-        "import * as t from '4'; export {t as same}; export * as clash from '3';",
-        "",
+        include_str!("cases/namespace_stars.js"),
+        include_str!("cases/invalid_exports_10.js"),
+        include_str!("cases/namespace_stars_2.js"),
+        include_str!("cases/namespace_stars_3.js"),
+        include_str!("cases/empty.js"),
     ]);
     let realm = Realm::new(&Local, &Policy::default());
     run(realm.execute_module(ModuleKey(0), &modules, &Loader::default())).unwrap();
@@ -1129,39 +1189,32 @@ fn namespace_stars() {
 #[test]
 fn live_namespaces() {
     let modules = registry(&[
-        "import initial, {x, inc} from '2'; import {bag} from '1';
-         import * as direct from '2'; import * as reexport from '1';
-         if (bag !== direct || reexport.bag !== direct || direct.x !== x) throw 1;
-         if (inc()!==41 || reexport.x!==41 || direct.x!==41 || x!==41 || initial!==40) throw 2;
-         if (Reflect.set(bag,'x',41) || Reflect.set(bag,'no',1)) throw 3;
-         if (!Reflect.defineProperty(bag,'x',{ value: 41 })) throw 4;
-         if (Reflect.defineProperty(bag,'x',{ value: 42 }) ||
-             Reflect.defineProperty(bag,'x',{ writable: false })) throw 5;
-         let d=Object.getOwnPropertyDescriptor(bag,'x');
-         if (!d.writable || !d.enumerable || d.configurable || d.value !== 41) throw 6;
-         saved=bag; update=inc; read=()=>x;",
-        "export * as bag from '2'; export * from '2';",
-        "export let x=40; export function inc(){return ++x} export default x;",
+        include_str!("cases/live_namespaces.js"),
+        include_str!("cases/live_namespaces_2.js"),
+        include_str!("cases/live_namespaces_3.js"),
     ]);
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);
-        script(&realm, "let saved, update, read;");
+        script(&realm, include_str!("cases/live_namespaces_4.js"));
         run(realm.execute_module(ModuleKey(0), &modules, &Loader::default())).unwrap();
         assert_eq!(
-            script(&realm, "update(); saved.x+read()"),
+            script(&realm, include_str!("cases/live_namespaces_5.js")),
             Value::Number(84.0)
         );
-        assert_eq!(script(&realm, "saved.x=-1; saved.x"), Value::Number(42.0));
+        assert_eq!(
+            script(&realm, include_str!("cases/live_namespaces_6.js")),
+            Value::Number(42.0)
+        );
     }
 }
 
 fn check_self_import(body: &str) {
-    let prelude = "import * as ns from '0';
-         function fails(fn,kind) {
-            try { fn() } catch (e) { if(e instanceof kind) return; throw e }
-            throw 1
-         }";
-    let source = format!("{prelude}\n{body}");
+    let prelude = include_str!("cases/check_self_import.js");
+    let source = format!(
+        include_str!("cases/check_self_import.js.in"),
+        prelude = prelude,
+        body = body
+    );
     let modules = registry(&[&source]);
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);
@@ -1173,20 +1226,11 @@ fn check_self_import(body: &str) {
 /// lexical export must still throw after restore, unlike a hoisted var.
 #[test]
 fn namespace_after_abrupt_evaluation() {
-    let modules = registry(&["import * as self from '0'; saved=self;
-         export function read() { return late }
-         throw 42;
-         export var early;
-         export const late=1;"]);
-    let inspect = "(() => {
-        let errors=0;
-        try { saved.late } catch(e) { if(e instanceof ReferenceError) errors++ }
-        try { saved.read() } catch(e) { if(e instanceof ReferenceError) errors++ }
-        return errors===2 && 'late' in saved && 'early' in saved && saved.early===undefined;
-    })()";
+    let modules = registry(&[include_str!("cases/namespace_after_abrupt_evaluation.js")]);
+    let inspect = include_str!("cases/namespace_after_abrupt_evaluation_2.js");
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);
-        script(&realm, "let saved;");
+        script(&realm, include_str!("cases/namespace_cycles_4.js"));
         assert!(matches!(
             run(realm.execute_module(ModuleKey(0), &modules, &Loader::default())),
             Err(ModuleError::Execution(ExecutionError::Exception(
@@ -1214,173 +1258,66 @@ fn namespace_after_abrupt_evaluation() {
 /// uninitialized export. Seal still needs the later binding.
 #[test]
 fn namespace_integrity() {
-    check_self_import(
-        "let symbols=Object.getOwnPropertySymbols(ns), names=Object.getOwnPropertyNames(ns);
-         if (symbols.length!==1 || symbols[0]!==Symbol.toStringTag) throw 2;
-         if (names.length!==2 || names[0]!=='a' || names[1]!=='b') throw 3;
-         if (Object.isFrozen(ns)) throw 4;
-         fails(()=>Object.freeze(ns),TypeError);
-         fails(()=>Object.isSealed(ns),ReferenceError);
-         fails(()=>Object.seal(ns),ReferenceError);
-         fails(()=>Object.hasOwn(ns,'b'),ReferenceError);
-         fails(()=>Object.values(ns),ReferenceError);
-         fails(()=>Object.getOwnPropertyDescriptors(ns),ReferenceError);
-         export var a;
-         export let b=3;
-         if (!Object.isSealed(ns) || Object.seal(ns)!==ns || Object.isFrozen(ns)) throw 5;
-         let d=Object.getOwnPropertyDescriptors(ns);
-         b=5;
-         if (!d.b.writable || d.b.value!==3 || Object.values(ns)[1]!==5) throw 6;",
-    );
+    check_self_import(include_str!("cases/namespace_integrity.js"));
 }
 
 /// An uninitialized return export overrides a normal iterator close.
 /// A predicate throw still takes precedence, and later closes see the live binding.
 #[test]
 fn iterator_close_reads_live_export() {
-    check_self_import(
-        "export function next() { if (++steps>4) throw 1; return { value: 7 } }
-         export { close as return };
-         const reason={}, some=Iterator.prototype.some;
-         let received, calls=0, steps=0;
-         fails(()=>some.call(ns, ()=>true), ReferenceError);
-         try { some.call(ns, ()=>{ throw reason }) } catch(e) { received=e }
-         if (received!==reason) throw 2;
-         let close=function(){ if (this!==ns) throw 3; calls++; return {} };
-         if (!some.call(ns, v=>v===7) || calls!==1) throw 4;
-         close=0;
-         fails(()=>some.call(ns, ()=>true), TypeError);
-         if (steps!==4 || calls!==1) throw 5;",
-    );
+    check_self_import(include_str!("cases/iterator_close_reads_live_export.js"));
 }
 
 /// Enumeration reads export descriptors through proxies and prototypes.
 /// Each visit sees the current binding and skips inherited shadows.
 #[test]
 fn namespace_iteration() {
-    check_self_import(
-        "let child=Object.create(ns);
-         fails(()=>{for (let k in ns) throw 2}, ReferenceError);
-         fails(()=>{for (let k in new Proxy(ns,{})) throw 3}, ReferenceError);
-         fails(()=>{for (let k in child) throw 4}, ReferenceError);
-         export let value=3;
-         let seen='';
-         for (let k in ns) { value++; seen+=k+ns[k] }
-         if(seen!=='value4') throw 5;
-         Object.defineProperty(child,'value',{ value:7 });
-         for (let k in child) throw 6;",
-    );
+    check_self_import(include_str!("cases/namespace_iteration.js"));
 }
 
 /// Assignment and rest/spread read live exports in key order. An
 /// uninitialized export throws without undoing earlier assignments.
 #[test]
 fn copy_namespace() {
-    check_self_import(
-        "let target={}, later={ after: 5 };
-         fails(()=>Object.assign(target,ns,later), ReferenceError);
-         if (!Object.hasOwn(target,'a') || Object.hasOwn(target,'b') ||
-             Object.hasOwn(target,'after')) throw 2;
-         fails(()=>({...ns}), ReferenceError);
-         fails(()=>{let {a, ...rest}=ns}, ReferenceError);
-         export var a=2;
-         export let b=4;
-         let output={set a(v){ b+=v }};
-         Object.assign(output,ns,later);
-         if (output.b!==6 || output.after!==5) throw 3;
-         let { a:first,...rest }=ns;
-         if (first!==2 || rest.b!==6 || Object.hasOwn(rest,'a') ||
-             Object.hasOwn(rest,Symbol.toStringTag)) throw 4;",
-    );
+    check_self_import(include_str!("cases/copy_namespace.js"));
 }
 
 /// A namespace read can fail before collection or between inputs.
 /// Close only acquired iterators and preserve the original `ReferenceError`.
 #[test]
 fn zip_reads_live_exports_in_acquisition_order() {
-    check_self_import(
-        "let seen='';
-         export let a={
-             get next(){ seen+='n'; return () => ({ done: true }) },
-             return(){ seen+='r'; throw 2 }
-         };
-         fails(()=>Iterator.zip([a],ns),ReferenceError);
-         if (seen!=='') throw 3;
-         fails(()=>Iterator.zipKeyed(ns),ReferenceError);
-         if (seen!=='nr') throw 4;
-         export let mode=[7];
-         a=[8];
-         const both=Iterator.zipKeyed(ns), row=both.next().value;
-         if (row.a!==8 || row.mode!==7 || !both.next().done) throw 5;
-         mode='strict';
-         const unequal=Iterator.zip([[1],[]],ns);
-         mode='longest';
-         fails(()=>unequal.next(),TypeError);
-         if (!unequal.next().done || seen!=='nr') throw 6;",
-    );
+    check_self_import(include_str!(
+        "cases/zip_reads_live_exports_in_acquisition_order.js"
+    ));
 }
 
 /// Field conversion happens before a namespace definition. A proxy trap
 /// must check its target even if the guest requests only symbol names.
 #[test]
 fn namespace_descriptors() {
-    check_self_import(
-        "let seen='', dest={}, fields={get value(){seen+='v';return 4}};
-         fails(()=>Object.defineProperty(ns,'value',fields),ReferenceError);
-         fails(()=>Object.defineProperties(ns,{value:fields, bad:null}),TypeError);
-         fails(()=>Object.defineProperty(dest,'x',ns),ReferenceError);
-         fails(()=>Object.defineProperties(dest,ns),ReferenceError);
-         if (seen!=='vv' || Object.keys(dest).length!==0) throw 2;
-         let forwarded=new Proxy(ns,{}), checked=new Proxy(ns,{
-            ownKeys(t){seen+='k';return Reflect.ownKeys(t)},
-            getOwnPropertyDescriptor(){seen+='d'}
-         });
-         if (Object.getOwnPropertyNames(forwarded)[0]!=='value') throw 3;
-         fails(()=>Object.getOwnPropertySymbols(checked),ReferenceError);
-         fails(()=>Object.hasOwn(checked,'value'),ReferenceError);
-         if (seen!=='vvkd') throw 4;
-         export let value=4;
-         if (Object.defineProperty(dest,'x',ns)!==dest || dest.x!==4) throw 5;
-         if (Object.defineProperties(ns,{value:fields})!==ns) throw 6;
-         value=8;
-         fails(()=>Object.defineProperties(ns,{value:fields}),TypeError);
-         if (dest.x!==4 || ns.value!==8 || seen!=='vvkdvv') throw 7;",
-    );
+    check_self_import(include_str!("cases/namespace_descriptors.js"));
 }
 
 /// A bound arrow can inherit "prototype" from a namespace. The lookup
 /// must observe both the temporal dead zone and subsequent live updates.
 #[test]
 fn namespace_instanceof() {
-    check_self_import(
-        "const target = () => {}, outer = target.bind(null), item = {};
-         Object.setPrototypeOf(target, ns);
-         export const first = 0;
-         fails(() => item instanceof outer, ReferenceError);
-         export let prototype = Object.prototype;
-         if (!(item instanceof outer)) throw 2;
-         prototype = {};
-         if (item instanceof outer) throw 3;",
-    );
+    check_self_import(include_str!("cases/namespace_instanceof.js"));
 }
 
 /// A namespace in the global prototype chain rejects sloppy block
 /// function writes, even for names it does not export.
 #[test]
 fn namespace_rejects_block_function_writes() {
-    let modules = registry(&["import * as ns from '0';
-         export const alias = 42;
-         globalThis.alias = globalThis.extra = 0;
-         Object.setPrototypeOf(globalThis, ns);"]);
+    let modules = registry(&[include_str!(
+        "cases/namespace_rejects_block_function_writes.js"
+    )]);
     let realm = Realm::new(&Local, &Policy::default());
     run(realm.execute_module(ModuleKey(0), &modules, &Loader::default())).unwrap();
     assert_eq!(
         script(
             &realm,
-            "if (!delete globalThis.alias || !delete globalThis.extra) throw 1;
-             { function alias(){} function extra(){} }
-             !Object.hasOwn(globalThis, 'alias') && !Object.hasOwn(globalThis, 'extra')
-                 && globalThis.alias === 42",
+            include_str!("cases/namespace_rejects_block_function_writes_2.js"),
         ),
         Value::Boolean(true)
     );
@@ -1390,20 +1327,7 @@ fn namespace_rejects_block_function_writes() {
 /// Function and var bindings are available before their statements execute.
 #[test]
 fn namespace_tdz() {
-    let modules = registry(
-        &["import * as ns from '0'; import {later as alias} from '0';
-         if (!('later' in ns) || !('later' in Object.create(ns))) throw 1;
-         if (Reflect.ownKeys(ns).length!==4 || ns.before!==undefined || ns.f()!==42) throw 2;
-         try { ns.later; throw 3; } catch(e) { if (!(e instanceof ReferenceError)) throw e; }
-         try { alias; throw 4; } catch(e) { if (!(e instanceof ReferenceError)) throw e; }
-         try { Object.keys(ns); throw 5; } catch(e) { if (!(e instanceof ReferenceError)) throw e; }
-         try { ns.later=2; throw 6; } catch(e) { if (!(e instanceof TypeError)) throw e; }
-         try { alias=2; throw 7; } catch(e) { if (!(e instanceof TypeError)) throw e; }
-         export var before=1;
-         export function f(){return 42}
-         export const later=41;
-         if (ns.before+ns.later!==42 || alias!==41) throw 8;"],
-    );
+    let modules = registry(&[include_str!("cases/namespace_tdz.js")]);
     let realm = Realm::new(&Local, &Policy::default());
     run(realm.execute_module(ModuleKey(0), &modules, &Loader::default())).unwrap();
 }
@@ -1413,14 +1337,10 @@ fn namespace_tdz() {
 #[test]
 fn namespace_order() {
     let modules = registry(&[
-        r#"import * as ns from '1';
-         let k=Object.keys(ns);
-         if (k.length!==6 || k[0]!=='' || k[1]!=='10' || k[2]!=='2' ||
-             k[3]!=='__proto__' || k[4]!=='\u{10000}' || k[5]!=='\ue000') throw 1;
-         if (ns.__proto__!==42 || ns[2]!==42 || ns['']!==42) throw 2;"#,
-        "export * from '2'; export {value as '2', value as '10'} from '3';",
-        r#"const value=42; export {value as '\ue000', value as '__proto__', value as '', value as '\u{10000}'};"#,
-        "export let value=42;",
+        include_str!("cases/namespace_order.js"),
+        include_str!("cases/namespace_order_2.js"),
+        include_str!("cases/namespace_order_3.js"),
+        include_str!("cases/namespace_order_4.js"),
     ]);
     let realm = Realm::new(&Local, &Policy::default());
     run(realm.execute_module(ModuleKey(0), &modules, &Loader::default())).unwrap();
@@ -1432,7 +1352,7 @@ fn namespace_order() {
 fn static_resolver_does_not_authorize_import_calls() {
     let loader = Loader::default();
     for policy in [Policy::default(), Policy::permissive()] {
-        let source = r"import('\ud800')";
+        let source = include_str!("cases/static_resolver_does_not_authorize_import_calls.js");
         let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
         let request = jillclimb::DynamicRequest::new(code.borrowed().unwrap(), &[0xd800]);
         assert_eq!(request.referrer_id(), None);
@@ -1456,19 +1376,22 @@ fn namespace_jobs_and_reciprocal_owners() {
     use Atom::{U8, U32, U64};
     use jillclimb::{Atom, SnapshotError, SnapshotReader, SnapshotRecordError, SnapshotWriter};
     let sources = registry(&[
-        "import * as b from '1'; import {live, set} from '2';
-         saved=b; read=()=>live; const index=++count;
-         Promise.resolve(index).then(n=>{ set(73+n); if (b.value!==live) throw 1;
-         trace=trace*10+n; });",
-        "export {live as value, fixed} from '2'; export * as base from '2';",
-        "export let live=73; export const fixed={}; export function set(n) { live=n; }",
+        include_str!("cases/namespace_jobs_and_reciprocal_owners.js"),
+        include_str!("cases/namespace_jobs_and_reciprocal_owners_2.js"),
+        include_str!("cases/namespace_jobs_and_reciprocal_owners_3.js"),
     ]);
     for policy in [Policy::default(), Policy::permissive()] {
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let realm = Realm::new(&Local, &policy);
-            script(&realm, "let count=0, trace=0, saved, read;");
+            script(
+                &realm,
+                include_str!("cases/namespace_jobs_and_reciprocal_owners_4.js"),
+            );
             run(realm.execute_module(ModuleKey(0), &sources, &Loader::default())).unwrap();
-            script(&realm, "let old=saved, oldRead=read;");
+            script(
+                &realm,
+                include_str!("cases/namespace_jobs_and_reciprocal_owners_5.js"),
+            );
             run(realm.execute_module(ModuleKey(0), &sources, &Loader::default())).unwrap();
             let mut output = Output::new(encoding);
             let cp = realm.snapshot(&mut output).unwrap();
@@ -1539,8 +1462,7 @@ fn namespace_jobs_and_reciprocal_owners() {
                 assert_eq!(
                     script(
                         r,
-                        "saved!==old && old.base!==saved.base && saved.fixed===saved.base.fixed
-                             && saved.fixed!==old.fixed"
+                        include_str!("cases/namespace_jobs_and_reciprocal_owners_6.js")
                     ),
                     Value::Boolean(true)
                 );
@@ -1548,7 +1470,7 @@ fn namespace_jobs_and_reciprocal_owners() {
                 assert_eq!(
                     script(
                         r,
-                        "oldRead()===74 && old.value===74 && read()===73 && trace===1"
+                        include_str!("cases/namespace_jobs_and_reciprocal_owners_7.js")
                     ),
                     Value::Boolean(true)
                 );
@@ -1557,7 +1479,7 @@ fn namespace_jobs_and_reciprocal_owners() {
                 assert_eq!(
                     script(
                         r,
-                        "old.base.live===74 && saved.base.live===75 && read()===75 && trace===12"
+                        include_str!("cases/namespace_jobs_and_reciprocal_owners_8.js")
                     ),
                     Value::Boolean(true)
                 );
@@ -1579,18 +1501,20 @@ fn namespace_jobs_and_reciprocal_owners() {
 #[test]
 fn retry_after_an_earlier_cycle_closed() {
     let sources = registry(&[
-        r"import {a} from '1'; import {b} from '2'; import '\x31';
-          order += 'R'; result = a+b;",
-        "export {a} from '3'; order += 'A';",
-        "export {b} from '4'; order += 'B';",
-        "import '0'; export const a=20; order += 'C';",
-        "import '1'; export const b=22; order += 'D';",
+        include_str!("cases/retry_after_an_earlier_cycle_closed.js"),
+        include_str!("cases/retry_after_an_earlier_cycle_closed_2.js"),
+        include_str!("cases/retry_after_an_earlier_cycle_closed_3.js"),
+        include_str!("cases/retry_after_an_earlier_cycle_closed_4.js"),
+        include_str!("cases/retry_after_an_earlier_cycle_closed_5.js"),
     ]);
     let edges = [(0, "1"), (1, "3"), (3, "0"), (0, "2"), (2, "4"), (4, "1")];
     for mut policy in [Policy::default(), Policy::permissive()] {
         policy.set(Resource::Modules, Limit::Finite(sources.len()));
         let realm = Realm::new(&Local, &policy);
-        script(&realm, "let order='', result=-1;");
+        script(
+            &realm,
+            include_str!("cases/retry_after_an_earlier_cycle_closed_6.js"),
+        );
         let mut original = Output::new(Encoding::Fixed);
         let before = realm.snapshot(&mut original).unwrap();
         let loader = Loader::default();
@@ -1624,7 +1548,10 @@ fn retry_after_an_earlier_cycle_closed() {
         )))
         .unwrap();
         assert_eq!(
-            script(&realm, "order === 'CADBR' && result === 42"),
+            script(
+                &realm,
+                include_str!("cases/retry_after_an_earlier_cycle_closed_7.js")
+            ),
             Value::Boolean(true)
         );
         let requests = loader.requests.lock().unwrap();
@@ -1641,10 +1568,10 @@ fn retry_after_an_earlier_cycle_closed() {
 #[test]
 fn asynchronous_parents_survive_each_job() {
     let programs = registry(&[
-        "import '1'; import '3'; log+='R';",
-        "import '2'; log+='P'; await 0; log+='p';",
-        "log+='A'; await 0; if (fail) throw token; log+='a';",
-        "log+='B';",
+        include_str!("cases/asynchronous_parents_survive_each_job.js"),
+        include_str!("cases/asynchronous_parents_survive_each_job_2.js"),
+        include_str!("cases/asynchronous_parents_survive_each_job_3.js"),
+        include_str!("cases/asynchronous_parents_survive_each_job_4.js"),
     ]);
     for codec in [Encoding::Fixed, Encoding::Varint] {
         for fail in [true, false] {
@@ -1652,7 +1579,10 @@ fn asynchronous_parents_survive_each_job() {
             let live = Realm::new(&Local, &policy);
             let token = script(
                 &live,
-                &format!("globalThis.fail={fail}; globalThis.log=''; globalThis.token={{}}"),
+                &format!(
+                    include_str!("cases/asynchronous_parents_survive_each_job.js.in"),
+                    fail = fail
+                ),
             );
             let Value::Object(id) =
                 run(live.execute_module(ModuleKey(0), &programs, &Loader::default())).unwrap()
@@ -1660,7 +1590,13 @@ fn asynchronous_parents_survive_each_job() {
                 panic!("missing graph promise")
             };
             assert_eq!(live.promise_result(id).unwrap(), None);
-            assert_eq!(script(&live, "log==='AB'"), Value::Boolean(true));
+            assert_eq!(
+                script(
+                    &live,
+                    include_str!("cases/asynchronous_parents_survive_each_job_5.js")
+                ),
+                Value::Boolean(true)
+            );
             let mut out = Output::new(codec);
             let saved = live.snapshot(&mut out).unwrap();
             let mut copy = run(Realm::restore(&Local, &policy, &saved, &mut out.input())).unwrap();
@@ -1686,10 +1622,22 @@ fn asynchronous_parents_survive_each_job() {
                     assert!(
                         matches!(r.promise_result(id),Err(ExecutionError::Exception(v)) if v==token)
                     );
-                    assert_eq!(script(r, "log==='AB'"), Value::Boolean(true));
+                    assert_eq!(
+                        script(
+                            r,
+                            include_str!("cases/asynchronous_parents_survive_each_job_5.js")
+                        ),
+                        Value::Boolean(true)
+                    );
                 } else {
                     assert_eq!(r.promise_result(id).unwrap(), Some(Value::Undefined));
-                    assert_eq!(script(r, "log==='ABaPpR'"), Value::Boolean(true));
+                    assert_eq!(
+                        script(
+                            r,
+                            include_str!("cases/asynchronous_parents_survive_each_job_6.js")
+                        ),
+                        Value::Boolean(true)
+                    );
                 }
             }
         }
@@ -1702,23 +1650,23 @@ fn asynchronous_parents_survive_each_job() {
 #[test]
 fn failed_cycles_keep_only_started_or_ready_bodies() {
     let later = [
-        "import '1'; import '2'; trace+='A';",
-        "trace+='B'; await 0; throw token;",
-        "import '0'; import '3'; trace+='C';",
-        "trace+='D'; await 0; await 0; trace+='d';",
+        include_str!("cases/failed_cycles_keep_only_started_or_ready_bodies.js"),
+        include_str!("cases/failed_cycles_keep_only_started_or_ready_bodies_2.js"),
+        include_str!("cases/failed_cycles_keep_only_started_or_ready_bodies_3.js"),
+        include_str!("cases/failed_cycles_keep_only_started_or_ready_bodies_4.js"),
     ];
     let nested = [
-        "import '1'; trace+='A';",
-        "import '2'; import '4'; trace+='B';",
-        "import '1'; import '3'; trace+='C';",
-        "trace+='D'; await 0; trace+='d';",
-        "trace+='E'; throw token;",
+        include_str!("cases/failed_cycles_keep_only_started_or_ready_bodies_5.js"),
+        include_str!("cases/failed_cycles_keep_only_started_or_ready_bodies_6.js"),
+        include_str!("cases/failed_cycles_keep_only_started_or_ready_bodies_7.js"),
+        include_str!("cases/failed_cycles_keep_only_started_or_ready_bodies_8.js"),
+        include_str!("cases/failed_cycles_keep_only_started_or_ready_bodies_9.js"),
     ];
     let together = [
-        "import '1'; import '2'; trace+='A';",
-        "import '3'; trace+='B'; throw token;",
-        "import '0'; import '3'; trace+='C';",
-        "trace+='D'; await 0; trace+='d';",
+        include_str!("cases/failed_cycles_keep_only_started_or_ready_bodies.js"),
+        include_str!("cases/failed_cycles_keep_only_started_or_ready_bodies_10.js"),
+        include_str!("cases/failed_cycles_keep_only_started_or_ready_bodies_3.js"),
+        include_str!("cases/failed_cycles_keep_only_started_or_ready_bodies_8.js"),
     ];
     for (modules, expected, synchronous) in [
         (later.as_slice(), "BDd", false),
@@ -1728,7 +1676,10 @@ fn failed_cycles_keep_only_started_or_ready_bodies() {
         let policy = Policy::default();
         let programs = registry(modules);
         let mut realm = Realm::new(&Local, &policy);
-        let token = script(&realm, "globalThis.trace=''; globalThis.token={}");
+        let token = script(
+            &realm,
+            include_str!("cases/failed_cycles_keep_only_started_or_ready_bodies_11.js"),
+        );
         let evaluation =
             match run(realm.execute_module(ModuleKey(0), &programs, &Loader::default())) {
                 Err(ModuleError::Execution(ExecutionError::Exception(v)))
@@ -1753,7 +1704,13 @@ fn failed_cycles_keep_only_started_or_ready_bodies() {
             );
         }
         assert_eq!(
-            script(&realm, &format!("trace === '{expected}'")),
+            script(
+                &realm,
+                &format!(
+                    include_str!("cases/failed_cycles_keep_only_started_or_ready_bodies.js.in"),
+                    expected = expected
+                )
+            ),
             Value::Boolean(true)
         );
     }
@@ -1764,10 +1721,10 @@ fn failed_cycles_keep_only_started_or_ready_bodies() {
 #[test]
 fn reenter_unvisited_cycle() {
     let modules = registry(&[
-        "import '1'; import '2'; log += 'R';",
-        "log += 'X'; throw marker;",
-        "import '3'; log += 'A'; await 0; log += 'a';",
-        "import '2'; log += 'B';",
+        include_str!("cases/reenter_unvisited_cycle.js"),
+        include_str!("cases/reenter_unvisited_cycle_2.js"),
+        include_str!("cases/reenter_unvisited_cycle_3.js"),
+        include_str!("cases/reenter_unvisited_cycle_4.js"),
     ]);
     let loader = Loader {
         shared: true,
@@ -1776,13 +1733,16 @@ fn reenter_unvisited_cycle() {
     let policy = Policy::default();
     for codec in [Encoding::Fixed, Encoding::Varint] {
         let live = Realm::new(&Local, &policy);
-        let marker = script(&live, "globalThis.log=''; globalThis.marker={}");
+        let marker = script(&live, include_str!("cases/reenter_unvisited_cycle_5.js"));
         for _ in 0..2 {
             assert!(matches!(
                 run(live.execute_module(ModuleKey(0), &modules, &loader)),
                 Err(ModuleError::Execution(ExecutionError::Exception(e))) if e == marker
             ));
-            assert_eq!(script(&live, "log==='X'"), Value::Boolean(true));
+            assert_eq!(
+                script(&live, include_str!("cases/reenter_unvisited_cycle_6.js")),
+                Value::Boolean(true)
+            );
         }
         let mut out = Output::new(codec);
         let saved = live.snapshot(&mut out).unwrap();
@@ -1792,7 +1752,10 @@ fn reenter_unvisited_cycle() {
             let Value::Object(p) = top else {
                 panic!("expected graph promise")
             };
-            assert_eq!(script(realm, "log==='XA'"), Value::Boolean(true));
+            assert_eq!(
+                script(realm, include_str!("cases/reenter_unvisited_cycle_7.js")),
+                Value::Boolean(true)
+            );
             // Both entry points return the same pending top-level capability.
             assert_eq!(
                 run(realm.execute_module(ModuleKey(2), &modules, &loader)).unwrap(),
@@ -1804,12 +1767,18 @@ fn reenter_unvisited_cycle() {
             for r in [realm, &pending] {
                 // Resuming the child queues its completion reaction.
                 assert!(run(r.run_next_job()).unwrap());
-                assert_eq!(script(r, "log==='XAa'"), Value::Boolean(true));
+                assert_eq!(
+                    script(r, include_str!("cases/reenter_unvisited_cycle_8.js")),
+                    Value::Boolean(true)
+                );
                 assert_eq!(r.promise_result(p).unwrap(), None);
                 assert!(run(r.run_next_job()).unwrap());
                 assert!(!run(r.run_next_job()).unwrap());
                 assert_eq!(r.promise_result(p).unwrap(), Some(Value::Undefined));
-                assert_eq!(script(r, "log==='XAaB'"), Value::Boolean(true));
+                assert_eq!(
+                    script(r, include_str!("cases/reenter_unvisited_cycle_9.js")),
+                    Value::Boolean(true)
+                );
             }
         }
     }
@@ -1821,16 +1790,16 @@ fn reenter_unvisited_cycle() {
 #[test]
 fn external_import_waits_for_cycle() {
     let modules = registry(&[
-        "import '1'; import '3'; log+='0';",
-        "import '2'; await 0; log+='1';",
-        "import '1'; log+='2';",
-        "import '2'; log+='3';",
+        include_str!("cases/external_import_waits_for_cycle.js"),
+        include_str!("cases/external_import_waits_for_cycle_2.js"),
+        include_str!("cases/external_import_waits_for_cycle_3.js"),
+        include_str!("cases/external_import_waits_for_cycle_4.js"),
     ]);
     let policy = Policy::default();
     let live = Realm::new(&Local, &policy);
     let Value::Object(attach) = script(
         &live,
-        "globalThis.log=''; p=>{p.then(()=>log+='a'); p.then(()=>log+='b');}",
+        include_str!("cases/external_import_waits_for_cycle_5.js"),
     ) else {
         panic!("missing reaction installer")
     };
@@ -1840,9 +1809,21 @@ fn external_import_waits_for_cycle() {
     let saved = live.snapshot(&mut out).unwrap();
     let copy = run(Realm::restore(&Local, &policy, &saved, &mut out.input())).unwrap();
     for realm in [&live, &copy] {
-        assert_eq!(script(realm, "log==='2'"), Value::Boolean(true));
+        assert_eq!(
+            script(
+                realm,
+                include_str!("cases/external_import_waits_for_cycle_6.js")
+            ),
+            Value::Boolean(true)
+        );
         while run(realm.run_next_job()).unwrap() {}
-        assert_eq!(script(realm, "log==='2130ab'"), Value::Boolean(true));
+        assert_eq!(
+            script(
+                realm,
+                include_str!("cases/external_import_waits_for_cycle_7.js")
+            ),
+            Value::Boolean(true)
+        );
     }
 }
 
@@ -1852,11 +1833,11 @@ fn external_import_waits_for_cycle() {
 #[test]
 fn competing_cycle_rejections() {
     let modules = registry(&[
-        "import '1'; import '2'; log += 'X';",
-        "import '0'; await 0; log += 'A'; throw first;",
-        "import '3'; log += 'Y';",
-        "import '0'; await 0; await 0; log += 'B'; throw second;",
-        "import '2'; log += 'Z';",
+        include_str!("cases/competing_cycle_rejections.js"),
+        include_str!("cases/competing_cycle_rejections_2.js"),
+        include_str!("cases/competing_cycle_rejections_3.js"),
+        include_str!("cases/competing_cycle_rejections_4.js"),
+        include_str!("cases/competing_cycle_rejections_5.js"),
     ]);
     let loader = Loader {
         shared: true,
@@ -1864,8 +1845,14 @@ fn competing_cycle_rejections() {
     };
     let policy = Policy::default();
     let realm = Realm::new(&Local, &policy);
-    let first = script(&realm, "globalThis.log=''; globalThis.first={}");
-    let second = script(&realm, "globalThis.second={}");
+    let first = script(
+        &realm,
+        include_str!("cases/competing_cycle_rejections_6.js"),
+    );
+    let second = script(
+        &realm,
+        include_str!("cases/competing_cycle_rejections_7.js"),
+    );
     let top = run(realm.execute_module(ModuleKey(0), &modules, &loader)).unwrap();
     let Value::Object(p) = top else {
         panic!("expected cycle promise")
@@ -1884,7 +1871,13 @@ fn competing_cycle_rejections() {
             run(copy.execute_module(ModuleKey(4), &modules, &loader)),
             Err(ModuleError::Execution(ExecutionError::Exception(e))) if e == second
         ));
-        assert_eq!(script(&copy, "log==='AB'"), Value::Boolean(true));
+        assert_eq!(
+            script(
+                &copy,
+                include_str!("cases/asynchronous_parents_survive_each_job_5.js")
+            ),
+            Value::Boolean(true)
+        );
         if !run(realm.run_next_job()).unwrap() {
             return;
         }
@@ -1912,7 +1905,10 @@ fn check_pending_records(loader: &Loader) {
     };
     let policy = Policy::default();
     let realm = Realm::new(&Local, &policy);
-    let modules = registry(&["import '1';", "await 0;"]);
+    let modules = registry(&[
+        include_str!("cases/invalid_exports_17.js"),
+        include_str!("cases/check_pending_records.js"),
+    ]);
     run(realm.execute_module(ModuleKey(0), &modules, loader)).unwrap();
     for codec in [Encoding::Fixed, Encoding::Varint] {
         let mut out = Output::new(codec);

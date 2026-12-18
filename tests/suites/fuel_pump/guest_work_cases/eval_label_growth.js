@@ -1,0 +1,1 @@
+eval(labels) === 42;

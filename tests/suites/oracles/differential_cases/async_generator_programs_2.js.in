@@ -1,0 +1,1 @@
+{results} let finish; const p=new Promise((resolve,reject)=>{{finish={settle}}}); async function* g() {{ try {{ yield await p; }} catch(e) {{ yield -e; }} return {b}; }} const it=g(); it.next().then(done,fail); it.next().then(done,fail); Promise.resolve().then(()=>finish({a})); probe(true)
