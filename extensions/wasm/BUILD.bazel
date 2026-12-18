@@ -1,9 +1,18 @@
+load("//build/panic_check:defs.bzl", "panic_validation")
 load("//extensions:rust.bzl", "extension_library")
 
 extension_library(
     name = "wasm",
     src = "lib.rs",
     compile_data = ["api.js"],
+    validations = panic_validation(
+        "//build/panic_check/bridge_probe",
+        [
+            "bridge_root",
+            "dispatch_root",
+            "bridge_snapshot_root",
+        ],
+    ),
     visibility = ["//visibility:public"],
     deps = [
         "//extensions/wasm/metadata",

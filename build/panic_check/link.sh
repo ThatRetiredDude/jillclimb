@@ -4,6 +4,16 @@ set -euo pipefail
 export LC_ALL=C
 nm=$1 ld=$2 out=$3 core=$4 builtins=$5 probe=$6 crate=$7
 shift 7
+entries=()
+hosts=()
+while (($#)); do
+    case $1 in
+        --root) entries+=("$2") ;;
+        --host) hosts+=("$2") ;;
+        *) break ;;
+    esac
+    shift 2
+done
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
@@ -39,7 +49,7 @@ for platform in rust_eh_personality _Unwind_Resume memcmp bcmp memcpy memmove me
     flags+=(--defsym="$platform=0")
 done
 link() {
-    "$ld" "${flags[@]}" -e "$1" "${@:2}" "$probe" "$core" "$builtins" -o "$tmp/elf"
+    "$ld" "${flags[@]}" -e "$1" "${@:2}" "$probe" "${hosts[@]}" "$core" "$builtins" -o "$tmp/elf"
 }
 
 # Require the expected error specifically. A missing root or an unrelated
@@ -76,7 +86,7 @@ else
     test -s "$tmp/globals"
     sed 's/^/--undefined=/' "$tmp/globals" > "$tmp/roots"
     names "$probe"
-    for name in compiler_root cache_root vm_root module_root snapshot_root; do
+    for name in "${entries[@]}"; do
         root=$(symbol "$crate::$name")
         echo "--undefined=$root" >> "$tmp/roots"
     done

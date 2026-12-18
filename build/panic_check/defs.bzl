@@ -52,19 +52,27 @@ def _impl(ctx):
         syslibs.extend(matches)
 
     libs = depset()
+    hosts = []
     if ctx.attr.inventory:
         libs = ctx.attr.inventory[OutputGroupInfo].interpreter_rlibs
-        if not libs or not ctx.attr.controls:
-            fail("the panic check needs interpreter libraries and linker controls")
+        if not libs or not ctx.attr.controls or not ctx.attr.roots:
+            fail("the panic check needs interpreter libraries, linker controls and entry points")
+
+        # The bridge uses both standalone test hosts. Link their reachable
+        # code without treating every host symbol as an interpreter export.
+        inventory = {f: True for f in libs.to_list()}
+        hosts = [f for f in ctx.attr.probe[rust_common.dep_info].transitive_crate_outputs.to_list() if f not in inventory]
     probe = ctx.attr.probe[rust_common.crate_info]
     out = ctx.actions.declare_file(ctx.label.name + ".ok")
     args = ctx.actions.args()
     args.add_all([ctx.file._nm, ctx.file._ld, out] + syslibs + [probe.output, probe.name])
+    args.add_all(ctx.attr.roots, before_each = "--root")
+    args.add_all(hosts, before_each = "--host")
     args.add_all(libs)
     ctx.actions.run(
         executable = ctx.file._script,
         tools = [ctx.file._ld, ctx.file._nm],
-        inputs = depset(syslibs + [probe.output] + ctx.files.controls, transitive = [libs]),
+        inputs = depset(syslibs + [probe.output] + hosts + ctx.files.controls, transitive = [libs]),
         outputs = [out],
         arguments = [args],
         mnemonic = "CheckPanicLink",
@@ -78,6 +86,7 @@ panic_link = rule(
         "controls": attr.label(),
         "inventory": attr.label(),
         "probe": attr.label(mandatory = True, providers = [rust_common.crate_info]),
+        "roots": attr.string_list(),
         "_ld": attr.label(default = "@llvm//tools:ld.lld", cfg = "exec", allow_single_file = True),
         "_nm": attr.label(default = "@llvm//tools:llvm-nm", cfg = "exec", allow_single_file = True),
         "_script": attr.label(default = ":link.sh", allow_single_file = True),
@@ -85,3 +94,26 @@ panic_link = rule(
     },
     toolchains = [rust_common.toolchain_type],
 )
+
+_INTERPRETER_ROOTS = [
+    "compiler_root",
+    "cache_root",
+    "vm_root",
+    "module_root",
+    "snapshot_root",
+]
+
+def panic_validation(probe, roots = _INTERPRETER_ROOTS):
+    """Check all libraries under this facade and its concrete generic entry points."""
+    panic_link(
+        name = "panic_check",
+        controls = "//build/panic_check:controls",
+        inventory = ":_rust_inventory",
+        probe = probe,
+        roots = roots,
+        target_compatible_with = ["@platforms//os:linux"],
+    )
+    return select({
+        "//build/panic_check:validate": [":panic_check"],
+        "//conditions:default": [],
+    })

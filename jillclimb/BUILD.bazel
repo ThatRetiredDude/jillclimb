@@ -1,18 +1,10 @@
 load("//build:inventory.bzl", "interpreter_tree")
 load("//build:rust.bzl", "interpreter_library")
-load("//build/panic_check:defs.bzl", "panic_link")
+load("//build/panic_check:defs.bzl", "panic_validation")
 
 interpreter_tree(
     export_namespace = True,
     deps = ["//lib:rust_tree"],
-)
-
-panic_link(
-    name = "panic_check",
-    controls = "//build/panic_check:controls",
-    inventory = ":_rust_inventory",
-    probe = "//build/panic_check",
-    target_compatible_with = ["@platforms//os:linux"],
 )
 
 interpreter_library(
@@ -23,10 +15,7 @@ interpreter_library(
         "//jillclimb/runtime/clock",
         "//jillclimb/runtime/entropy",
     ],
-    validations = select({
-        "//build/panic_check:validate": [":panic_check"],
-        "//conditions:default": [],
-    }),
+    validations = panic_validation("//build/panic_check"),
     visibility = ["//visibility:public"],
     deps = [
         "//jillclimb/compiler/json_module",

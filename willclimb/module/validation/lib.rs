@@ -8,7 +8,7 @@ use willclimb_storage::Storage;
 use willclimb_types::{
     Access, Block, Bounds, Composite, Error, Field, Func, HeapType, Immediate, Init, Instruction,
     Item, Local, MAX_MEMORY32_PAGES, MemArg, Mode, NaturalAlign, Opcode, PAGE_BYTES, Packed,
-    RefType, Span, V128_BYTES, ValType, check, get, index, opcode as op, size,
+    RefType, Span, V128_BYTES, ValType, check, get, index, indexed, opcode as op, size,
 };
 use willclimb_view::View;
 
@@ -111,12 +111,14 @@ where
         }
         let mut imported_memories = 0usize;
         let mut imported_tables = 0usize;
+        let mut imported_globals = 0usize;
         for import in v.imports {
             self.meter.charge(1).await?;
             let count = match import.item {
                 Item::Memory(_) => &mut imported_memories,
                 Item::Table(_) => &mut imported_tables,
-                Item::Func(_) | Item::Tag(_) | Item::Global(_) => continue,
+                Item::Global(_) => &mut imported_globals,
+                Item::Func(_) | Item::Tag(_) => continue,
             };
             *count = count.checked_add(1).ok_or(Error::Capacity)?;
         }
@@ -135,8 +137,7 @@ where
                 sizes.defined_pages = sizes.defined_pages.saturating_add(b.min);
             }
         }
-        let imported_globals = v.globals.iter().take_while(|g| g.init.is_none()).count();
-        for (i, t) in v.tables.iter().enumerate() {
+        for (i, t) in indexed(v.tables) {
             check_value(ValType::Ref(t.ty), v.types.len())?;
             limits(
                 t.bounds,
@@ -157,7 +158,7 @@ where
                 check(i < imported_tables || t.ty.nullable)?;
             }
         }
-        for (idx, g) in v.globals.iter().enumerate() {
+        for (idx, g) in indexed(v.globals) {
             check_value(g.ty, v.types.len())?;
             if let Some(pc) = g.init {
                 self.constant(pc, g.ty, idx).await?;
@@ -196,7 +197,7 @@ where
             let (p, r) = v.signature(get(v.funcs, i)?.ty)?;
             check(p.is_empty() && r.is_empty())?;
         }
-        for (n, e) in v.exports.iter().enumerate() {
+        for (n, e) in indexed(v.exports) {
             match e.item {
                 Item::Func(i) => {
                     get(v.funcs, i)?;

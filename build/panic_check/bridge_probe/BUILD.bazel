@@ -1,0 +1,15 @@
+load("//build:rust.bzl", "host_library")
+
+host_library(
+    name = "bridge_probe",
+    src = "lib.rs",
+    tags = ["manual"],
+    visibility = ["//extensions/wasm:__pkg__"],
+    deps = [
+        "//build/panic_check",
+        "//build/panic_check/wasm_probe",
+        "//extensions/wasm",
+        "//jillclimb",
+        "//willclimb",
+    ],
+)

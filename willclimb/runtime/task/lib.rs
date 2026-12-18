@@ -2,7 +2,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use core::future::{Future, pending, poll_fn, ready};
+use core::future::{Future, pending, poll_fn};
 use core::mem::size_of;
 use core::num::NonZeroUsize;
 use core::pin::pin;
@@ -37,7 +37,7 @@ pub trait Host: Storage {
         _arguments: &[Value],
         _results: &mut [Value],
     ) -> impl Future<Output = Result<(), HostError>> + Send {
-        ready(Err(HostError::Denied))
+        poll_fn(|_| core::task::Poll::Ready(Err(HostError::Denied)))
     }
 }
 

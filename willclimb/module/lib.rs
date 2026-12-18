@@ -2,7 +2,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use core::future::{Future, ready};
+use core::future::{Future, poll_fn};
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
 
@@ -103,7 +103,7 @@ struct Standalone;
 
 impl Funding for Standalone {
     fn fund(&mut self, _: usize, _: usize) -> impl Future<Output = Result<(), Error>> + Send {
-        ready(Ok(()))
+        poll_fn(|_| Poll::Ready(Ok(())))
     }
 }
 

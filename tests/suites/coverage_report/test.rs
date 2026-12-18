@@ -237,7 +237,7 @@ fn derived_readers() {
     input.run_with(&["--restore"], 3);
 }
 
-/// The two panic link inputs require `no_std` but have no interpreter
+/// The panic link inputs require `no_std` but have no interpreter
 /// coverage maps. The exception must not extend to other build sources.
 #[test]
 fn panic_link_inventory() {
@@ -246,6 +246,8 @@ fn panic_link_inventory() {
     let probes = [
         "build/panic_check/controls/lib.rs",
         "build/panic_check/witness.rs",
+        "build/panic_check/wasm_probe/lib.rs",
+        "build/panic_check/bridge_probe/lib.rs",
     ];
     let mut tracked = format!("{LIB}\n{HOST}\n");
     for p in probes {

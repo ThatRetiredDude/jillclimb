@@ -1,31 +1,38 @@
 ---
 name: diagnose-panic-check
-description: Trace a JavaScript interpreter panic-check failure to its Rust caller and verify the fix on Linux.
+description: Trace a retained Rust panic path in jillclimb, willclimb or their WebAssembly bridge and verify the fix on Linux.
 ---
 
 ## Find the retained panic path
 
+On Linux, building a public interpreter library or the bridge runs its
+[link check](../../../build/panic_check/link.sh). The following build checks all
+three.
+
 ```sh
-bazel build //jillclimb:panic_check //build/panic_check:controls
+bazel build //jillclimb:panic_check //willclimb:panic_check //extensions/wasm:panic_check
 ```
 
-The [Linux link check](../../../build/panic_check/link.sh) builds optimized code
-with overflow checks and `panic=abort`. It omits the panic handler. LLD's
-reference chain shows which calls still need it, even if no guest can trigger
-them.
+Each link uses optimized code, overflow checks and `panic=abort` with no panic
+handler. LLD shows the chain of calls that still needs the handler. The first
+interpreter caller often reveals an unchecked operation or a bound the compiler
+can no longer prove after suspension. A retained check alone does not show that
+a guest can trigger it.
 
-The first interpreter caller in the chain is a good place to look for indexing,
-arithmetic or a library call that can panic. A fix makes the operation fallible
-or proves its bounds to the compiler. Both targets should pass without new
-exemptions. Never run the link output.
+A fix makes the operation fallible or proves its bounds to the compiler. All
+links should pass without new exemptions. Never run the link output.
 
 ## What a pass covers
 
-The check retains emitted external symbols and the generic APIs instantiated by
-the [test host](../../../build/panic_check/witness.rs). It cannot cover every
-host type, stack exhaustion or machine traps.
+Each check retains the interpreter libraries’ emitted external symbols and
+instantiates generic APIs with a concrete host. The
+[JavaScript](../../../build/panic_check/witness.rs) and
+[WebAssembly](../../../build/panic_check/wasm_probe/lib.rs) checks run
+independently. The [bridge](../../../build/panic_check/bridge_probe/lib.rs) also
+covers installation, dispatch, snapshots and rebinding.
 
-Only two compiler-generated guards are exempt. They panic when a caller polls an
-async function after completion or panic. The controls check both exemptions and
-reject other panic paths. An incorrect poll in the interpreter itself can still
-pass the link check.
+Other host types, stack exhaustion and machine traps are outside the check. Only
+two compiler-generated guards are exempt. They panic on polling an async
+function after completion or panic, so an incorrect poll in the interpreter can
+still pass. Each link depends on `//build/panic_check:controls`, which tests the
+exemptions and requires other panic paths to fail the link.

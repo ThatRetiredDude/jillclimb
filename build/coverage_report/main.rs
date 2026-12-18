@@ -63,10 +63,13 @@ impl Source {
                 .take_while(|s| s.is_empty() || s.starts_with("//") || s.starts_with("#!["))
                 .any(|s| s == "#![no_std]");
             // These host-side linker inputs deliberately avoid std so
-            // it cannot supply a panic handler. Neither is an interpreter.
+            // it cannot supply a panic handler.
             let probe = matches!(
                 path,
-                "build/panic_check/controls/lib.rs" | "build/panic_check/witness.rs"
+                "build/panic_check/controls/lib.rs"
+                    | "build/panic_check/witness.rs"
+                    | "build/panic_check/wasm_probe/lib.rs"
+                    | "build/panic_check/bridge_probe/lib.rs"
             );
             if probe && interpreter {
                 return Err(format!("panic link probe in interpreter inventory: {path}").into());

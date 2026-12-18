@@ -1,5 +1,6 @@
 load("//build:inventory.bzl", "interpreter_tree")
 load("//build:rust.bzl", "interpreter_library")
+load("//build/panic_check:defs.bzl", "panic_validation")
 
 interpreter_tree(
     export_namespace = True,
@@ -10,6 +11,7 @@ interpreter_library(
     name = "willclimb",
     src = "lib.rs",
     crate_name = "willclimb",
+    validations = panic_validation("//build/panic_check/wasm_probe"),
     visibility = ["//visibility:public"],
     deps = [
         "//lib/runtime/credit",

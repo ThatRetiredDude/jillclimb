@@ -242,8 +242,8 @@ impl js::Runtime for Callbacks {
     type Lock<T: Send> = Slot<T>;
 }
 
-/// Roots take a realm as input so acquiring its state is an opaque call.
-/// Constructed or restored realms are only observed and dropped.
+/// Keep lock operations opaque even when an extension constructs a realm
+/// and immediately installs its service in that realm.
 pub struct Slot<T> {
     acquire: fn() -> T,
     release: fn(T),
@@ -252,12 +252,12 @@ pub struct Slot<T> {
 impl<T> js::Lock<T> for Slot<T> {
     fn occupied(value: T) -> Self {
         drop(black_box(value));
-        Self {
+        black_box(Self {
             acquire: || loop {
                 core::hint::spin_loop();
             },
             release: drop,
-        }
+        })
     }
 
     fn with<R>(&self, edit: impl FnOnce(&mut T) -> R) -> R {
@@ -295,7 +295,7 @@ impl js::SnapshotWriter for Codec {
     }
 }
 
-type Driver = fn(&mut dyn FnMut(&mut Context<'_>) -> bool);
+pub type Driver = fn(&mut dyn FnMut(&mut Context<'_>) -> bool);
 
 pub struct RealmInputs<'h> {
     host: &'h Callbacks,
@@ -313,13 +313,13 @@ pub struct RealmInputs<'h> {
     bigint: js::BigIntId,
 }
 
-fn observe<T>(value: T) {
+pub fn observe<T>(value: T) {
     drop(black_box(value));
 }
 
 /// The driver can resume after Pending or leave a suspended future to drop.
 #[inline(never)]
-fn expose(drive: Driver, future: impl Future) {
+pub fn expose(drive: Driver, future: impl Future) {
     let mut future = pin!(future);
     drive(&mut |cx| black_box(future.as_mut().poll(cx)).is_ready());
 }

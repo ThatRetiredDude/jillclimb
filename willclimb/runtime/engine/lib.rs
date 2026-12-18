@@ -20,7 +20,7 @@ use willclimb_stack::{Handler, Stack};
 use willclimb_task::{Error, Host, List, Task, add, ix, mul, sub};
 use willclimb_types::{
     Bounds, Composite, Global, HeapType, Immediate, Import, Init, Instruction, Item,
-    MAX_MEMORY32_PAGES, Mode, Packed, RefType, Span, V128_BYTES, ValType, opcode as op,
+    MAX_MEMORY32_PAGES, Mode, Packed, RefType, Span, V128_BYTES, ValType, indexed, opcode as op,
 };
 use willclimb_value::{Extern, Reference, Trap, Value};
 use willclimb_view::View;
@@ -627,7 +627,7 @@ impl<'a, H: Host> Store<'a, H> {
         input: &mut Input<'_, H, impl SnapshotReader>,
     ) -> Result<(), SnapshotError> {
         let v = self.view(owner)?;
-        for (i, bounds) in v.memories.iter().copied().enumerate() {
+        for (i, &bounds) in indexed(v.memories) {
             let item = Item::Memory(index(i)?);
             if self.addr(owner, item)? != UNLINKED {
                 continue;
@@ -677,7 +677,7 @@ impl<'a, H: Host> Store<'a, H> {
                 epoch,
             })?;
         }
-        for (i, t) in v.tables.iter().enumerate() {
+        for (i, t) in indexed(v.tables) {
             let item = Item::Table(index(i)?);
             if self.addr(owner, item)? != UNLINKED {
                 continue;
@@ -771,7 +771,7 @@ impl<'a, H: Host> Store<'a, H> {
         }
         for owner in 0..self.modules.count() {
             let m = self.modules.get(owner)?;
-            for (i, e) in m.view.elements.iter().enumerate() {
+            for (i, e) in indexed(m.view.elements) {
                 let span = self.elements.get(add(m.elements, i)?)?;
                 for j in 0..e.items.len {
                     self.expect_value(
@@ -795,7 +795,7 @@ impl<'a, H: Host> Store<'a, H> {
             let e = self.exceptions.get(i)?;
             let t = self.tags.get(e.tag)?;
             let params = self.view(t.owner)?.signature(t.ty).map_err(Error::from)?.0;
-            for (j, ty) in params.iter().copied().enumerate() {
+            for (j, &ty) in indexed(params) {
                 self.expect_value(t.owner, self.payloads.get(add(e.payload.start, j)?)?, ty)
                     .await?;
             }
@@ -1255,7 +1255,7 @@ impl<'a, H: Host> Store<'a, H> {
         self.identities
             .room(&mut self.task, view.types.len())
             .await?;
-        for (i, t) in view.types.iter().enumerate() {
+        for (i, t) in indexed(view.types) {
             if t.group.start != i {
                 continue;
             }
@@ -1742,7 +1742,7 @@ impl<'a, H: Host> Store<'a, H> {
 
     async fn define_functions(&mut self, owner: usize) -> Result<(), Error> {
         let v = self.view(owner)?;
-        for (i, f) in v.funcs.iter().enumerate() {
+        for (i, f) in indexed(v.funcs) {
             if f.body.is_some() {
                 let index = index(i)?;
                 self.bind(owner, Item::Func(index), self.functions.count())?;
@@ -1758,7 +1758,7 @@ impl<'a, H: Host> Store<'a, H> {
                     .await?;
             }
         }
-        for (i, ty) in v.tags.iter().copied().enumerate() {
+        for (i, &ty) in indexed(v.tags) {
             let item = Item::Tag(index(i)?);
             if self.addr(owner, item)? == UNLINKED {
                 self.bind(owner, item, self.tags.count())?;
@@ -1770,7 +1770,7 @@ impl<'a, H: Host> Store<'a, H> {
     async fn allocate(&mut self, owner: usize) -> Result<(), Error> {
         self.define_functions(owner).await?;
         let v = self.view(owner)?;
-        for (i, bounds) in v.memories.iter().copied().enumerate() {
+        for (i, &bounds) in indexed(v.memories) {
             let item = Item::Memory(index(i)?);
             if self.addr(owner, item)? != UNLINKED {
                 continue;
@@ -1797,7 +1797,7 @@ impl<'a, H: Host> Store<'a, H> {
     }
     async fn allocate_values(&mut self, owner: usize) -> Result<(), Error> {
         let v = self.view(owner)?;
-        for (i, ty) in v.globals.iter().copied().enumerate() {
+        for (i, &ty) in indexed(v.globals) {
             if let Some(pc) = ty.init {
                 let value = pin!(self.expression(owner, pc)).await?;
                 self.bind(owner, Item::Global(index(i)?), self.globals.count())?;
@@ -1806,7 +1806,7 @@ impl<'a, H: Host> Store<'a, H> {
                     .await?;
             }
         }
-        for (i, table) in v.tables.iter().enumerate() {
+        for (i, table) in indexed(v.tables) {
             let item = Item::Table(index(i)?);
             if self.addr(owner, item)? != UNLINKED {
                 continue;
@@ -1860,7 +1860,7 @@ impl<'a, H: Host> Store<'a, H> {
     async fn initialize(&mut self, owner: usize) -> Result<(), Error> {
         let v = self.view(owner)?;
         let linked = self.modules.get(owner)?;
-        for (i, e) in v.elements.iter().enumerate() {
+        for (i, e) in indexed(v.elements) {
             let slot = add(linked.elements, i)?;
             match e.mode {
                 Mode::Passive => continue,
@@ -1873,7 +1873,7 @@ impl<'a, H: Host> Store<'a, H> {
             }
             self.elements.edit(slot)?.len = 0;
         }
-        for (i, d) in v.data.iter().enumerate() {
+        for (i, d) in indexed(v.data) {
             if let Mode::Active { index, offset } = d.mode {
                 let dst = address(pin!(self.expression(owner, offset)).await?)?;
                 let addr = self.addr(owner, Item::Memory(index))?;
@@ -2129,7 +2129,7 @@ impl<'a, H: Host> Store<'a, H> {
                 .split_at_mut_checked(params.len())
                 .ok_or(Error::InvalidState)?;
             self.task.call(key, args, dst).await?;
-            for (i, t) in results.iter().enumerate() {
+            for (i, t) in indexed(results) {
                 let val = self.stack.values.get(add(out, i)?)?;
                 if !self.accept(f.owner, val, *t).await? {
                     return Err(Error::Argument);
@@ -3425,11 +3425,10 @@ where
 {
     if dst == src {
         let bytes = slice(blocks.get_mut(src).ok_or(Error::InvalidState)?);
-        let from = range(start, len, bytes.len(), bounds)?;
-        range(offset, len, bytes.len(), bounds)?;
+        let end = range(start.max(offset), len, bytes.len(), bounds)?.end;
+        let window = bytes.get_mut(start.min(offset)..end).ok_or(bounds)?;
         task.charge(len).await?;
-        bytes.copy_within(from, offset);
-        Ok(())
+        copy_within(window, len, offset > start)
     } else {
         let [dest, source] = blocks
             .get_disjoint_mut([dst, src])
@@ -3441,6 +3440,22 @@ where
         task.charge(len).await?;
         copy_slice(dest.get_mut(to), source.get(from))
     }
+}
+
+/// One range starts at zero and the other ends at the window boundary.
+/// Keep the bounds proof and the copy together outside the async state machine.
+#[inline(never)]
+fn copy_within<T>(window: &mut [T], len: usize, right: bool) -> Result<(), Error>
+where
+    T: Copy,
+{
+    let gap = window.len().checked_sub(len).ok_or(Error::InvalidState)?;
+    if right {
+        window.copy_within(..len, gap);
+    } else {
+        window.copy_within(gap.., 0);
+    }
+    Ok(())
 }
 
 const fn segment_length(len: usize, expected: usize) -> Result<usize, SnapshotError> {

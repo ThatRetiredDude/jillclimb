@@ -247,6 +247,46 @@ fn host_suspension() {
     }
 }
 
+/// Overlapping memory.copy survives fuel refills in either direction.
+/// Invalid ranges trap before writing or charging for the requested bytes.
+#[test]
+fn overlapping_memory_copy() {
+    let host = Local::default();
+    let bytes = wat(include_str!("example_cases/overlapping_memory_copy.wat"));
+    let module = parse(&host, &bytes, Limits::default()).unwrap();
+    let mut policy = Policy::default();
+    policy.set(Resource::Fuel, Limit::Finite(0));
+    let mut store = Store::new(&host, policy);
+    let instance = fund(&host, store.instantiate(&module, |_, _, _| None)).unwrap();
+    let memory = store.export(instance, "mem").unwrap();
+    let entry = store.export(instance, "copy").unwrap();
+    let copy = |store: &mut Store<'_, Local>, args: [i64; 3]| {
+        let before = store.spent();
+        let args = args.map(Value::I64);
+        let result = fund(&host, store.invoke(entry, &args)).map(|_| ());
+        (result, store.spent() - before)
+    };
+
+    // Warm the stack before comparing per-call fuel.
+    let end = i64::try_from(store.memory(memory).unwrap().len()).unwrap();
+    copy(&mut store, [end, end, 0]).0.unwrap();
+    let (empty, base) = copy(&mut store, [0, end, 0]);
+    empty.unwrap();
+    for (dst, src, expected) in [(2, 0, b"ababcd"), (0, 2, b"abcdcd")] {
+        assert_eq!(copy(&mut store, [dst, src, 4]), (Ok(()), base + 4));
+        assert_eq!(&store.memory(memory).unwrap()[..expected.len()], expected);
+    }
+
+    let original = store.memory(memory).unwrap().to_vec();
+    let (error, cost) = copy(&mut store, [end + 1, 0, 0]);
+    assert_eq!(error, Err(Error::Trap(Trap::MemoryBounds)));
+    // In memory64, -1 denotes the largest unsigned address or length.
+    for args in [[0, -1, 0], [end - 1, 0, 2], [0, end - 1, 2], [1, 0, -1]] {
+        assert_eq!(copy(&mut store, args), (error, cost));
+        assert_eq!(store.memory(memory).unwrap(), original);
+    }
+}
+
 /// Host denial of physical storage for memory.grow is visible to the guest
 /// as -1 and releases the reservation. Smaller growth can still succeed.
 #[test]

@@ -24,6 +24,8 @@ share these properties.
   `#![forbid(unsafe_code)]`.
 - The libraries use `#![no_std]` and depend only on `core` and first-party
   crates.
+- [Build-time checks](build/panic_check/link.sh) verify that the optimized
+  interpreters and their bridge link without a Rust panic handler.[^panic]
 - The host supplies storage and controls access to I/O, clocks and randomness.
 - The host can set separate budgets for execution fuel and live memory.
 - Execution uses [`Send` futures](tests/suites/threads/test.rs) that can pause
@@ -35,10 +37,7 @@ share these properties.
 
 [Try the browser demo](https://jillclimb.openai.chatgpt.site/)
 
-A [build-time check](build/panic_check/link.sh) also verifies that the optimized
-JavaScript interpreter links without a Rust panic handler.[^panic]
-
-[^panic]: The check exempts only the two guards Rust generates against polling a
+[^panic]: The checks exempt only the two guards Rust generates against polling a
     future after it completes or panics.
 
 ## License

@@ -459,6 +459,11 @@ pub fn index(n: usize) -> Result<u32, Error> {
     u32::try_from(n).map_err(|_| Error::Capacity)
 }
 
+/// Keep the index bounded even when a loop suspends between elements.
+pub fn indexed<T>(items: &[T]) -> impl Iterator<Item = (usize, &T)> {
+    (0..items.len()).zip(items)
+}
+
 pub fn get<T>(slice: &[T], idx: u32) -> Result<T, Error>
 where
     T: Copy,
