@@ -1,0 +1,21 @@
+{
+  "lineWidth": 80,
+  "markdown": {
+    "textWrap": "always",
+    "wrapCodeSpans": false
+  },
+  "typescript": {
+    "module.sortImportDeclarations": "maintain",
+    "module.sortExportDeclarations": "maintain",
+    "importDeclaration.sortNamedImports": "maintain",
+    "exportDeclaration.sortNamedExports": "maintain",
+    "useBraces": "maintain"
+  },
+  "includes": ["**/*.{md,js,wat}"],
+  "excludes": ["**/vendor/**", "**/external/**", "**/*.raw.{js,wat}"],
+  "plugins": [
+    "https://github.com/dprint/dprint-plugin-markdown/releases/download/0.31.1/plugin.wasm@6025e8b44d529ab34bbdaa6763d817920b516106c9ec99ded2b647bf3ff87f53",
+    "https://github.com/dprint/dprint-plugin-typescript/releases/download/0.104.2/plugin.wasm@45cd55a244f809567d6de29ffb36254fbe07099fbb57ef549dbe0f8dd631401e",
+    "https://github.com/dprint/dprint-plugin-wat/releases/download/0.2.1/plugin.wasm@436d31d829fba0ece3b3b6f5cfc83e79dd59636af4a772c1bf635b28c1f15ee7"
+  ]
+}

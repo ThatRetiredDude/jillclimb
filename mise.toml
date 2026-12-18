@@ -1,6 +1,7 @@
 [tools]
 bazel = "{{ read_file(path=config_root ~ '/.bazelversion') | trim }}"
 buildifier = "8.5.1"
+dprint = "0.67.1"
 
 [tasks.web]
 description = "Build the time-travel REPL in bazel-bin/bin/web/site"
@@ -13,7 +14,7 @@ dir = "{{config_root}}"
 run = "bazel build //bin/web:site_with_conformance"
 
 [tasks.format]
-description = "Format Rust and Bazel sources throughout the checkout"
+description = "Format Rust, Bazel, Markdown, JavaScript and WebAssembly text"
 dir = "{{config_root}}"
 shell = "bash -euo pipefail -c"
 run = '''
@@ -29,6 +30,8 @@ sources '*.bazel' '*.bzl' '*.star' ':(glob)**/BUILD' ':(glob)**/WORKSPACE' |
     xargs -0 -r buildifier -mode=fix
 sources '*.rs' |
     xargs -0 -r bazel run @rules_rust//tools/upstream_wrapper:rustfmt -- --config-path rustfmt.toml --config skip_children=true
+sources '*.md' '*.js' '*.wat' |
+    xargs -0 -r dprint fmt --allow-no-files
 '''
 
 [tasks.repin-crates]

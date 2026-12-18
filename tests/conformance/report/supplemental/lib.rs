@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use anyhow::{Result, ensure};
 use serde_json::json;
 
-const OBSERVE: &str = include_str!("observe.js");
+const OBSERVE: &str = include_str!("observe.raw.js");
 
 /// Only load paths listed by the repository rule, never arbitrary result IDs.
 pub fn script(profile: &str, id: &str) -> Result<Option<String>> {

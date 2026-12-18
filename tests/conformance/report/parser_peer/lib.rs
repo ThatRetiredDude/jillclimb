@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, ensure};
 use jillclimb_engine::Engine;
 
-const OBSERVE: &str = include_str!("observe.js");
+const OBSERVE: &str = include_str!("observe.raw.js");
 
 /// For positive cases, check both the original and explicit forms. Only
 /// `SpiderMonkey` also exposes syntax trees for comparison.

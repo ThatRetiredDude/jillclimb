@@ -12,7 +12,7 @@ use jillclimb_report::Comparisons;
 use serde_json::json;
 
 const ENGINES: [Engine; 3] = [Engine::V8, Engine::Jsc, Engine::SpiderMonkey];
-const TEST262: &str = include_str!("test262.js");
+const TEST262: &str = include_str!("test262.raw.js");
 
 fn test262(id: &str) -> Result<String> {
     let (file, mode) = id.rsplit_once(':').context("missing Test262 mode")?;
